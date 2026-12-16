@@ -16,16 +16,29 @@ use n0_future::boxed::BoxFuture;
 /// A relay on localhost, until dropped.
 pub struct Relay {
     pub url: RelayUrl,
+    addr: std::net::SocketAddr,
     server: Option<Server>,
+}
+
+async fn spawn(addr: std::net::SocketAddr) -> Server {
+    let mut config = ServerConfig::default();
+    config.relay = Some(RelayConfig::new(addr));
+    Server::spawn(config).await.unwrap()
 }
 
 impl Relay {
     pub async fn start() -> Self {
-        let mut config = ServerConfig::default();
-        config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
-        let server = Server::spawn(config).await.unwrap();
-        let url = format!("http://{}", server.http_addr().unwrap()).parse().unwrap();
-        Self { url, server: Some(server) }
+        let server = spawn((Ipv4Addr::LOCALHOST, 0).into()).await;
+        let addr = server.http_addr().unwrap();
+        let url = format!("http://{addr}").parse().unwrap();
+        Self { url, addr, server: Some(server) }
+    }
+
+    /// Starts it again at the same URL after `stop`.
+    pub async fn restart(&mut self) {
+        if self.server.is_none() {
+            self.server = Some(spawn(self.addr).await);
+        }
     }
 
     /// Stops it: nobody is reached through it after this.

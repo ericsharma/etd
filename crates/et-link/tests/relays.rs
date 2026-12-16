@@ -1,5 +1,5 @@
 //! The app library on machines with their own relays: pairing by the
-//! ticket's relay with no address lookup, and a paired phone that follows a
+//! ticket's relay (n0's address lookup stays on), and a paired phone that follows a
 //! machine to a new relay through the network document (no new pairing).
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,15 +80,15 @@ async fn first_pairing_moves_the_link_to_the_machines_relay() {
     let paired = link.pair(m.invite(Kind::Device), "iPhone".into()).await.unwrap();
     assert_eq!(paired.relay_url.as_deref(), Some(relay.url.as_str()));
     assert_eq!(link.relays().await, vec![relay.url.to_string()], "the app saves these for the next start");
-    assert!(endpoint.address_lookup().unwrap().is_empty(), "no pkarr publishing or lookups after the move");
+    assert!(!endpoint.address_lookup().unwrap().is_empty(), "n0's lookup stays: members on n0's are still found");
     let host = link.connect(paired.endpoint_id, paired.relay_url).await.unwrap();
     assert!(host.ping().await.unwrap() >= 0.0);
 }
 
 /// The app's later starts (`Link::start` with the saved relays): pair, list
-/// the network with each machine's relays, and never look up an n0 name.
+/// the network with each machine's relays.
 #[tokio::test(flavor = "multi_thread")]
-async fn pairing_over_own_relay_without_lookup() {
+async fn pairing_over_own_relay() {
     let relay = Relay::start().await;
     let relays = [relay.url.clone()];
     let dns = Dns::default();
@@ -98,7 +98,7 @@ async fn pairing_over_own_relay_without_lookup() {
     eventually("the machine's record lists its relay", || m.relays_of(me) == relays).await;
 
     let endpoint = builder(&relays, &dns).secret_key(SecretKey::generate()).bind().await.unwrap();
-    assert!(endpoint.address_lookup().unwrap().is_empty());
+    assert!(!endpoint.address_lookup().unwrap().is_empty());
     let link = Link::from_endpoint_with(endpoint, relays.to_vec());
     let paired = link.pair(m.invite(Kind::Device), "iPhone".into()).await.unwrap();
     let host = link.connect(paired.endpoint_id.clone(), paired.relay_url.clone()).await.unwrap();
@@ -108,7 +108,6 @@ async fn pairing_over_own_relay_without_lookup() {
     let phone = net.members.iter().find(|x| !x.is_machine).unwrap();
     assert!(phone.relay_urls.is_empty(), "a device has no relays of its own");
     assert_eq!(link.relays().await, vec![relay.url.to_string()]);
-    assert!(dns.n0().is_empty(), "looked up n0 names: {:?}", dns.n0());
 }
 
 /// Two machines on relay one, a phone paired with the first. The first
@@ -159,5 +158,4 @@ async fn a_paired_phone_follows_a_machine_to_a_new_relay() {
     one.stop().await;
     let to_a = tokio::time::timeout(Duration::from_secs(30), link.connect(ia.to_string(), saved)).await.unwrap().unwrap();
     assert!(to_a.ping().await.unwrap() >= 0.0);
-    assert!(dns.n0().is_empty(), "looked up n0 names: {:?}", dns.n0());
 }

@@ -361,7 +361,7 @@ pub async fn push(endpoint: &Endpoint, paths: &Paths, signed: &Signed) -> bool {
 }
 
 /// Where to dial member `id`: its relays from this machine's document (none
-/// in n0 mode: the address lookup finds it by id).
+/// for a member on n0's: the address lookup finds it by id).
 pub fn addr_of(paths: &Paths, id: EndpointId) -> EndpointAddr {
     match load(paths) {
         Ok(Some(signed)) => signed.network.addr(id),

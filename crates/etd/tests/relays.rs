@@ -1,6 +1,7 @@
 //! Own relays (`ETD_RELAYS`): machines reach each other through a relay in
-//! this process, with no address lookup, and nothing looks up an n0 name.
-//! With no relays set, etd is on n0's relays and lookup, as before.
+//! this process (n0's address lookup stays on), and a failover adds a
+//! fallback relay while the own one is down. With no relays set, etd is on
+//! n0's relays and lookup, as before.
 use std::time::Duration;
 
 use et_proto::network::{Kind, State as Record};
@@ -70,11 +71,11 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
     panic!("not in time: {what}");
 }
 
-/// Two machines and a phone on one relay, with no address lookup: the
+/// Two machines and a phone on one relay: the
 /// join, the network sync, and `ExecOn` (forwarded by the first machine to
 /// the second) all dial with the relays from the ticket or the records.
 #[tokio::test(flavor = "multi_thread")]
-async fn machines_over_own_relay_without_lookup() {
+async fn machines_over_own_relay() {
     let relay = Relay::start().await;
     let relays = [relay.url.clone()];
     let dns = Dns::default();
@@ -82,7 +83,7 @@ async fn machines_over_own_relay_without_lookup() {
     let a = Machine::start("trigkey", &dir_a, SecretKey::generate(), &relays, &dns).await;
     let b = Machine::start("gmktec", &dir_b, SecretKey::generate(), &relays, &dns).await;
     for m in [&a, &b] {
-        assert!(m.endpoint.address_lookup().unwrap().is_empty(), "own relays: no address lookup");
+        assert!(!m.endpoint.address_lookup().unwrap().is_empty(), "own relays keep n0's address lookup");
     }
 
     // The invite carries the relay and no direct address.
@@ -124,10 +125,6 @@ async fn machines_over_own_relay_without_lookup() {
     eventually("b knows the phone", || b.network().member(&phone_id).is_some()).await;
     let to_b = phone.connect(doc.network.addr(ib), ALPN).await.unwrap();
     assert!(matches!(call(&to_b, Request::Ping).await.unwrap(), Response::Pong));
-
-    let seen = dns.seen();
-    assert!(dns.n0().is_empty(), "looked up n0 names: {:?}", dns.n0());
-    assert!(seen.iter().all(|h| !h.contains("iroh")), "{seen:?}");
 }
 
 /// A machine that moves to another relay: its record changes, the other
@@ -156,7 +153,40 @@ async fn a_machine_moves_to_another_relay() {
     assert_eq!(addr.relay_urls().collect::<Vec<_>>(), vec![&two.url]);
     let conn = tokio::time::timeout(Duration::from_secs(20), a.endpoint.connect(addr, ALPN)).await.unwrap().unwrap();
     assert!(matches!(call(&conn, Request::Ping).await.unwrap(), Response::Pong));
-    assert!(dns.n0().is_empty(), "{:?}", dns.n0());
+}
+
+/// Our relay goes down: the failover adds the fallback relay (n0's in
+/// etd), the machine homes there and is reached there; our relay comes
+/// back: the fallback is removed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn failover_uses_the_fallback_while_ours_is_down() {
+    let (mut ours, fallback) = (Relay::start().await, Relay::start().await);
+    let dns = Dns::default();
+    let dir = tempfile::tempdir().unwrap();
+    let m = Machine::start("trigkey", &dir, SecretKey::generate(), std::slice::from_ref(&ours.url), &dns).await;
+    let check = Duration::from_millis(300);
+    let failover = et_proto::relays::Failover::spawn_with(m.endpoint.clone(), vec![ours.url.clone()], vec![fallback.url.clone()], check);
+    tokio::time::sleep(check * 4).await;
+    assert!(!failover.active(), "ours is up: no fallback");
+
+    ours.stop().await;
+    eventually("the fallback is added", || failover.active()).await;
+    // Someone on the fallback relay only reaches the machine there (a
+    // connection is enough: requests need pairing). iroh moves the
+    // machine's home relay there within seconds; the first tries may time out.
+    let other = builder(std::slice::from_ref(&fallback.url), &dns).secret_key(SecretKey::generate()).bind().await.unwrap();
+    let at = iroh::EndpointAddr::new(m.endpoint.id()).with_relay_url(fallback.url.clone());
+    let mut reached = false;
+    for _ in 0..6 {
+        if let Ok(Ok(_conn)) = tokio::time::timeout(Duration::from_secs(5), other.connect(at.clone(), ALPN)).await {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "the machine is reachable at the fallback relay");
+
+    ours.restart().await;
+    eventually("the fallback is removed", || !failover.active()).await;
 }
 
 /// No relays set: n0's relays and n0's address lookup, as before; the

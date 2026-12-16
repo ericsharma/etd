@@ -144,21 +144,31 @@ pub struct Link {
 #[derive(Debug)]
 struct Shared {
     endpoint: Endpoint,
-    /// The relays the endpoint uses. Empty: n0's, with n0's address lookup.
+    /// The relays the endpoint uses. Empty: n0's. n0's address lookup is
+    /// on either way.
     relays: tokio::sync::Mutex<Vec<RelayUrl>>,
+    /// With own relays: adds n0's while none of them answers.
+    failover: std::sync::Mutex<Option<relays::Failover>>,
     /// Each member's relays, from the last network document.
     members: std::sync::Mutex<HashMap<EndpointId, Vec<RelayUrl>>>,
 }
 
 impl Shared {
     fn new(endpoint: Endpoint, relays: Vec<RelayUrl>) -> Arc<Self> {
-        Arc::new(Self { endpoint, relays: tokio::sync::Mutex::new(relays), members: Default::default() })
+        let failover = (!relays.is_empty()).then(|| relays::Failover::spawn(endpoint.clone(), relays.clone()));
+        Arc::new(Self {
+            endpoint,
+            relays: tokio::sync::Mutex::new(relays),
+            failover: std::sync::Mutex::new(failover),
+            members: Default::default(),
+        })
     }
 
     /// Moves the endpoint to `wanted`, the relays of the paired network (a
-    /// ticket's, or a network document's). From n0's: the address lookup
-    /// stops (no more pkarr publishing or lookups) and n0's relays leave the
-    /// relay map. Back to n0's takes a new `Link::start` with no relays.
+    /// ticket's, or a network document's). n0's relays leave the relay map
+    /// (a failover puts them back while none of ours answers); n0's address
+    /// lookup stays, so members still on n0's are found by id. Back to n0's
+    /// takes a new `Link::start` with no relays.
     async fn adopt(&self, wanted: Vec<RelayUrl>) {
         if wanted.is_empty() {
             return;
@@ -167,14 +177,12 @@ impl Shared {
         if *current == wanted {
             return;
         }
-        if current.is_empty() {
-            if let Ok(lookup) = self.endpoint.address_lookup() {
-                lookup.clear();
-            }
-            let n0 = [iroh::defaults::prod::default_relay_map(), iroh::defaults::staging::default_relay_map()];
-            for url in n0.iter().flat_map(|m| m.urls::<Vec<RelayUrl>>()) {
-                self.endpoint.remove_relay(&url).await;
-            }
+        // The old check stops; n0's relays go whether they were the
+        // starting set or a failover's.
+        drop(self.failover.lock().unwrap().take());
+        let n0 = [iroh::defaults::prod::default_relay_map(), iroh::defaults::staging::default_relay_map()];
+        for url in n0.iter().flat_map(|m| m.urls::<Vec<RelayUrl>>()) {
+            self.endpoint.remove_relay(&url).await;
         }
         for url in &wanted {
             if !current.contains(url) {
@@ -184,6 +192,7 @@ impl Shared {
         for url in current.iter().filter(|u| !wanted.contains(u)) {
             self.endpoint.remove_relay(url).await;
         }
+        *self.failover.lock().unwrap() = Some(relays::Failover::spawn(self.endpoint.clone(), wanted.clone()));
         *current = wanted;
     }
 
@@ -195,13 +204,12 @@ impl Shared {
     }
 
     /// The address to dial `id` at: `given` (the app's saved relay) and the
-    /// relays the network lists for it. With own relays, never one of n0's.
+    /// relays the network lists for it. Without either, the lookup finds it.
     async fn addr(&self, id: EndpointId, given: Option<RelayUrl>) -> EndpointAddr {
-        let own = !self.relays.lock().await.is_empty();
         let listed = self.members.lock().unwrap().get(&id).cloned().unwrap_or_default();
         let mut addr = EndpointAddr::new(id);
         for url in listed.into_iter().chain(given) {
-            if !(own && relays::is_n0(&url)) && !addr.relay_urls().any(|u| *u == url) {
+            if !addr.relay_urls().any(|u| *u == url) {
                 addr = addr.with_relay_url(url);
             }
         }
@@ -223,7 +231,8 @@ impl Link {
     /// Binds the endpoint with the device key from `generate_secret_key`.
     /// `relays`: what `relays()` said last time (saved by the app); empty
     /// on the first start, or for a network on n0's relays. With relays,
-    /// the link uses only those and never contacts n0.
+    /// the link uses those (n0's only while none of them answers), and
+    /// n0's address lookup finds members that are still on n0's.
     #[uniffi::constructor]
     pub async fn start(secret_key: Vec<u8>, relays: Vec<String>) -> Result<Arc<Self>, LinkError> {
         let bytes: [u8; 32] = secret_key.try_into().map_err(|_| invalid("the device key must be 32 bytes"))?;

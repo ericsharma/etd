@@ -1,14 +1,22 @@
-//! Which relays an endpoint uses, and whether it uses n0's services.
+//! Which relays an endpoint uses, and n0's part in it.
 //!
 //! - No relays set: `presets::N0`, as before: n0's public relays, and the
 //!   endpoint's address published to and looked up in n0's DNS (pkarr).
-//! - Relays set (`ETD_RELAYS`, or the relays of a ticket or network): only
-//!   those relays, and no address lookup at all. Every dial then carries the
-//!   relay URLs (from the ticket or the member's record), so nothing needs
-//!   n0, and nothing contacts it.
+//! - Relays set (`ETD_RELAYS`, or the relays of a ticket or network): those
+//!   relays, and still n0's address lookup. A peer is found by its id alone,
+//!   on whatever relay it is: ours, or n0's for a peer still on them. So
+//!   machines and the app move to own relays one at a time, in any order.
+//! - [`Failover`]: when none of our relays answers, n0's relays join the
+//!   relay map until one of ours answers again.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::{bail, Context};
 use iroh::endpoint::{presets, Builder};
-use iroh::{Endpoint, RelayMode, RelayUrl};
+use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, SecretKey};
+use iroh_relay::client::ClientBuilder;
+use iroh_relay::tls::{default_provider, CaTlsConfig};
 
 /// The domain of every n0 service iroh 1.4 knows: the relays
 /// (`*.relay.n0.iroh.link`, `*.staging-relay.n0.iroh.link`) and the DNS and
@@ -47,16 +55,110 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<RelayUrl>> {
 }
 
 /// The endpoint builder for `relays`: `presets::N0` when empty, else those
-/// relays only and no address lookup (no pkarr publishing, no DNS lookups
-/// of endpoint ids).
+/// relays with n0's address lookup kept (pkarr publishing, DNS lookups of
+/// endpoint ids). Run a [`Failover`] next to an endpoint with own relays.
 pub fn builder(relays: &[RelayUrl]) -> Builder {
+    let builder = Endpoint::builder(presets::N0);
     if relays.is_empty() {
-        return Endpoint::builder(presets::N0);
+        return builder;
     }
-    // `Minimal` sets only the crypto provider: no address lookup, and the
-    // relay mode is ours. A relay's QUIC address discovery (port 7842) is
-    // tried and may fail (a relay behind an HTTP proxy); nothing needs it.
-    Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(relays.iter().cloned().collect()))
+    // A relay's QUIC address discovery (port 7842) is tried and may fail (a
+    // relay behind an HTTP proxy); nothing needs it.
+    builder.relay_mode(RelayMode::Custom(relays.iter().cloned().collect()))
+}
+
+/// n0's public relays: the fallback when none of ours answers.
+pub fn n0_relays() -> Vec<RelayUrl> {
+    iroh::defaults::prod::default_relay_map().urls()
+}
+
+/// How often [`Failover`] checks our relays.
+pub const CHECK_EVERY: Duration = Duration::from_secs(30);
+/// A relay that does not finish its handshake in this time is down.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Checks in a row with no relay of ours up before n0's are added.
+const DOWN_AFTER: u32 = 2;
+
+/// Keeps an endpoint reachable when all of our relays are down: checks them
+/// every [`CHECK_EVERY`] with a relay handshake (a throwaway key, so the
+/// endpoint's own relay connection is left alone). After [`DOWN_AFTER`]
+/// failed checks it adds n0's relays to the endpoint; once one of ours
+/// answers, it removes them, and the endpoint goes home to ours again.
+/// Dropping it stops the checks (n0's relays stay if they were added).
+#[derive(Debug)]
+pub struct Failover {
+    active: Arc<AtomicBool>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for Failover {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Failover {
+    /// Starts checking `ours` for `endpoint`; n0's relays are the fallback.
+    pub fn spawn(endpoint: Endpoint, ours: Vec<RelayUrl>) -> Self {
+        Self::spawn_with(endpoint, ours, n0_relays(), CHECK_EVERY)
+    }
+
+    /// For tests: another fallback, another interval.
+    #[doc(hidden)]
+    pub fn spawn_with(endpoint: Endpoint, ours: Vec<RelayUrl>, fallback: Vec<RelayUrl>, every: Duration) -> Self {
+        let active = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(run(endpoint, ours, fallback, every, active.clone())).abort_handle();
+        Self { active, task }
+    }
+
+    /// True while the fallback relays are in the endpoint's relay map.
+    pub fn active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+}
+
+async fn run(endpoint: Endpoint, ours: Vec<RelayUrl>, fallback: Vec<RelayUrl>, every: Duration, active: Arc<AtomicBool>) {
+    let Ok(dns) = endpoint.dns_resolver().cloned() else { return };
+    let mut misses = 0;
+    loop {
+        let mut any_up = false;
+        for url in &ours {
+            if answers(url, &dns).await {
+                any_up = true;
+                break;
+            }
+        }
+        if any_up {
+            misses = 0;
+            if active.load(Ordering::Relaxed) {
+                for url in &fallback {
+                    endpoint.remove_relay(url).await;
+                }
+                active.store(false, Ordering::Relaxed);
+                tracing::info!("relays: ours answer again; n0's relays removed");
+            }
+        } else {
+            misses += 1;
+            if misses >= DOWN_AFTER && !active.load(Ordering::Relaxed) {
+                for url in &fallback {
+                    endpoint.insert_relay(url.clone(), Arc::new(RelayConfig::from(url.clone()))).await;
+                }
+                active.store(true, Ordering::Relaxed);
+                tracing::warn!("relays: none of ours answers; using n0's until one does");
+            }
+        }
+        tokio::select! {
+            _ = endpoint.closed() => return,
+            _ = tokio::time::sleep(every) => {}
+        }
+    }
+}
+
+/// True if `url` completes a relay handshake in time.
+async fn answers(url: &RelayUrl, dns: &iroh::dns::DnsResolver) -> bool {
+    let Ok(tls) = CaTlsConfig::default().client_config(default_provider()) else { return false };
+    let client = ClientBuilder::new(url.clone(), SecretKey::generate(), dns.clone()).tls_client_config(tls);
+    matches!(tokio::time::timeout(CHECK_TIMEOUT, client.connect()).await, Ok(Ok(_)))
 }
 
 #[cfg(test)]

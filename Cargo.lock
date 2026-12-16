@@ -1015,10 +1015,12 @@ dependencies = [
  "data-encoding",
  "iroh",
  "iroh-blobs",
+ "iroh-relay",
  "postcard",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -132,8 +132,8 @@
               example = [ "https://relay.example.org" ];
               description = ''
                 Your own iroh relays (ETD_RELAYS). Empty: n0's public relays and n0's
-                address lookup. Set: only these relays, and nothing contacts n0. Give
-                every machine of the network the same list; see README.md.
+                address lookup. Set: these relays, n0's address lookup, and n0's relays
+                only while none of these answers. See README.md.
               '';
             };
             manymux = {

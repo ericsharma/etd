@@ -403,7 +403,11 @@ async fn main() -> anyhow::Result<()> {
             }
             println!(
                 "relays      {}",
-                if s.relays.is_empty() { "n0's (ETD_RELAYS not set)".into() } else { format!("own only, no n0 ({})", s.relays.len()) }
+                if s.relays.is_empty() {
+                    "n0's (ETD_RELAYS not set)".into()
+                } else {
+                    format!("own ({}), n0's address lookup; n0's relays only while none of yours answers", s.relays.len())
+                }
             );
             for ip in s.addr.ip_addrs() {
                 println!("direct      {ip}");

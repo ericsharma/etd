@@ -209,8 +209,10 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         info!("relays: n0's (set ETD_RELAYS to use your own)");
     } else {
         let list: Vec<String> = relays.iter().map(|u| u.to_string()).collect();
-        info!("relays: {} (no n0 relays, no address lookup)", list.join(", "));
+        info!("relays: {} (n0's address lookup; n0's relays only while none of these answers)", list.join(", "));
     }
+    // Lives as long as the daemon: n0's relays while ours are all down.
+    let _failover = (!relays.is_empty()).then(|| et_proto::relays::Failover::spawn(endpoint.clone(), relays.clone()));
     // The first start makes the network (and moves paired devices into it).
     let signed = network::ensure(&paths, endpoint.id(), &tmux::host_name())?;
     info!("network {}: {} member(s)", signed.network.name, signed.network.members().count());
