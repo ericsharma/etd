@@ -64,6 +64,8 @@ pub struct State {
     forward: OnceLock<Vec<crate::forward::Rule>>,
     /// LAN web pages for the app (`$ETD_LAN_BOOKMARKS`).
     lan_bookmarks: OnceLock<Vec<et_proto::LanBookmark>>,
+    /// The paths that worked to each member, saved across restarts.
+    hints: OnceLock<Arc<crate::hints::Hints>>,
 }
 
 /// The longest a single `Foreground` holds pushes back.
@@ -86,6 +88,7 @@ impl State {
             relays: OnceLock::new(),
             forward: OnceLock::new(),
             lan_bookmarks: OnceLock::new(),
+            hints: OnceLock::new(),
         })
     }
 
@@ -104,6 +107,12 @@ impl State {
     /// Empty: LAN forwarding is off.
     pub fn forward(&self) -> &[crate::forward::Rule] {
         self.forward.get().map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// Saves each member connection's working paths (in and out); set once.
+    pub fn set_hints(&self, hints: Arc<crate::hints::Hints>) {
+        self.connections.set_hints(hints.clone());
+        let _ = self.hints.set(hints);
     }
 
     /// LAN web pages for the app; set once, at the start.
@@ -229,7 +238,17 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     info!("tmux: {tmux_text}");
     let transport = QuicTransportConfig::builder().keep_alive_interval(KEEP_ALIVE).max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?)).build();
     let relays = config::relays_from_env()?;
-    let endpoint = et_proto::relays::builder(&relays).secret_key(key).alpns(vec![ALPN.to_vec()]).transport_config(transport).bind().await?;
+    // Where each member was last reached: the first dial after a restart
+    // tries these, also while n0's lookup or our relays are down.
+    let hints = crate::hints::Hints::load(paths.hints());
+    info!("hints: last paths to {} member(s)", hints.count());
+    let endpoint = et_proto::relays::builder(&relays)
+        .address_lookup(hints.lookup())
+        .secret_key(key)
+        .alpns(vec![ALPN.to_vec()])
+        .transport_config(transport)
+        .bind()
+        .await?;
     info!("endpoint id: {}", endpoint.id());
     if relays.is_empty() {
         info!("relays: n0's (set ETD_RELAYS to use your own)");
@@ -246,6 +265,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     let has_mm = mm::available(&env);
     let state = State::new(paths, env);
     state.set_relays(relays);
+    state.set_hints(hints);
     let forward = crate::forward::from_env();
     if forward.is_empty() {
         info!("lan forwarding: off (set ETD_FORWARD to turn it on)");
@@ -406,6 +426,9 @@ impl ProtocolHandler for Handler {
         };
         info!("{name} ({}) connected", id.fmt_short());
         state.add_live(id, &name, &conn);
+        if let Some(hints) = state.hints.get() {
+            hints.watch(conn.clone());
+        }
         loop {
             let (send, recv) = match conn.accept_bi().await {
                 Ok(streams) => streams,

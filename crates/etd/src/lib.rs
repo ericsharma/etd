@@ -5,6 +5,7 @@ pub mod config;
 pub mod events;
 pub mod files;
 pub mod forward;
+pub mod hints;
 pub mod local;
 pub mod logbook;
 pub mod meta;

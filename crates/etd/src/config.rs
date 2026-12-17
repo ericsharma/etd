@@ -97,6 +97,11 @@ impl Paths {
         self.state.join("status.json")
     }
 
+    /// The paths that worked to each member (`crate::hints`).
+    pub fn hints(&self) -> PathBuf {
+        self.state.join("hints.json")
+    }
+
     /// One JSON line per delivery of files to this machine (`Shared`).
     pub fn deliveries(&self) -> PathBuf {
         self.state.join("deliveries.jsonl")

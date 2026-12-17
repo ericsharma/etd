@@ -63,6 +63,8 @@ pub struct Connections {
     open: Mutex<HashMap<EndpointId, Connection>>,
     pub files: files::Lazy,
     paths: std::sync::OnceLock<Paths>,
+    /// Set by the daemon: each connection's working paths are saved here.
+    hints: std::sync::OnceLock<std::sync::Arc<crate::hints::Hints>>,
 }
 
 /// A machine that is off must not hold `etd-ssh` up for long.
@@ -71,6 +73,10 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 impl Connections {
     /// Set by `server::State`: where the network document is, for each
     /// machine's relays. Unset: dial by id (an address lookup).
+    pub fn set_hints(&self, hints: std::sync::Arc<crate::hints::Hints>) {
+        let _ = self.hints.set(hints);
+    }
+
     pub fn set_paths(&self, paths: Paths) {
         let _ = self.paths.set(paths);
     }
@@ -91,6 +97,9 @@ impl Connections {
             .await
             .context("reach the machine: timed out")?
             .context("reach the machine")?;
+        if let Some(hints) = self.hints.get() {
+            hints.watch(conn.clone());
+        }
         self.open.lock().await.insert(id, conn.clone());
         Ok(conn)
     }
