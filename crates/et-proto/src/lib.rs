@@ -246,6 +246,9 @@ pub enum Request {
         host: String,
         port: u16,
     },
+    /// Any member: the LAN web pages this machine offers
+    /// (`ETD_LAN_BOOKMARKS`). `LanBookmarks`.
+    LanBookmarks,
 }
 
 /// A file or folder delivered to a machine (`Shared`).
@@ -393,6 +396,14 @@ pub enum Response {
     /// `Connect` worked: raw bytes follow, both ways, until either side
     /// closes or the stream is idle for 10 minutes.
     Connected,
+    LanBookmarks(Vec<LanBookmark>),
+}
+
+/// A LAN web page a machine offers to the app (`ETD_LAN_BOOKMARKS`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LanBookmark {
+    pub name: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

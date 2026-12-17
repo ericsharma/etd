@@ -77,6 +77,7 @@ A machine can open TCP connections on its LAN for the members of its network, so
 - Names resolve on the machine, with its own resolver: `.local` names work through mDNS there.
 - Loopback and link-local addresses are refused unless a rule names them exactly (`127.0.0.1:5435`, `localhost:3000`). Many services listen on loopback only on purpose; `*:*` does not open them.
 - `etd status` shows the rules. A connection with no traffic for 10 minutes closes.
+- Bookmarks for the app's Browser: `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` (Home Manager: `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`).
 
 ## Security
 

@@ -110,7 +110,10 @@
             lib.optionalAttrs (cfg.manymux.enable && cfg.manymux.manageHosts) { ETD_MANYMUX_HOSTS = "1"; }
             // lib.optionalAttrs (cfg.notifyCommand != null) { ETD_NOTIFY_COMMAND = cfg.notifyCommand; }
             // lib.optionalAttrs (cfg.relays != [ ]) { ETD_RELAYS = lib.concatStringsSep "," cfg.relays; }
-            // lib.optionalAttrs (cfg.forward != [ ]) { ETD_FORWARD = lib.concatStringsSep "," cfg.forward; };
+            // lib.optionalAttrs (cfg.forward != [ ]) { ETD_FORWARD = lib.concatStringsSep "," cfg.forward; }
+            // lib.optionalAttrs (cfg.lanBookmarks != { }) {
+              ETD_LAN_BOOKMARKS = lib.concatStringsSep "," (lib.mapAttrsToList (name: url: "${name}=${url}") cfg.lanBookmarks);
+            };
           # systemd splits Environment= on spaces unless each assignment is quoted.
           systemdEnv = lib.mapAttrsToList (k: v: ''"${k}=${v}"'') etdEnv;
         in
@@ -150,6 +153,14 @@
                 networks as CIDRs. Empty: off. Loopback and link-local only by an
                 exact rule. See README.md.
               '';
+            };
+            lanBookmarks = lib.mkOption {
+              type = lib.types.attrsOf lib.types.str;
+              default = { };
+              example = {
+                Seerr = "http://seerr.local";
+              };
+              description = "LAN web pages this machine offers to the app's Browser (ETD_LAN_BOOKMARKS): name → http(s) URL. Names must not contain commas.";
             };
             manymux = {
               enable = lib.mkOption {

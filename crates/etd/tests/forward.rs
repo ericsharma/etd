@@ -21,6 +21,7 @@ async fn daemon_and_phone(rules: &str) -> (tempfile::TempDir, Router, Endpoint, 
     let env = std::env::vars().filter(|(k, _)| k != "TMUX" && k != "TMUX_PANE").collect();
     let state = server::State::new(paths.clone(), env);
     state.set_forward(forward::parse(rules).unwrap());
+    state.set_lan_bookmarks(forward::parse_bookmarks("Echo=http://127.0.0.1/"));
     let router = server::serve(endpoint.clone(), state);
 
     let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
@@ -99,6 +100,20 @@ async fn connect_refuses_loopback_by_wildcard_and_when_off() {
     send.finish().unwrap();
     match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
         Response::Error(e) => assert!(e.contains("off"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lan_bookmarks_reach_the_app() {
+    let (_files, _daemon, _phone, conn) = daemon_and_phone("").await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::LanBookmarks).await.unwrap();
+    send.finish().unwrap();
+    match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
+        Response::LanBookmarks(marks) => {
+            assert_eq!(marks, vec![et_proto::LanBookmark { name: "Echo".into(), url: "http://127.0.0.1/".into() }])
+        }
         other => panic!("{other:?}"),
     }
 }

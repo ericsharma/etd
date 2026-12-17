@@ -109,6 +109,22 @@ pub fn from_env() -> Vec<Rule> {
     }
 }
 
+/// The LAN web pages to offer (`ETD_LAN_BOOKMARKS`): `name=url` pairs,
+/// separated by commas or new lines. An entry without `=` or with a URL that
+/// is not http(s) is left out, with a warning.
+pub fn parse_bookmarks(text: &str) -> Vec<et_proto::LanBookmark> {
+    let mut out = Vec::new();
+    for entry in text.split([',', '\n']).map(str::trim).filter(|e| !e.is_empty()) {
+        match entry.split_once('=') {
+            Some((name, url)) if url.trim().starts_with("http://") || url.trim().starts_with("https://") => {
+                out.push(et_proto::LanBookmark { name: name.trim().into(), url: url.trim().into() });
+            }
+            _ => tracing::warn!("ETD_LAN_BOOKMARKS: left out {entry:?} (expected name=http(s)://…)"),
+        }
+    }
+    out
+}
+
 fn full_len(ip: &IpAddr) -> u32 {
     if ip.is_ipv4() {
         32
@@ -337,6 +353,14 @@ mod tests {
         assert!(allowed(&exact, "127.0.0.1", 5435, &ip("127.0.0.1")));
         assert!(!allowed(&exact, "127.0.0.1", 5436, &ip("127.0.0.1")), "another port");
         assert!(allowed(&exact, "localhost", 3000, &ip("127.0.0.1")));
+    }
+
+    #[test]
+    fn parses_bookmarks() {
+        let marks = parse_bookmarks("Seerr=http://seerr.local, AdGuard Home = http://adguard.local\nbad, x=ftp://y");
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0], et_proto::LanBookmark { name: "Seerr".into(), url: "http://seerr.local".into() });
+        assert_eq!(marks[1].name, "AdGuard Home");
     }
 
     #[tokio::test]

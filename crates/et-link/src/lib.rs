@@ -574,6 +574,29 @@ impl RemoteHost {
         }
     }
 
+    /// A TCP connection to `host:port` on this machine's LAN, for the Browser
+    /// screen (etd `Connect`, et-ios docs/PLAN-lan.md). An error names why:
+    /// forwarding is off there, or `ETD_FORWARD` does not allow the target,
+    /// or the connection failed. An etd older than 0.0.28 drops the stream.
+    pub async fn connect_lan(&self, host: String, port: u16) -> Result<Arc<LanStream>, LinkError> {
+        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
+        write_frame(&mut send, &Request::Connect { host, port }).await.map_err(stream_error)?;
+        match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
+            Some(Response::Connected) => Ok(Arc::new(LanStream { send: Mutex::new(Some(send)), recv: Mutex::new(recv) })),
+            Some(other) => Err(unexpected(other)),
+            None => Err(no_answer()),
+        }
+    }
+
+    /// The LAN web pages this machine offers (`ETD_LAN_BOOKMARKS`). Empty:
+    /// none set; the address bar still works if forwarding is on.
+    pub async fn lan_bookmarks(&self) -> Result<Vec<LanBookmark>, LinkError> {
+        match self.call(Request::LanBookmarks).await? {
+            Response::LanBookmarks(marks) => Ok(marks.into_iter().map(|m| LanBookmark { name: m.name, url: m.url }).collect()),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// One request round trip, in milliseconds.
     pub async fn ping(&self) -> Result<f64, LinkError> {
         let start = Instant::now();
@@ -801,6 +824,53 @@ impl ControlStream {
 
     /// Closes tmux's stdin: tmux detaches, the session keeps running. Read
     /// `next` until `Exit` to see it end.
+    pub async fn finish(&self) {
+        if let Some(mut send) = self.send.lock().await.take() {
+            let _ = send.finish();
+        }
+    }
+}
+
+/// A LAN web page a machine offers (`RemoteHost::lan_bookmarks`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LanBookmark {
+    pub name: String,
+    pub url: String,
+}
+
+/// A TCP connection through etd (`RemoteHost::connect_lan`): raw bytes both
+/// ways. The in-app proxy pumps a web view's connection through it.
+#[derive(uniffi::Object)]
+pub struct LanStream {
+    send: Mutex<Option<SendStream>>,
+    recv: Mutex<RecvStream>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl LanStream {
+    /// Up to 64 KiB from the LAN side. Empty: that side closed.
+    pub async fn read(&self) -> Result<Vec<u8>, LinkError> {
+        let mut recv = self.recv.lock().await;
+        let mut buf = vec![0u8; 64 * 1024];
+        match recv.read(&mut buf).await {
+            Ok(Some(n)) => {
+                buf.truncate(n);
+                Ok(buf)
+            }
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => Err(stream_error(e.into())),
+        }
+    }
+
+    /// Bytes to the LAN side.
+    pub async fn write(&self, bytes: Vec<u8>) -> Result<(), LinkError> {
+        let mut send = self.send.lock().await;
+        let send = send.as_mut().ok_or_else(|| LinkError::Closed { message: "LAN stream finished".into() })?;
+        send.write_all(&bytes).await.map_err(|e| stream_error(e.into()))
+    }
+
+    /// No more bytes from the app. `read` still returns what the LAN side
+    /// sends until it closes too.
     pub async fn finish(&self) {
         if let Some(mut send) = self.send.lock().await.take() {
             let _ = send.finish();

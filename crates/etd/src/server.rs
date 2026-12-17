@@ -62,6 +62,8 @@ pub struct State {
     /// What a member may reach through this machine (`$ETD_FORWARD`).
     /// Empty: LAN forwarding is off.
     forward: OnceLock<Vec<crate::forward::Rule>>,
+    /// LAN web pages for the app (`$ETD_LAN_BOOKMARKS`).
+    lan_bookmarks: OnceLock<Vec<et_proto::LanBookmark>>,
 }
 
 /// The longest a single `Foreground` holds pushes back.
@@ -83,6 +85,7 @@ impl State {
             logbook: logbook::Local::default(),
             relays: OnceLock::new(),
             forward: OnceLock::new(),
+            lan_bookmarks: OnceLock::new(),
         })
     }
 
@@ -101,6 +104,15 @@ impl State {
     /// Empty: LAN forwarding is off.
     pub fn forward(&self) -> &[crate::forward::Rule] {
         self.forward.get().map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// LAN web pages for the app; set once, at the start.
+    pub fn set_lan_bookmarks(&self, marks: Vec<et_proto::LanBookmark>) {
+        let _ = self.lan_bookmarks.set(marks);
+    }
+
+    pub fn lan_bookmarks(&self) -> &[et_proto::LanBookmark] {
+        self.lan_bookmarks.get().map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Empty: n0's relays.
@@ -241,6 +253,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         info!("lan forwarding: {}", forward.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", "));
     }
     state.set_forward(forward);
+    state.set_lan_bookmarks(crate::forward::parse_bookmarks(&std::env::var("ETD_LAN_BOOKMARKS").unwrap_or_default()));
     if let Some(command) = std::env::var("ETD_NOTIFY_COMMAND").ok().filter(|c| !c.trim().is_empty()) {
         state.set_notify_command(command);
     }
@@ -565,6 +578,7 @@ async fn serve_stream(
         },
         Request::Control { target } => return control(state, target, send, recv).await,
         Request::Connect { host, port } => return crate::forward::handle(state.forward(), host, port, send, recv).await,
+        Request::LanBookmarks => Response::LanBookmarks(state.lan_bookmarks().to_vec()),
         Request::Ping => Response::Pong,
         // Already paired.
         Request::Pair { .. } => Response::Paired { host_name: tmux::host_name() },
