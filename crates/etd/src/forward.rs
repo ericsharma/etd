@@ -230,7 +230,7 @@ fn now() -> u64 {
 }
 
 /// Serves one `Connect`: the answer, then bytes both ways.
-pub async fn handle(rules: &[Rule], host: String, port: u16, mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
+pub async fn handle(rules: &[Rule], host: String, port: u16, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
     let tcp = match open(rules, &host, port).await {
         Ok(tcp) => tcp,
         Err(e) => {
@@ -242,6 +242,14 @@ pub async fn handle(rules: &[Rule], host: String, port: u16, mut send: SendStrea
     };
     write_frame(&mut send, &Response::Connected).await?;
     debug!("lan: {host}:{port} opened");
+    pump(tcp, send, recv, &format!("{host}:{port}")).await;
+    Ok(())
+}
+
+/// Copies bytes both ways between `tcp` and an etd stream until either side
+/// closes, or neither sends anything for `IDLE`. Used on both ends of a LAN
+/// connection: here (to the LAN target) and by `etd proxy` (to the browser).
+pub(crate) async fn pump(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream, label: &str) {
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let last = Arc::new(AtomicU64::new(now()));
     let up = {
@@ -284,10 +292,9 @@ pub async fn handle(rules: &[Rule], host: String, port: u16, mut send: SendStrea
         }
     };
     tokio::select! {
-        _ = async { tokio::join!(up, down) } => debug!("lan: {host}:{port} closed"),
-        _ = idle => debug!("lan: {host}:{port} idle, closed"),
+        _ = async { tokio::join!(up, down) } => debug!("lan: {label} closed"),
+        _ = idle => debug!("lan: {label} idle, closed"),
     }
-    Ok(())
 }
 
 #[cfg(test)]

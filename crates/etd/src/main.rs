@@ -410,6 +410,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             );
             println!("forward     {}", if s.forward.is_empty() { "off (ETD_FORWARD not set)".into() } else { s.forward.join(", ") });
+            println!("proxy       {}", s.proxy.as_deref().unwrap_or("off (ETD_PROXY not set)"));
             for ip in s.addr.ip_addrs() {
                 println!("direct      {ip}");
             }

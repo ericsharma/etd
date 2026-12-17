@@ -111,6 +111,13 @@
             // lib.optionalAttrs (cfg.notifyCommand != null) { ETD_NOTIFY_COMMAND = cfg.notifyCommand; }
             // lib.optionalAttrs (cfg.relays != [ ]) { ETD_RELAYS = lib.concatStringsSep "," cfg.relays; }
             // lib.optionalAttrs (cfg.forward != [ ]) { ETD_FORWARD = lib.concatStringsSep "," cfg.forward; }
+            // lib.optionalAttrs (cfg.proxy.listen != null) {
+              ETD_PROXY = cfg.proxy.listen;
+              ETD_PROXY_VIA = cfg.proxy.via;
+            }
+            // lib.optionalAttrs (cfg.proxy.listen != null && cfg.proxy.routes != [ ]) {
+              ETD_PROXY_ROUTE = lib.concatStringsSep "," cfg.proxy.routes;
+            }
             // lib.optionalAttrs (cfg.lanBookmarks != { }) {
               ETD_LAN_BOOKMARKS = lib.concatStringsSep "," (lib.mapAttrsToList (name: url: "${name}=${url}") cfg.lanBookmarks);
             };
@@ -153,6 +160,26 @@
                 networks as CIDRs. Empty: off. Loopback and link-local only by an
                 exact rule. See README.md.
               '';
+            };
+            proxy = {
+              listen = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+                example = "127.0.0.1:8080";
+                description = "Run `etd proxy` here (ETD_PROXY): this machine's browser reaches the LAN of `via` through it. Null: off.";
+              };
+              via = lib.mkOption {
+                type = lib.types.str;
+                default = "";
+                example = "trigkey";
+                description = "The machine whose etd opens the LAN connections (ETD_PROXY_VIA); it needs `forward` rules.";
+              };
+              routes = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                example = [ "192.168.0.0/24" ];
+                description = "Extra IPv4 networks the auto-config file sends through the proxy, besides *.local (ETD_PROXY_ROUTE).";
+              };
             };
             lanBookmarks = lib.mkOption {
               type = lib.types.attrsOf lib.types.str;

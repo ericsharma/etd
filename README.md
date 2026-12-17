@@ -79,6 +79,19 @@ A machine can open TCP connections on its LAN for the members of its network, so
 - `etd status` shows the rules. A connection with no traffic for 10 minutes closes.
 - Bookmarks for the app's Browser: `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` (Home Manager: `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`).
 
+## LAN web pages on a computer: etd proxy
+
+On a computer that is a member of the network, etd can run an HTTP proxy, so the normal browser opens the LAN pages of another machine (one with `ETD_FORWARD`) from anywhere, at the names they have there:
+
+| Install | Setting |
+|---|---|
+| Home Manager | `services.etd.proxy = { listen = "127.0.0.1:8080"; via = "trigkey"; };` |
+| `etd install` | `ETD_PROXY=127.0.0.1:8080 ETD_PROXY_VIA=trigkey etd install` |
+
+- Point the system or the browser at the auto-config file `http://127.0.0.1:8080/proxy.pac` (macOS: System Settings → Network → your network → Details → Proxies → Automatic proxy configuration). It sends `*.local` names through etd and everything else direct. Add networks with `ETD_PROXY_ROUTE=192.168.0.0/24`; it is not the default because a café's Wi-Fi often uses the same addresses.
+- The proxy asks for user `etd` and the password in etd's state directory (`proxy-password`; `etd status` shows where). Every user of the computer can reach a loopback port. The browser asks once and can keep it.
+- https goes through as a tunnel (CONNECT); plain http is passed on one request per connection.
+
 ## Security
 
 A member of the network can do on **every** machine what you can do in a shell. Invite only your own devices. If you lose a device, use `etd revoke` immediately. See [docs/SECURITY.md](docs/SECURITY.md).

@@ -66,6 +66,8 @@ pub struct State {
     lan_bookmarks: OnceLock<Vec<et_proto::LanBookmark>>,
     /// The paths that worked to each member, saved across restarts.
     hints: OnceLock<Arc<crate::hints::Hints>>,
+    /// `etd proxy`, when it is on.
+    proxy: OnceLock<Arc<crate::proxy::Proxy>>,
 }
 
 /// The longest a single `Foreground` holds pushes back.
@@ -89,6 +91,7 @@ impl State {
             forward: OnceLock::new(),
             lan_bookmarks: OnceLock::new(),
             hints: OnceLock::new(),
+            proxy: OnceLock::new(),
         })
     }
 
@@ -278,6 +281,12 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         state.set_notify_command(command);
     }
     let router = serve(endpoint.clone(), state.clone());
+    // LAN web pages of another member for this machine's browser (proxy.rs).
+    if let Some(proxy) = crate::proxy::Proxy::from_env(&state.paths) {
+        let proxy = Arc::new(proxy);
+        let _ = state.proxy.set(proxy.clone());
+        tokio::spawn(crate::proxy::run(proxy, state.clone()));
+    }
     // Pushes for manymux sessions (events.rs): follow this machine's node.
     if has_mm {
         tokio::spawn(events::follow(state.clone()));
@@ -392,6 +401,7 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
             addr: state.public_addr(&endpoint),
             relays: state.relays().to_vec(),
             forward: state.forward().iter().map(|r| r.to_string()).collect(),
+            proxy: state.proxy.get().map(|p| p.describe(&state.paths)),
             tmux: tmux.clone(),
             connected: state.connected_names(),
             updated: config::now_secs(),

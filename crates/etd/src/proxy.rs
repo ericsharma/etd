@@ -1,0 +1,347 @@
+//! `etd proxy`: an HTTP proxy on this machine that reaches the LAN of another
+//! member through its `Connect` (et-ios docs/PLAN-lan.md). The computers' way
+//! in to LAN web pages; the phone's is the app's Browser. Off unless
+//! `ETD_PROXY` is a listen address (`127.0.0.1:8080`) and `ETD_PROXY_VIA`
+//! names the machine that forwards (`trigkey`).
+//!
+//! - `CONNECT host:port`: a tunnel (https).
+//! - `GET http://host/…`: the request goes on with its path only, and with
+//!   `Connection: close`: one request per connection, so the browser's next
+//!   request may go to another host.
+//! - `GET /proxy.pac`: the proxy auto-config file. `*.local` names, and the
+//!   networks in `ETD_PROXY_ROUTE`, go through etd; everything else DIRECT.
+//!   Not 192.168.0.x by default: a café's Wi-Fi often uses it too.
+//!
+//! Every request but the PAC file needs `Proxy-Authorization: Basic` for user
+//! `etd` and the password in `<state>/proxy-password` (made at the first
+//! start, mode 0600): every user of the machine can reach a loopback port.
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use anyhow::{bail, Context};
+use et_proto::{read_frame, write_frame, Request, Response};
+use iroh::endpoint::{RecvStream, SendStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{debug, info, warn};
+
+use crate::config::Paths;
+use crate::server::State;
+
+const MAX_HEAD: usize = 16 * 1024;
+
+/// Listen address, forwarding machine, extra PAC networks.
+type Settings = (SocketAddr, String, Vec<(Ipv4Addr, u8)>);
+pub const USER: &str = "etd";
+
+#[derive(Debug, Clone)]
+pub struct Proxy {
+    pub listen: SocketAddr,
+    /// The machine whose etd opens the LAN connections.
+    pub via: String,
+    /// Extra IPv4 networks for the PAC file, besides `*.local`.
+    pub routes: Vec<(Ipv4Addr, u8)>,
+    password: String,
+}
+
+impl Proxy {
+    /// `ETD_PROXY`, `ETD_PROXY_VIA`, `ETD_PROXY_ROUTE`. None: off (or a
+    /// setting is wrong, which is logged).
+    pub fn from_env(paths: &Paths) -> Option<Self> {
+        let listen = std::env::var("ETD_PROXY").ok().filter(|v| !v.trim().is_empty())?;
+        let via = std::env::var("ETD_PROXY_VIA").unwrap_or_default();
+        let routes = std::env::var("ETD_PROXY_ROUTE").unwrap_or_default();
+        match Self::new(&listen, &via, &routes, paths) {
+            Ok(proxy) => Some(proxy),
+            Err(e) => {
+                warn!("proxy: {e:#}; the proxy is off");
+                None
+            }
+        }
+    }
+
+    /// A proxy from its settings; makes the password file at the first call.
+    pub fn new(listen: &str, via: &str, routes: &str, paths: &Paths) -> anyhow::Result<Self> {
+        let (listen, via, routes) = Self::parse(listen, via, routes)?;
+        let password = password(paths).context("password")?;
+        Ok(Self { listen, via, routes, password })
+    }
+
+    fn parse(listen: &str, via: &str, routes: &str) -> anyhow::Result<Settings> {
+        let listen: SocketAddr = listen.trim().parse().context("ETD_PROXY: expected an address like 127.0.0.1:8080")?;
+        let via = via.trim();
+        if via.is_empty() {
+            bail!("ETD_PROXY_VIA: name the machine that forwards (e.g. trigkey)");
+        }
+        let mut nets = Vec::new();
+        for net in routes.split([',', ' ']).filter(|n| !n.is_empty()) {
+            let (ip, prefix) = net.split_once('/').with_context(|| format!("ETD_PROXY_ROUTE: {net}: expected a.b.c.d/n"))?;
+            let prefix: u8 = prefix.parse().ok().filter(|p| *p <= 32).with_context(|| format!("ETD_PROXY_ROUTE: {net}: bad prefix"))?;
+            nets.push((ip.parse().with_context(|| format!("ETD_PROXY_ROUTE: {net}: bad address"))?, prefix));
+        }
+        Ok((listen, via.to_string(), nets))
+    }
+
+    /// The proxy auto-config file browsers and macOS read.
+    pub fn pac(&self) -> String {
+        let proxy = format!("PROXY {}", self.listen);
+        let mut lines = vec![format!("  if (dnsDomainIs(host, \".local\")) return \"{proxy}\";")];
+        for (ip, prefix) in &self.routes {
+            let mask = if *prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(*prefix)) };
+            lines.push(format!("  if (isInNet(host, \"{ip}\", \"{}\")) return \"{proxy}\";", Ipv4Addr::from(mask)));
+        }
+        format!("function FindProxyForURL(url, host) {{\n{}\n  return \"DIRECT\";\n}}\n", lines.join("\n"))
+    }
+
+    /// One line for `etd status`.
+    pub fn describe(&self, paths: &Paths) -> String {
+        format!(
+            "{} via {} (auto-config http://{}/proxy.pac; user {USER}, password in {})",
+            self.listen,
+            self.via,
+            self.listen,
+            paths.proxy_password().display()
+        )
+    }
+
+    fn authorized(&self, header: Option<&str>) -> bool {
+        let Some(value) = header.and_then(|h| h.strip_prefix("Basic ")) else { return false };
+        let Ok(decoded) = data_encoding::BASE64.decode(value.trim().as_bytes()) else { return false };
+        let want = format!("{USER}:{}", self.password);
+        // Compare every byte: the time taken does not tell how much matched.
+        decoded.len() == want.len() && decoded.iter().zip(want.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+}
+
+/// The proxy password, made at the first start (`<state>/proxy-password`, 0600).
+fn password(paths: &Paths) -> anyhow::Result<String> {
+    let file = paths.proxy_password();
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        let text = text.trim().to_string();
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    let password = data_encoding::HEXLOWER.encode(&bytes);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(&file)?, password.as_bytes())?;
+    Ok(password)
+}
+
+/// Serves the proxy until the daemon stops.
+pub async fn run(proxy: Arc<Proxy>, state: Arc<State>) {
+    match TcpListener::bind(proxy.listen).await {
+        Ok(listener) => {
+            info!("proxy: {}", proxy.describe(state.paths()));
+            serve(proxy, state, listener).await
+        }
+        Err(e) => warn!("proxy: listen on {}: {e}; the proxy is off", proxy.listen),
+    }
+}
+
+/// Serves the proxy on `listener` (tests bind their own port).
+pub async fn serve(proxy: Arc<Proxy>, state: Arc<State>, listener: TcpListener) {
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else { continue };
+        let (proxy, state) = (proxy.clone(), state.clone());
+        tokio::spawn(async move {
+            if let Err(e) = client(&proxy, &state, tcp).await {
+                debug!("proxy: {e:#}");
+            }
+        });
+    }
+}
+
+/// A request head: the request line, the headers as they came, and any
+/// bytes read after the blank line.
+struct Head {
+    method: String,
+    target: String,
+    version: String,
+    headers: Vec<(String, String)>,
+    rest: Vec<u8>,
+}
+
+impl Head {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+async fn read_head(tcp: &mut TcpStream) -> anyhow::Result<Head> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let end = loop {
+        let n = tcp.read(&mut chunk).await?;
+        if n == 0 {
+            bail!("closed before the request head ended");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if buf.len() > MAX_HEAD {
+            bail!("request head over {MAX_HEAD} bytes");
+        }
+    };
+    let text = std::str::from_utf8(&buf[..end]).context("request head is not UTF-8")?;
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    let (method, target, version) = match (first.next(), first.next(), first.next()) {
+        (Some(m), Some(t), Some(v)) => (m.to_string(), t.to_string(), v.to_string()),
+        _ => bail!("bad request line"),
+    };
+    let headers = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+    Ok(Head { method, target, version, headers, rest: buf[end + 4..].to_vec() })
+}
+
+async fn reply(tcp: &mut TcpStream, status: &str, extra: &str, body: &str) -> anyhow::Result<()> {
+    let text = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    tcp.write_all(text.as_bytes()).await?;
+    Ok(())
+}
+
+/// `host:port` of a CONNECT target or of an absolute `http://` URL, and the
+/// path to send on (None for CONNECT).
+fn target(head: &Head) -> anyhow::Result<(String, u16, Option<String>)> {
+    let split = |authority: &str, default: u16| -> anyhow::Result<(String, u16)> {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.ends_with(']') || authority.starts_with('[') => {
+                Ok((host.trim_start_matches('[').trim_end_matches(']').to_string(), port.parse().context("bad port")?))
+            }
+            _ => Ok((authority.trim_start_matches('[').trim_end_matches(']').to_string(), default)),
+        }
+    };
+    if head.method.eq_ignore_ascii_case("CONNECT") {
+        let (host, port) = split(&head.target, 443)?;
+        return Ok((host, port, None));
+    }
+    let Some(rest) = head.target.strip_prefix("http://") else {
+        bail!("only http:// URLs and CONNECT (for https) go through the proxy");
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = split(authority, 80)?;
+    Ok((host, port, Some(path)))
+}
+
+/// Opens a LAN connection through the forwarding machine (its `Connect`).
+async fn open(state: &State, via: &str, host: &str, port: u16) -> anyhow::Result<(SendStream, RecvStream)> {
+    let endpoint = state.endpoint();
+    let id = crate::local::machine(state.paths(), endpoint.id(), via)?;
+    let conn = state.connections().to(endpoint, id).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    write_frame(&mut send, &Request::Connect { host: host.to_string(), port }).await?;
+    match read_frame::<Response>(&mut recv).await? {
+        Some(Response::Connected) => Ok((send, recv)),
+        Some(Response::Error(e)) => bail!("{via}: {e}"),
+        Some(other) => bail!("{via}: unexpected answer {other:?}"),
+        None => bail!("{via}: no answer (its etd may be older than LAN forwarding)"),
+    }
+}
+
+async fn client(proxy: &Proxy, state: &State, mut tcp: TcpStream) -> anyhow::Result<()> {
+    let head = read_head(&mut tcp).await?;
+    if head.target.starts_with('/') {
+        return if head.method == "GET" && head.target.split('?').next() == Some("/proxy.pac") {
+            reply(&mut tcp, "200 OK", "Content-Type: application/x-ns-proxy-autoconfig\r\n", &proxy.pac()).await
+        } else {
+            reply(&mut tcp, "404 Not Found", "", "etd proxy: only /proxy.pac is served here\n").await
+        };
+    }
+    if !proxy.authorized(head.header("Proxy-Authorization")) {
+        return reply(&mut tcp, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"etd\"\r\n", "").await;
+    }
+    let (host, port, path) = match target(&head) {
+        Ok(t) => t,
+        Err(e) => return reply(&mut tcp, "400 Bad Request", "", &format!("etd proxy: {e:#}\n")).await,
+    };
+    let (mut send, recv) = match open(state, &proxy.via, &host, port).await {
+        Ok(streams) => streams,
+        Err(e) => return reply(&mut tcp, "502 Bad Gateway", "", &format!("etd proxy: {e:#}\n")).await,
+    };
+    match path {
+        None => tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?,
+        Some(path) => {
+            let mut out = format!("{} {path} {}\r\n", head.method, head.version);
+            for (k, v) in &head.headers {
+                let k_low = k.to_ascii_lowercase();
+                if k_low.starts_with("proxy-") || k_low == "connection" || k_low == "keep-alive" {
+                    continue;
+                }
+                out.push_str(&format!("{k}: {v}\r\n"));
+            }
+            out.push_str("Connection: close\r\n\r\n");
+            send.write_all(out.as_bytes()).await?;
+        }
+    }
+    if !head.rest.is_empty() {
+        send.write_all(&head.rest).await?;
+    }
+    crate::forward::pump(tcp, send, recv, &format!("proxy {host}:{port}")).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy(routes: &str) -> Proxy {
+        let (listen, via, routes) = Proxy::parse("127.0.0.1:8080", "trigkey", routes).unwrap();
+        Proxy { listen, via, routes, password: "secret".into() }
+    }
+
+    #[test]
+    fn parses_settings() {
+        assert!(Proxy::parse("127.0.0.1:8080", "", "").is_err(), "needs a machine");
+        assert!(Proxy::parse("localhost", "trigkey", "").is_err(), "needs an address");
+        assert!(Proxy::parse("127.0.0.1:8080", "trigkey", "10.0.0.0/33").is_err());
+        assert_eq!(proxy("192.168.0.0/24").routes, vec![("192.168.0.0".parse().unwrap(), 24)]);
+    }
+
+    #[test]
+    fn pac_routes_local_names_and_listed_networks_only() {
+        let pac = proxy("192.168.0.0/24").pac();
+        assert!(pac.contains("dnsDomainIs(host, \".local\")) return \"PROXY 127.0.0.1:8080\""), "{pac}");
+        assert!(pac.contains("isInNet(host, \"192.168.0.0\", \"255.255.255.0\")"), "{pac}");
+        assert!(pac.trim_end().ends_with("return \"DIRECT\";\n}"), "{pac}");
+        assert!(!proxy("").pac().contains("isInNet"), "no network unless listed");
+    }
+
+    #[test]
+    fn checks_the_password() {
+        let p = proxy("");
+        let good = format!("Basic {}", data_encoding::BASE64.encode(b"etd:secret"));
+        let bad = format!("Basic {}", data_encoding::BASE64.encode(b"etd:wrong!"));
+        assert!(p.authorized(Some(&good)));
+        assert!(!p.authorized(Some(&bad)));
+        assert!(!p.authorized(None));
+        assert!(!p.authorized(Some("Bearer x")));
+    }
+
+    #[test]
+    fn targets() {
+        let head = |method: &str, target: &str| Head {
+            method: method.into(),
+            target: target.into(),
+            version: "HTTP/1.1".into(),
+            headers: vec![],
+            rest: vec![],
+        };
+        assert_eq!(target(&head("CONNECT", "seerr.local:443")).unwrap(), ("seerr.local".into(), 443, None));
+        assert_eq!(target(&head("GET", "http://seerr.local/x?y=1")).unwrap(), ("seerr.local".into(), 80, Some("/x?y=1".into())));
+        assert_eq!(target(&head("GET", "http://seerr.local:5055")).unwrap(), ("seerr.local".into(), 5055, Some("/".into())));
+        assert_eq!(target(&head("CONNECT", "[fd00::1]:443")).unwrap(), ("fd00::1".into(), 443, None));
+        assert!(target(&head("GET", "https://x/")).is_err(), "https only through CONNECT");
+    }
+}

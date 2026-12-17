@@ -127,7 +127,7 @@ pub async fn serve(endpoint: Endpoint, paths: Paths, connections: Arc<Connection
 }
 
 /// The machine member called `name`.
-fn machine(paths: &Paths, me: EndpointId, name: &str) -> anyhow::Result<EndpointId> {
+pub(crate) fn machine(paths: &Paths, me: EndpointId, name: &str) -> anyhow::Result<EndpointId> {
     let signed = network::load(paths)?.context("no network yet")?;
     let found = signed.network.machines().find(|m| m.name == name).with_context(|| {
         let names: Vec<String> = signed.network.machines().map(|m| m.name.to_string()).collect();

@@ -97,6 +97,11 @@ impl Paths {
         self.state.join("status.json")
     }
 
+    /// `etd proxy`'s password (`crate::proxy`), mode 0600.
+    pub fn proxy_password(&self) -> PathBuf {
+        self.state.join("proxy-password")
+    }
+
     /// The paths that worked to each member (`crate::hints`).
     pub fn hints(&self) -> PathBuf {
         self.state.join("hints.json")
@@ -285,6 +290,9 @@ pub struct Status {
     /// LAN forwarding rules (`$ETD_FORWARD`); empty: off.
     #[serde(default)]
     pub forward: Vec<String>,
+    /// `etd proxy` (`$ETD_PROXY`), described; None: off.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 /// This machine's own relays, from `$ETD_RELAYS` (URLs separated by commas
