@@ -41,6 +41,8 @@ usage:
   etd board | task | tell | inbox
                                the Board: tasks and messages for you and the AI agents of the
                                network (et-ios docs/PLAN-board.md); `etd task help` for more
+  etd hook install|uninstall   Claude Code hooks that show the Board to each agent and report its
+                               state (in ~/.claude/settings.json; other hooks stay)
   etd status [--json]         show the daemon's id, addresses, and connected members
   etd id                       print this machine's endpoint id
   etd pair [--url]             the same as `etd invite` (a device)
@@ -390,6 +392,13 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         [cmd @ ("board" | "task" | "tell" | "inbox"), rest @ ..] => etd::board::cli(&paths, cmd, rest).await,
+        // Run by Claude Code: never an error, whatever happens.
+        ["hook", "claude"] => {
+            etd::hook::claude(&paths).await;
+            Ok(())
+        }
+        ["hook", "install"] => etd::hook::install(true),
+        ["hook", "uninstall"] => etd::hook::install(false),
         ["status", "--json"] => {
             println!("{}", status_json(&paths)?);
             Ok(())

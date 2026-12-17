@@ -282,10 +282,13 @@ pub enum Op {
         #[serde(default)]
         peek: bool,
     },
-    /// An agent's state from its hooks (T2).
+    /// An agent's state from its hooks (T2); with `messages`, its unread
+    /// messages too (marked read): one round trip per hook.
     Seen {
         #[serde(default)]
         state: String,
+        #[serde(default)]
+        messages: bool,
     },
 }
 
@@ -550,14 +553,19 @@ impl Board {
                 let changed = !peek && !messages.is_empty();
                 Ok(Outcome { reply: Reply::Inbox { messages }, pushes: vec![], changed })
             }
-            Op::Seen { state } => {
+            Op::Seen { state, messages } => {
                 let Who::Agent(name) = me else {
                     return Err("only an agent reports its state".into());
                 };
                 if let Some(agent) = self.agents.get_mut(name) {
                     agent.state = state;
                 }
-                Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true })
+                if !messages {
+                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true });
+                }
+                let mut out = self.op(me, caller, Op::Inbox { peek: false }, now)?;
+                out.changed = true;
+                Ok(out)
             }
         }
     }
@@ -817,6 +825,20 @@ mod tests {
             panic!()
         };
         assert!(messages.is_empty(), "read once");
+        // A hook's report takes the next message in the same round trip.
+        board.apply(
+            Ask { by: agent("claude", "etd"), op: Op::Tell { to: "m1-mini/et-ios".parse().unwrap(), task: None, text: "again".into() } },
+            "trigkey",
+            141,
+        );
+        let Reply::Inbox { messages } = board
+            .apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), messages: true } }, "m1-mini", 142)
+            .reply
+        else {
+            panic!()
+        };
+        assert_eq!(messages[0].text, "again");
+        assert_eq!(board.agents["m1-mini/et-ios"].state, "working");
         // A machine with no agent seen, and a message to you.
         let Reply::Error { error } = board
             .apply(Ask { by: you(), op: Op::Tell { to: "gmktec".parse().unwrap(), task: None, text: "x".into() } }, "trigkey", 150)

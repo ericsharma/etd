@@ -122,4 +122,56 @@ async fn agents_and_the_owner_share_one_board() {
     };
     let Reply::Error { error } = serde_json::from_str::<Reply>(&json).unwrap() else { panic!() };
     assert!(error.contains("does not keep the Board"), "{error}");
+
+    // Claude Code's hooks, as it runs them: the real binary, the laptop's etd.
+    let hook = |event: serde_json::Value| {
+        let home = laptop_files.path().to_path_buf();
+        async move {
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
+                .args(["hook", "claude"])
+                .env("ETD_HOME", home)
+                .env("MM_SESSION", "work")
+                .env_remove("ETD_SOCKET")
+                .env_remove("ETD_BOARD")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, event.to_string().as_bytes()).await.unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            assert!(out.status.success(), "a hook always exits 0");
+            String::from_utf8(out.stdout).unwrap()
+        }
+    };
+    let start = hook(serde_json::json!({ "hook_event_name": "SessionStart", "session_id": "0123456789", "cwd": "/" })).await;
+    let start: serde_json::Value = serde_json::from_str(&start).unwrap();
+    let text = start["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(text.contains("You are laptop/work") && text.contains("1 task(s) wait on the owner"), "{text}");
+
+    // The owner's message reaches the agent at its next prompt, once.
+    let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "please rebase first".into() };
+    board::ask_as(&hub_paths, Caller::You { project: String::new() }, tell).await.unwrap();
+    let prompt = hook(serde_json::json!({ "hook_event_name": "UserPromptSubmit", "session_id": "0123456789", "cwd": "/" })).await;
+    assert!(prompt.contains("please rebase first") && prompt.contains("not the owner's approval"), "{prompt}");
+    let again = hook(serde_json::json!({ "hook_event_name": "UserPromptSubmit", "session_id": "0123456789", "cwd": "/" })).await;
+    assert!(again.trim().is_empty(), "{again}");
+
+    // At a stop: a new message keeps the agent going; with none it stops.
+    let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "and run the tests".into() };
+    board::ask_as(&hub_paths, Caller::You { project: String::new() }, tell).await.unwrap();
+    let stop =
+        hook(serde_json::json!({ "hook_event_name": "Stop", "session_id": "0123456789", "cwd": "/", "stop_hook_active": false })).await;
+    let stop: serde_json::Value = serde_json::from_str(&stop).unwrap();
+    assert_eq!(stop["decision"], "block");
+    assert!(stop["reason"].as_str().unwrap().contains("and run the tests"));
+    let stop =
+        hook(serde_json::json!({ "hook_event_name": "Stop", "session_id": "0123456789", "cwd": "/", "stop_hook_active": true })).await;
+    assert!(stop.trim().is_empty(), "{stop}");
+    let Reply::Overview { agents, .. } = board::ask_as(&hub_paths, Caller::You { project: String::new() }, Op::Overview).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(agents.iter().find(|a| a.agent.name == "laptop/work").unwrap().agent.state, "done");
 }

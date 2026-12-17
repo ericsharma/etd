@@ -199,7 +199,7 @@ pub fn caller() -> Caller {
 }
 
 /// The name of the git repository folder that holds `dir`, or empty.
-fn project_of(dir: &Path) -> String {
+pub(crate) fn project_of(dir: &Path) -> String {
     dir.ancestors()
         .find(|d| d.join(".git").exists())
         .and_then(|d| d.file_name())

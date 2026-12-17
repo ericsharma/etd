@@ -189,6 +189,11 @@
               };
               description = "LAN web pages this machine offers to the app's Browser (ETD_LAN_BOOKMARKS): name → http(s) URL. Names must not contain commas.";
             };
+            claudeHooks = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Keep etd's Board hooks in Claude Code's ~/.claude/settings.json (`etd hook install` at each switch; other hooks there stay). Each agent then sees the Board and its messages.";
+            };
             manymux = {
               enable = lib.mkOption {
                 type = lib.types.bool;
@@ -211,6 +216,12 @@
           config = lib.mkIf cfg.enable (
             lib.mkMerge [
               { home.packages = [ cfg.package ]; }
+              # settings.json is Claude Code's own file (it writes there too): edit it, do not own it.
+              (lib.mkIf cfg.claudeHooks {
+                home.activation.etdClaudeHooks = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+                  run ${exe} hook install
+                '';
+              })
               # Your shell's etd commands (`etd join`, etd-probe) use the same relays.
               (lib.mkIf (cfg.relays != [ ]) { home.sessionVariables.ETD_RELAYS = lib.concatStringsSep "," cfg.relays; })
               (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
