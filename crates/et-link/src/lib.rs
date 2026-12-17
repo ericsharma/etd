@@ -632,6 +632,17 @@ impl RemoteHost {
         }
     }
 
+    /// One Board request (et-ios docs/PLAN-board.md): `board::Ask` as JSON
+    /// in, `board::Reply` as JSON out. Any machine answers; one that does not
+    /// keep the Board sends it on to the one that does. The app's own
+    /// `Codable` types read the reply, so a new field needs no binding change.
+    pub async fn board(&self, json: String) -> Result<String, LinkError> {
+        match self.call(Request::Board { json }).await? {
+            Response::Board { json } => Ok(json),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// One request round trip, in milliseconds.
     pub async fn ping(&self) -> Result<f64, LinkError> {
         let start = Instant::now();
