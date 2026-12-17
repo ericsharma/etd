@@ -137,6 +137,8 @@ pub struct Paired {
 pub struct Link {
     endpoint: Endpoint,
     shared: Arc<Shared>,
+    /// Set by `use_saved_paths`: each dial's working paths are saved there.
+    hints: std::sync::OnceLock<Arc<et_proto::hints::Hints>>,
 }
 
 /// What the link learned of the network's relays. A `RemoteHost` holds it
@@ -247,7 +249,7 @@ impl Link {
             .bind()
             .await
             .map_err(|e| LinkError::Unreachable { message: format!("start iroh: {e:#}") })?;
-        Ok(Arc::new(Self { shared: Shared::new(endpoint.clone(), relays), endpoint }))
+        Ok(Arc::new(Self { shared: Shared::new(endpoint.clone(), relays), endpoint, hints: Default::default() }))
     }
 
     /// The relays the link uses now; empty: n0's. They follow the paired
@@ -288,6 +290,21 @@ impl Link {
         Ok(Arc::new(self.dial(addr).await?))
     }
 
+    /// Remember the paths that worked to each machine in the file at `path`
+    /// (the app's Application Support, not a temporary directory), and try
+    /// them first from now on: after a relaunch the first connect already
+    /// knows where to look, also while n0's lookup or the relays are down.
+    /// Call once, after `start`. A second call changes nothing.
+    pub fn use_saved_paths(&self, path: String) -> Result<(), LinkError> {
+        if self.hints.get().is_some() {
+            return Ok(());
+        }
+        let hints = et_proto::hints::Hints::load(path.into());
+        self.endpoint.address_lookup().map_err(|e| LinkError::Invalid { message: format!("{e:#}") })?.add(hints.lookup());
+        let _ = self.hints.set(hints);
+        Ok(())
+    }
+
     /// Closes all connections.
     pub async fn shutdown(&self) {
         self.endpoint.close().await;
@@ -297,6 +314,9 @@ impl Link {
 impl Link {
     async fn dial(&self, addr: EndpointAddr) -> Result<RemoteHost, LinkError> {
         let conn = self.endpoint.connect(addr, ALPN).await.map_err(|e| LinkError::Unreachable { message: format!("{e:#}") })?;
+        if let Some(hints) = self.hints.get() {
+            hints.watch(conn.clone());
+        }
         Ok(RemoteHost { conn, shared: self.shared.clone() })
     }
 
@@ -304,13 +324,13 @@ impl Link {
     /// a ticket or document says otherwise).
     #[doc(hidden)]
     pub fn from_endpoint(endpoint: Endpoint) -> Arc<Self> {
-        Arc::new(Self { shared: Shared::new(endpoint.clone(), Vec::new()), endpoint })
+        Arc::new(Self { shared: Shared::new(endpoint.clone(), Vec::new()), endpoint, hints: Default::default() })
     }
 
     /// For tests: a link on an endpoint the caller built for `relays`.
     #[doc(hidden)]
     pub fn from_endpoint_with(endpoint: Endpoint, relays: Vec<RelayUrl>) -> Arc<Self> {
-        Arc::new(Self { shared: Shared::new(endpoint.clone(), relays), endpoint })
+        Arc::new(Self { shared: Shared::new(endpoint.clone(), relays), endpoint, hints: Default::default() })
     }
 }
 

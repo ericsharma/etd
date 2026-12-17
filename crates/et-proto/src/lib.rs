@@ -17,6 +17,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod agents;
 pub mod files;
+pub mod hints;
 pub mod logbook;
 pub mod network;
 /// Own relays (`ETD_RELAYS`) or n0's: the endpoint builder for both.

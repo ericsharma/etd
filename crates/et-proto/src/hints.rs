@@ -1,5 +1,6 @@
 //! The paths that worked to each member, kept across restarts (after
-//! rayfish's endpoint hints: the design, not its code). At start they seed an
+//! rayfish's endpoint hints: the design, not its code). Used by etd and by
+//! the app (et-link `Link::use_saved_paths`). At start they seed an
 //! in-memory address lookup, so the first dial after a restart (a deploy, a
 //! reboot) already knows where to look, also while n0's lookup or our relays
 //! are down.
@@ -64,6 +65,20 @@ fn addr_of(id: EndpointId, seen: &[Seen]) -> EndpointAddr {
             Err(_) => addr,
         },
     })
+}
+
+/// Writes `value` as JSON to a temporary file beside `path`, then renames it
+/// over `path`: a reader never sees half a file.
+fn write_atomic<T: Serialize>(path: &std::path::Path, value: &T) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, serde_json::to_vec(value)?).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 impl Hints {
@@ -158,7 +173,7 @@ impl Hints {
             changed.then(|| Saved { peers: peers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() })
         };
         if let Some(saved) = saved {
-            if let Err(e) = crate::config::write_json(&self.file, &saved) {
+            if let Err(e) = write_atomic(&self.file, &saved) {
                 warn!("hints: {e:#}");
             }
         }
