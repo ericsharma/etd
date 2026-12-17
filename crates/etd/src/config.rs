@@ -277,6 +277,9 @@ pub struct Status {
     /// The daemon's own relays (`$ETD_RELAYS`); empty: n0's.
     #[serde(default)]
     pub relays: Vec<RelayUrl>,
+    /// LAN forwarding rules (`$ETD_FORWARD`); empty: off.
+    #[serde(default)]
+    pub forward: Vec<String>,
 }
 
 /// This machine's own relays, from `$ETD_RELAYS` (URLs separated by commas

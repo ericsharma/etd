@@ -1,0 +1,347 @@
+//! `Request::Connect`: a member of the network opens a TCP connection to a
+//! LAN target through this machine, for LAN web pages in the app (et-ios
+//! docs/PLAN-lan.md). Off unless `ETD_FORWARD` lists what may be reached.
+//!
+//! `ETD_FORWARD`: rules `host:port`, separated by commas or spaces.
+//! - host: a name, with `*` for any run of characters (`*.local`, `*`), or
+//!   an address or a network (`192.168.0.0/24`, `fd00::/8`);
+//! - port: a number or `*`.
+//!
+//! Loopback and link-local addresses are refused unless a rule names them
+//! exactly (`127.0.0.1:5435`, `localhost:3000`). Services bind to loopback on
+//! purpose; a wildcard such as `*:*` or `*.local:*` must not open them.
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use et_proto::{write_frame, Response};
+use iroh::endpoint::{RecvStream, SendStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tracing::debug;
+
+/// Name lookup, then each address: at most this long.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// No byte in either direction for this long closes the stream.
+pub const IDLE: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Host {
+    /// A name pattern, lower case; `*` matches any run of characters.
+    Name(String),
+    /// An address (prefix = its full length) or a network.
+    Net(IpAddr, u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    host: Host,
+    /// None: any port.
+    port: Option<u16>,
+    text: String,
+}
+
+impl std::fmt::Display for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Rule {
+    fn port_ok(&self, port: u16) -> bool {
+        self.port.is_none_or(|p| p == port)
+    }
+
+    /// Names one host exactly: no `*`, or a network of one address.
+    fn exact(&self) -> bool {
+        match &self.host {
+            Host::Name(name) => !name.contains('*'),
+            Host::Net(ip, prefix) => u32::from(*prefix) == full_len(ip),
+        }
+    }
+}
+
+/// The rules in `text` (`ETD_FORWARD`). Empty: forwarding is off.
+pub fn parse(text: &str) -> anyhow::Result<Vec<Rule>> {
+    let mut rules = Vec::new();
+    for word in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        let (host, port) = word.rsplit_once(':').with_context(|| format!("{word}: expected host:port"))?;
+        // `[fd00::]/8` and `[::1]`: the brackets only fence an IPv6 address.
+        let host = host.replace(['[', ']'], "");
+        let host = host.as_str();
+        let port = match port {
+            "*" => None,
+            p => Some(p.parse::<u16>().with_context(|| format!("{word}: bad port"))?),
+        };
+        let host = match host.split_once('/') {
+            Some((ip, prefix)) => {
+                let ip: IpAddr = ip.parse().with_context(|| format!("{word}: bad address"))?;
+                let prefix: u8 = prefix.parse().with_context(|| format!("{word}: bad prefix"))?;
+                if u32::from(prefix) > full_len(&ip) {
+                    bail!("{word}: prefix too long");
+                }
+                Host::Net(ip, prefix)
+            }
+            None => match host.parse::<IpAddr>() {
+                Ok(ip) => Host::Net(ip, full_len(&ip) as u8),
+                Err(_) if !host.is_empty() => Host::Name(host.to_ascii_lowercase()),
+                Err(_) => bail!("{word}: empty host"),
+            },
+        };
+        rules.push(Rule { host, port, text: word.to_string() });
+    }
+    Ok(rules)
+}
+
+/// `$ETD_FORWARD`. A rule that does not parse turns forwarding off (the
+/// daemon still starts: it is the way in to this machine).
+pub fn from_env() -> Vec<Rule> {
+    let text = std::env::var("ETD_FORWARD").unwrap_or_default();
+    match parse(&text) {
+        Ok(rules) => rules,
+        Err(e) => {
+            tracing::error!("ETD_FORWARD: {e:#}; LAN forwarding is off");
+            Vec::new()
+        }
+    }
+}
+
+fn full_len(ip: &IpAddr) -> u32 {
+    if ip.is_ipv4() {
+        32
+    } else {
+        128
+    }
+}
+
+fn in_net(ip: &IpAddr, net: &IpAddr, prefix: u8) -> bool {
+    let bits = |ip: &IpAddr| -> u128 {
+        match ip {
+            IpAddr::V4(v4) => u128::from(u32::from(*v4)) << 96,
+            IpAddr::V6(v6) => u128::from(*v6),
+        }
+    };
+    if ip.is_ipv4() != net.is_ipv4() || prefix == 0 {
+        return ip.is_ipv4() == net.is_ipv4();
+    }
+    let mask = u128::MAX << (128 - u32::from(prefix));
+    bits(ip) & mask == bits(net) & mask
+}
+
+/// `*` matches any run of characters (none too); case does not matter.
+fn glob(pattern: &str, text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !text.starts_with(first) || !text[first.len()..].ends_with(last) || text.len() < first.len() + last.len() {
+        return false;
+    }
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part) {
+            Some(i) => rest = &rest[i + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Loopback, link-local and the unspecified address: only by an exact rule.
+fn guarded(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // IPv4-mapped loopback (::ffff:127.0.0.1).
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_link_local())
+        }
+    }
+}
+
+/// May `host:port` be reached at `addr`? `host` is what the member asked for.
+fn allowed(rules: &[Rule], host: &str, port: u16, addr: &IpAddr) -> bool {
+    rules.iter().filter(|r| r.port_ok(port)).any(|r| {
+        let matches = match &r.host {
+            Host::Name(pattern) => glob(pattern, host),
+            Host::Net(net, prefix) => in_net(addr, net, *prefix),
+        };
+        matches && (!guarded(addr) || r.exact())
+    })
+}
+
+/// The addresses of `host:port` this machine may connect to, best first.
+pub async fn targets(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
+    if rules.is_empty() {
+        bail!("LAN forwarding is off on this machine (set ETD_FORWARD)");
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .with_context(|| format!("look up {host}: timed out"))?
+            .with_context(|| format!("look up {host}"))?
+            .collect(),
+    };
+    let ok: Vec<SocketAddr> = addrs.iter().filter(|a| allowed(rules, host, port, &a.ip())).copied().collect();
+    if ok.is_empty() {
+        let found: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
+        bail!("{host}:{port} ({}) is not allowed by this machine's ETD_FORWARD", found.join(", "));
+    }
+    Ok(ok)
+}
+
+async fn open(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<TcpStream> {
+    let mut last = None;
+    for addr in targets(rules, host, port).await? {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Err(e)) => last = Some(format!("{addr}: {e}")),
+            Err(_) => last = Some(format!("{addr}: timed out")),
+        }
+    }
+    bail!("connect {host}:{port}: {}", last.unwrap_or_default())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
+/// Serves one `Connect`: the answer, then bytes both ways.
+pub async fn handle(rules: &[Rule], host: String, port: u16, mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
+    let tcp = match open(rules, &host, port).await {
+        Ok(tcp) => tcp,
+        Err(e) => {
+            debug!("connect {host}:{port}: {e:#}");
+            write_frame(&mut send, &Response::Error(format!("{e:#}"))).await?;
+            send.finish()?;
+            return Ok(());
+        }
+    };
+    write_frame(&mut send, &Response::Connected).await?;
+    debug!("lan: {host}:{port} opened");
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let last = Arc::new(AtomicU64::new(now()));
+    let up = {
+        let last = last.clone();
+        async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            while let Ok(Some(n)) = recv.read(&mut buf).await {
+                last.store(now(), Ordering::Relaxed);
+                if tcp_write.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tcp_write.shutdown().await;
+        }
+    };
+    let down = {
+        let last = last.clone();
+        async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match tcp_read.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        last.store(now(), Ordering::Relaxed);
+                        if send.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = send.finish();
+        }
+    };
+    let idle = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if now().saturating_sub(last.load(Ordering::Relaxed)) >= IDLE.as_secs() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        _ = async { tokio::join!(up, down) } => debug!("lan: {host}:{port} closed"),
+        _ = idle => debug!("lan: {host}:{port} idle, closed"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn parses_rules() {
+        let rules = parse("*.local:*, 192.168.0.0/24:*  127.0.0.1:5435,[fd00::]/8:443").unwrap();
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0].host, Host::Name("*.local".into()));
+        assert_eq!(rules[0].port, None);
+        assert_eq!(rules[1].host, Host::Net(ip("192.168.0.0"), 24));
+        assert_eq!(rules[2].host, Host::Net(ip("127.0.0.1"), 32));
+        assert_eq!(rules[2].port, Some(5435));
+        assert_eq!(rules[3].host, Host::Net(ip("fd00::"), 8));
+        assert!(parse("").unwrap().is_empty());
+        for bad in ["nohost", "a.local:http", "10.0.0.0/33:*", ":80"] {
+            assert!(parse(bad).is_err(), "{bad} must not parse");
+        }
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob("*.local", "seerr.local"));
+        assert!(glob("*.local", "SEERR.LOCAL"));
+        assert!(!glob("*.local", "seerr.local.evil.com"));
+        assert!(!glob("*.local", "local"));
+        assert!(glob("*", "anything"));
+        assert!(glob("a*b*c", "axxbyyc"));
+        assert!(!glob("a*b*c", "axxc"));
+        assert!(glob("exact.host", "exact.host"));
+    }
+
+    #[test]
+    fn lan_by_wildcard_or_network() {
+        let rules = parse("*.local:*,192.168.0.0/24:*").unwrap();
+        assert!(allowed(&rules, "seerr.local", 5055, &ip("192.168.0.51")));
+        assert!(allowed(&rules, "192.168.0.202", 3010, &ip("192.168.0.202")));
+        assert!(!allowed(&rules, "example.com", 443, &ip("93.184.215.14")));
+        assert!(!allowed(&rules, "10.0.0.5", 80, &ip("10.0.0.5")));
+    }
+
+    #[test]
+    fn loopback_only_by_an_exact_rule() {
+        let wild = parse("*:*,*.local:*,0.0.0.0/0:*").unwrap();
+        for (host, addr) in [
+            ("localhost", "127.0.0.1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("x.local", "127.0.0.1"),
+            ("::1", "::1"),
+            ("ll", "fe80::1"),
+            ("ll4", "169.254.1.1"),
+            ("m", "::ffff:127.0.0.1"),
+        ] {
+            assert!(!allowed(&wild, host, 80, &ip(addr)), "{host} {addr} must need an exact rule");
+        }
+        let exact = parse("127.0.0.1:5435,localhost:3000").unwrap();
+        assert!(allowed(&exact, "127.0.0.1", 5435, &ip("127.0.0.1")));
+        assert!(!allowed(&exact, "127.0.0.1", 5436, &ip("127.0.0.1")), "another port");
+        assert!(allowed(&exact, "localhost", 3000, &ip("127.0.0.1")));
+    }
+
+    #[tokio::test]
+    async fn off_without_rules() {
+        let err = targets(&[], "seerr.local", 80).await.unwrap_err();
+        assert!(format!("{err:#}").contains("off"), "{err:#}");
+    }
+}

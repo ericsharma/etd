@@ -59,6 +59,9 @@ pub struct State {
     logbook: logbook::Local,
     /// This machine's own relays (`$ETD_RELAYS`). Unset or empty: n0's.
     relays: OnceLock<Vec<RelayUrl>>,
+    /// What a member may reach through this machine (`$ETD_FORWARD`).
+    /// Empty: LAN forwarding is off.
+    forward: OnceLock<Vec<crate::forward::Rule>>,
 }
 
 /// The longest a single `Foreground` holds pushes back.
@@ -79,6 +82,7 @@ impl State {
             connections,
             logbook: logbook::Local::default(),
             relays: OnceLock::new(),
+            forward: OnceLock::new(),
         })
     }
 
@@ -87,6 +91,16 @@ impl State {
     /// lists them, so the others reach it without an address lookup.
     pub fn set_relays(&self, relays: Vec<RelayUrl>) {
         let _ = self.relays.set(relays);
+    }
+
+    /// LAN forwarding rules (`crate::forward`); set once, at the start.
+    pub fn set_forward(&self, rules: Vec<crate::forward::Rule>) {
+        let _ = self.forward.set(rules);
+    }
+
+    /// Empty: LAN forwarding is off.
+    pub fn forward(&self) -> &[crate::forward::Rule] {
+        self.forward.get().map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Empty: n0's relays.
@@ -220,6 +234,13 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     let has_mm = mm::available(&env);
     let state = State::new(paths, env);
     state.set_relays(relays);
+    let forward = crate::forward::from_env();
+    if forward.is_empty() {
+        info!("lan forwarding: off (set ETD_FORWARD to turn it on)");
+    } else {
+        info!("lan forwarding: {}", forward.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", "));
+    }
+    state.set_forward(forward);
     if let Some(command) = std::env::var("ETD_NOTIFY_COMMAND").ok().filter(|c| !c.trim().is_empty()) {
         state.set_notify_command(command);
     }
@@ -337,6 +358,7 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
             host_name: tmux::host_name(),
             addr: state.public_addr(&endpoint),
             relays: state.relays().to_vec(),
+            forward: state.forward().iter().map(|r| r.to_string()).collect(),
             tmux: tmux.clone(),
             connected: state.connected_names(),
             updated: config::now_secs(),
@@ -542,6 +564,7 @@ async fn serve_stream(
             TmuxStatus::NotFound(why) => Response::Error(format!("tmux not found: {why}")),
         },
         Request::Control { target } => return control(state, target, send, recv).await,
+        Request::Connect { host, port } => return crate::forward::handle(state.forward(), host, port, send, recv).await,
         Request::Ping => Response::Pong,
         // Already paired.
         Request::Pair { .. } => Response::Paired { host_name: tmux::host_name() },

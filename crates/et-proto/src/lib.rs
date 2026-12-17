@@ -238,6 +238,14 @@ pub enum Request {
         base: String,
         content: String,
     },
+    /// Any member: a TCP connection to `host:port` through this machine, for
+    /// LAN web pages in the app (et-ios docs/PLAN-lan.md). `Connected`, then
+    /// raw bytes both ways; `Error` unless `ETD_FORWARD` allows the target.
+    /// Last in the enum: older peers keep decoding the variants before it.
+    Connect {
+        host: String,
+        port: u16,
+    },
 }
 
 /// A file or folder delivered to a machine (`Shared`).
@@ -382,6 +390,9 @@ pub enum Response {
     ConfigWritten {
         backup: String,
     },
+    /// `Connect` worked: raw bytes follow, both ways, until either side
+    /// closes or the stream is idle for 10 minutes.
+    Connected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

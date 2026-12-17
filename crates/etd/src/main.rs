@@ -409,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
                     format!("own ({}), n0's address lookup; n0's relays only while none of yours answers", s.relays.len())
                 }
             );
+            println!("forward     {}", if s.forward.is_empty() { "off (ETD_FORWARD not set)".into() } else { s.forward.join(", ") });
             for ip in s.addr.ip_addrs() {
                 println!("direct      {ip}");
             }

@@ -109,7 +109,8 @@
           etdEnv =
             lib.optionalAttrs (cfg.manymux.enable && cfg.manymux.manageHosts) { ETD_MANYMUX_HOSTS = "1"; }
             // lib.optionalAttrs (cfg.notifyCommand != null) { ETD_NOTIFY_COMMAND = cfg.notifyCommand; }
-            // lib.optionalAttrs (cfg.relays != [ ]) { ETD_RELAYS = lib.concatStringsSep "," cfg.relays; };
+            // lib.optionalAttrs (cfg.relays != [ ]) { ETD_RELAYS = lib.concatStringsSep "," cfg.relays; }
+            // lib.optionalAttrs (cfg.forward != [ ]) { ETD_FORWARD = lib.concatStringsSep "," cfg.forward; };
           # systemd splits Environment= on spaces unless each assignment is quoted.
           systemdEnv = lib.mapAttrsToList (k: v: ''"${k}=${v}"'') etdEnv;
         in
@@ -134,6 +135,20 @@
                 Your own iroh relays (ETD_RELAYS). Empty: n0's public relays and n0's
                 address lookup. Set: these relays, n0's address lookup, and n0's relays
                 only while none of these answers. See README.md.
+              '';
+            };
+            forward = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              example = [
+                "*.local:*"
+                "192.168.0.0/24:*"
+              ];
+              description = ''
+                What a member of the network may reach through this machine, for LAN
+                web pages in the app (ETD_FORWARD): `host:port` rules, `*` allowed,
+                networks as CIDRs. Empty: off. Loopback and link-local only by an
+                exact rule. See README.md.
               '';
             };
             manymux = {

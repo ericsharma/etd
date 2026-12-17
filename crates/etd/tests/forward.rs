@@ -1,0 +1,104 @@
+//! LAN forwarding end to end (et-ios docs/PLAN-lan.md): a paired device asks
+//! the daemon for a TCP connection; offline iroh endpoints on localhost and a
+//! TCP echo server stand in for the phone and the LAN service.
+use std::net::{Ipv4Addr, SocketAddr};
+
+use et_proto::{read_frame, write_frame, Request, Response, ALPN};
+use etd::config::Paths;
+use etd::{forward, pair, server};
+use iroh::endpoint::{presets, Connection};
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, SecretKey};
+use tokio::net::TcpListener;
+
+/// A daemon with `rules`, and a paired device connected to it. Keep the
+/// router: dropping it stops the daemon.
+async fn daemon_and_phone(rules: &str) -> (tempfile::TempDir, Router, Endpoint, Connection) {
+    let files = tempfile::tempdir().unwrap();
+    let paths = Paths::at(files.path().into());
+    let endpoint = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+    etd::network::ensure(&paths, endpoint.id(), "hub").unwrap();
+    let env = std::env::vars().filter(|(k, _)| k != "TMUX" && k != "TMUX_PANE").collect();
+    let state = server::State::new(paths.clone(), env);
+    state.set_forward(forward::parse(rules).unwrap());
+    let router = server::serve(endpoint.clone(), state);
+
+    let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+    let addr = EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    let secret = pair::create(&paths, addr.clone(), "test".into(), et_proto::network::Kind::Device).unwrap().secret;
+    let phone = Endpoint::builder(presets::Minimal).secret_key(SecretKey::generate()).bind().await.unwrap();
+    let conn = phone.connect(addr, ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Pair { secret, device_name: "phone".into() }).await.unwrap();
+    send.finish().unwrap();
+    let reply: Response = read_frame(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(reply, Response::Paired { .. }), "{reply:?}");
+    (files, router, phone, conn)
+}
+
+/// A TCP server on 127.0.0.1 that echoes each connection.
+async fn echo_server() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = tcp.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_forwards_only_what_is_listed() {
+    let echo = echo_server().await;
+    let other = echo_server().await;
+    // An exact rule: loopback is allowed only this way.
+    let (_files, _daemon, _phone, conn) = daemon_and_phone(&format!("127.0.0.1:{echo}")).await;
+
+    // Listed: Connected, then bytes both ways.
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Connect { host: "127.0.0.1".into(), port: echo }).await.unwrap();
+    let reply: Response = read_frame(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(reply, Response::Connected), "{reply:?}");
+    send.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+    let mut got = [0u8; 18];
+    recv.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"GET / HTTP/1.0\r\n\r\n");
+    send.finish().unwrap();
+    let rest = recv.read_to_end(1024).await.unwrap();
+    assert!(rest.is_empty(), "the echo ends when we finish: {rest:?}");
+
+    // Another port on the same address: not listed, refused.
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Connect { host: "127.0.0.1".into(), port: other }).await.unwrap();
+    send.finish().unwrap();
+    match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
+        Response::Error(e) => assert!(e.contains("not allowed"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_refuses_loopback_by_wildcard_and_when_off() {
+    let echo = echo_server().await;
+    let (_files, _daemon, _phone, conn) = daemon_and_phone("*:*,0.0.0.0/0:*").await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Connect { host: "localhost".into(), port: echo }).await.unwrap();
+    send.finish().unwrap();
+    match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
+        Response::Error(e) => assert!(e.contains("not allowed"), "{e}"),
+        other => panic!("a wildcard must not open loopback: {other:?}"),
+    }
+
+    let (_files, _daemon, _phone, conn) = daemon_and_phone("").await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Connect { host: "127.0.0.1".into(), port: echo }).await.unwrap();
+    send.finish().unwrap();
+    match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
+        Response::Error(e) => assert!(e.contains("off"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}

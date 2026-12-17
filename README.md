@@ -63,6 +63,21 @@ With relays set, etd uses your relays and keeps n0's address lookup, so every ma
 - **Switch machines in any order.** Machines on n0's relays and machines on yours reach each other; nobody pairs again.
 - `etd status` shows which relays are in use. To go back to n0, remove the setting.
 
+## LAN web pages from the app
+
+A machine can open TCP connections on its LAN for the members of its network, so the app shows web pages at home (`http://seerr.local`) from anywhere. Off unless the machine lists what may be reached:
+
+| Install | Setting |
+|---|---|
+| Home Manager | `services.etd.forward = [ "*.local:*" "192.168.0.0/24:*" ];` |
+| `etd install` | `ETD_FORWARD='*.local:*,192.168.0.0/24:*' etd install` |
+| By hand | `ETD_FORWARD` in etd's environment: `host:port` rules, separated by commas or spaces |
+
+- A host is a name with `*` for any run of characters, an address, or a network (`192.168.0.0/24`, `[fd00::]/8`). A port is a number or `*`.
+- Names resolve on the machine, with its own resolver: `.local` names work through mDNS there.
+- Loopback and link-local addresses are refused unless a rule names them exactly (`127.0.0.1:5435`, `localhost:3000`). Many services listen on loopback only on purpose; `*:*` does not open them.
+- `etd status` shows the rules. A connection with no traffic for 10 minutes closes.
+
 ## Security
 
 A member of the network can do on **every** machine what you can do in a shell. Invite only your own devices. If you lose a device, use `etd revoke` immediately. See [docs/SECURITY.md](docs/SECURITY.md).
