@@ -447,7 +447,7 @@ async fn fetch_into(
     use iroh_blobs::api::blobs::{ExportMode, ExportOptions};
     use iroh_blobs::api::remote::GetProgressItem;
     use n0_future::StreamExt;
-    let files = files().await?;
+    let files = fetched().await?;
     let store = files.store();
     let content = iroh_blobs::HashAndFormat::hash_seq(hash);
     let tag = format!("fetch/{hash}");
@@ -503,6 +503,21 @@ async fn files() -> Result<Arc<Files>, LinkError> {
         .await
         .cloned()
         .map_err(|e| LinkError::Invalid { message: format!("file store: {e:#}") })
+}
+
+/// The store `fetch_file` writes into, apart from the send store. That one
+/// holds references to files elsewhere; once such a file is moved or deleted
+/// (iOS deletes a picked photo's copy), its reference would stand in for the
+/// same bytes fetched back, and the copy out failed (`Error::Io`, or "local
+/// failure"). This store only ever holds bytes it owns.
+static FETCHED: tokio::sync::OnceCell<Arc<Files>> = tokio::sync::OnceCell::const_new();
+
+async fn fetched() -> Result<Arc<Files>, LinkError> {
+    FETCHED
+        .get_or_try_init(|| async { Files::open(&std::env::temp_dir().join("et-link-fetched"), GC_EVERY).await })
+        .await
+        .cloned()
+        .map_err(|e| LinkError::Invalid { message: format!("fetch store: {e:#}") })
 }
 
 /// One connection to one machine's etd.

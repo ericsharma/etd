@@ -103,6 +103,19 @@ async fn send_files_to_a_machine() {
         .await;
     assert!(matches!(outside, Err(LinkError::Remote { .. })), "{outside:?}");
 
+    // A file whose original is gone fetches back. Sending keeps only a
+    // reference to it in the app's store; that reference must not stand in
+    // for the bytes (Error::Io on the copy out, 2026-12-17). Big enough to be
+    // stored by reference, not inline.
+    let gone = tempfile::tempdir().unwrap();
+    let note: Vec<u8> = (0..2_000_000u32).map(|i| (i.wrapping_mul(40_503) >> 7) as u8).collect();
+    std::fs::write(gone.path().join("note.bin"), &note).unwrap();
+    let delivered =
+        host.send_files(vec![gone.path().join("note.bin").display().to_string()], None, Arc::new(Seen::default())).await.unwrap();
+    drop(gone);
+    let local = host.fetch_file(delivered.paths[0].clone(), cache.path().display().to_string(), Arc::new(Seen::default())).await.unwrap();
+    assert_eq!(std::fs::read(&local).unwrap(), note);
+
     // Send on to a second machine: machine to machine, nothing through here.
     let other_home = tempfile::tempdir().unwrap();
     let other_state = tempfile::tempdir().unwrap();
