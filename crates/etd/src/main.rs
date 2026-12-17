@@ -38,6 +38,9 @@ usage:
   etd meta drift               the agent instruction files that differ between machines (A3)
   etd meta run [--refresh]     the meta agent's last findings; --refresh makes new ones (A4)
   etd meta schedule on|off     a nightly meta agent run on this archive (A5)
+  etd board | task | tell | inbox
+                               the Board: tasks and messages for you and the AI agents of the
+                               network (et-ios docs/PLAN-board.md); `etd task help` for more
   etd status [--json]         show the daemon's id, addresses, and connected members
   etd id                       print this machine's endpoint id
   etd pair [--url]             the same as `etd invite` (a device)
@@ -386,6 +389,7 @@ async fn main() -> anyhow::Result<()> {
             println!("Every machine of the network closes its connections within seconds of hearing it.");
             Ok(())
         }
+        [cmd @ ("board" | "task" | "tell" | "inbox"), rest @ ..] => etd::board::cli(&paths, cmd, rest).await,
         ["status", "--json"] => {
             println!("{}", status_json(&paths)?);
             Ok(())

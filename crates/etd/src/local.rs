@@ -158,6 +158,12 @@ async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, conn
         send(&mut stream, &reply).await?;
         return Ok(stream.shutdown().await?);
     }
+    // `etd task` and the rest: here, or on to the Board's machine.
+    if let Request::Board { json } = request {
+        let reply = crate::board::handle(endpoint, paths, connections, crate::board::Source::Socket, &json).await;
+        send(&mut stream, &reply).await?;
+        return Ok(stream.shutdown().await?);
+    }
     // Every machine's agent instruction files (`etd meta drift`).
     if let Request::AgentConfig = request {
         let machines = crate::agentcfg::everywhere(endpoint, paths, connections).await;

@@ -1,0 +1,858 @@
+//! The Board (et-ios docs/PLAN-board.md): the network's tasks, who does each
+//! one, the messages between the agents and the owner, and the agents seen.
+//! One machine keeps it (etd `board.rs`); this is the record and its rules,
+//! with no I/O. It travels as JSON in `Request::Board` / `Response::Board`,
+//! so a field can be added without a protocol change.
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+pub const MAX_TITLE: usize = 200;
+pub const MAX_TEXT: usize = 8000;
+/// Messages kept; the oldest go first.
+const MAX_MESSAGES: usize = 2000;
+/// An agent not seen for this long leaves the overview and cannot be named
+/// by its machine alone.
+pub const AGENT_FRESH: u64 = 24 * 3600;
+
+/// Who did something, or whom a task or message is for. In JSON a string:
+/// `you`, `anyone`, or an agent `<machine>/<session>`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum Who {
+    /// The owner: the app, or a shell outside any agent.
+    You,
+    /// Any agent may take it (tasks only).
+    Anyone,
+    /// `<machine>/<session>`. In a request also `me`, or a machine alone
+    /// (its one agent); the Board resolves both.
+    Agent(String),
+}
+
+impl fmt::Display for Who {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Who::You => f.write_str("you"),
+            Who::Anyone => f.write_str("anyone"),
+            Who::Agent(name) => f.write_str(name),
+        }
+    }
+}
+
+impl FromStr for Who {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "" => Err("an empty name".into()),
+            "you" => Ok(Who::You),
+            "anyone" => Ok(Who::Anyone),
+            name => Ok(Who::Agent(name.to_string())),
+        }
+    }
+}
+
+impl From<Who> for String {
+    fn from(who: Who) -> String {
+        who.to_string()
+    }
+}
+
+impl TryFrom<String> for Who {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl Who {
+    /// `(machine, session)` of an agent.
+    pub fn agent_parts(&self) -> Option<(&str, &str)> {
+        match self {
+            Who::Agent(name) => name.split_once('/'),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Status {
+    Open,
+    Doing { by: Who, since: u64 },
+    Blocked { why: String },
+    Done { at: u64 },
+    Dropped { at: u64 },
+}
+
+impl Status {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Status::Open => "open",
+            Status::Doing { .. } => "doing",
+            Status::Blocked { .. } => "blocked",
+            Status::Done { .. } => "done",
+            Status::Dropped { .. } => "dropped",
+        }
+    }
+
+    /// Done or dropped.
+    pub fn closed(&self) -> bool {
+        matches!(self, Status::Done { .. } | Status::Dropped { .. })
+    }
+
+    /// For sorting: what moves first.
+    fn rank(&self) -> u8 {
+        match self {
+            Status::Doing { .. } => 0,
+            Status::Open => 1,
+            Status::Blocked { .. } => 2,
+            Status::Done { .. } => 3,
+            Status::Dropped { .. } => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub by: Who,
+    pub at: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: u32,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// The repository's folder name (`etd`, `et-ios`, `nixos-config`), or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    #[serde(rename = "for")]
+    pub for_: Who,
+    pub status: Status,
+    pub by: Who,
+    pub created: u64,
+    pub updated: u64,
+    /// Tasks that must be done first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<u32>,
+    /// Files, commits, URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: u32,
+    pub from: Who,
+    pub to: Who,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    pub text: String,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<u64>,
+}
+
+/// An agent the Board has seen: each request from one updates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    /// `<machine>/<session>`.
+    pub name: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude_session: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    pub seen: u64,
+    /// `working`, `needs-you`, `done`, `idle` (PLAN-multi-agent M3); empty: unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+}
+
+/// Who asks. The Board makes the agent's full name from the machine the
+/// request came from (etd knows it from the connection).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Caller {
+    You {
+        /// The repository of the shell, for a new task's project.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        project: String,
+    },
+    Agent {
+        /// The manymux session, or `claude-<8 characters of the session id>`.
+        session: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        claude_session: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        project: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        cwd: String,
+    },
+}
+
+impl Caller {
+    pub fn project(&self) -> &str {
+        match self {
+            Caller::You { project } | Caller::Agent { project, .. } => project,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTask {
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// None: the caller's project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// None: `you` when the owner adds it, `anyone` when an agent does.
+    #[serde(default, rename = "for")]
+    pub for_: Option<Who>,
+    #[serde(default)]
+    pub after: Vec<u32>,
+    #[serde(default)]
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Change {
+    Claim,
+    Done {
+        #[serde(default)]
+        note: String,
+    },
+    Block {
+        why: String,
+    },
+    Reopen,
+    Drop {
+        #[serde(default)]
+        note: String,
+    },
+    Give {
+        to: Who,
+    },
+    Note {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    /// Who does what, what is for you, unread messages (`etd board`).
+    Overview,
+    List {
+        #[serde(default)]
+        all: bool,
+        #[serde(default, rename = "for")]
+        for_: Option<Who>,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    Show {
+        id: u32,
+    },
+    Add {
+        task: NewTask,
+    },
+    Change {
+        id: u32,
+        change: Change,
+    },
+    Tell {
+        to: Who,
+        #[serde(default)]
+        task: Option<u32>,
+        text: String,
+    },
+    /// Unread messages for the caller; marked read unless `peek`.
+    Inbox {
+        #[serde(default)]
+        peek: bool,
+    },
+    /// An agent's state from its hooks (T2).
+    Seen {
+        #[serde(default)]
+        state: String,
+    },
+}
+
+/// One request: `Request::Board { json }` carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    pub by: Caller,
+    pub op: Op,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentView {
+    #[serde(flatten)]
+    pub agent: Agent,
+    /// The tasks it is doing: `(id, title)`.
+    pub doing: Vec<(u32, String)>,
+}
+
+/// The answer: `Response::Board { json }` carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum Reply {
+    Overview {
+        me: Who,
+        /// Not closed, for the owner.
+        for_you: Vec<Task>,
+        /// An agent's own list (empty for the owner: `for_you` is theirs).
+        mine: Vec<Task>,
+        agents: Vec<AgentView>,
+        open: usize,
+        unread: usize,
+    },
+    Tasks {
+        tasks: Vec<Task>,
+    },
+    Task {
+        task: Task,
+        messages: Vec<Message>,
+    },
+    Added {
+        id: u32,
+    },
+    Changed {
+        task: Task,
+    },
+    Told {
+        id: u32,
+        to: Who,
+    },
+    Inbox {
+        messages: Vec<Message>,
+    },
+    Ok,
+    Error {
+        error: String,
+    },
+}
+
+/// A push to the owner's phone, from an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Push {
+    pub from: Who,
+    pub body: String,
+}
+
+/// What a request did.
+#[derive(Debug)]
+pub struct Outcome {
+    pub reply: Reply,
+    pub pushes: Vec<Push>,
+    /// The Board changed: save it.
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Board {
+    #[serde(default)]
+    pub next_task: u32,
+    #[serde(default)]
+    pub next_message: u32,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, Agent>,
+}
+
+fn err(error: impl Into<String>) -> Outcome {
+    Outcome { reply: Reply::Error { error: error.into() }, pushes: vec![], changed: false }
+}
+
+fn text_ok(what: &str, text: &str, max: usize) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    if text.chars().count() > max {
+        return Err(format!("{what} is longer than {max} characters"));
+    }
+    Ok(())
+}
+
+impl Board {
+    /// Applies one request. `machine`: the network's name for the machine
+    /// it came from (the agent's machine).
+    pub fn apply(&mut self, ask: Ask, machine: &str, now: u64) -> Outcome {
+        let me = match &ask.by {
+            Caller::You { .. } => Who::You,
+            Caller::Agent { session, .. } => Who::Agent(format!("{machine}/{session}")),
+        };
+        let mut seen = false;
+        if let Caller::Agent { claude_session, project, cwd, .. } = &ask.by {
+            let name = me.to_string();
+            let state = self.agents.get(&name).map(|a| a.state.clone()).unwrap_or_default();
+            self.agents.insert(
+                name.clone(),
+                Agent {
+                    name,
+                    machine: machine.to_string(),
+                    claude_session: claude_session.clone(),
+                    project: project.clone(),
+                    cwd: cwd.clone(),
+                    seen: now,
+                    state,
+                },
+            );
+            seen = true;
+        }
+        let mut out = match self.op(&me, &ask.by, ask.op, now) {
+            Ok(out) => out,
+            Err(e) => err(e),
+        };
+        out.changed |= seen;
+        out
+    }
+
+    fn op(&mut self, me: &Who, caller: &Caller, op: Op, now: u64) -> Result<Outcome, String> {
+        let read = |reply| Ok(Outcome { reply, pushes: vec![], changed: false });
+        match op {
+            Op::Overview => {
+                let for_you: Vec<Task> = self.sorted(|t| t.for_ == Who::You && !t.status.closed(), me);
+                let mine = if *me == Who::You { vec![] } else { self.default_list(me, caller.project(), false) };
+                let agents = self
+                    .agents
+                    .values()
+                    .filter(|a| now.saturating_sub(a.seen) < AGENT_FRESH)
+                    .map(|a| AgentView {
+                        agent: a.clone(),
+                        doing: self
+                            .tasks
+                            .iter()
+                            .filter(|t| matches!(&t.status, Status::Doing { by, .. } if by.to_string() == a.name))
+                            .map(|t| (t.id, t.title.clone()))
+                            .collect(),
+                    })
+                    .collect();
+                let open = self.tasks.iter().filter(|t| !t.status.closed()).count();
+                let unread = self.messages.iter().filter(|m| m.to == *me && m.read.is_none()).count();
+                read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread })
+            }
+            Op::List { all, for_, project } => {
+                let tasks = match (for_, project) {
+                    (None, None) => self.default_list(me, caller.project(), all),
+                    (for_, project) => {
+                        let for_ = for_.map(|w| self.resolve(w, me, now)).transpose()?;
+                        self.sorted(
+                            |t| {
+                                (all || !t.status.closed())
+                                    && for_.as_ref().is_none_or(|w| t.for_ == *w)
+                                    && project.as_ref().is_none_or(|p| t.project == *p)
+                            },
+                            me,
+                        )
+                    }
+                };
+                read(Reply::Tasks { tasks })
+            }
+            Op::Show { id } => {
+                let task = self.task(id)?.clone();
+                let messages = self.messages.iter().filter(|m| m.task == Some(id)).cloned().collect();
+                read(Reply::Task { task, messages })
+            }
+            Op::Add { task: new } => {
+                text_ok("the title", &new.title, MAX_TITLE)?;
+                if new.body.chars().count() > MAX_TEXT {
+                    return Err(format!("the body is longer than {MAX_TEXT} characters"));
+                }
+                let for_ = match new.for_ {
+                    Some(w) => self.resolve(w, me, now)?,
+                    None if *me == Who::You => Who::You,
+                    None => Who::Anyone,
+                };
+                for id in &new.after {
+                    self.task(*id)?;
+                }
+                self.next_task += 1;
+                let id = self.next_task;
+                let title = new.title.trim().to_string();
+                let mut pushes = vec![];
+                if for_ == Who::You && *me != Who::You {
+                    pushes.push(Push { from: me.clone(), body: format!("#{id} for you: {title}") });
+                }
+                self.tasks.push(Task {
+                    id,
+                    title,
+                    body: new.body.trim().to_string(),
+                    project: new.project.unwrap_or_else(|| caller.project().to_string()),
+                    for_,
+                    status: Status::Open,
+                    by: me.clone(),
+                    created: now,
+                    updated: now,
+                    after: new.after,
+                    refs: new.refs,
+                    notes: vec![],
+                });
+                Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true })
+            }
+            Op::Change { id, change } => self.change(me, id, change, now),
+            Op::Tell { to, task, text } => {
+                text_ok("the message", &text, MAX_TEXT)?;
+                let to = self.resolve(to, me, now)?;
+                if to == Who::Anyone {
+                    return Err("a message is for you or one agent, not anyone (add a task for anyone)".into());
+                }
+                if to == *me {
+                    return Err("that is you".into());
+                }
+                if let Some(id) = task {
+                    self.task(id)?;
+                }
+                self.next_message += 1;
+                let id = self.next_message;
+                let mut pushes = vec![];
+                if to == Who::You {
+                    let about = task.map(|t| format!("#{t}: ")).unwrap_or_default();
+                    pushes.push(Push { from: me.clone(), body: format!("{about}{}", text.trim()) });
+                }
+                self.messages.push(Message {
+                    id,
+                    from: me.clone(),
+                    to: to.clone(),
+                    task,
+                    text: text.trim().to_string(),
+                    at: now,
+                    read: None,
+                });
+                if self.messages.len() > MAX_MESSAGES {
+                    let extra = self.messages.len() - MAX_MESSAGES;
+                    self.messages.drain(..extra);
+                }
+                Ok(Outcome { reply: Reply::Told { id, to }, pushes, changed: true })
+            }
+            Op::Inbox { peek } => {
+                let mut messages = vec![];
+                for m in self.messages.iter_mut().filter(|m| m.to == *me && m.read.is_none()) {
+                    messages.push(m.clone());
+                    if !peek {
+                        m.read = Some(now);
+                    }
+                }
+                let changed = !peek && !messages.is_empty();
+                Ok(Outcome { reply: Reply::Inbox { messages }, pushes: vec![], changed })
+            }
+            Op::Seen { state } => {
+                let Who::Agent(name) = me else {
+                    return Err("only an agent reports its state".into());
+                };
+                if let Some(agent) = self.agents.get_mut(name) {
+                    agent.state = state;
+                }
+                Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true })
+            }
+        }
+    }
+
+    fn change(&mut self, me: &Who, id: u32, change: Change, now: u64) -> Result<Outcome, String> {
+        // Checks that need the whole Board, before the task is borrowed.
+        let unfinished: Vec<u32> = self
+            .task(id)?
+            .after
+            .iter()
+            .copied()
+            .filter(|a| self.tasks.iter().any(|t| t.id == *a && !matches!(t.status, Status::Done { .. })))
+            .collect();
+        let to = match &change {
+            Change::Give { to } => Some(self.resolve(to.clone(), me, now)?),
+            _ => None,
+        };
+        let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked");
+        let mut pushes = vec![];
+        let note = |task: &mut Task, text: &str| {
+            if !text.trim().is_empty() {
+                task.notes.push(Note { by: me.clone(), at: now, text: text.trim().to_string() });
+            }
+        };
+        match change {
+            Change::Claim => {
+                if task.status.closed() {
+                    return Err(format!("#{id} is {}; reopen it first", task.status.word()));
+                }
+                if let Status::Doing { by, since } = &task.status {
+                    if by != me {
+                        return Err(format!("#{id} is being done by {by} (since {since})"));
+                    }
+                }
+                if matches!(task.for_, Who::Agent(_)) && task.for_ != *me && *me != Who::You {
+                    return Err(format!("#{id} is for {}; ask them, or `give` it first", task.for_));
+                }
+                if !unfinished.is_empty() {
+                    let list: Vec<String> = unfinished.iter().map(|a| format!("#{a}")).collect();
+                    return Err(format!("#{id} comes after {}, not done yet", list.join(", ")));
+                }
+                task.status = Status::Doing { by: me.clone(), since: now };
+            }
+            Change::Done { note: text } => {
+                if matches!(task.status, Status::Done { .. }) {
+                    return Err(format!("#{id} is already done"));
+                }
+                note(task, &text);
+                task.status = Status::Done { at: now };
+                if task.by == Who::You && *me != Who::You {
+                    let tail = if text.trim().is_empty() { String::new() } else { format!(" ({})", text.trim()) };
+                    pushes.push(Push { from: me.clone(), body: format!("Done #{id}: {}{tail}", task.title) });
+                }
+            }
+            Change::Block { why } => {
+                text_ok("the reason", &why, MAX_TEXT)?;
+                if task.status.closed() {
+                    return Err(format!("#{id} is {}; reopen it first", task.status.word()));
+                }
+                note(task, &format!("blocked: {}", why.trim()));
+                task.status = Status::Blocked { why: why.trim().to_string() };
+            }
+            Change::Reopen => {
+                if task.status == Status::Open {
+                    return Err(format!("#{id} is already open"));
+                }
+                task.status = Status::Open;
+            }
+            Change::Drop { note: text } => {
+                if matches!(task.status, Status::Dropped { .. }) {
+                    return Err(format!("#{id} is already dropped"));
+                }
+                note(task, &text);
+                task.status = Status::Dropped { at: now };
+            }
+            Change::Give { .. } => {
+                let to = to.expect("resolved above");
+                note(task, &format!("given to {to}"));
+                if matches!(task.status, Status::Doing { .. }) {
+                    task.status = Status::Open;
+                }
+                if to == Who::You && *me != Who::You {
+                    pushes.push(Push { from: me.clone(), body: format!("#{id} for you: {}", task.title) });
+                }
+                task.for_ = to;
+            }
+            Change::Note { text } => {
+                text_ok("the note", &text, MAX_TEXT)?;
+                note(task, &text);
+                if task.for_ == Who::You && *me != Who::You {
+                    pushes.push(Push { from: me.clone(), body: format!("#{id}: {}", text.trim()) });
+                }
+            }
+        }
+        task.updated = now;
+        Ok(Outcome { reply: Reply::Changed { task: task.clone() }, pushes, changed: true })
+    }
+
+    fn task(&self, id: u32) -> Result<&Task, String> {
+        self.tasks.iter().find(|t| t.id == id).ok_or_else(|| format!("no task #{id}"))
+    }
+
+    /// `me`, and a machine alone (its one agent seen in the last day), to
+    /// full names. An unknown `<machine>/<session>` stays: it may come later.
+    pub fn resolve(&self, who: Who, me: &Who, now: u64) -> Result<Who, String> {
+        let Who::Agent(name) = &who else { return Ok(who) };
+        if name == "me" {
+            return Ok(me.clone());
+        }
+        if name.contains('/') {
+            return Ok(who);
+        }
+        let found: Vec<&Agent> = self.agents.values().filter(|a| a.machine == *name && now.saturating_sub(a.seen) < AGENT_FRESH).collect();
+        match found.as_slice() {
+            [one] => Ok(Who::Agent(one.name.clone())),
+            [] => Err(format!("no agent seen on {name} in the last day; name one as <machine>/<session>")),
+            many => {
+                let names: Vec<&str> = many.iter().map(|a| a.name.as_str()).collect();
+                Err(format!("{name} has more than one agent: {}", names.join(", ")))
+            }
+        }
+    }
+
+    /// An agent's: for it, doing by it, and for anyone in its project (or in
+    /// none). The owner's: everything.
+    fn default_list(&self, me: &Who, project: &str, all: bool) -> Vec<Task> {
+        self.sorted(
+            |t| {
+                (all || !t.status.closed())
+                    && (*me == Who::You
+                        || t.for_ == *me
+                        || matches!(&t.status, Status::Doing { by, .. } if by == me)
+                        || (t.for_ == Who::Anyone && (t.project.is_empty() || t.project == project)))
+            },
+            me,
+        )
+    }
+
+    /// Those for `me` first, then by status, then oldest first.
+    fn sorted(&self, keep: impl Fn(&Task) -> bool, me: &Who) -> Vec<Task> {
+        let mut tasks: Vec<Task> = self.tasks.iter().filter(|t| keep(t)).cloned().collect();
+        tasks.sort_by_key(|t| (t.for_ != *me, t.status.rank(), t.id));
+        tasks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(session: &str, project: &str) -> Caller {
+        Caller::Agent { session: session.into(), claude_session: String::new(), project: project.into(), cwd: String::new() }
+    }
+
+    fn you() -> Caller {
+        Caller::You { project: String::new() }
+    }
+
+    fn add(board: &mut Board, by: Caller, machine: &str, title: &str, for_: Option<&str>) -> Outcome {
+        let task = NewTask {
+            title: title.into(),
+            body: String::new(),
+            project: None,
+            for_: for_.map(|w| w.parse().unwrap()),
+            after: vec![],
+            refs: vec![],
+        };
+        board.apply(Ask { by, op: Op::Add { task } }, machine, 100)
+    }
+
+    fn change(board: &mut Board, by: Caller, machine: &str, id: u32, change: Change) -> Reply {
+        board.apply(Ask { by, op: Op::Change { id, change } }, machine, 200).reply
+    }
+
+    #[test]
+    fn json_is_plain() {
+        let ask = Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: Some(3), text: "hi".into() } };
+        let json = serde_json::to_string(&ask).unwrap();
+        assert_eq!(
+            json,
+            r#"{"by":{"kind":"agent","session":"claude","project":"etd"},"op":{"op":"tell","to":"you","task":3,"text":"hi"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Ask>(&json).unwrap(), ask);
+        let status = serde_json::to_string(&Status::Doing { by: Who::Agent("trigkey/claude".into()), since: 5 }).unwrap();
+        assert_eq!(status, r#"{"state":"doing","by":"trigkey/claude","since":5}"#);
+    }
+
+    #[test]
+    fn a_task_for_you_from_an_agent_pushes() {
+        let mut board = Board::default();
+        let out = add(&mut board, agent("claude", "nixos-config"), "trigkey", "Reconnect Spotify", Some("you"));
+        assert_eq!(out.reply, Reply::Added { id: 1 });
+        assert_eq!(out.pushes, vec![Push { from: Who::Agent("trigkey/claude".into()), body: "#1 for you: Reconnect Spotify".into() }]);
+        assert_eq!(board.tasks[0].project, "nixos-config", "the caller's project");
+        assert!(board.agents.contains_key("trigkey/claude"), "the agent is registered");
+        // The owner's own to-do: for them, and no push.
+        let out = add(&mut board, you(), "trigkey", "Buy milk", None);
+        assert!(out.pushes.is_empty());
+        assert_eq!(board.tasks[1].for_, Who::You);
+        // An agent's task with no `for`: anyone.
+        add(&mut board, agent("claude", "etd"), "trigkey", "Write tests", None);
+        assert_eq!(board.tasks[2].for_, Who::Anyone);
+    }
+
+    #[test]
+    fn claims_do_not_collide() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+        assert!(matches!(change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Claim), Reply::Changed { .. }));
+        let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
+        assert!(error.contains("being done by trigkey/a"), "{error}");
+        // Done, then a claim needs a reopen.
+        change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Done { note: "b80b7a4".into() });
+        let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
+        assert!(error.contains("reopen"), "{error}");
+        assert_eq!(board.tasks[0].notes[0].text, "b80b7a4");
+    }
+
+    #[test]
+    fn done_of_your_task_pushes_and_after_waits() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "Release", Some("anyone"));
+        let task = NewTask { title: "Deploy".into(), body: String::new(), project: None, for_: None, after: vec![1], refs: vec![] };
+        board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 100);
+        let Reply::Error { error } = change(&mut board, agent("a", ""), "trigkey", 2, Change::Claim) else { panic!() };
+        assert!(error.contains("after #1"), "{error}");
+        let out =
+            board.apply(Ask { by: agent("a", ""), op: Op::Change { id: 1, change: Change::Done { note: String::new() } } }, "trigkey", 300);
+        assert_eq!(out.pushes[0].body, "Done #1: Release");
+    }
+
+    #[test]
+    fn tell_resolves_a_machine_and_inbox_marks_read() {
+        let mut board = Board::default();
+        board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Overview }, "m1-mini", 100);
+        let out = board.apply(
+            Ask { by: agent("claude", "etd"), op: Op::Tell { to: "m1-mini".parse().unwrap(), task: None, text: "etd is v0.0.28".into() } },
+            "trigkey",
+            110,
+        );
+        assert_eq!(out.reply, Reply::Told { id: 1, to: Who::Agent("m1-mini/et-ios".into()) });
+        assert!(out.pushes.is_empty(), "agent to agent: no push");
+        let Reply::Overview { unread, .. } = board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Overview }, "m1-mini", 120).reply
+        else {
+            panic!()
+        };
+        assert_eq!(unread, 1);
+        let Reply::Inbox { messages } =
+            board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Inbox { peek: false } }, "m1-mini", 130).reply
+        else {
+            panic!()
+        };
+        assert_eq!(messages[0].from, Who::Agent("trigkey/claude".into()));
+        let Reply::Inbox { messages } =
+            board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Inbox { peek: false } }, "m1-mini", 140).reply
+        else {
+            panic!()
+        };
+        assert!(messages.is_empty(), "read once");
+        // A machine with no agent seen, and a message to you.
+        let Reply::Error { error } = board
+            .apply(Ask { by: you(), op: Op::Tell { to: "gmktec".parse().unwrap(), task: None, text: "x".into() } }, "trigkey", 150)
+            .reply
+        else {
+            panic!()
+        };
+        assert!(error.contains("no agent seen on gmktec"), "{error}");
+        let out = board.apply(
+            Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: None, text: "ready".into() } },
+            "trigkey",
+            160,
+        );
+        assert_eq!(out.pushes[0].body, "ready");
+    }
+
+    #[test]
+    fn an_agents_list_is_its_own_and_its_projects() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "For you", Some("you"));
+        add(&mut board, agent("a", "etd"), "trigkey", "Anyone in etd", None);
+        add(&mut board, agent("b", "et-ios"), "m1-mini", "Anyone in et-ios", None);
+        add(&mut board, you(), "trigkey", "For a", Some("trigkey/a"));
+        let Reply::Tasks { tasks } =
+            board.apply(Ask { by: agent("a", "etd"), op: Op::List { all: false, for_: None, project: None } }, "trigkey", 100).reply
+        else {
+            panic!()
+        };
+        let titles: Vec<&str> = tasks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["For a", "Anyone in etd"]);
+        let Reply::Tasks { tasks } =
+            board.apply(Ask { by: you(), op: Op::List { all: false, for_: None, project: None } }, "trigkey", 100).reply
+        else {
+            panic!()
+        };
+        assert_eq!(tasks[0].title, "For you", "yours first");
+        assert_eq!(tasks.len(), 4);
+    }
+}

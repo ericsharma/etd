@@ -281,6 +281,17 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         state.set_notify_command(command);
     }
     let router = serve(endpoint.clone(), state.clone());
+    // The Board's pushes, where it is kept (board.rs): this machine's push command.
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::board::set_pushes(&state.paths, tx);
+        let state = state.clone();
+        tokio::spawn(async move {
+            while let Some(note) = rx.recv().await {
+                events::deliver(&state, &note).await;
+            }
+        });
+    }
     // LAN web pages of another member for this machine's browser (proxy.rs).
     if let Some(proxy) = crate::proxy::Proxy::from_env(&state.paths) {
         let proxy = Arc::new(proxy);
@@ -612,6 +623,11 @@ async fn serve_stream(
         Request::Control { target } => return control(state, target, send, recv).await,
         Request::Connect { host, port } => return crate::forward::handle(state.forward(), host, port, send, recv).await,
         Request::LanBookmarks => Response::LanBookmarks(state.lan_bookmarks().to_vec()),
+        Request::Board { json } => {
+            let name = member_name(state, peer);
+            let from = crate::board::Source::Peer { name: &name, kind };
+            crate::board::handle(state.endpoint(), &state.paths, state.connections(), from, &json).await
+        }
         Request::Ping => Response::Pong,
         // Already paired.
         Request::Pair { .. } => Response::Paired { host_name: tmux::host_name() },

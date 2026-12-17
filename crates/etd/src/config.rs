@@ -43,6 +43,11 @@ impl Paths {
         self.config.join("logbook.json")
     }
 
+    /// The Board, on the machine that keeps it (`crate::board`).
+    pub fn board(&self) -> PathBuf {
+        self.data.join("board.json")
+    }
+
     /// What the Logbook capture sends, for `etd logbook`.
     pub fn logbook_status(&self) -> PathBuf {
         self.state.join("logbook-status.json")

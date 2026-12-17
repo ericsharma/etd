@@ -92,6 +92,20 @@ On a computer that is a member of the network, etd can run an HTTP proxy, so the
 - The proxy asks for user `etd` and the password in etd's state directory (`proxy-password`; `etd status` shows where). Every user of the computer can reach a loopback port. The browser asks once and can keep it.
 - https goes through as a tunnel (CONNECT); plain http is passed on one request per connection.
 
+## The Board: tasks and messages for you and your agents
+
+One list for the whole network: tasks, which AI agent does each one, and messages between the agents and you (design: et-ios `docs/PLAN-board.md`). The network's Logbook archive keeps it (`ETD_BOARD=<machine>` picks another); `etd` on any machine reaches it.
+
+```
+etd board                                   what is for you, which agent does what
+etd task add "Reconnect Spotify" --for you  a task (for you, anyone, or <machine>/<session>)
+etd task claim 7 · etd task done 7 -m b80b7a4
+etd tell m1-mini "etd is v0.0.28"           a message to that machine's agent
+etd inbox                                   your unread messages
+```
+
+Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval.
+
 ## Security
 
 A member of the network can do on **every** machine what you can do in a shell. Invite only your own devices. If you lose a device, use `etd revoke` immediately. See [docs/SECURITY.md](docs/SECURITY.md).

@@ -251,8 +251,8 @@ pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
         let list: Vec<&str> = relays.iter().map(|u| u.as_str()).collect();
         etd_env.push(("ETD_RELAYS".to_string(), list.join(",")));
     }
-    // LAN forwarding and `etd proxy`: `ETD_PROXY=… etd install` keeps these too.
-    for name in ["ETD_FORWARD", "ETD_LAN_BOOKMARKS", "ETD_PROXY", "ETD_PROXY_VIA", "ETD_PROXY_ROUTE"] {
+    // LAN forwarding, `etd proxy`, the Board's machine: `etd install` keeps these too.
+    for name in ["ETD_FORWARD", "ETD_LAN_BOOKMARKS", "ETD_PROXY", "ETD_PROXY_VIA", "ETD_PROXY_ROUTE", "ETD_BOARD"] {
         if let Some(value) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
             etd_env.push((name.to_string(), value));
         }

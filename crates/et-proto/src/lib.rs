@@ -16,6 +16,7 @@ use iroh::EndpointAddr;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod agents;
+pub mod board;
 pub mod files;
 pub mod hints;
 pub mod logbook;
@@ -250,6 +251,12 @@ pub enum Request {
     /// Any member: the LAN web pages this machine offers
     /// (`ETD_LAN_BOOKMARKS`). `LanBookmarks`.
     LanBookmarks,
+    /// Any member: one Board request (`board::Ask` as JSON; et-ios
+    /// docs/PLAN-board.md). The Board's machine answers; another machine
+    /// sends it on there. `Board`.
+    Board {
+        json: String,
+    },
 }
 
 /// A file or folder delivered to a machine (`Shared`).
@@ -398,6 +405,10 @@ pub enum Response {
     /// closes or the stream is idle for 10 minutes.
     Connected,
     LanBookmarks(Vec<LanBookmark>),
+    /// `board::Reply` as JSON.
+    Board {
+        json: String,
+    },
 }
 
 /// A LAN web page a machine offers to the app (`ETD_LAN_BOOKMARKS`).
