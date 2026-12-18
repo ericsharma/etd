@@ -19,6 +19,9 @@ pub const AGENT_FRESH: u64 = 24 * 3600;
 /// The state of an agent whose session ended (`SessionEnd`): it leaves the
 /// overview at once. Any later request from it brings it back.
 pub const GONE: &str = "gone";
+/// An agent not seen for this long leaves `board.json`; a gone one leaves
+/// it `AGENT_FRESH` after it was last seen.
+pub const AGENT_KEEP: u64 = 7 * 24 * 3600;
 
 /// Who did something, or whom a task or message is for. In JSON a string:
 /// `you`, `anyone`, or an agent `<machine>/<session>`.
@@ -522,6 +525,7 @@ impl Board {
             Err(e) => err(e),
         };
         out.changed |= seen;
+        out.changed |= self.prune(now);
         out
     }
 
@@ -787,6 +791,19 @@ impl Board {
         }
         task.updated = now;
         Ok(Outcome { reply: Reply::Changed { task: task.clone() }, pushes, changed: true, action: None })
+    }
+
+    /// Drops old agents from the record, and the Live Activity records of
+    /// agents it no longer has (iOS ends those within 8 h). True if any went.
+    fn prune(&mut self, now: u64) -> bool {
+        let (agents, live) = (self.agents.len(), self.live.len());
+        self.agents.retain(|_, a| {
+            let age = now.saturating_sub(a.seen);
+            age < AGENT_KEEP && !(a.state == GONE && age >= AGENT_FRESH)
+        });
+        let kept = &self.agents;
+        self.live.retain(|name, _| kept.contains_key(name));
+        agents != self.agents.len() || live != self.live.len()
     }
 
     /// The Live Activity pushes that bring the owner's phones in line with
@@ -1186,6 +1203,37 @@ mod tests {
         report(&mut board, GONE, 40000);
         assert_eq!(events(&mut board, 40000), [ev("end", GONE, "#1 Live Activities", 40000)], "SessionEnd ends it at once");
         assert_eq!(events(&mut board, 40001), []);
+    }
+
+    #[test]
+    fn old_and_gone_agents_leave_the_record() {
+        let mut board = Board::default();
+        let report = |board: &mut Board, session: &str, state: &str, now: u64| {
+            board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        };
+        report(&mut board, "old", "idle", 100);
+        report(&mut board, "ended", "working", 100);
+        board.live_events(100);
+        report(&mut board, "ended", GONE, 200);
+        board.live_events(200);
+        report(&mut board, "busy", "working", 300);
+        let names = |board: &Board| board.agents.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(names(&board), ["trigkey/busy", "trigkey/ended", "trigkey/old"], "a gone agent stays a day: wake still says why");
+        // The owner asks a day later: the gone agent leaves the record.
+        board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 200 + AGENT_FRESH);
+        assert_eq!(names(&board), ["trigkey/busy", "trigkey/old"]);
+        // A week: the old one leaves; one with a Live Activity loses it too.
+        board.live.insert("trigkey/busy".into(), Live { started: 300, state: "working".into(), task: String::new(), since: 300 });
+        let out = board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 300 + AGENT_KEEP);
+        assert!(out.changed, "pruned: save");
+        assert!(board.agents.is_empty() && board.live.is_empty());
+        assert!(
+            !board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 300 + AGENT_KEEP).changed,
+            "nothing to prune: a read stays a read"
+        );
+        // A pruned agent that comes back is new.
+        report(&mut board, "old", "working", 400 + AGENT_KEEP);
+        assert_eq!(names(&board), ["trigkey/old"]);
     }
 
     #[test]
