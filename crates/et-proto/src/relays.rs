@@ -57,8 +57,9 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<RelayUrl>> {
 /// The endpoint builder for `relays`: `presets::N0` when empty, else those
 /// relays with n0's address lookup kept (pkarr publishing, DNS lookups of
 /// endpoint ids). Run a [`Failover`] next to an endpoint with own relays.
-/// Router port mapping (UPnP, NAT-PMP, PCP) is off: its gateway probing can
-/// raise firewall prompts on Apple devices. etd turns it on with `ETD_PORT`.
+/// iroh's router port mapping is off: its gateway probing can raise firewall
+/// prompts on Apple devices, and without a probe it tries UPnP only. etd maps
+/// `ETD_PORT` itself (etd's portmap.rs).
 pub fn builder(relays: &[RelayUrl]) -> Builder {
     let builder = Endpoint::builder(presets::N0).portmapper_config(PortmapperConfig::Disabled);
     if relays.is_empty() {

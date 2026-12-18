@@ -7,8 +7,9 @@ license.workspace = true
 
 [dependencies]
 et-proto = { path = "../et-proto" }
-# portmapper: asks the router to forward `ETD_PORT` (server.rs); off unless set.
-iroh = { workspace = true, features = ["portmapper"] }
+iroh.workspace = true
+# Asks the router to forward `ETD_PORT` (portmap.rs); off unless it is set.
+portmapper = { version = "0.19", default-features = false }
 iroh-blobs.workspace = true
 n0-future = "0.3"
 tokio.workspace = true

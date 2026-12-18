@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use et_proto::network::{Kind, Network, Signed};
 use et_proto::{read_frame, write_frame, ControlFrame, HostInfo, Request, Response, Target, TmuxStatus, ALPN};
-use iroh::endpoint::{Connection, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -253,17 +253,15 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     // A fixed port, forwarded by the router: direct paths from outside the LAN.
     let port = config::port_from_env()?;
     if let Some(port) = port {
-        builder = builder
-            .bind_addr(std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port))
-            .context("ETD_PORT")?
-            .portmapper_config(PortmapperConfig::default());
+        builder = builder.bind_addr(std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port)).context("ETD_PORT")?;
     }
     let endpoint = builder.bind().await.with_context(|| match port {
         Some(port) => format!("bind UDP port {port} (ETD_PORT)"),
         None => "bind".to_string(),
     })?;
-    if let Some(port) = port {
+    if let Some(port) = port.and_then(std::num::NonZeroU16::new) {
         info!("port: UDP {port} (ETD_PORT), router port mapping on");
+        tokio::spawn(crate::portmap::run(port));
     }
     info!("endpoint id: {}", endpoint.id());
     if relays.is_empty() {
