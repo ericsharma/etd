@@ -91,6 +91,10 @@ pub struct Approval {
     /// When it started tasks, the last day's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub starts: Vec<u64>,
+    /// The machines its tasks may run on; empty: any. A project that needs
+    /// a Mac (Xcode) gets `["mac-mini"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<String>,
 }
 
 impl Approval {
@@ -187,6 +191,9 @@ pub struct ApprovalView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<u64>,
     pub used_today: u32,
+    /// The machines its tasks may run on; absent: any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<String>,
 }
 
 /// The overview's short Autopilot line, for the widget and the Board's header.
@@ -300,6 +307,19 @@ impl Board {
         tasks
     }
 
+    /// The machines `task` may run on (None: any). Through an approval: its
+    /// `on`. Marked auto: the `on` of the project's approvals that have one
+    /// (a project that needs a Mac needs it however it was allowed).
+    fn machines_for(&self, task: &Task, approval: Option<u32>, now: u64) -> Option<Vec<String>> {
+        let on: Vec<String> = match approval {
+            Some(id) => self.autopilot.approvals.iter().filter(|a| a.id == id).flat_map(|a| a.on.clone()).collect(),
+            None => {
+                self.autopilot.approvals.iter().filter(|a| a.valid(now) && a.project == task.project).flat_map(|a| a.on.clone()).collect()
+            }
+        };
+        (!on.is_empty()).then_some(on)
+    }
+
     /// `project` is checked out on `machine`: its etd lists it, or an agent
     /// worked in it there.
     fn has_project(&self, machine: &str, project: &str) -> bool {
@@ -338,18 +358,19 @@ impl Board {
                 break;
             }
             let task = self.tasks.iter().find(|t| t.id == id).expect("listed");
+            // An approval's count may have run out in this round.
+            let Some(approval) = self.allowed(task, now) else { continue };
+            let only = self.machines_for(task, approval, now);
             let headroom = |m: &str| self.autopilot.machines.get(m).and_then(|c| c.five_hour.as_ref()).map_or(100.0, |w| w.used);
-            // Best machine: has the repository, then the most headroom.
+            // Best machine: allowed, has the repository, then the most headroom.
             let Some(machine) = free
                 .iter()
-                .filter(|(m, n)| **n > 0 && self.has_project(m, &task.project))
+                .filter(|(m, n)| **n > 0 && only.as_ref().is_none_or(|on| on.contains(m)) && self.has_project(m, &task.project))
                 .min_by(|(a, _), (b, _)| headroom(a).total_cmp(&headroom(b)))
                 .map(|(m, _)| m.clone())
             else {
                 continue;
             };
-            // An approval's count may have run out in this round.
-            let Some(approval) = self.allowed(task, now) else { continue };
             let branch = if self.shared_repo(&machine, &task.project, now) { format!("task-{id}") } else { String::new() };
             let used = headroom(&machine);
             let session = format!("task-{id}");
@@ -441,6 +462,7 @@ impl Board {
                 per_day: a.per_day,
                 until: a.until,
                 used_today: a.used_today(now),
+                on: a.on.clone(),
             })
             .collect()
     }
@@ -581,7 +603,7 @@ mod tests {
             &mut board,
             agent("x", "et-ios"),
             "trigkey",
-            Op::Allow { project: "et-ios".into(), for_: None, per_day: 5, until: None },
+            Op::Allow { project: "et-ios".into(), for_: None, per_day: 5, until: None, on: vec![] },
             NOW,
         );
         assert!(matches!(out.reply, Reply::Error { .. }));
@@ -611,9 +633,14 @@ mod tests {
             seen_in(&mut board, m, "old", "et-ios", GONE, NOW - 7200);
         }
         let until = NOW + 86400 * 3;
-        let Reply::Added { id: approval } =
-            ask(&mut board, you(), "trigkey", Op::Allow { project: "et-ios".into(), for_: None, per_day: 2, until: Some(until) }, NOW)
-                .reply
+        let Reply::Added { id: approval } = ask(
+            &mut board,
+            you(),
+            "trigkey",
+            Op::Allow { project: "et-ios".into(), for_: None, per_day: 2, until: Some(until), on: vec![] },
+            NOW,
+        )
+        .reply
         else {
             panic!()
         };
@@ -709,6 +736,37 @@ mod tests {
             matches!(&starts[..], [Action::Start { machine, .. }] if machine == "mac-mini"),
             "gmktec has more headroom, not the repository: {starts:?}"
         );
+    }
+
+    #[test]
+    fn an_approval_with_machines_runs_its_tasks_only_there() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        let op = |five| Op::Capacity {
+            five_hour: Some(Window { used: five, resets: None }),
+            weekly: Some(Window { used: 10.0, resets: None }),
+            error: String::new(),
+            limited_until: 0,
+            projects: vec!["et-ios".into()],
+        };
+        ask(&mut board, you(), "gmktec", op(5.0), NOW);
+        ask(&mut board, you(), "mac-mini", op(60.0), NOW);
+        let allow = Op::Allow { project: "et-ios".into(), for_: None, per_day: 5, until: None, on: vec!["mac-mini".into()] };
+        assert_eq!(ask(&mut board, you(), "trigkey", allow, NOW).reply, Reply::Added { id: 1 });
+        let bad = Op::Allow { project: "et-ios".into(), for_: None, per_day: 5, until: None, on: vec!["x; rm".into()] };
+        assert!(matches!(ask(&mut board, you(), "trigkey", bad, NOW).reply, Reply::Error { .. }));
+        let a = add(&mut board, "Xcode work", "et-ios");
+        let b = add(&mut board, "More Xcode work", "et-ios");
+        change(&mut board, you(), "trigkey", b, Change::Auto { on: true }, NOW);
+        let (starts, _) = board.dispatch(NOW);
+        assert_eq!(
+            starts,
+            vec![Action::Start { id: a, machine: "mac-mini".into(), session: format!("task-{a}"), resume: String::new() }],
+            "not gmktec, though it has more headroom"
+        );
+        assert_eq!(board.dispatch(NOW + 1).0, vec![], "#{b} (auto) needs the Mac too, and its slot is in use");
+        let Reply::Autopilot { approvals, .. } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW).reply else { panic!() };
+        assert_eq!(approvals[0].on, vec!["mac-mini".to_string()]);
     }
 
     #[test]
@@ -882,7 +940,7 @@ mod tests {
         let change: Change = serde_json::from_str(r#"{"do":"revise","text":"more"}"#).unwrap();
         assert_eq!(change, Change::Revise { text: "more".into() });
         let op: Op = serde_json::from_str(r#"{"op":"allow","project":"et-ios","per_day":6,"until":1799280000}"#).unwrap();
-        assert_eq!(op, Op::Allow { project: "et-ios".into(), for_: None, per_day: 6, until: Some(1_799_280_000) });
+        assert_eq!(op, Op::Allow { project: "et-ios".into(), for_: None, per_day: 6, until: Some(1_799_280_000), on: vec![] });
         assert_eq!(serde_json::from_str::<Op>(r#"{"op":"autopilot_set","on":true}"#).unwrap(), Op::AutopilotSet { on: true });
         let view = MachineView {
             machine: "trigkey".into(),

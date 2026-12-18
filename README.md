@@ -135,7 +135,8 @@ Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/
 Unused subscription capacity does Board tasks on its own, inside limits you set once (design: et-ios `docs/PLAN-autopilot.md`):
 
 ```
-etd autopilot allow et-ios --per-day 6 --until 2027-01-05   tasks for anyone in et-ios may run on their own
+etd autopilot allow et-ios --per-day 6 --until 2027-01-05 --on mac-mini
+                                            tasks for anyone in et-ios may run on their own, on the Mac only
 etd task auto 14                            or mark one task (etd task priority 14: first)
 etd autopilot on                            the dispatcher starts work; etd autopilot: machines, usage, next
 etd task accept 14 · etd task revise 14 -m "also the widget"   what agents delivered (etd board: To review)

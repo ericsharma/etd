@@ -582,9 +582,10 @@ pub const USAGE: &str = "\
   etd autopilot [--json]       Autopilot: on or off, each machine's usage and slots, the
                                standing approvals, the next task
   etd autopilot on|off         (you)
-  etd autopilot allow <project> [--per-day N] [--until YYYY-MM-DD] [--for <agent>]
+  etd autopilot allow <project> [--per-day N] [--until YYYY-MM-DD] [--on m1,m2] [--for <agent>]
                                (you) a standing approval: tasks for anyone in <project> may run
-                               on their own (default 3 a day, no end)
+                               on their own (default 3 a day, no end); --on: only on those
+                               machines (a project that needs a Mac: --on mac-mini)
   etd autopilot revoke ID      (you)";
 
 /// `etd board`, `etd task …`, `etd tell …`, `etd inbox …`.
@@ -626,6 +627,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 Some(date) => Some(et_proto::autopilot::end_of_day(date).with_context(|| format!("{date}: not a date (YYYY-MM-DD)"))?),
                 None => None,
             },
+            on: args.on.iter().flat_map(|on| on.split(',')).map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(),
         },
         ("autopilot", ["revoke", n]) => Op::Revoke { id: n.parse().with_context(|| format!("{n}: not an approval number"))? },
         ("task", ["start", _]) => Op::Start { id: id(1)?, on: args.on.clone().unwrap_or_default() },
@@ -988,7 +990,8 @@ fn print(reply: &Reply, caller: &Caller) {
             for a in approvals {
                 let for_ = a.for_.as_ref().map(|w| w.to_string()).unwrap_or_else(|| "anyone".into());
                 let end = a.until.map(|u| format!(" · ends {}", until(u))).unwrap_or_default();
-                println!("  {:<4} {:<16} for {for_} · {} a day ({} today){end}", a.id, a.project, a.per_day, a.used_today);
+                let on = if a.on.is_empty() { String::new() } else { format!(" · on {}", a.on.join(", ")) };
+                println!("  {:<4} {:<16} for {for_} · {} a day ({} today){on}{end}", a.id, a.project, a.per_day, a.used_today);
             }
             match next {
                 Some(id) => println!("\nNext: #{id}"),

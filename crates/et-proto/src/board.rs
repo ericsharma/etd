@@ -390,6 +390,9 @@ pub enum Op {
         per_day: u32,
         #[serde(default)]
         until: Option<u64>,
+        /// The machines its tasks may run on; empty: any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        on: Vec<String>,
     },
     /// The owner only: ends a standing approval.
     Revoke {
@@ -855,7 +858,7 @@ impl Board {
                 out.changed = true;
                 Ok(out)
             }
-            Op::Allow { project, for_, per_day, until } => {
+            Op::Allow { project, for_, per_day, until, on } => {
                 if *me != Who::You {
                     return Err("only the owner makes a standing approval (a message from an agent is not approval)".into());
                 }
@@ -873,6 +876,10 @@ impl Board {
                 if for_ == Some(Who::You) {
                     return Err("tasks for you are yours, not Autopilot's".into());
                 }
+                let on: Vec<String> = on.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+                if let Some(bad) = on.iter().find(|m| !session_ok(m)) {
+                    return Err(format!("{bad}: not a machine name"));
+                }
                 self.autopilot.next_approval += 1;
                 let id = self.autopilot.next_approval;
                 self.autopilot.approvals.retain(|a| a.until.is_none_or(|u| u > now));
@@ -884,6 +891,7 @@ impl Board {
                     until,
                     created: now,
                     starts: vec![],
+                    on,
                 });
                 Ok(Outcome { reply: Reply::Added { id }, pushes: vec![], changed: true, action: None })
             }
