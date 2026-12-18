@@ -776,6 +776,11 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
         (Some(repo), true) => repo.clone(),
         (None, _) => home,
     };
+    if repo.is_some() {
+        if let Some(config) = claude_config() {
+            println!("{}", trust(&config, &dir));
+        }
+    }
     let prompt = match (resume, &task.budget) {
         (Some(_), _) => format!(
             "The owner asked for a revision of Board task #{id} (their message is in this session's context, and in `etd task show {id}`). \
@@ -817,6 +822,55 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
     }
     let err = std::os::unix::process::CommandExt::exec(&mut claude);
     bail!("claude: {err}")
+}
+
+/// Claude Code's own config file: `$CLAUDE_CONFIG_DIR/.claude.json`, else
+/// `~/.claude.json`.
+fn claude_config() -> Option<PathBuf> {
+    match std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir).join(".claude.json")),
+        None => dirs::home_dir().map(|h| h.join(".claude.json")),
+    }
+}
+
+/// Claude Code asks "Do you trust this folder?" in a folder it has not
+/// trusted yet, and runs no hook until someone answers: an agent started
+/// there by `etd task start` or Autopilot would wait for good (gmktec,
+/// 2026-12-18). `dir` is the owner's own checkout of the task's repository,
+/// or its worktree, so etd marks it trusted in `config` first. Everything
+/// else in the file stays; a file that is missing or not JSON is left alone.
+fn trust(config: &Path, dir: &Path) -> String {
+    let key = dir.display().to_string();
+    let Ok(text) = std::fs::read_to_string(config) else {
+        return format!("{}: not there; Claude Code may ask to trust {key}", config.display());
+    };
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return format!("{}: not JSON; Claude Code may ask to trust {key}", config.display());
+    };
+    let Some(root) = json.as_object_mut() else { return format!("{}: not a JSON object", config.display()) };
+    let projects = root.entry("projects").or_insert_with(|| serde_json::json!({}));
+    let Some(projects) = projects.as_object_mut() else { return format!("{}: projects is not an object", config.display()) };
+    let project = projects.entry(key.clone()).or_insert_with(|| serde_json::json!({}));
+    let Some(project) = project.as_object_mut() else { return format!("{}: {key} is not an object", config.display()) };
+    if project.get("hasTrustDialogAccepted") == Some(&serde_json::Value::Bool(true)) {
+        return format!("{key}: trusted in Claude Code");
+    }
+    project.insert("hasTrustDialogAccepted".into(), serde_json::Value::Bool(true));
+    let tmp = config.with_extension(format!("json.etd-{}.tmp", std::process::id()));
+    let written = serde_json::to_vec_pretty(&json).map_err(std::io::Error::other).and_then(|bytes| {
+        std::fs::write(&tmp, bytes)?;
+        if let Ok(meta) = std::fs::metadata(config) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, config)
+    });
+    match written {
+        Ok(()) => format!("{key}: now trusted in Claude Code (its own checkout of the task's repository)"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: not written ({e}); Claude Code may ask to trust {key}", config.display())
+        }
+    }
 }
 
 /// How long `update` may take (a slow network, a remote that does not answer).
@@ -1091,6 +1145,28 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn trust_marks_the_checkout_and_keeps_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude.json");
+        std::fs::write(&config, r#"{"numStartups":3,"projects":{"/home/eric/x":{"allowedTools":["Bash"]}}}"#).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let repo = Path::new("/home/eric/etd-task-41");
+        assert!(trust(&config, repo).contains("now trusted"));
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(json["projects"]["/home/eric/etd-task-41"]["hasTrustDialogAccepted"], true);
+        assert_eq!(json["projects"]["/home/eric/x"]["allowedTools"][0], "Bash", "other projects stay");
+        assert_eq!(json["numStartups"], 3, "other settings stay");
+        assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600, "same permissions");
+        assert!(trust(&config, repo).ends_with("trusted in Claude Code"), "a second time: no write");
+        // Not there, or not JSON: left alone.
+        assert!(trust(&dir.path().join("none.json"), repo).contains("not there"));
+        std::fs::write(&config, "{oops").unwrap();
+        assert!(trust(&config, repo).contains("not JSON"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "{oops");
     }
 
     #[tokio::test]
