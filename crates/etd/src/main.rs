@@ -397,6 +397,7 @@ async fn main() -> anyhow::Result<()> {
             etd::hook::claude(&paths).await;
             Ok(())
         }
+        ["hook", "wake", session] => etd::hook::wake(session).await,
         ["hook", "install"] => etd::hook::install(true),
         ["hook", "uninstall"] => etd::hook::install(false),
         ["status", "--json"] => {

@@ -118,7 +118,11 @@ etd task add "Reconnect Spotify" --for you  a task (for you, anyone, or <machine
 etd task claim 7 · etd task done 7 -m b80b7a4
 etd tell m1-mini "etd is v0.0.28"           a message to that machine's agent
 etd inbox                                   your unread messages
+etd task start 5 --on mac-mini              a new Claude Code agent works on #5 there (session task-5)
+etd tell mac-mini/task-5 "…" --wake         an agent done or idle at its prompt reads it now
 ```
+
+`start` and `--wake` are yours only. `start` claims the task for the new agent before its session opens, so a second start is refused; if the start fails, the task is open again. `--wake` types one fixed line into the agent's session (never the message itself), and only when its hooks report it done or idle: an agent at a permission prompt is never typed into.
 
 Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval.
 

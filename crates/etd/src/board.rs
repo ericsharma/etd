@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::board::{Ask, Board, Caller, Change, Message, NewTask, Op, Push, Reply, Status, Task, Who};
+use et_proto::board::{Action, Ask, Board, Caller, Change, Message, NewTask, Op, Push, Reply, Status, Task, Who};
 use et_proto::network::Kind;
 use et_proto::{read_frame, write_frame, Note, Request, Response};
 use iroh::{Endpoint, EndpointId};
@@ -47,6 +47,8 @@ struct Store {
     file: PathBuf,
     board: Mutex<Board>,
     pushes: OnceLock<mpsc::UnboundedSender<Note>>,
+    /// The daemon's login environment, for Start and wake on this machine.
+    env: OnceLock<crate::tmux::Env>,
 }
 
 fn store(paths: &Paths) -> Arc<Store> {
@@ -54,7 +56,10 @@ fn store(paths: &Paths) -> Arc<Store> {
     static STORES: OnceLock<StdMutex<HashMap<PathBuf, Arc<Store>>>> = OnceLock::new();
     let file = paths.board();
     let mut stores = STORES.get_or_init(Default::default).lock().unwrap();
-    stores.entry(file.clone()).or_insert_with(|| Arc::new(Store { board: Mutex::new(load(&file)), file, pushes: OnceLock::new() })).clone()
+    stores
+        .entry(file.clone())
+        .or_insert_with(|| Arc::new(Store { board: Mutex::new(load(&file)), file, pushes: OnceLock::new(), env: OnceLock::new() }))
+        .clone()
 }
 
 /// The saved Board. A file that does not parse is moved aside, not lost at
@@ -89,6 +94,11 @@ pub fn set_pushes(paths: &Paths, tx: mpsc::UnboundedSender<Note>) {
     let _ = store(paths).pushes.set(tx);
 }
 
+/// The environment Start and wake run in on this machine (the daemon's login one).
+pub fn set_env(paths: &Paths, env: crate::tmux::Env) {
+    let _ = store(paths).env.set(env);
+}
+
 /// From an agent: et-notify's manymux mode shows it as that agent, and a tap
 /// opens its session.
 fn note(push: Push) -> Note {
@@ -96,24 +106,91 @@ fn note(push: Push) -> Note {
     Note { kind: "board".into(), machine, session, title: "Board".into(), body: push.body }
 }
 
-/// Applies `ask` here, where the Board is kept.
-async fn apply(paths: &Paths, ask: Ask, machine: &str) -> Reply {
-    let store = store(paths);
-    let mut board = store.board.lock().await;
-    let out = board.apply(ask, machine, config::now_secs());
-    if out.changed {
-        if let Err(e) = write_atomic(&store.file, &board) {
-            warn!("board: not saved: {e:#}");
-            return Reply::Error { error: format!("the Board was not saved: {e:#}") };
+/// What `apply` needs to act outside the Board (T4).
+struct Here<'a> {
+    endpoint: &'a Endpoint,
+    paths: &'a Paths,
+    connections: &'a Connections,
+    own: &'a str,
+}
+
+/// Applies `ask` here, where the Board is kept, then does what it asks
+/// outside the Board (start an agent, wake one).
+async fn apply(here: &Here<'_>, ask: Ask, machine: &str) -> Reply {
+    let store = store(here.paths);
+    let out = {
+        let mut board = store.board.lock().await;
+        let out = board.apply(ask, machine, config::now_secs());
+        if out.changed {
+            if let Err(e) = write_atomic(&store.file, &board) {
+                warn!("board: not saved: {e:#}");
+                return Reply::Error { error: format!("the Board was not saved: {e:#}") };
+            }
         }
-    }
-    drop(board);
+        out
+    };
     if let Some(tx) = store.pushes.get() {
         for push in out.pushes {
             let _ = tx.send(note(push));
         }
     }
-    out.reply
+    match out.action {
+        None => out.reply,
+        Some(Action::Wake { machine, session }) => {
+            let wake = match run_on(here, &store, &machine, &format!("etd hook wake {session}")).await {
+                Ok(()) => format!("woken: typed a line into {machine}/{session}"),
+                Err(e) => format!("not woken: {e:#}"),
+            };
+            match out.reply {
+                Reply::Told { id, to, .. } => Reply::Told { id, to, wake },
+                other => other,
+            }
+        }
+        Some(Action::Start { id, machine, session }) => {
+            // A login shell finds etd and claude; `local`: this machine's node.
+            let script = format!("mm new -d -n {session} local \"$SHELL\" -lc 'etd task work {id}'");
+            let Err(e) = run_on(here, &store, &machine, &script).await else { return out.reply };
+            let mut board = store.board.lock().await;
+            let owner = |change| Ask { by: Caller::You { project: String::new() }, op: Op::Change { id, change } };
+            let now = config::now_secs();
+            board.apply(owner(Change::Note { text: format!("start on {machine} failed: {e:#}") }), here.own, now);
+            board.apply(owner(Change::Reopen), here.own, now);
+            if let Err(e) = write_atomic(&store.file, &board) {
+                warn!("board: not saved: {e:#}");
+            }
+            Reply::Error { error: format!("start on {machine} failed: {e:#}; #{id} is open again") }
+        }
+    }
+}
+
+/// Runs `script` on `machine` (`Exec`, in its daemon's login environment).
+async fn run_on(here: &Here<'_>, store: &Store, machine: &str, script: &str) -> anyhow::Result<()> {
+    let response = if machine == here.own {
+        let env = match store.env.get() {
+            Some(env) => env.clone(),
+            None => crate::tmux::login_env().await,
+        };
+        crate::ops::exec(&env, script).await
+    } else {
+        let id = crate::local::machine(here.paths, here.endpoint.id(), machine)?;
+        let asked = async {
+            let conn = here.connections.to(here.endpoint, id).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_frame(&mut send, &Request::Exec { script: script.to_string() }).await?;
+            send.finish()?;
+            read_frame::<Response>(&mut recv).await?.context("no answer")
+        };
+        tokio::time::timeout(FORWARD_TIMEOUT, asked).await.with_context(|| format!("{machine} did not answer in 20 s"))??
+    };
+    match response {
+        Response::ExecResult { exit_code: Some(0), .. } => Ok(()),
+        Response::ExecResult { output, exit_code, .. } => {
+            let code = exit_code.map_or("a signal".to_string(), |c| format!("exit {c}"));
+            bail!("{machine}: {code}: {}", String::from_utf8_lossy(&output).trim())
+        }
+        Response::Error(e) => bail!("{machine}: {e}"),
+        other => bail!("{machine}: unexpected answer {other:?}"),
+    }
 }
 
 /// Where a Board request came from.
@@ -153,7 +230,8 @@ async fn route(endpoint: &Endpoint, paths: &Paths, connections: &Connections, fr
         "no machine keeps the Board: there is no Logbook archive in the network (`etd logbook archive on` on one) and ETD_BOARD is not set",
     )?;
     if hub == own {
-        return Ok(serde_json::to_string(&apply(paths, ask, &machine).await)?);
+        let here = Here { endpoint, paths, connections, own: &own };
+        return Ok(serde_json::to_string(&apply(&here, ask, &machine).await)?);
     }
     // One hop only: a machine sends here what it thinks is the Board's machine.
     if matches!(from, Source::Peer { kind: Kind::Machine, .. }) {
@@ -233,8 +311,10 @@ struct Args {
     after: Vec<u32>,
     refs: Vec<String>,
     task: Option<u32>,
+    on: Option<String>,
     all: bool,
     peek: bool,
+    wake: bool,
     json: bool,
 }
 
@@ -254,6 +334,8 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--after" => out.after.push(task_id(&value(arg)?)?),
             "--ref" => out.refs.push(value(arg)?),
             "--task" => out.task = Some(task_id(&value(arg)?)?),
+            "--on" => out.on = Some(value(arg)?),
+            "--wake" => out.wake = true,
             "--all" => out.all = true,
             "--peek" => out.peek = true,
             "--json" => out.json = true,
@@ -274,8 +356,13 @@ pub const USAGE: &str = "\
   etd task block N -m why
   etd task give N <you|anyone|agent>
   etd task note N -m text
-  etd tell <you|agent> <text> [--task N]
-                               a message; an agent is <machine>/<session>, or a machine alone
+  etd task start N [--on <machine>]
+                               a new Claude Code agent works on N in the manymux session
+                               task-N there (default: here); N is claimed for it (you only)
+  etd tell <you|agent> <text> [--task N] [--wake]
+                               a message; an agent is <machine>/<session>, or a machine alone.
+                               --wake (you only): an agent done or idle at its prompt gets a
+                               typed line, so it reads the message now
   etd inbox [--peek]           your messages; marked read unless --peek";
 
 /// `etd board`, `etd task …`, `etd tell …`, `etd inbox …`.
@@ -292,7 +379,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         ("board", []) => Op::Overview,
         ("inbox", []) => Op::Inbox { peek: args.peek },
         ("tell", [to, text @ ..]) if !text.is_empty() => {
-            Op::Tell { to: to.parse().map_err(anyhow::Error::msg)?, task: args.task, text: text.join(" ") }
+            Op::Tell { to: to.parse().map_err(anyhow::Error::msg)?, task: args.task, text: text.join(" "), wake: args.wake }
         }
         ("task", [] | ["list"]) => Op::List { all: args.all, for_: args.for_.clone(), project: args.project.clone() },
         ("task", ["add", title @ ..]) if !title.is_empty() => Op::Add {
@@ -306,6 +393,9 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
             },
         },
         ("task", ["show", _]) => Op::Show { id: id(1)? },
+        ("task", ["start", _]) => Op::Start { id: id(1)?, on: args.on.clone().unwrap_or_default() },
+        // Run by `start` in the new session: becomes claude.
+        ("task", ["work", _]) => return work(paths, id(1)?).await,
         ("task", [verb, _, ..]) => {
             let change = match *verb {
                 "claim" => Change::Claim,
@@ -328,6 +418,32 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
     }
     print(&reply, &caller());
     Ok(())
+}
+
+/// `etd task work N`, in the session `etd task start` made: the task's
+/// repository (`~/<project>` if there is one), then claude with the task as
+/// its first prompt. The Board already shows N as this agent's.
+async fn work(paths: &Paths, id: u32) -> anyhow::Result<()> {
+    let Reply::Task { task, .. } = ask_as(paths, Caller::You { project: String::new() }, Op::Show { id }).await? else {
+        bail!("no task #{id}");
+    };
+    let home = dirs::home_dir().context("no home directory")?;
+    let dir = Some(home.join(&task.project)).filter(|d| !task.project.is_empty() && d.is_dir()).unwrap_or(home);
+    let mut prompt = format!("You work on Board task #{id}: {}\n", task.title);
+    if !task.body.is_empty() {
+        prompt.push_str(&format!("\n{}\n", task.body));
+    }
+    if !task.refs.is_empty() {
+        prompt.push_str(&format!("\nRefs: {}\n", task.refs.join(", ")));
+    }
+    prompt.push_str(&format!(
+        "\nThe Board shows this task as yours (`etd task show {id}`). When it is done: `etd task done {id} -m \"<commit or result>\"`. \
+         If you need the owner (a login, an approval, a hardware test, a denied deploy): `etd task give {id} you` and \
+         `etd task note {id} -m \"<what you need>\"`, then stop. Follow this repository's own rules (its CLAUDE.md)."
+    ));
+    println!("#{id} {}: claude in {}", task.title, dir.display());
+    let err = std::os::unix::process::CommandExt::exec(std::process::Command::new("claude").arg(&prompt).current_dir(&dir));
+    bail!("claude: {err}")
 }
 
 fn ago(at: u64) -> String {
@@ -426,7 +542,16 @@ fn print(reply: &Reply, caller: &Caller) {
         }
         Reply::Added { id } => println!("#{id}"),
         Reply::Changed { task } => println!("{}", line(task)),
-        Reply::Told { id, to } => println!("message {id} for {to}"),
+        Reply::Told { id, to, wake } => {
+            println!("message {id} for {to}");
+            if !wake.is_empty() {
+                println!("{wake}");
+            }
+        }
+        Reply::Started { id, machine, session } => {
+            println!("#{id}: an agent starts on {machine} in the manymux session {session}");
+            println!("watch it: mm attach {machine}/{session}, or open it in E.T.");
+        }
         Reply::Inbox { messages } => {
             if messages.is_empty() {
                 println!("no unread messages");

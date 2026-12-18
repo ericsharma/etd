@@ -102,14 +102,20 @@ async fn agents_and_the_owner_share_one_board() {
     assert_eq!(tasks[0].by, Who::Agent("laptop/work".into()));
 
     // A device asks the laptop: the owner, whatever the request says.
-    let ask = Ask { by: agent("pretend"), op: Op::Tell { to: "laptop".parse().unwrap(), task: Some(1), text: "done, thanks".into() } };
+    let ask = Ask {
+        by: agent("pretend"),
+        op: Op::Tell { to: "laptop".parse().unwrap(), task: Some(1), text: "done, thanks".into(), wake: false },
+    };
     let from = Source::Peer { name: "phone", kind: Kind::Device };
     let Response::Board { json } =
         board::handle(&laptop, &laptop_paths, &laptop_connections, from, &serde_json::to_string(&ask).unwrap()).await
     else {
         panic!()
     };
-    assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), Reply::Told { id: 1, to: Who::Agent("laptop/work".into()) });
+    assert_eq!(
+        serde_json::from_str::<Reply>(&json).unwrap(),
+        Reply::Told { id: 1, to: Who::Agent("laptop/work".into()), wake: String::new() }
+    );
     let Reply::Inbox { messages } = board::ask_as(&laptop_paths, agent("work"), Op::Inbox { peek: false }).await.unwrap() else { panic!() };
     assert_eq!(messages[0].from, Who::You);
 
@@ -151,7 +157,7 @@ async fn agents_and_the_owner_share_one_board() {
     assert!(text.contains("You are laptop/work") && text.contains("1 task(s) wait on the owner"), "{text}");
 
     // The owner's message reaches the agent at its next prompt, once.
-    let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "please rebase first".into() };
+    let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "please rebase first".into(), wake: false };
     board::ask_as(&hub_paths, Caller::You { project: String::new() }, tell).await.unwrap();
     let prompt = hook(serde_json::json!({ "hook_event_name": "UserPromptSubmit", "session_id": "0123456789", "cwd": "/" })).await;
     assert!(prompt.contains("please rebase first") && prompt.contains("not the owner's approval"), "{prompt}");
@@ -159,7 +165,7 @@ async fn agents_and_the_owner_share_one_board() {
     assert!(again.trim().is_empty(), "{again}");
 
     // At a stop: a new message keeps the agent going; with none it stops.
-    let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "and run the tests".into() };
+    let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "and run the tests".into(), wake: false };
     board::ask_as(&hub_paths, Caller::You { project: String::new() }, tell).await.unwrap();
     let stop =
         hook(serde_json::json!({ "hook_event_name": "Stop", "session_id": "0123456789", "cwd": "/", "stop_hook_active": false })).await;
@@ -174,4 +180,84 @@ async fn agents_and_the_owner_share_one_board() {
         panic!()
     };
     assert_eq!(agents.iter().find(|a| a.agent.name == "laptop/work").unwrap().agent.state, "done");
+}
+
+/// A stand-in program on a machine's PATH: logs its arguments, fails on `fail`.
+fn fake(bin: &std::path::Path, name: &str, log: &std::path::Path, fail: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let file = bin.join(name);
+    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *{fail}*) echo boom; exit 1;; esac\n", log.display());
+    std::fs::write(&file, script).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_and_wake_run_on_the_agents_machine() {
+    let book = MemoryLookup::new();
+    // Each machine's login environment: its own PATH of stand-ins, never the real mm.
+    let machine_env = |home: &std::path::Path, bin: &std::path::Path| -> etd::tmux::Env {
+        [("HOME", home.display().to_string()), ("PATH", bin.display().to_string()), ("SHELL", "/bin/sh".to_string())]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+    };
+
+    let (hub_home, hub_files, hub_bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hub_paths = Paths::at(hub_files.path().into());
+    let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&hub));
+    etd::network::ensure(&hub_paths, hub.id(), "hub").unwrap();
+    archive_is_hub(&hub_paths);
+    let hub_env = machine_env(hub_home.path(), hub_bin.path());
+    let _hub_router = server::serve(hub.clone(), server::State::new(hub_paths.clone(), hub_env.clone()));
+    board::set_env(&hub_paths, hub_env);
+    socket(&hub, &hub_paths).await;
+
+    let (laptop_home, laptop_files, laptop_bin) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop_paths = Paths::at(laptop_files.path().into());
+    let laptop = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&laptop));
+    let invite = pair::invite_url(&hub_paths, &local_addr(&hub), "hub", Kind::Machine).unwrap();
+    etd::network::join(&laptop, &laptop_paths, &invite, "laptop").await.unwrap();
+    archive_is_hub(&laptop_paths);
+    let _laptop_router =
+        server::serve(laptop.clone(), server::State::new(laptop_paths.clone(), machine_env(laptop_home.path(), laptop_bin.path())));
+    socket(&laptop, &laptop_paths).await;
+    let (mm_log, etd_log) = (laptop_files.path().join("mm.log"), laptop_files.path().join("etd.log"));
+    fake(laptop_bin.path(), "mm", &mm_log, "task-2");
+    fake(laptop_bin.path(), "etd", &etd_log, "never");
+
+    let owner = || Caller::You { project: String::new() };
+    let new = |title: &str| Op::Add {
+        task: NewTask { title: title.into(), body: String::new(), project: None, for_: Some(Who::Anyone), after: vec![], refs: vec![] },
+    };
+    board::ask_as(&hub_paths, owner(), new("Board tab")).await.unwrap();
+    board::ask_as(&hub_paths, owner(), new("Widget")).await.unwrap();
+
+    // Start #1 on the laptop: mm there makes the session; the task is the new agent's.
+    let started = board::ask_as(&hub_paths, owner(), Op::Start { id: 1, on: "laptop".into() }).await.unwrap();
+    assert_eq!(started, Reply::Started { id: 1, machine: "laptop".into(), session: "task-1".into() });
+    let log = std::fs::read_to_string(&mm_log).unwrap();
+    assert!(log.contains("new -d -n task-1 local /bin/sh -lc etd task work 1"), "{log}");
+    let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
+    assert_eq!(task.status.word(), "doing");
+
+    // A start that fails there reopens the task and says why.
+    let err = board::ask_as(&hub_paths, owner(), Op::Start { id: 2, on: "laptop".into() }).await.unwrap_err().to_string();
+    assert!(err.contains("start on laptop failed") && err.contains("boom") && err.contains("#2 is open again"), "{err}");
+    let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 2 }).await.unwrap() else { panic!() };
+    assert_eq!(task.status.word(), "open");
+
+    // Wake: only an agent done at its prompt gets the typed line, on its machine.
+    let agent_work = Caller::Agent { session: "work".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+    let tell = || Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "rebase first".into(), wake: true };
+    board::ask_as(&laptop_paths, agent_work.clone(), Op::Seen { state: "working".into(), messages: false }).await.unwrap();
+    let Reply::Told { wake, .. } = board::ask_as(&hub_paths, owner(), tell()).await.unwrap() else { panic!() };
+    assert!(wake.contains("is working"), "{wake}");
+    assert!(!etd_log.exists(), "nothing typed into a working agent");
+    board::ask_as(&laptop_paths, agent_work, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+    let Reply::Told { wake, .. } = board::ask_as(&hub_paths, owner(), tell()).await.unwrap() else { panic!() };
+    assert_eq!(wake, "woken: typed a line into laptop/work");
+    assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake work");
 }

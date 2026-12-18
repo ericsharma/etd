@@ -276,6 +276,17 @@ pub enum Op {
         #[serde(default)]
         task: Option<u32>,
         text: String,
+        /// The owner only: if the agent is done or idle, type a line into
+        /// its session so it reads the message now (T4).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wake: bool,
+    },
+    /// The owner only: a new agent on machine `on` (empty: the asker's)
+    /// works on task `id`, in a manymux session `task-<id>` (T4).
+    Start {
+        id: u32,
+        #[serde(default)]
+        on: String,
     },
     /// Unread messages for the caller; marked read unless `peek`.
     Inbox {
@@ -337,6 +348,14 @@ pub enum Reply {
     Told {
         id: u32,
         to: Who,
+        /// What waking did: empty when not asked.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        wake: String,
+    },
+    Started {
+        id: u32,
+        machine: String,
+        session: String,
     },
     Inbox {
         messages: Vec<Message>,
@@ -354,6 +373,17 @@ pub struct Push {
     pub body: String,
 }
 
+/// Work outside the Board that a request asks for; etd does it on the
+/// Board's machine (T4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Type the wake line into `session` on `machine`.
+    Wake { machine: String, session: String },
+    /// Start an agent for task `id` in `session` on `machine`; the task is
+    /// already claimed for it. On failure etd reopens it.
+    Start { id: u32, machine: String, session: String },
+}
+
 /// What a request did.
 #[derive(Debug)]
 pub struct Outcome {
@@ -361,6 +391,19 @@ pub struct Outcome {
     pub pushes: Vec<Push>,
     /// The Board changed: save it.
     pub changed: bool,
+    pub action: Option<Action>,
+}
+
+/// The states in which an agent waits at its prompt, so typed text is a prompt.
+pub const WAKEABLE: [&str; 2] = ["done", "idle"];
+
+/// What `Action::Wake` types (then Enter). Fixed: never a message's text.
+pub const WAKE_LINE: &str =
+    "A new Board message is for you (in the context of this prompt, or run `etd inbox`). Act on it if it needs action.";
+
+/// A safe manymux session name: it goes into a shell script.
+pub fn session_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,7 +421,7 @@ pub struct Board {
 }
 
 fn err(error: impl Into<String>) -> Outcome {
-    Outcome { reply: Reply::Error { error: error.into() }, pushes: vec![], changed: false }
+    Outcome { reply: Reply::Error { error: error.into() }, pushes: vec![], changed: false, action: None }
 }
 
 fn text_ok(what: &str, text: &str, max: usize) -> Result<(), String> {
@@ -417,7 +460,7 @@ impl Board {
             );
             seen = true;
         }
-        let mut out = match self.op(&me, &ask.by, ask.op, now) {
+        let mut out = match self.op(&me, &ask.by, machine, ask.op, now) {
             Ok(out) => out,
             Err(e) => err(e),
         };
@@ -425,8 +468,8 @@ impl Board {
         out
     }
 
-    fn op(&mut self, me: &Who, caller: &Caller, op: Op, now: u64) -> Result<Outcome, String> {
-        let read = |reply| Ok(Outcome { reply, pushes: vec![], changed: false });
+    fn op(&mut self, me: &Who, caller: &Caller, machine: &str, op: Op, now: u64) -> Result<Outcome, String> {
+        let read = |reply| Ok(Outcome { reply, pushes: vec![], changed: false, action: None });
         match op {
             Op::Overview => {
                 let for_you: Vec<Task> = self.sorted(|t| t.for_ == Who::You && !t.status.closed(), me);
@@ -505,11 +548,14 @@ impl Board {
                     refs: new.refs,
                     notes: vec![],
                 });
-                Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true })
+                Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
             }
             Op::Change { id, change } => self.change(me, id, change, now),
-            Op::Tell { to, task, text } => {
+            Op::Tell { to, task, text, wake } => {
                 text_ok("the message", &text, MAX_TEXT)?;
+                if wake && *me != Who::You {
+                    return Err("only the owner wakes an agent".into());
+                }
                 let to = self.resolve(to, me, now)?;
                 if to == Who::Anyone {
                     return Err("a message is for you or one agent, not anyone (add a task for anyone)".into());
@@ -540,7 +586,29 @@ impl Board {
                     let extra = self.messages.len() - MAX_MESSAGES;
                     self.messages.drain(..extra);
                 }
-                Ok(Outcome { reply: Reply::Told { id, to }, pushes, changed: true })
+                let (action, wake) = if wake { self.wake_plan(&to) } else { (None, String::new()) };
+                Ok(Outcome { reply: Reply::Told { id, to, wake }, pushes, changed: true, action })
+            }
+            Op::Start { id, on } => {
+                if *me != Who::You {
+                    return Err("only the owner starts an agent".into());
+                }
+                let machine = if on.trim().is_empty() { machine.to_string() } else { on.trim().to_string() };
+                if !session_ok(&machine) {
+                    return Err(format!("{machine}: not a machine name"));
+                }
+                let session = format!("task-{id}");
+                let agent = Who::Agent(format!("{machine}/{session}"));
+                // The new agent's claim, made now: a second start is refused.
+                let claimed = self.change(&agent, id, Change::Claim, now)?;
+                let mut out = claimed;
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session})") });
+                }
+                out.pushes.clear();
+                out.reply = Reply::Started { id, machine: machine.clone(), session: session.clone() };
+                out.action = Some(Action::Start { id, machine, session });
+                Ok(out)
             }
             Op::Inbox { peek } => {
                 let mut messages = vec![];
@@ -551,7 +619,7 @@ impl Board {
                     }
                 }
                 let changed = !peek && !messages.is_empty();
-                Ok(Outcome { reply: Reply::Inbox { messages }, pushes: vec![], changed })
+                Ok(Outcome { reply: Reply::Inbox { messages }, pushes: vec![], changed, action: None })
             }
             Op::Seen { state, messages } => {
                 let Who::Agent(name) = me else {
@@ -561,9 +629,9 @@ impl Board {
                     agent.state = state;
                 }
                 if !messages {
-                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true });
+                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
                 }
-                let mut out = self.op(me, caller, Op::Inbox { peek: false }, now)?;
+                let mut out = self.op(me, caller, machine, Op::Inbox { peek: false }, now)?;
                 out.changed = true;
                 Ok(out)
             }
@@ -661,7 +729,27 @@ impl Board {
             }
         }
         task.updated = now;
-        Ok(Outcome { reply: Reply::Changed { task: task.clone() }, pushes, changed: true })
+        Ok(Outcome { reply: Reply::Changed { task: task.clone() }, pushes, changed: true, action: None })
+    }
+
+    /// Whether to type the wake line for `to`, and what to tell the owner.
+    fn wake_plan(&self, to: &Who) -> (Option<Action>, String) {
+        let Some((machine, session)) = to.agent_parts() else {
+            return (None, "only an agent can be woken".into());
+        };
+        let state = self.agents.get(&to.to_string()).map(|a| a.state.as_str()).unwrap_or("");
+        if !session_ok(session) {
+            return (None, format!("not woken: {session} is not a manymux session name"));
+        }
+        match state {
+            s if WAKEABLE.contains(&s) => {
+                (Some(Action::Wake { machine: machine.to_string(), session: session.to_string() }), String::new())
+            }
+            "working" => (None, format!("not woken: {to} is working; it reads the message when it stops")),
+            "needs-you" => (None, format!("not woken: {to} waits on you in its session (a typed line could answer that prompt)")),
+            "" => (None, format!("not woken: no hook has reported {to}'s state")),
+            other => (None, format!("not woken: {to} is {other}")),
+        }
     }
 
     fn task(&self, id: u32) -> Result<&Task, String> {
@@ -742,7 +830,7 @@ mod tests {
 
     #[test]
     fn json_is_plain() {
-        let ask = Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: Some(3), text: "hi".into() } };
+        let ask = Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: Some(3), text: "hi".into(), wake: false } };
         let json = serde_json::to_string(&ask).unwrap();
         assert_eq!(
             json,
@@ -802,11 +890,14 @@ mod tests {
         let mut board = Board::default();
         board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Overview }, "m1-mini", 100);
         let out = board.apply(
-            Ask { by: agent("claude", "etd"), op: Op::Tell { to: "m1-mini".parse().unwrap(), task: None, text: "etd is v0.0.28".into() } },
+            Ask {
+                by: agent("claude", "etd"),
+                op: Op::Tell { to: "m1-mini".parse().unwrap(), task: None, text: "etd is v0.0.28".into(), wake: false },
+            },
             "trigkey",
             110,
         );
-        assert_eq!(out.reply, Reply::Told { id: 1, to: Who::Agent("m1-mini/et-ios".into()) });
+        assert_eq!(out.reply, Reply::Told { id: 1, to: Who::Agent("m1-mini/et-ios".into()), wake: String::new() });
         assert!(out.pushes.is_empty(), "agent to agent: no push");
         let Reply::Overview { unread, .. } = board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Overview }, "m1-mini", 120).reply
         else {
@@ -827,7 +918,10 @@ mod tests {
         assert!(messages.is_empty(), "read once");
         // A hook's report takes the next message in the same round trip.
         board.apply(
-            Ask { by: agent("claude", "etd"), op: Op::Tell { to: "m1-mini/et-ios".parse().unwrap(), task: None, text: "again".into() } },
+            Ask {
+                by: agent("claude", "etd"),
+                op: Op::Tell { to: "m1-mini/et-ios".parse().unwrap(), task: None, text: "again".into(), wake: false },
+            },
             "trigkey",
             141,
         );
@@ -841,14 +935,18 @@ mod tests {
         assert_eq!(board.agents["m1-mini/et-ios"].state, "working");
         // A machine with no agent seen, and a message to you.
         let Reply::Error { error } = board
-            .apply(Ask { by: you(), op: Op::Tell { to: "gmktec".parse().unwrap(), task: None, text: "x".into() } }, "trigkey", 150)
+            .apply(
+                Ask { by: you(), op: Op::Tell { to: "gmktec".parse().unwrap(), task: None, text: "x".into(), wake: false } },
+                "trigkey",
+                150,
+            )
             .reply
         else {
             panic!()
         };
         assert!(error.contains("no agent seen on gmktec"), "{error}");
         let out = board.apply(
-            Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: None, text: "ready".into() } },
+            Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: None, text: "ready".into(), wake: false } },
             "trigkey",
             160,
         );
@@ -876,5 +974,63 @@ mod tests {
         };
         assert_eq!(tasks[0].title, "For you", "yours first");
         assert_eq!(tasks.len(), 4);
+    }
+
+    #[test]
+    fn start_claims_for_the_new_agent_and_only_the_owner_starts() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "Board tab", Some("anyone"));
+        let Reply::Error { error } =
+            board.apply(Ask { by: agent("a", ""), op: Op::Start { id: 1, on: "mac-mini".into() } }, "trigkey", 100).reply
+        else {
+            panic!()
+        };
+        assert!(error.contains("only the owner"), "{error}");
+        let out = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "mac-mini".into() } }, "trigkey", 100);
+        assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into() });
+        assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into() }));
+        assert_eq!(board.tasks[0].status, Status::Doing { by: Who::Agent("mac-mini/task-1".into()), since: 100 });
+        let Reply::Error { error } = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "gmktec".into() } }, "trigkey", 110).reply
+        else {
+            panic!()
+        };
+        assert!(error.contains("being done by mac-mini/task-1"), "{error}");
+        // No `on`: the asker's machine. A bad name never reaches a script.
+        add(&mut board, you(), "trigkey", "Other", Some("anyone"));
+        let out = board.apply(Ask { by: you(), op: Op::Start { id: 2, on: String::new() } }, "gmktec", 120);
+        assert_eq!(out.reply, Reply::Started { id: 2, machine: "gmktec".into(), session: "task-2".into() });
+        add(&mut board, you(), "trigkey", "Third", Some("anyone"));
+        let Reply::Error { error } =
+            board.apply(Ask { by: you(), op: Op::Start { id: 3, on: "x; rm -rf ~".into() } }, "trigkey", 130).reply
+        else {
+            panic!()
+        };
+        assert!(error.contains("not a machine name"), "{error}");
+    }
+
+    #[test]
+    fn wake_only_an_agent_at_its_prompt() {
+        let mut board = Board::default();
+        let report = |board: &mut Board, state: &str| {
+            board.apply(Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), messages: false } }, "mac-mini", 100);
+        };
+        let tell = |board: &mut Board, by: Caller| {
+            board.apply(
+                Ask { by, op: Op::Tell { to: "mac-mini/work".parse().unwrap(), task: None, text: "rebase".into(), wake: true } },
+                "trigkey",
+                110,
+            )
+        };
+        report(&mut board, "working");
+        let out = tell(&mut board, you());
+        assert_eq!(out.action, None);
+        let Reply::Told { wake, .. } = out.reply else { panic!() };
+        assert!(wake.contains("is working"), "{wake}");
+        report(&mut board, "needs-you");
+        assert_eq!(tell(&mut board, you()).action, None, "a typed line could answer a permission prompt");
+        report(&mut board, "done");
+        assert_eq!(tell(&mut board, you()).action, Some(Action::Wake { machine: "mac-mini".into(), session: "work".into() }));
+        let Reply::Error { error } = tell(&mut board, agent("other", "")).reply else { panic!() };
+        assert!(error.contains("only the owner wakes"), "{error}");
     }
 }

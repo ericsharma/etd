@@ -45,6 +45,10 @@ struct Event {
     hook_event_name: String,
     #[serde(default)]
     stop_hook_active: bool,
+    /// `Notification`: "Claude needs your permission to use Bash", or
+    /// "Claude is waiting for your input".
+    #[serde(default)]
+    message: String,
 }
 
 /// `etd hook claude`: never an error.
@@ -161,8 +165,12 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             note_stop(paths, &event.session_id);
             Ok(Some(serde_json::json!({ "decision": "block", "reason": messages_text(&messages) }).to_string()))
         }
+        // Only a permission prompt is needs-you. "Waiting for your input" is an
+        // agent done at its prompt: it stays done (and can be woken).
         "Notification" => {
-            seen(paths, &by, "needs-you", false).await?;
+            if event.message.to_lowercase().contains("permission") {
+                seen(paths, &by, "needs-you", false).await?;
+            }
             Ok(None)
         }
         "SessionEnd" => {
@@ -171,6 +179,19 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
         }
         _ => Ok(None),
     }
+}
+
+/// `etd hook wake <session>` (run by the Board's machine, T4): types the
+/// fixed wake line into this machine's manymux session, then Enter apart,
+/// so the agent's input box takes the line as typed, not as a paste.
+pub async fn wake(session: &str) -> anyhow::Result<()> {
+    if !et_proto::board::session_ok(session) {
+        bail!("{session}: not a session name");
+    }
+    let env = crate::tmux::login_env().await;
+    crate::mm::type_into(&env, session, et_proto::board::WAKE_LINE).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    crate::mm::type_into(&env, session, "\r").await
 }
 
 /// When each session's `Stop` was last blocked for messages.

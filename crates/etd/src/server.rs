@@ -296,6 +296,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         crate::board::set_pushes(&state.paths, tx);
+        crate::board::set_env(&state.paths, state.env().clone());
         let state = state.clone();
         tokio::spawn(async move {
             while let Some(note) = rx.recv().await {
