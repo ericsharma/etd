@@ -306,6 +306,38 @@ pub fn relays_from_env() -> anyhow::Result<Vec<RelayUrl>> {
     et_proto::relays::parse(&std::env::var("ETD_RELAYS").unwrap_or_default()).context("ETD_RELAYS")
 }
 
+/// A fixed UDP port for the daemon (`$ETD_PORT`); None: a random one. With a
+/// port, etd also asks the router to forward it (UPnP, NAT-PMP, PCP), so
+/// members outside the LAN reach this machine directly, not through a relay.
+pub fn port_from_env() -> anyhow::Result<Option<u16>> {
+    parse_port(&std::env::var("ETD_PORT").unwrap_or_default()).context("ETD_PORT")
+}
+
+fn parse_port(value: &str) -> anyhow::Result<Option<u16>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match value.parse::<u16>() {
+        Ok(0) | Err(_) => anyhow::bail!("not a port (1 to 65535): {value:?}"),
+        Ok(port) => Ok(Some(port)),
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::parse_port;
+
+    #[test]
+    fn port() {
+        assert_eq!(parse_port("").unwrap(), None);
+        assert_eq!(parse_port(" 44256 ").unwrap(), Some(44256));
+        assert!(parse_port("0").is_err());
+        assert!(parse_port("70000").is_err());
+        assert!(parse_port("x").is_err());
+    }
+}
+
 /// The relays for a command that binds its own endpoint (`etd join`):
 /// `$ETD_RELAYS` if it is set, else those of the running daemon (a service
 /// may have the setting when the shell does not).

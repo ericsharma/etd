@@ -111,6 +111,7 @@
             // lib.optionalAttrs (cfg.notifyCommand != null) { ETD_NOTIFY_COMMAND = cfg.notifyCommand; }
             // lib.optionalAttrs (cfg.relays != [ ]) { ETD_RELAYS = lib.concatStringsSep "," cfg.relays; }
             // lib.optionalAttrs (cfg.forward != [ ]) { ETD_FORWARD = lib.concatStringsSep "," cfg.forward; }
+            // lib.optionalAttrs (cfg.port != null) { ETD_PORT = toString cfg.port; }
             // lib.optionalAttrs (cfg.proxy.listen != null) {
               ETD_PROXY = cfg.proxy.listen;
               ETD_PROXY_VIA = cfg.proxy.via;
@@ -145,6 +146,16 @@
                 Your own iroh relays (ETD_RELAYS). Empty: n0's public relays and n0's
                 address lookup. Set: these relays, n0's address lookup, and n0's relays
                 only while none of these answers. See README.md.
+              '';
+            };
+            port = lib.mkOption {
+              type = lib.types.nullOr lib.types.port;
+              default = null;
+              example = 44256;
+              description = ''
+                A fixed UDP port (ETD_PORT); etd also asks the router to forward it
+                (UPnP, NAT-PMP, PCP), so members outside the LAN connect directly.
+                Open it in the firewall. Null: a random port, no port mapping.
               '';
             };
             forward = lib.mkOption {

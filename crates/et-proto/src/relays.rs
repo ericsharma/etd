@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use iroh::endpoint::{presets, Builder};
+use iroh::endpoint::{presets, Builder, PortmapperConfig};
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, SecretKey};
 use iroh_relay::client::ClientBuilder;
 use iroh_relay::tls::{default_provider, CaTlsConfig};
@@ -57,8 +57,10 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<RelayUrl>> {
 /// The endpoint builder for `relays`: `presets::N0` when empty, else those
 /// relays with n0's address lookup kept (pkarr publishing, DNS lookups of
 /// endpoint ids). Run a [`Failover`] next to an endpoint with own relays.
+/// Router port mapping (UPnP, NAT-PMP, PCP) is off: its gateway probing can
+/// raise firewall prompts on Apple devices. etd turns it on with `ETD_PORT`.
 pub fn builder(relays: &[RelayUrl]) -> Builder {
-    let builder = Endpoint::builder(presets::N0);
+    let builder = Endpoint::builder(presets::N0).portmapper_config(PortmapperConfig::Disabled);
     if relays.is_empty() {
         return builder;
     }

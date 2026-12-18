@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use et_proto::network::{Kind, Network, Signed};
 use et_proto::{read_frame, write_frame, ControlFrame, HostInfo, Request, Response, Target, TmuxStatus, ALPN};
-use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{Connection, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -245,13 +245,26 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     // tries these, also while n0's lookup or our relays are down.
     let hints = crate::hints::Hints::load(paths.hints());
     info!("hints: last paths to {} member(s)", hints.count());
-    let endpoint = et_proto::relays::builder(&relays)
+    let mut builder = et_proto::relays::builder(&relays)
         .address_lookup(hints.lookup())
         .secret_key(key)
         .alpns(vec![ALPN.to_vec()])
-        .transport_config(transport)
-        .bind()
-        .await?;
+        .transport_config(transport);
+    // A fixed port, forwarded by the router: direct paths from outside the LAN.
+    let port = config::port_from_env()?;
+    if let Some(port) = port {
+        builder = builder
+            .bind_addr(std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port))
+            .context("ETD_PORT")?
+            .portmapper_config(PortmapperConfig::default());
+    }
+    let endpoint = builder.bind().await.with_context(|| match port {
+        Some(port) => format!("bind UDP port {port} (ETD_PORT)"),
+        None => "bind".to_string(),
+    })?;
+    if let Some(port) = port {
+        info!("port: UDP {port} (ETD_PORT), router port mapping on");
+    }
     info!("endpoint id: {}", endpoint.id());
     if relays.is_empty() {
         info!("relays: n0's (set ETD_RELAYS to use your own)");

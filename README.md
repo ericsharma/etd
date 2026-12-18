@@ -63,6 +63,22 @@ With relays set, etd uses your relays and keeps n0's address lookup, so every ma
 - **Switch machines in any order.** Machines on n0's relays and machines on yours reach each other; nobody pairs again.
 - `etd status` shows which relays are in use. To go back to n0, remove the setting.
 
+## Direct connections from outside the LAN
+
+Away from home, the app and other machines often reach a machine through a relay, which adds a hop to every request. Give the machine a fixed UDP port and etd asks the router to forward it (UPnP, NAT-PMP or PCP, whichever the router speaks), so they connect directly:
+
+| Install | Setting |
+|---|---|
+| Home Manager | `services.etd.port = 44256;` |
+| `etd install` | `ETD_PORT=44256 etd install` |
+| By hand | `ETD_PORT` in etd's environment |
+
+- **Open the port in the machine's firewall** (UDP, inbound). On NixOS: `networking.firewall.allowedUDPPorts = [ 44256 ];`.
+- **One port per machine** behind the same router: the router forwards a port to one machine only.
+- The router must allow port mapping. If it does not, forward the port by hand in its settings; etd still uses the fixed port.
+- Only members of the network can connect; the port carries etd's encrypted QUIC and nothing else.
+- Without `ETD_PORT`, etd uses a random port and never asks the router for anything.
+
 ## LAN web pages from the app
 
 A machine can open TCP connections on its LAN for the members of its network, so the app shows web pages at home (`http://seerr.local`) from anywhere. Off unless the machine lists what may be reached:
