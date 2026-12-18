@@ -764,6 +764,11 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
     };
     let home = dirs::home_dir().context("no home directory")?;
     let repo = Some(home.join(&task.project)).filter(|d| !task.project.is_empty() && d.is_dir());
+    // A machine nobody works on may have an old checkout: the agent, and a
+    // new worktree, start from the latest main.
+    if let Some(repo) = &repo {
+        println!("{}", update(repo).await);
+    }
     let dir = match (&repo, task.branch.is_empty()) {
         (Some(repo), false) => worktree(repo, &task.branch)?,
         (Some(repo), true) => repo.clone(),
@@ -810,6 +815,35 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
     }
     let err = std::os::unix::process::CommandExt::exec(&mut claude);
     bail!("claude: {err}")
+}
+
+/// How long `update` may take (a slow network, a remote that does not answer).
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Best effort: `git pull --ff-only` in the checkout `repo`, with no
+/// prompt for a password or a host key. It never changes local work: git
+/// refuses a pull that is not a fast-forward or that touches changed files.
+/// Returns a line that says what it did.
+pub(crate) async fn update(repo: &Path) -> String {
+    let pull = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["pull", "--ff-only", "--quiet"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let name = repo.display();
+    match tokio::time::timeout(UPDATE_TIMEOUT, pull).await {
+        Ok(Ok(out)) if out.status.success() => format!("{name}: up to date with its remote"),
+        Ok(Ok(out)) => {
+            let why = String::from_utf8_lossy(&out.stderr);
+            format!("{name}: not updated ({})", why.lines().last().unwrap_or("git pull failed").trim())
+        }
+        Ok(Err(e)) => format!("{name}: not updated (git: {e})"),
+        Err(_) => format!("{name}: not updated (git pull took more than 60 s)"),
+    }
 }
 
 /// The worktree `<repo>-<branch>` next to `repo`, on `branch` (made from
@@ -1038,5 +1072,57 @@ fn print(reply: &Reply, caller: &Caller) {
         }
         Reply::Ok => println!("ok"),
         Reply::Error { error } => println!("error: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test]
+    async fn update_fast_forwards_and_never_overwrites_local_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, clone, other) = (dir.path().join("origin"), dir.path().join("clone"), dir.path().join("other"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        std::fs::write(clone.join("a.txt"), "a\n").unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "a"]);
+        git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        git(&clone, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        // Someone else pushes; the old checkout catches up.
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join("b.txt"), "b\n").unwrap();
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-q", "-m", "b"]);
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let said = update(&clone).await;
+        assert!(said.ends_with("up to date with its remote"), "{said}");
+        assert!(clone.join("b.txt").exists());
+        // A local change to a file the remote also changed: not touched.
+        std::fs::write(other.join("a.txt"), "theirs\n").unwrap();
+        git(&other, &["commit", "-q", "-am", "theirs"]);
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        std::fs::write(clone.join("a.txt"), "mine\n").unwrap();
+        let said = update(&clone).await;
+        assert!(said.contains("not updated"), "{said}");
+        assert_eq!(std::fs::read_to_string(clone.join("a.txt")).unwrap(), "mine\n");
+        // No remote at all: a line, no error.
+        let lone = dir.path().join("lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        git(&lone, &["init", "-q"]);
+        assert!(update(&lone).await.contains("not updated"));
     }
 }
