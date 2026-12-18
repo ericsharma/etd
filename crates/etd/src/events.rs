@@ -101,6 +101,36 @@ pub async fn run(env: &Env, command: &str, note: &Note) {
     }
 }
 
+/// Runs `$ETD_ACTIVITY_COMMAND` for one Live Activity push (the Board's
+/// machine, PLAN-board 6.1): `ETD_EVENT` (`start`, `update`, `end`),
+/// `ETD_AGENT`, `ETD_MACHINE`, `ETD_SESSION`, `ETD_PROJECT`, `ETD_STATE`,
+/// `ETD_TASK`, `ETD_SINCE`. Also while the app is open: a Live Activity is
+/// not an interruption.
+pub async fn activity(env: &Env, command: &str, event: &et_proto::board::ActivityEvent) {
+    let (machine, session) = event.parts();
+    let result = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .env_clear()
+        .envs(env)
+        .env("ETD_EVENT", event.event)
+        .env("ETD_AGENT", &event.agent)
+        .env("ETD_MACHINE", machine)
+        .env("ETD_SESSION", session)
+        .env("ETD_PROJECT", &event.project)
+        .env("ETD_STATE", &event.state)
+        .env("ETD_TASK", &event.task)
+        .env("ETD_SINCE", event.since.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    match result {
+        Ok(out) if out.status.success() => info!("live activity: {} {} {}", event.event, event.agent, event.state),
+        Ok(out) => warn!("activity command: {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()),
+        Err(e) => warn!("activity command: {e}"),
+    }
+}
+
 /// Sends `note` to every other machine of the network.
 async fn forward(state: &State, note: &Note) {
     let endpoint = state.endpoint().clone();

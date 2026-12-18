@@ -304,6 +304,27 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
             }
         });
     }
+    // Live Activities for working agents (PLAN-board 6.1), set on the
+    // Board's machine only: one command at a time, in order.
+    if let Some(command) = std::env::var("ETD_ACTIVITY_COMMAND").ok().filter(|c| !c.trim().is_empty()) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::board::set_activities(&state.paths, tx);
+        let env = state.env().clone();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                events::activity(&env, &command, &event).await;
+            }
+        });
+        let paths = state.paths.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                crate::board::live_tick(&paths).await;
+            }
+        });
+        info!("live activities: on (ETD_ACTIVITY_COMMAND)");
+    }
     // LAN web pages of another member for this machine's browser (proxy.rs).
     if let Some(proxy) = crate::proxy::Proxy::from_env(&state.paths) {
         let proxy = Arc::new(proxy);

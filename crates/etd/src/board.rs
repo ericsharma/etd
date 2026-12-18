@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::board::{Action, Ask, Board, Caller, Change, Message, NewTask, Op, Push, Reply, Status, Task, Who};
+use et_proto::board::{Action, ActivityEvent, Ask, Board, Caller, Change, Message, NewTask, Op, Push, Reply, Status, Task, Who};
 use et_proto::network::Kind;
 use et_proto::{read_frame, write_frame, Note, Request, Response};
 use iroh::{Endpoint, EndpointId};
@@ -47,6 +47,8 @@ struct Store {
     file: PathBuf,
     board: Mutex<Board>,
     pushes: OnceLock<mpsc::UnboundedSender<Note>>,
+    /// Live Activity pushes (T6): only with `$ETD_ACTIVITY_COMMAND`.
+    activities: OnceLock<mpsc::UnboundedSender<ActivityEvent>>,
     /// The daemon's login environment, for Start and wake on this machine.
     env: OnceLock<crate::tmux::Env>,
 }
@@ -58,7 +60,15 @@ fn store(paths: &Paths) -> Arc<Store> {
     let mut stores = STORES.get_or_init(Default::default).lock().unwrap();
     stores
         .entry(file.clone())
-        .or_insert_with(|| Arc::new(Store { board: Mutex::new(load(&file)), file, pushes: OnceLock::new(), env: OnceLock::new() }))
+        .or_insert_with(|| {
+            Arc::new(Store {
+                board: Mutex::new(load(&file)),
+                file,
+                pushes: OnceLock::new(),
+                activities: OnceLock::new(),
+                env: OnceLock::new(),
+            })
+        })
         .clone()
 }
 
@@ -94,6 +104,33 @@ pub fn set_pushes(paths: &Paths, tx: mpsc::UnboundedSender<Note>) {
     let _ = store(paths).pushes.set(tx);
 }
 
+/// The daemon delivers the Live Activity pushes (`events::activity`).
+pub fn set_activities(paths: &Paths, tx: mpsc::UnboundedSender<ActivityEvent>) {
+    let _ = store(paths).activities.set(tx);
+}
+
+/// Sends the Live Activity pushes the Board now asks for, in order (the
+/// caller holds the lock). True if the Board changed.
+fn live(store: &Store, board: &mut Board, now: u64) -> bool {
+    let Some(tx) = store.activities.get() else { return false };
+    let events = board.live_events(now);
+    for event in &events {
+        let _ = tx.send(event.clone());
+    }
+    !events.is_empty()
+}
+
+/// Once a minute: ends the Live Activities of agents done for a while.
+pub async fn live_tick(paths: &Paths) {
+    let store = store(paths);
+    let mut board = store.board.lock().await;
+    if live(&store, &mut board, config::now_secs()) {
+        if let Err(e) = write_atomic(&store.file, &board) {
+            warn!("board: not saved: {e:#}");
+        }
+    }
+}
+
 /// The environment Start and wake run in on this machine (the daemon's login one).
 pub fn set_env(paths: &Paths, env: crate::tmux::Env) {
     let _ = store(paths).env.set(env);
@@ -120,7 +157,9 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str) -> Reply {
     let store = store(here.paths);
     let out = {
         let mut board = store.board.lock().await;
-        let out = board.apply(ask, machine, config::now_secs());
+        let now = config::now_secs();
+        let mut out = board.apply(ask, machine, now);
+        out.changed |= live(&store, &mut board, now);
         if out.changed {
             if let Err(e) = write_atomic(&store.file, &board) {
                 warn!("board: not saved: {e:#}");

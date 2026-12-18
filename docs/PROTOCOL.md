@@ -173,6 +173,8 @@ Each etd follows its own manymux node. For a session that nobody is attached to,
 
 The push command runs through `/bin/sh -c` with `ETD_KIND` (`bell`, `notify`, `exit`), `ETD_MACHINE`, `ETD_SESSION`, `ETD_TITLE` and `ETD_BODY`.
 
+Live Activities (et-ios docs/PLAN-board.md 6.1): the Board's machine, if it has `ETD_ACTIVITY_COMMAND`, runs it for each Live Activity push of an agent, one at a time and in order, also while the app is open: `ETD_EVENT` (`start` when the agent begins `working` or `needs-you`, `update` when its state or task changes, `end` when it is `gone` or `done`/`idle` for 30 minutes), `ETD_AGENT` (`<machine>/<session>`), `ETD_MACHINE`, `ETD_SESSION`, `ETD_PROJECT`, `ETD_STATE`, `ETD_TASK` (`#<id> <title>` or empty) and `ETD_SINCE` (Unix seconds of the state). What was sent is kept in `board.json` (`live`).
+
 `Foreground { until }` (Unix seconds, at most 2 minutes ahead): the app is open; this machine runs no push command until then. The app sends it every 20 s to every machine while it is in the foreground.
 
 ### Logbook (`LogInfo`, `LogAppend`, and the apps' requests 26–32)

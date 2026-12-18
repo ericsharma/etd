@@ -406,6 +406,46 @@ pub struct Outcome {
     pub action: Option<Action>,
 }
 
+/// A Live Activity on the owner's phones for one agent (T6, PLAN-board 6.1):
+/// what was last sent for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Live {
+    pub started: u64,
+    pub state: String,
+    /// `#<id> <title>` of the task it does, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task: String,
+    /// When `state` began.
+    pub since: u64,
+}
+
+/// One Live Activity push: etd runs `$ETD_ACTIVITY_COMMAND` with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityEvent {
+    /// `start`, `update` or `end`.
+    pub event: &'static str,
+    /// `<machine>/<session>`.
+    pub agent: String,
+    pub project: String,
+    pub state: String,
+    pub task: String,
+    pub since: u64,
+}
+
+impl ActivityEvent {
+    /// `(machine, session)` of the agent.
+    pub fn parts(&self) -> (&str, &str) {
+        self.agent.split_once('/').unwrap_or(("", &self.agent))
+    }
+}
+
+/// iOS ends a Live Activity after this long.
+pub const LIVE_MAX: u64 = 8 * 3600;
+/// A done or idle agent's Live Activity ends after this long.
+pub const LIVE_DONE: u64 = 30 * 60;
+/// The states that start a Live Activity.
+const LIVE_STATES: [&str; 2] = ["working", "needs-you"];
+
 /// The states in which an agent waits at its prompt, so typed text is a prompt.
 pub const WAKEABLE: [&str; 2] = ["done", "idle"];
 
@@ -430,6 +470,9 @@ pub struct Board {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
+    /// The Live Activities on the owner's phones, by agent name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub live: BTreeMap<String, Live>,
 }
 
 fn err(error: impl Into<String>) -> Outcome {
@@ -746,6 +789,52 @@ impl Board {
         Ok(Outcome { reply: Reply::Changed { task: task.clone() }, pushes, changed: true, action: None })
     }
 
+    /// The Live Activity pushes that bring the owner's phones in line with
+    /// the agents' states (PLAN-board 6.1); `live` keeps what was sent. The
+    /// Board's machine runs it after each request and once a minute.
+    pub fn live_events(&mut self, now: u64) -> Vec<ActivityEvent> {
+        let mut events = vec![];
+        for (name, agent) in &self.agents {
+            if self.live.get(name).is_some_and(|l| now.saturating_sub(l.started) >= LIVE_MAX) {
+                self.live.remove(name); // iOS has ended it
+            }
+            let task = self
+                .tasks
+                .iter()
+                .find(|t| matches!(&t.status, Status::Doing { by, .. } if by.to_string() == *name))
+                .map(|t| format!("#{} {}", t.id, t.title))
+                .unwrap_or_default();
+            let state = agent.state.as_str();
+            let event = |event, task: &str, since| ActivityEvent {
+                event,
+                agent: name.clone(),
+                project: agent.project.clone(),
+                state: state.to_string(),
+                task: task.to_string(),
+                since,
+            };
+            match self.live.get_mut(name) {
+                None if LIVE_STATES.contains(&state) => {
+                    self.live.insert(name.clone(), Live { started: now, state: state.into(), task: task.clone(), since: now });
+                    events.push(event("start", &task, now));
+                }
+                None => {}
+                Some(live) => {
+                    let same = live.state == state;
+                    let since = if same { live.since } else { now };
+                    if state == GONE || (same && WAKEABLE.contains(&state) && now.saturating_sub(since) >= LIVE_DONE) {
+                        events.push(event("end", &task, since));
+                        self.live.remove(name);
+                    } else if !state.is_empty() && (!same || live.task != task) {
+                        *live = Live { started: live.started, state: state.into(), task: task.clone(), since };
+                        events.push(event("update", &task, since));
+                    }
+                }
+            }
+        }
+        events
+    }
+
     /// Whether to type the wake line for `to`, and what to tell the owner.
     fn wake_plan(&self, to: &Who) -> (Option<Action>, String) {
         let Some((machine, session)) = to.agent_parts() else {
@@ -1052,6 +1141,51 @@ mod tests {
         assert_eq!(out.action, None, "an ended session has no prompt to type into");
         let Reply::Told { wake, .. } = out.reply else { panic!() };
         assert!(wake.contains("session has ended"), "{wake}");
+    }
+
+    #[test]
+    fn live_activities_follow_the_agents() {
+        let mut board = Board::default();
+        let report = |board: &mut Board, state: &str, now: u64| {
+            board.apply(Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        };
+        let events = |board: &mut Board, now: u64| {
+            board.live_events(now).into_iter().map(|e| (e.event, e.state, e.task, e.since)).collect::<Vec<_>>()
+        };
+        let ev = |event, state: &str, task: &str, since| (event, state.to_string(), task.to_string(), since);
+        report(&mut board, "idle", 100);
+        assert_eq!(events(&mut board, 100), [], "a new idle agent: no activity");
+        report(&mut board, "working", 110);
+        let started = board.live_events(110);
+        assert_eq!(started.len(), 1);
+        assert_eq!(
+            (started[0].agent.as_str(), started[0].parts(), started[0].project.as_str()),
+            ("trigkey/task-21", ("trigkey", "task-21"), "etd")
+        );
+        assert_eq!((started[0].event, started[0].state.as_str()), ("start", "working"));
+        assert_eq!(events(&mut board, 120), [], "nothing changed");
+        add(&mut board, you(), "trigkey", "Live Activities", None);
+        change(&mut board, agent("task-21", "etd"), "trigkey", 1, Change::Claim);
+        assert_eq!(events(&mut board, 200), [ev("update", "working", "#1 Live Activities", 110)], "a new task, the same state");
+        report(&mut board, "done", 300);
+        assert_eq!(events(&mut board, 300), [ev("update", "done", "#1 Live Activities", 300)]);
+        assert_eq!(events(&mut board, 300 + LIVE_DONE - 1), [], "done for a while: it stays");
+        report(&mut board, "working", 400);
+        assert_eq!(events(&mut board, 400), [ev("update", "working", "#1 Live Activities", 400)], "the same activity");
+        report(&mut board, "done", 500);
+        events(&mut board, 500);
+        assert_eq!(events(&mut board, 500 + LIVE_DONE), [ev("end", "done", "#1 Live Activities", 500)], "done for 30 minutes");
+        assert!(board.live.is_empty());
+        report(&mut board, "needs-you", 3000);
+        assert_eq!(events(&mut board, 3000), [ev("start", "needs-you", "#1 Live Activities", 3000)]);
+        assert_eq!(
+            events(&mut board, 3000 + LIVE_MAX),
+            [ev("start", "needs-you", "#1 Live Activities", 3000 + LIVE_MAX)],
+            "iOS ended the old one after 8 h"
+        );
+        report(&mut board, GONE, 40000);
+        assert_eq!(events(&mut board, 40000), [ev("end", GONE, "#1 Live Activities", 40000)], "SessionEnd ends it at once");
+        assert_eq!(events(&mut board, 40001), []);
     }
 
     #[test]

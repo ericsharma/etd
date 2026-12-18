@@ -62,6 +62,8 @@ async fn agents_and_the_owner_share_one_board() {
     let _hub_router = server::serve(hub.clone(), server::State::new(hub_paths.clone(), env(hub_home.path())));
     let (tx, mut pushes) = tokio::sync::mpsc::unbounded_channel();
     board::set_pushes(&hub_paths, tx);
+    let (tx, mut activities) = tokio::sync::mpsc::unbounded_channel();
+    board::set_activities(&hub_paths, tx);
     socket(&hub, &hub_paths).await;
 
     let (laptop_home, laptop_files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -180,6 +182,28 @@ async fn agents_and_the_owner_share_one_board() {
         panic!()
     };
     assert_eq!(agents.iter().find(|a| a.agent.name == "laptop/work").unwrap().agent.state, "done");
+
+    // Live Activities (T6): started at work, updated at the stop, ended with the session.
+    let end = hook(serde_json::json!({ "hook_event_name": "SessionEnd", "session_id": "0123456789", "cwd": "/" })).await;
+    assert!(end.trim().is_empty(), "{end}");
+    let mut sent = vec![];
+    while let Ok(event) = activities.try_recv() {
+        sent.push((event.event, event.agent, event.state));
+    }
+    let laptop_work = || "laptop/work".to_string();
+    assert_eq!(
+        sent,
+        [
+            ("start", laptop_work(), "working".to_string()),
+            ("update", laptop_work(), "done".to_string()),
+            ("end", laptop_work(), "gone".to_string())
+        ]
+    );
+    let Reply::Overview { agents, .. } = board::ask_as(&hub_paths, Caller::You { project: String::new() }, Op::Overview).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(agents.iter().all(|a| a.agent.name != "laptop/work"), "gone: out of the overview");
 
     // Plan tables: import the todo rows as the owner, once; done writes the row back.
     let repo = tempfile::tempdir().unwrap();

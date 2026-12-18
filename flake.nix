@@ -109,6 +109,7 @@
           etdEnv =
             lib.optionalAttrs (cfg.manymux.enable && cfg.manymux.manageHosts) { ETD_MANYMUX_HOSTS = "1"; }
             // lib.optionalAttrs (cfg.notifyCommand != null) { ETD_NOTIFY_COMMAND = cfg.notifyCommand; }
+            // lib.optionalAttrs (cfg.activityCommand != null) { ETD_ACTIVITY_COMMAND = cfg.activityCommand; }
             // lib.optionalAttrs (cfg.relays != [ ]) { ETD_RELAYS = lib.concatStringsSep "," cfg.relays; }
             // lib.optionalAttrs (cfg.forward != [ ]) { ETD_FORWARD = lib.concatStringsSep "," cfg.forward; }
             // lib.optionalAttrs (cfg.port != null) { ETD_PORT = toString cfg.port; }
@@ -137,6 +138,11 @@
               type = lib.types.nullOr lib.types.str;
               default = null;
               description = "Run for a bell in a manymux session nobody saw (ETD_NOTIFY_COMMAND; see docs/PROTOCOL.md).";
+            };
+            activityCommand = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "On the Board's machine: run for each Live Activity push of a working agent (ETD_ACTIVITY_COMMAND; see docs/PROTOCOL.md).";
             };
             relays = lib.mkOption {
               type = lib.types.listOf lib.types.str;
