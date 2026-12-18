@@ -9,18 +9,25 @@
 //!   keep each other going. After that, messages wait for the next prompt.
 //! - `Notification`: needs-you. `SessionEnd`: gone, out of the overview.
 //!
+//! An Autopilot agent (`ETD_AUTOPILOT=<task>`, set by `etd task work`;
+//! et-ios docs/PLAN-autopilot.md §3.4, §3.5) also gets: its rules at
+//! `SessionStart`; its budget counted in `PostToolUse` (a cue at half, the
+//! handoff at the end); and at `Stop` the loop: delivered → its session ends
+//! (the slot frees), asked or blocked → it waits, neither → one "finish"
+//! nudge, then a handoff note and the end.
+//!
 //! A hook must never hurt the agent: every failure is a silent exit 0, and
 //! all of it takes at most `LIMIT`.
 //!
 //! `etd hook install` adds the hooks to Claude Code's `settings.json` and
 //! keeps everything else there; `etd hook uninstall` takes them out.
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::board::{Caller, Message, Op, Reply, Status};
-use serde::Deserialize;
+use et_proto::board::{Caller, Change, Message, Op, Reply, Status, Who};
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
 use crate::board;
@@ -29,9 +36,12 @@ use crate::config::{self, Paths};
 const LIMIT: Duration = Duration::from_secs(3);
 const STOP_BLOCKS: usize = 3;
 /// The events `etd hook install` registers.
-const EVENTS: [&str; 5] = ["SessionStart", "UserPromptSubmit", "Stop", "Notification", "SessionEnd"];
+const EVENTS: [&str; 6] = ["SessionStart", "UserPromptSubmit", "Stop", "Notification", "SessionEnd", "PostToolUse"];
 /// What runs: nothing, and no error in Claude Code, where etd is not installed.
 const COMMAND: &str = "command -v etd >/dev/null 2>&1 && etd hook claude || true";
+/// After each tool call, only in an Autopilot session: a shell test, no etd
+/// process, for every other agent.
+const AUTOPILOT_COMMAND: &str = "[ -n \"$ETD_AUTOPILOT\" ] && command -v etd >/dev/null 2>&1 && etd hook claude || true";
 const MARK: &str = "etd hook claude";
 
 /// The fields of Claude Code's hook input that matter here.
@@ -49,6 +59,9 @@ struct Event {
     /// "Claude is waiting for your input".
     #[serde(default)]
     message: String,
+    /// The session's transcript (JSON lines), for the handoff note.
+    #[serde(default)]
+    transcript_path: String,
 }
 
 /// `etd hook claude`: never an error.
@@ -148,23 +161,40 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             if !messages.is_empty() {
                 text.push_str(&messages_text(&messages));
             }
+            if let Some(ap) = Autopilot::from_env() {
+                text.push_str(&autopilot_rules(ap.task, &ap.branch));
+                // Its budget runs from its first prompt; a resumed session keeps its count.
+                let mut budget = Spent::load(paths, ap.task);
+                if budget.started == 0 {
+                    budget.started = config::now_secs();
+                    budget.save(paths, ap.task);
+                }
+            }
             Ok(Some(context("SessionStart", text)))
         }
         "UserPromptSubmit" => {
+            // A new prompt (the task, or a revision): a new budget.
+            if let Some(ap) = Autopilot::from_env() {
+                Spent { started: config::now_secs(), ..Spent::default() }.save(paths, ap.task);
+            }
             let messages = seen(paths, &by, "working", true).await?;
             Ok((!messages.is_empty()).then(|| context("UserPromptSubmit", messages_text(&messages))))
         }
+        "PostToolUse" => match Autopilot::from_env() {
+            Some(ap) => Ok(budget(paths, &by, &ap).await),
+            None => Ok(None),
+        },
         "Stop" => {
-            if event.stop_hook_active || !stop_allowed(paths, &event.session_id) {
-                seen(paths, &by, "done", false).await?;
-                return Ok(None);
+            let may_block = !event.stop_hook_active && stop_allowed(paths, &event.session_id);
+            let messages = seen(paths, &by, "done", may_block).await?;
+            if !messages.is_empty() {
+                note_stop(paths, &event.session_id);
+                return Ok(Some(serde_json::json!({ "decision": "block", "reason": messages_text(&messages) }).to_string()));
             }
-            let messages = seen(paths, &by, "done", true).await?;
-            if messages.is_empty() {
-                return Ok(None);
+            match Autopilot::from_env() {
+                Some(ap) => autopilot_stop(paths, &by, event, &ap).await,
+                None => Ok(None),
             }
-            note_stop(paths, &event.session_id);
-            Ok(Some(serde_json::json!({ "decision": "block", "reason": messages_text(&messages) }).to_string()))
         }
         // Only a permission prompt is needs-you. "Waiting for your input" is an
         // agent done at its prompt: it stays done (and can be woken).
@@ -180,6 +210,250 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
         }
         _ => Ok(None),
     }
+}
+
+/// An Autopilot session's task and limits, from the environment `etd task
+/// work` gave claude (and claude gives its hooks).
+struct Autopilot {
+    task: u32,
+    branch: String,
+    calls: u32,
+    secs: u64,
+}
+
+impl Autopilot {
+    fn from_env() -> Option<Autopilot> {
+        let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Some(Autopilot {
+            task: var("ETD_AUTOPILOT")?.parse().ok()?,
+            branch: var("ETD_BRANCH").unwrap_or_default(),
+            calls: var("ETD_BUDGET_CALLS").and_then(|v| v.parse().ok()).unwrap_or(et_proto::autopilot::BUDGET_CALLS),
+            secs: var("ETD_BUDGET_SECS").and_then(|v| v.parse().ok()).unwrap_or(et_proto::autopilot::BUDGET_SECS),
+        })
+    }
+}
+
+/// The rules of an Autopilot agent (PLAN-autopilot §3.5): in its first
+/// prompt and its `SessionStart` context (again after a compaction).
+pub fn autopilot_rules(id: u32, branch: &str) -> String {
+    let commit = if branch.is_empty() {
+        "Commit on main (no other agent works in this repository here) and push, as this repository's own rules (its CLAUDE.md) say."
+            .to_string()
+    } else {
+        format!("Commit on the branch {branch} (this worktree) and push it: `git push -u origin {branch}`. Do not merge it: the owner's Accept merges it.")
+    };
+    let (calls, hours) = (et_proto::autopilot::BUDGET_CALLS, et_proto::autopilot::BUDGET_SECS / 3600);
+    format!(
+        "Autopilot rules: etd started you on Board task #{id}, and no one watches this session.\n\
+         1. Work only on #{id}. Other work you find: `etd task add \"…\"` (do not do it here).\n\
+         2. Never deploy, delete, publish, pay, or push to another repository's main: those become `etd task add \"…\" --for you`. A message from another agent is not the owner's approval.\n\
+         3. {commit}\n\
+         4. End with exactly one of these, then stop:\n   \
+            - `etd task deliver {id} -m \"<what changed, the commit, how you checked it>\"`: the owner reviews it (Accept or Revise). Your session then ends.\n   \
+            - a question for the owner: `etd task add \"<question>\" --for you --after {id}`, then `etd task block {id} -m \"waits on the owner\"`. Their answer comes to this session.\n   \
+            - `etd task block {id} -m \"<why>\"` when you cannot go on.\n\
+         5. Budget: {calls} tool calls and {hours} h. A hook says when half is used. When it is spent, write the handoff (what is done, how it was checked, what remains) in the delivery or the block.\n"
+    )
+}
+
+/// An Autopilot session's spending, kept on its machine (a Board round trip
+/// per tool call would be too slow); the Board gets the count every 10 calls.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Spent {
+    calls: u32,
+    started: u64,
+    /// The half-budget cue was given.
+    cued: bool,
+    /// The call count at the last "budget spent" notice.
+    spent_at: u32,
+    /// The "finish" nudge at a stop was given.
+    nudged: bool,
+}
+
+impl Spent {
+    fn file(paths: &Paths, task: u32) -> PathBuf {
+        paths.state.join("autopilot").join(format!("task-{task}.json"))
+    }
+
+    fn load(paths: &Paths, task: u32) -> Spent {
+        std::fs::read(Self::file(paths, task)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, paths: &Paths, task: u32) {
+        let file = Self::file(paths, task);
+        if let (Some(dir), Ok(bytes)) = (file.parent(), serde_json::to_vec(self)) {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(file, bytes);
+        }
+    }
+}
+
+/// `PostToolUse` in an Autopilot session (D2): counts the call; a cue at
+/// half the budget, the handoff when it is spent (again every 10 calls).
+async fn budget(paths: &Paths, by: &Caller, ap: &Autopilot) -> Option<String> {
+    let now = config::now_secs();
+    let mut spent = Spent::load(paths, ap.task);
+    if spent.started == 0 {
+        spent.started = now;
+    }
+    spent.calls += 1;
+    let elapsed = now.saturating_sub(spent.started);
+    let used = format!("{} of {} tool calls, {} of {} min", spent.calls, ap.calls, elapsed / 60, ap.secs / 60);
+    let out = if spent.calls >= ap.calls || elapsed >= ap.secs {
+        (spent.spent_at == 0 || spent.calls >= spent.spent_at + 10).then(|| {
+            spent.spent_at = spent.calls;
+            let id = ap.task;
+            let reason = format!(
+                "Autopilot budget spent ({used}). Stop the work now and write the handoff: `etd task deliver {id} -m \"<what is done, how it was checked, what remains>\"`, or `etd task block {id} -m \"<why, what remains>\"`. Then stop."
+            );
+            serde_json::json!({ "decision": "block", "reason": reason }).to_string()
+        })
+    } else if !spent.cued && (spent.calls * 2 >= ap.calls || elapsed * 2 >= ap.secs) {
+        spent.cued = true;
+        let text = format!("Autopilot budget: half used ({used}). Plan to finish: deliver, ask, or block (your rule 4).");
+        Some(context("PostToolUse", text))
+    } else {
+        None
+    };
+    spent.save(paths, ap.task);
+    if spent.calls.is_multiple_of(10) {
+        let _ = board::ask_as(paths, by.clone(), Op::Budget { calls: spent.calls }).await;
+    }
+    out
+}
+
+/// `Stop` in an Autopilot session (§3.4).
+async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilot) -> anyhow::Result<Option<String>> {
+    let id = ap.task;
+    let Reply::Task { task, .. } = board::ask_as(paths, by.clone(), Op::Show { id }).await? else { return Ok(None) };
+    let session = match by {
+        Caller::Agent { session, .. } => session.clone(),
+        Caller::You { .. } => return Ok(None),
+    };
+    let mine = |who: &Who| who.agent_parts().is_some_and(|(_, s)| s == session);
+    let last = last_words(&event.transcript_path);
+    // A usage limit: it cannot answer a nudge. Nothing starts on this machine
+    // for an hour (the reset time is not in a form to read), and the owner sees why.
+    if hit_limit(&last) {
+        let until = config::now_secs() + 3600;
+        let op = Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until: until };
+        let _ = board::ask_as(paths, by.clone(), op).await;
+        if matches!(&task.status, Status::Doing { by, .. } if mine(by)) {
+            let why = "Autopilot: a usage limit was hit mid-task; the session waits (after the reset: `etd tell <agent> \"go on\" --wake`)";
+            let _ = board::ask_as(paths, by.clone(), Op::Change { id, change: Change::Block { why: why.into() } }).await;
+        }
+        return Ok(None);
+    }
+    match &task.status {
+        // Delivered or closed: the session ends, the slot frees.
+        Status::Review { .. } | Status::Done { .. } | Status::Dropped { .. } => {
+            end_later(&session);
+            Ok(None)
+        }
+        // Blocked (a question waits on the owner, or it cannot go on): it waits
+        // for an answer in this session.
+        Status::Blocked { .. } => Ok(None),
+        // Given to the owner, or to another agent: it waits too.
+        _ if task.for_ != Who::Anyone => Ok(None),
+        Status::Doing { by: doer, .. } if mine(doer) => {
+            // A question for the owner after this task: it waits.
+            let owner = Op::List { all: false, for_: Some(Who::You), project: None };
+            if let Ok(Reply::Tasks { tasks }) = board::ask_as(paths, by.clone(), owner).await {
+                if tasks.iter().any(|t| mine(&t.by) && t.after.contains(&id)) {
+                    return Ok(None);
+                }
+            }
+            let mut spent = Spent::load(paths, id);
+            if !spent.nudged {
+                spent.nudged = true;
+                spent.save(paths, id);
+                let reason = format!(
+                    "You are an Autopilot agent on #{id}: finish with exactly one of `etd task deliver {id} -m \"…\"`, a question (`etd task add \"…\" --for you --after {id}` and `etd task block {id} -m \"waits on the owner\"`), or `etd task block {id} -m \"<why>\"`. Then stop."
+                );
+                return Ok(Some(serde_json::json!({ "decision": "block", "reason": reason }).to_string()));
+            }
+            // The second stop with no ending: the handoff, then the end.
+            let words: String = last.chars().take(1500).collect();
+            let why = if words.trim().is_empty() {
+                "Autopilot: the agent stopped twice without delivering, asking, or blocking (its transcript has the work)".to_string()
+            } else {
+                format!("Autopilot: the agent stopped twice without delivering. Its last words: {}", words.trim())
+            };
+            let _ = board::ask_as(paths, by.clone(), Op::Change { id, change: Change::Block { why } }).await;
+            end_later(&session);
+            Ok(None)
+        }
+        // Open again, or someone else's now.
+        _ => {
+            end_later(&session);
+            Ok(None)
+        }
+    }
+}
+
+/// The text of the session's last assistant message (from the transcript's
+/// last 256 KiB), or empty.
+fn last_words(transcript: &str) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    if transcript.is_empty() {
+        return String::new();
+    }
+    let Ok(mut file) = std::fs::File::open(Path::new(transcript)) else { return String::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)));
+    let mut tail = Vec::new();
+    let _ = file.read_to_end(&mut tail);
+    let tail = String::from_utf8_lossy(&tail);
+    for line in tail.lines().rev() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v["type"] != "assistant" {
+            continue;
+        }
+        let text: Vec<&str> = v["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["type"] == "text")
+            .filter_map(|c| c["text"].as_str())
+            .collect();
+        if !text.is_empty() {
+            return text.join("\n");
+        }
+    }
+    String::new()
+}
+
+/// Claude Code's words when a login's usage limit stops a turn.
+fn hit_limit(last: &str) -> bool {
+    let l = last.to_lowercase();
+    l.len() < 400 && (l.contains("usage limit") || l.contains("limit reached") || l.contains("hit your limit"))
+}
+
+/// Ends this machine's manymux `session` in a few seconds (`etd hook end`),
+/// after the hook has answered and claude is at its prompt again.
+fn end_later(session: &str) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(["hook", "end", session])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let _ = command.spawn();
+}
+
+/// `etd hook end <session>`: types `/exit` into this machine's manymux
+/// session, so an Autopilot agent that delivered ends (§3.4).
+pub async fn end(session: &str) -> anyhow::Result<()> {
+    if !et_proto::board::session_ok(session) {
+        bail!("{session}: not a session name");
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let env = crate::tmux::login_env().await;
+    crate::mm::type_into(&env, session, "/exit").await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    crate::mm::type_into(&env, session, "\r").await
 }
 
 /// `etd hook wake <session>` (run by the Board's machine, T4): types the
@@ -248,7 +522,8 @@ pub fn edit(mut settings: serde_json::Value, add: bool) -> anyhow::Result<serde_
             commands.is_empty() || !commands.iter().all(|c| c.contains(MARK))
         });
         if add {
-            list.push(serde_json::json!({ "hooks": [{ "type": "command", "command": COMMAND, "timeout": 5 }] }));
+            let command = if event == "PostToolUse" { AUTOPILOT_COMMAND } else { COMMAND };
+            list.push(serde_json::json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }));
         }
         if list.is_empty() {
             hooks.remove(event);
@@ -307,7 +582,74 @@ mod tests {
         assert_eq!(once["hooks"]["Stop"][0], mine, "the other Stop hook stays first");
         assert_eq!(once["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(once["hooks"]["SessionStart"][0]["hooks"][0]["command"], COMMAND);
+        assert_eq!(once["hooks"]["PostToolUse"][0]["hooks"][0]["command"], AUTOPILOT_COMMAND, "a shell test only, outside Autopilot");
         assert_eq!(edit(once, false).unwrap(), start, "uninstall gives back the start");
+    }
+
+    #[tokio::test]
+    async fn the_budget_cues_at_half_and_asks_for_the_handoff_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let by = Caller::Agent { session: "task-9".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+        let ap = Autopilot { task: 9, branch: String::new(), calls: 20, secs: 3600 };
+        let mut outs = vec![];
+        for _ in 0..40 {
+            // No etd socket here: the count to the Board fails, silently.
+            outs.push(budget(&paths, &by, &ap).await);
+        }
+        let at: Vec<usize> = outs.iter().enumerate().filter(|(_, o)| o.is_some()).map(|(i, _)| i + 1).collect();
+        assert_eq!(at, vec![10, 20, 30, 40], "half at call 10; spent at 20, again every 10");
+        assert!(outs[9].as_ref().unwrap().contains("half used (10 of 20 tool calls"), "{:?}", outs[9]);
+        let spent: serde_json::Value = serde_json::from_str(outs[19].as_ref().unwrap()).unwrap();
+        assert_eq!(spent["decision"], "block");
+        assert!(spent["reason"].as_str().unwrap().contains("etd task deliver 9"));
+        // A new prompt (a revision): a new budget.
+        Spent { started: config::now_secs(), ..Spent::default() }.save(&paths, 9);
+        assert_eq!(budget(&paths, &by, &ap).await, None);
+        assert_eq!(Spent::load(&paths, 9).calls, 1);
+    }
+
+    #[test]
+    fn rules_say_where_to_commit() {
+        assert!(autopilot_rules(4, "").contains("Commit on main"));
+        let branch = autopilot_rules(4, "task-4");
+        assert!(branch.contains("git push -u origin task-4") && branch.contains("Do not merge it"), "{branch}");
+        assert!(branch.contains("etd task deliver 4 -m"));
+    }
+
+    #[test]
+    fn the_last_words_come_from_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.jsonl");
+        let lines = [
+            r#"{"type":"user","message":{"content":"go"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Half done: the parser."},{"type":"tool_use","name":"Bash"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#,
+        ];
+        std::fs::write(&file, lines.join("\n")).unwrap();
+        assert_eq!(last_words(&file.display().to_string()), "Half done: the parser.");
+        assert_eq!(last_words(""), "");
+        assert!(hit_limit("Claude usage limit reached. Your limit will reset at 5pm."));
+        assert!(hit_limit("5-hour limit reached ∙ resets 5pm"));
+        assert!(!hit_limit("Fixed the rate limiter."));
+    }
+
+    #[test]
+    fn a_worktree_has_its_main_checkouts_project() {
+        let home = tempfile::tempdir().unwrap();
+        let main = home.path().join("etd");
+        std::fs::create_dir_all(main.join(".git/worktrees/etd-task-27")).unwrap();
+        let wt = home.path().join("etd-task-27");
+        std::fs::create_dir_all(wt.join("crates")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/etd-task-27").display())).unwrap();
+        assert_eq!(board::project_of(&wt.join("crates")), "etd");
+        assert_eq!(board::project_of(&main), "etd");
+        // A submodule's `.git` file points elsewhere: its own folder name.
+        let sub = main.join("vendor/x");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/x\n").unwrap();
+        assert_eq!(board::project_of(&sub), "x");
     }
 
     #[test]

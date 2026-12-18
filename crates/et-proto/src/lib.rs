@@ -16,6 +16,7 @@ use iroh::EndpointAddr;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod agents;
+pub mod autopilot;
 pub mod board;
 pub mod files;
 pub mod hints;

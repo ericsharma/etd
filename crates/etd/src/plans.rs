@@ -120,7 +120,8 @@ pub fn set_status(md: &str, id: &str, status: &str) -> Option<String> {
 /// The git repository that holds `dir`: (root, folder name).
 pub fn repo_of(dir: &Path) -> Option<(PathBuf, String)> {
     let root = dir.ancestors().find(|d| d.join(".git").exists())?;
-    Some((root.to_path_buf(), root.file_name()?.to_string_lossy().into_owned()))
+    // A worktree's project is its main checkout's (board::project_of).
+    Some((root.to_path_buf(), crate::board::project_of(root)))
 }
 
 /// The plan files of a repository: `docs/*.md` and `plans/*.md`.

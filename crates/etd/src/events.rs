@@ -67,6 +67,13 @@ pub fn route(event: &mp::HostedEvent, host_name: &str, network: Option<&Network>
 
 /// Runs the push command for `note`, unless there is none or the app is open.
 pub async fn deliver(state: &State, note: &Note) {
+    deliver_with(state, note, &[]).await
+}
+
+/// `deliver`, with more variables for the push command: a Board push sets
+/// `ETD_TASK` (its task number) and `ETD_CATEGORY` (`review`: Accept and
+/// Revise on the notification, PLAN-autopilot §4.1).
+pub async fn deliver_with(state: &State, note: &Note, extra: &[(&str, String)]) {
     let Some(command) = state.notify_command() else {
         return;
     };
@@ -74,16 +81,17 @@ pub async fn deliver(state: &State, note: &Note) {
         info!("no push for {}/{}: E.T. is open", note.machine, note.session);
         return;
     }
-    run(state.env(), command, note).await;
+    run(state.env(), command, note, extra).await;
 }
 
 /// Runs `command` for one note. Its output goes to the log.
-pub async fn run(env: &Env, command: &str, note: &Note) {
+pub async fn run(env: &Env, command: &str, note: &Note, extra: &[(&str, String)]) {
     let result = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
         .env_clear()
         .envs(env)
+        .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
         .env("ETD_KIND", &note.kind)
         .env("ETD_MACHINE", &note.machine)
         .env("ETD_SESSION", &note.session)

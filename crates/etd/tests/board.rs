@@ -87,9 +87,11 @@ async fn agents_and_the_owner_share_one_board() {
     };
     let added = board::ask_as(&laptop_paths, agent("work"), Op::Add { task }).await.unwrap();
     assert_eq!(added, Reply::Added { id: 1 });
-    let note = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
+    let push = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
+    let note = &push.note;
     assert_eq!((note.kind.as_str(), note.machine.as_str(), note.session.as_str()), ("board", "laptop", "work"));
     assert_eq!(note.body, "#1 for you: Reconnect Spotify");
+    assert_eq!(push.extra(), vec![("ETD_TASK", "1".to_string())], "the push command gets the task");
     assert!(hub_paths.board().exists(), "saved on the hub");
     assert!(!laptop_paths.board().exists(), "not on the laptop");
 
@@ -329,4 +331,159 @@ async fn start_and_wake_run_on_the_agents_machine() {
     let Reply::Told { wake, .. } = board::ask_as(&hub_paths, owner(), tell()).await.unwrap() else { panic!() };
     assert_eq!(wake, "woken: typed a line into laptop/work");
     assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake work");
+}
+
+/// Git for the merge script, on a machine's PATH of stand-ins.
+fn real_git(bin: &std::path::Path) {
+    let git = std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
+    let git = String::from_utf8(git.stdout).unwrap();
+    std::os::unix::fs::symlink(git.trim(), bin.join("git")).unwrap();
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// PLAN-autopilot end to end: the laptop reports its usage, the owner marks
+/// tasks auto and turns Autopilot on, the hub's dispatcher starts one on the
+/// laptop (in a worktree: another agent works in the repository there), the
+/// agent delivers, the owner's Accept merges its branch; main moved on: back
+/// to the agent to rebase.
+#[tokio::test(flavor = "multi_thread")]
+async fn autopilot_starts_delivers_and_merges() {
+    let book = MemoryLookup::new();
+    let machine_env = |home: &std::path::Path, bin: &std::path::Path| -> etd::tmux::Env {
+        [("HOME", home.display().to_string()), ("PATH", bin.display().to_string()), ("SHELL", "/bin/sh".to_string())]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+    };
+    let (hub_home, hub_files, hub_bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hub_paths = Paths::at(hub_files.path().into());
+    let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&hub));
+    etd::network::ensure(&hub_paths, hub.id(), "hub").unwrap();
+    archive_is_hub(&hub_paths);
+    let hub_env = machine_env(hub_home.path(), hub_bin.path());
+    let _hub_router = server::serve(hub.clone(), server::State::new(hub_paths.clone(), hub_env.clone()));
+    board::set_env(&hub_paths, hub_env);
+    let (tx, mut pushes) = tokio::sync::mpsc::unbounded_channel();
+    board::set_pushes(&hub_paths, tx);
+    let hub_connections = socket(&hub, &hub_paths).await;
+    tokio::spawn(board::autopilot(hub.clone(), hub_paths.clone(), hub_connections));
+
+    let (laptop_home, laptop_files, laptop_bin) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop_paths = Paths::at(laptop_files.path().into());
+    let laptop = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&laptop));
+    let invite = pair::invite_url(&hub_paths, &local_addr(&hub), "hub", Kind::Machine).unwrap();
+    etd::network::join(&laptop, &laptop_paths, &invite, "laptop").await.unwrap();
+    archive_is_hub(&laptop_paths);
+    let _laptop_router =
+        server::serve(laptop.clone(), server::State::new(laptop_paths.clone(), machine_env(laptop_home.path(), laptop_bin.path())));
+    socket(&laptop, &laptop_paths).await;
+    let (mm_log, etd_log) = (laptop_files.path().join("mm.log"), laptop_files.path().join("etd.log"));
+    fake(laptop_bin.path(), "mm", &mm_log, "never");
+    fake(laptop_bin.path(), "etd", &etd_log, "never");
+    real_git(laptop_bin.path());
+
+    // The repository on the laptop, and the owner's own agent working in it.
+    let repo = laptop_home.path().join("proj");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    let mine = Caller::Agent { session: "claude-mine".into(), claude_session: String::new(), project: "proj".into(), cwd: String::new() };
+    board::ask_as(&laptop_paths, mine, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+
+    let owner = || Caller::You { project: String::new() };
+    let new = |title: &str| Op::Add {
+        task: NewTask {
+            title: title.into(),
+            body: String::new(),
+            project: Some("proj".into()),
+            for_: Some(Who::Anyone),
+            after: vec![],
+            refs: vec![],
+        },
+    };
+    board::ask_as(&hub_paths, owner(), new("Add b.txt")).await.unwrap();
+    let auto = |id| Op::Change { id, change: et_proto::board::Change::Auto { on: true } };
+    board::ask_as(&hub_paths, owner(), auto(1)).await.unwrap();
+    // The laptop's etd reports its Claude usage (capacity.rs does it every 5 min).
+    let usage = |used| Op::Capacity {
+        five_hour: Some(et_proto::autopilot::Window { used, resets: Some(etd::config::now_secs() + 4 * 3600) }),
+        weekly: Some(et_proto::autopilot::Window { used: 10.0, resets: None }),
+        error: String::new(),
+        limited_until: 0,
+    };
+    board::ask_as(&laptop_paths, owner(), usage(20.0)).await.unwrap();
+    let Reply::Autopilot { on, machines, next, .. } = board::ask_as(&hub_paths, owner(), Op::Autopilot).await.unwrap() else { panic!() };
+    assert!(!on);
+    assert_eq!((machines[0].machine.as_str(), machines[0].slots, next), ("laptop", 1, Some(1)));
+    let err = board::ask_as(&laptop_paths, agent("x"), Op::AutopilotSet { on: true }).await.unwrap_err().to_string();
+    assert!(err.contains("only the owner"), "{err}");
+
+    // On: the dispatcher starts #1 on the laptop within seconds.
+    board::ask_as(&hub_paths, owner(), Op::AutopilotSet { on: true }).await.unwrap();
+    let mut log = String::new();
+    for _ in 0..100 {
+        log = std::fs::read_to_string(&mm_log).unwrap_or_default();
+        if !log.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(log.contains("new -d -n task-1 local /bin/sh -lc etd task work 1"), "{log:?}");
+    let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
+    assert_eq!(task.status.word(), "doing");
+    assert_eq!(task.branch, "task-1", "the owner's agent is in proj on the laptop");
+    assert!(task.budget.is_some());
+
+    // The agent works in its worktree (`etd task work` makes it; here by hand) and delivers.
+    let worktree = laptop_home.path().join("proj-task-1");
+    git(&repo, &["worktree", "add", "-q", "-b", "task-1", worktree.to_str().unwrap()]);
+    std::fs::write(worktree.join("b.txt"), "b\n").unwrap();
+    git(&worktree, &["add", "."]);
+    git(&worktree, &["commit", "-q", "-m", "b"]);
+    let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-123".into(), project: "proj".into(), cwd: String::new() };
+    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "working".into(), messages: false }).await.unwrap();
+    let deliver = |note: &str| Op::Change { id: 1, change: et_proto::board::Change::Deliver { note: note.into() } };
+    board::ask_as(&laptop_paths, worker.clone(), deliver("b.txt added in task-1")).await.unwrap();
+    let push = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
+    assert_eq!(push.note.body, "#1 delivered: b.txt added in task-1");
+    assert_eq!(push.extra(), vec![("ETD_TASK", "1".to_string()), ("ETD_CATEGORY", "review".to_string())]);
+    let Reply::Overview { review, autopilot, .. } = board::ask_as(&hub_paths, owner(), Op::Overview).await.unwrap() else { panic!() };
+    assert_eq!((review.len(), autopilot.running), (1, 0));
+
+    // Main moved on meanwhile: Accept sends it back to the agent (done at its prompt: woken).
+    std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "c"]);
+    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+    let accept = || Op::Change { id: 1, change: et_proto::board::Change::Accept };
+    let Reply::Changed { task } = board::ask_as(&hub_paths, owner(), accept()).await.unwrap() else { panic!() };
+    assert_eq!(task.status.word(), "doing", "{task:?}");
+    assert!(task.notes.last().unwrap().text.contains("rebase task-1 on main"), "{:?}", task.notes);
+    assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake task-1");
+
+    // Rebased and delivered again: Accept merges it into main and removes the worktree.
+    git(&worktree, &["rebase", "-q", "main"]);
+    board::ask_as(&laptop_paths, worker.clone(), deliver("rebased")).await.unwrap();
+    let Reply::Changed { task } = board::ask_as(&hub_paths, owner(), accept()).await.unwrap() else { panic!() };
+    assert_eq!(task.status.word(), "done", "{task:?}");
+    assert!(task.notes.last().unwrap().text.contains("task-1 merged into main on laptop"), "{:?}", task.notes);
+    assert!(repo.join("b.txt").exists() && repo.join("c.txt").exists());
+    assert!(!worktree.exists(), "the worktree is removed");
+    assert!(!git(&repo, &["branch"]).contains("task-1"), "the branch is deleted");
 }

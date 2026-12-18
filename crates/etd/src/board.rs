@@ -42,15 +42,39 @@ fn own_name(paths: &Paths, me: EndpointId) -> anyhow::Result<String> {
     Ok(signed.network.member(&me).context("this machine is not in its network")?.name.to_string())
 }
 
+/// A Board push for this machine's push command: `ETD_TASK` and
+/// `ETD_CATEGORY` besides the note (events::deliver_with).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardPush {
+    pub note: Note,
+    pub task: Option<u32>,
+    pub category: &'static str,
+}
+
+impl BoardPush {
+    pub fn extra(&self) -> Vec<(&'static str, String)> {
+        let mut extra = vec![];
+        if let Some(task) = self.task {
+            extra.push(("ETD_TASK", task.to_string()));
+        }
+        if !self.category.is_empty() {
+            extra.push(("ETD_CATEGORY", self.category.to_string()));
+        }
+        extra
+    }
+}
+
 /// The Board of this machine, loaded at first use.
 struct Store {
     file: PathBuf,
     board: Mutex<Board>,
-    pushes: OnceLock<mpsc::UnboundedSender<Note>>,
+    pushes: OnceLock<mpsc::UnboundedSender<BoardPush>>,
     /// Live Activity pushes (T6): only with `$ETD_ACTIVITY_COMMAND`.
     activities: OnceLock<mpsc::UnboundedSender<ActivityEvent>>,
     /// The daemon's login environment, for Start and wake on this machine.
     env: OnceLock<crate::tmux::Env>,
+    /// A Board change: the Autopilot dispatcher looks again (PLAN-autopilot §3.3).
+    changed: tokio::sync::Notify,
 }
 
 fn store(paths: &Paths) -> Arc<Store> {
@@ -67,6 +91,7 @@ fn store(paths: &Paths) -> Arc<Store> {
                 pushes: OnceLock::new(),
                 activities: OnceLock::new(),
                 env: OnceLock::new(),
+                changed: tokio::sync::Notify::new(),
             })
         })
         .clone()
@@ -99,8 +124,8 @@ fn write_atomic(path: &Path, board: &Board) -> anyhow::Result<()> {
     Ok(written?)
 }
 
-/// The daemon delivers the Board's pushes (`events::deliver`).
-pub fn set_pushes(paths: &Paths, tx: mpsc::UnboundedSender<Note>) {
+/// The daemon delivers the Board's pushes (`events::deliver_with`).
+pub fn set_pushes(paths: &Paths, tx: mpsc::UnboundedSender<BoardPush>) {
     let _ = store(paths).pushes.set(tx);
 }
 
@@ -138,9 +163,20 @@ pub fn set_env(paths: &Paths, env: crate::tmux::Env) {
 
 /// From an agent: et-notify's manymux mode shows it as that agent, and a tap
 /// opens its session.
-fn note(push: Push) -> Note {
+fn note(push: Push) -> BoardPush {
     let (machine, session) = push.from.agent_parts().map(|(m, s)| (m.to_string(), s.to_string())).unwrap_or_default();
-    Note { kind: "board".into(), machine, session, title: "Board".into(), body: push.body }
+    BoardPush {
+        note: Note { kind: "board".into(), machine, session, title: "Board".into(), body: push.body },
+        task: push.task,
+        category: push.category,
+    }
+}
+
+/// Saves the Board; the dispatcher looks again.
+fn save(store: &Store, board: &Board) -> anyhow::Result<()> {
+    write_atomic(&store.file, board)?;
+    store.changed.notify_one();
+    Ok(())
 }
 
 /// What `apply` needs to act outside the Board (T4).
@@ -161,43 +197,161 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str) -> Reply {
         let mut out = board.apply(ask, machine, now);
         out.changed |= live(&store, &mut board, now);
         if out.changed {
-            if let Err(e) = write_atomic(&store.file, &board) {
+            if let Err(e) = save(&store, &board) {
                 warn!("board: not saved: {e:#}");
                 return Reply::Error { error: format!("the Board was not saved: {e:#}") };
             }
         }
         out
     };
+    push_all(&store, out.pushes);
+    match out.action {
+        None => out.reply,
+        Some(Action::Merge { id, machine, project, branch }) => merge(here, &store, id, &machine, &project, &branch).await,
+        Some(action) => act(here, &store, action, out.reply).await,
+    }
+}
+
+fn push_all(store: &Store, pushes: Vec<Push>) {
     if let Some(tx) = store.pushes.get() {
-        for push in out.pushes {
+        for push in pushes {
             let _ = tx.send(note(push));
         }
     }
-    match out.action {
-        None => out.reply,
-        Some(Action::Wake { machine, session }) => {
-            let wake = match run_on(here, &store, &machine, &format!("etd hook wake {session}")).await {
+}
+
+/// An owner's change made by etd itself (after a start or a merge).
+async fn as_owner(here: &Here<'_>, store: &Store, id: u32, change: Change) -> et_proto::board::Outcome {
+    let mut board = store.board.lock().await;
+    let ask = Ask { by: Caller::You { project: String::new() }, op: Op::Change { id, change } };
+    let out = board.apply(ask, here.own, config::now_secs());
+    if let Err(e) = save(store, &board) {
+        warn!("board: not saved: {e:#}");
+    }
+    drop(board);
+    push_all(store, out.pushes.clone());
+    out
+}
+
+/// Wake and Start: typed into an agent's session, or a new session.
+async fn act(here: &Here<'_>, store: &Store, action: Action, reply: Reply) -> Reply {
+    match action {
+        Action::Wake { machine, session } => {
+            let wake = match run_on(here, store, &machine, &format!("etd hook wake {session}")).await {
                 Ok(()) => format!("woken: typed a line into {machine}/{session}"),
                 Err(e) => format!("not woken: {e:#}"),
             };
-            match out.reply {
+            match reply {
                 Reply::Told { id, to, .. } => Reply::Told { id, to, wake },
                 other => other,
             }
         }
-        Some(Action::Start { id, machine, session }) => {
-            // A login shell finds etd and claude; `local`: this machine's node.
-            let script = format!("mm new -d -n {session} local \"$SHELL\" -lc 'etd task work {id}'");
-            let Err(e) = run_on(here, &store, &machine, &script).await else { return out.reply };
-            let mut board = store.board.lock().await;
-            let owner = |change| Ask { by: Caller::You { project: String::new() }, op: Op::Change { id, change } };
-            let now = config::now_secs();
-            board.apply(owner(Change::Note { text: format!("start on {machine} failed: {e:#}") }), here.own, now);
-            board.apply(owner(Change::Reopen), here.own, now);
-            if let Err(e) = write_atomic(&store.file, &board) {
-                warn!("board: not saved: {e:#}");
+        Action::Start { id, machine, session, resume } => match start(here, store, id, &machine, &session, &resume, false).await {
+            Ok(()) => reply,
+            Err(e) => Reply::Error { error: format!("{e}; #{id} is open again") },
+        },
+        Action::Merge { .. } => reply,
+    }
+}
+
+/// Starts the agent of task `id` (claimed for it already) in a new manymux
+/// session on `machine`. On failure the task is open again, or blocked when
+/// Autopilot started it (else the dispatcher would try again and again).
+async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str, autopilot: bool) -> Result<(), String> {
+    // A login shell finds etd and claude; `local`: this machine's node.
+    let resume = if resume.is_empty() { String::new() } else { format!(" --resume {resume}") };
+    let script = format!("mm new -d -n {session} local \"$SHELL\" -lc 'etd task work {id}{resume}'");
+    let Err(e) = run_on(here, store, machine, &script).await else { return Ok(()) };
+    let why = format!("start on {machine} failed: {e:#}");
+    if autopilot {
+        as_owner(here, store, id, Change::Block { why: why.clone() }).await;
+    } else {
+        as_owner(here, store, id, Change::Note { text: why.clone() }).await;
+        as_owner(here, store, id, Change::Reopen).await;
+    }
+    Err(why)
+}
+
+/// Exit code of the merge script when the branch is not ahead of main.
+const NOT_FAST_FORWARD: i32 = 3;
+
+/// Accept of a worktree branch (PLAN-autopilot D6): fast-forward main in
+/// `~/<project>` on `machine`, push, remove the worktree; then done. If main
+/// has moved on, the task goes back to its agent to rebase.
+async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: &str, branch: &str) -> Reply {
+    if !et_proto::board::session_ok(project) || !et_proto::board::session_ok(branch) {
+        return Reply::Error { error: format!("#{id}: {project} / {branch}: not a safe repository or branch name") };
+    }
+    let script = format!(
+        "cd ~/{project} || exit 1\n\
+         main=$(git symbolic-ref --short HEAD) || exit 1\n\
+         case \"$main\" in main|master) ;; *) echo \"~/{project} is on $main, not main\"; exit 1;; esac\n\
+         git merge-base --is-ancestor HEAD {branch} || exit {NOT_FAST_FORWARD}\n\
+         git merge --ff-only -q {branch} || exit 1\n\
+         git push -q origin \"$main\" 2>&1 || echo 'not pushed'\n\
+         git worktree remove ~/{project}-{branch} 2>/dev/null\n\
+         git branch -d -q {branch} 2>/dev/null\n\
+         git push -q origin --delete {branch} 2>/dev/null\n\
+         exit 0"
+    );
+    match run_on(here, store, machine, &script).await {
+        Ok(()) => {
+            let out = as_owner(here, store, id, Change::Done { note: format!("accepted; {branch} merged into main on {machine}") }).await;
+            out.reply
+        }
+        Err(e) if format!("{e:#}").contains(&format!("exit {NOT_FAST_FORWARD}:")) => {
+            let text = format!(
+                "Accepted, but main has moved on: rebase {branch} on main, run the checks again, push {branch}, and deliver again."
+            );
+            let out = as_owner(here, store, id, Change::Revise { text }).await;
+            match out.action {
+                Some(action) => act(here, store, action, out.reply).await,
+                None => out.reply,
             }
-            Reply::Error { error: format!("start on {machine} failed: {e:#}; #{id} is open again") }
+        }
+        Err(e) => {
+            as_owner(here, store, id, Change::Note { text: format!("Accept: the merge on {machine} failed: {e:#}") }).await;
+            Reply::Error { error: format!("#{id} stays in review: the merge on {machine} failed: {e:#}") }
+        }
+    }
+}
+
+/// The Autopilot dispatcher (PLAN-autopilot §3.3), on the Board's machine:
+/// every 2 minutes and soon after each Board change.
+pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) {
+    let store = store(&paths);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(120)) => {}
+            _ = store.changed.notified() => {
+                // Changes come in bursts (a hook, then a claim): one look after.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        let Ok(own) = own_name(&paths, endpoint.id()) else { continue };
+        if hub(&paths).as_deref() != Some(own.as_str()) {
+            continue;
+        }
+        let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: &own };
+        let starts = {
+            let mut board = store.board.lock().await;
+            let (starts, changed) = board.dispatch(config::now_secs());
+            if changed {
+                // Not `save`: that would wake this loop again.
+                if let Err(e) = write_atomic(&store.file, &board) {
+                    warn!("autopilot: the Board was not saved: {e:#}");
+                    continue;
+                }
+            }
+            starts
+        };
+        for action in starts {
+            if let Action::Start { id, machine, session, resume } = action {
+                match start(&here, &store, id, &machine, &session, &resume, true).await {
+                    Ok(()) => tracing::info!("autopilot: #{id} started on {machine} ({session})"),
+                    Err(e) => warn!("autopilot: #{id}: {e}"),
+                }
+            }
         }
     }
 }
@@ -315,13 +469,19 @@ pub fn caller() -> Caller {
     Caller::Agent { session, claude_session, project, cwd: cwd.display().to_string() }
 }
 
-/// The name of the git repository folder that holds `dir`, or empty.
+/// The name of the git repository folder that holds `dir`, or empty. In a
+/// git worktree (`~/etd-task-27`, PLAN-autopilot D6) the main checkout's.
 pub(crate) fn project_of(dir: &Path) -> String {
-    dir.ancestors()
-        .find(|d| d.join(".git").exists())
-        .and_then(|d| d.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    let Some(root) = dir.ancestors().find(|d| d.join(".git").exists()) else { return String::new() };
+    let name = |d: &Path| d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // A worktree's `.git` is a file: `gitdir: <main>/.git/worktrees/<name>`.
+    let main = std::fs::read_to_string(root.join(".git")).ok().and_then(|text| {
+        let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        let worktrees = gitdir.parent()?;
+        let dot_git = worktrees.parent()?;
+        (worktrees.file_name()? == "worktrees" && dot_git.file_name()? == ".git").then(|| dot_git.parent().map(name))?
+    });
+    main.unwrap_or_else(|| name(root))
 }
 
 /// One request through this machine's etd, as `by`.
@@ -355,6 +515,9 @@ struct Args {
     peek: bool,
     wake: bool,
     json: bool,
+    per_day: Option<u32>,
+    until: Option<String>,
+    resume: Option<String>,
 }
 
 fn task_id(s: &str) -> anyhow::Result<u32> {
@@ -375,6 +538,9 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--task" => out.task = Some(task_id(&value(arg)?)?),
             "--on" => out.on = Some(value(arg)?),
             "--wake" => out.wake = true,
+            "--per-day" => out.per_day = Some(value(arg)?.parse().context("--per-day: a number")?),
+            "--until" => out.until = Some(value(arg)?),
+            "--resume" => out.resume = Some(value(arg)?),
             "--all" => out.all = true,
             "--peek" => out.peek = true,
             "--json" => out.json = true,
@@ -406,7 +572,20 @@ pub const USAGE: &str = "\
                                a message; an agent is <machine>/<session>, or a machine alone.
                                --wake (you only): an agent done or idle at its prompt gets a
                                typed line, so it reads the message now
-  etd inbox [--peek]           your messages; marked read unless --peek";
+  etd inbox [--peek]           your messages; marked read unless --peek
+  etd task deliver N -m \"<what changed, commit, how checked>\"
+                               hand in N for the owner's review (PLAN-autopilot)
+  etd task accept N            (you) the delivery is good: done; a worktree branch is merged
+  etd task revise N -m text    (you) back to the agent that delivered it, with your text
+  etd task auto|priority N [on|off]
+                               (you) Autopilot may start N / starts it first
+  etd autopilot [--json]       Autopilot: on or off, each machine's usage and slots, the
+                               standing approvals, the next task
+  etd autopilot on|off         (you)
+  etd autopilot allow <project> [--per-day N] [--until YYYY-MM-DD] [--for <agent>]
+                               (you) a standing approval: tasks for anyone in <project> may run
+                               on their own (default 3 a day, no end)
+  etd autopilot revoke ID      (you)";
 
 /// `etd board`, `etd task …`, `etd tell …`, `etd inbox …`.
 pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<()> {
@@ -436,9 +615,22 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
             },
         },
         ("task", ["show", _]) => Op::Show { id: id(1)? },
+        ("autopilot", []) => Op::Autopilot,
+        ("autopilot", ["on"]) => Op::AutopilotSet { on: true },
+        ("autopilot", ["off"]) => Op::AutopilotSet { on: false },
+        ("autopilot", ["allow", project]) => Op::Allow {
+            project: project.to_string(),
+            for_: args.for_.clone(),
+            per_day: args.per_day.unwrap_or(3),
+            until: match &args.until {
+                Some(date) => Some(et_proto::autopilot::end_of_day(date).with_context(|| format!("{date}: not a date (YYYY-MM-DD)"))?),
+                None => None,
+            },
+        },
+        ("autopilot", ["revoke", n]) => Op::Revoke { id: n.parse().with_context(|| format!("{n}: not an approval number"))? },
         ("task", ["start", _]) => Op::Start { id: id(1)?, on: args.on.clone().unwrap_or_default() },
         // Run by `start` in the new session: becomes claude.
-        ("task", ["work", _]) => return work(paths, id(1)?).await,
+        ("task", ["work", _]) => return work(paths, id(1)?, args.resume.as_deref()).await,
         ("task", ["import", files @ ..]) => return import(paths, files).await,
         ("task", [verb, _, ..]) => {
             let change = match *verb {
@@ -448,6 +640,21 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 "drop" => Change::Drop { note: message() },
                 "block" => Change::Block { why: message() },
                 "note" => Change::Note { text: message() },
+                "deliver" => Change::Deliver { note: message() },
+                "accept" => Change::Accept,
+                "revise" => Change::Revise { text: message() },
+                "auto" | "priority" => {
+                    let on = match words.get(2).copied() {
+                        None | Some("on") => true,
+                        Some("off") => false,
+                        Some(other) => bail!("{other}: on or off"),
+                    };
+                    if *verb == "auto" {
+                        Change::Auto { on }
+                    } else {
+                        Change::Priority { on }
+                    }
+                }
                 "give" => Change::Give { to: words.get(2).context("give to whom?")?.parse().map_err(anyhow::Error::msg)? },
                 _ => bail!("usage:\n{USAGE}"),
             };
@@ -545,30 +752,92 @@ fn write_back(task: &Task) {
     }
 }
 
-/// `etd task work N`, in the session `etd task start` made: the task's
-/// repository (`~/<project>` if there is one), then claude with the task as
-/// its first prompt. The Board already shows N as this agent's.
-async fn work(paths: &Paths, id: u32) -> anyhow::Result<()> {
+/// `etd task work N [--resume <claude session>]`, in the session `etd task
+/// start` or Autopilot made: the task's repository (`~/<project>` if there is
+/// one; its worktree `~/<project>-<branch>` when the task has a branch), then
+/// claude with the task as its first prompt. The Board already shows N as
+/// this agent's. An Autopilot task (it has a budget) gets `ETD_AUTOPILOT`,
+/// so the hooks apply its rules and budget (PLAN-autopilot §3.4, §3.5).
+async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()> {
     let Reply::Task { task, .. } = ask_as(paths, Caller::You { project: String::new() }, Op::Show { id }).await? else {
         bail!("no task #{id}");
     };
     let home = dirs::home_dir().context("no home directory")?;
-    let dir = Some(home.join(&task.project)).filter(|d| !task.project.is_empty() && d.is_dir()).unwrap_or(home);
-    let mut prompt = format!("You work on Board task #{id}: {}\n", task.title);
-    if !task.body.is_empty() {
-        prompt.push_str(&format!("\n{}\n", task.body));
-    }
-    if !task.refs.is_empty() {
-        prompt.push_str(&format!("\nRefs: {}\n", task.refs.join(", ")));
-    }
-    prompt.push_str(&format!(
-        "\nThe Board shows this task as yours (`etd task show {id}`). When it is done: `etd task done {id} -m \"<commit or result>\"`. \
-         If you need the owner (a login, an approval, a hardware test, a denied deploy): `etd task give {id} you` and \
-         `etd task note {id} -m \"<what you need>\"`, then stop. Follow this repository's own rules (its CLAUDE.md)."
-    ));
+    let repo = Some(home.join(&task.project)).filter(|d| !task.project.is_empty() && d.is_dir());
+    let dir = match (&repo, task.branch.is_empty()) {
+        (Some(repo), false) => worktree(repo, &task.branch)?,
+        (Some(repo), true) => repo.clone(),
+        (None, _) => home,
+    };
+    let prompt = match (resume, &task.budget) {
+        (Some(_), _) => format!(
+            "The owner asked for a revision of Board task #{id} (their message is in this session's context, and in `etd task show {id}`). \
+             Make it, then deliver again with `etd task deliver {id} -m \"…\"`."
+        ),
+        (None, budget) => {
+            let mut prompt = format!("You work on Board task #{id}: {}\n", task.title);
+            if !task.body.is_empty() {
+                prompt.push_str(&format!("\n{}\n", task.body));
+            }
+            if !task.refs.is_empty() {
+                prompt.push_str(&format!("\nRefs: {}\n", task.refs.join(", ")));
+            }
+            if budget.is_some() {
+                prompt.push('\n');
+                prompt.push_str(&crate::hook::autopilot_rules(id, &task.branch));
+            } else {
+                prompt.push_str(&format!(
+                    "\nThe Board shows this task as yours (`etd task show {id}`). When it is done: `etd task done {id} -m \"<commit or result>\"`. \
+                     If you need the owner (a login, an approval, a hardware test, a denied deploy): `etd task give {id} you` and \
+                     `etd task note {id} -m \"<what you need>\"`, then stop. Follow this repository's own rules (its CLAUDE.md)."
+                ));
+            }
+            prompt
+        }
+    };
     println!("#{id} {}: claude in {}", task.title, dir.display());
-    let err = std::os::unix::process::CommandExt::exec(std::process::Command::new("claude").arg(&prompt).current_dir(&dir));
+    let mut claude = std::process::Command::new("claude");
+    if let Some(session) = resume {
+        claude.arg("--resume").arg(session);
+    }
+    claude.arg(&prompt).current_dir(&dir);
+    if let Some(budget) = &task.budget {
+        claude
+            .env("ETD_AUTOPILOT", id.to_string())
+            .env("ETD_BUDGET_CALLS", budget.limit_calls.to_string())
+            .env("ETD_BUDGET_SECS", budget.limit_secs.to_string())
+            .env("ETD_BRANCH", &task.branch);
+    }
+    let err = std::os::unix::process::CommandExt::exec(&mut claude);
     bail!("claude: {err}")
+}
+
+/// The worktree `<repo>-<branch>` next to `repo`, on `branch` (made from
+/// the main checkout's HEAD if new).
+fn worktree(repo: &Path, branch: &str) -> anyhow::Result<PathBuf> {
+    let name = repo.file_name().context("a repository folder")?.to_string_lossy().into_owned();
+    let dir = repo.with_file_name(format!("{name}-{branch}"));
+    if dir.join(".git").exists() {
+        return Ok(dir);
+    }
+    let git = || {
+        let mut git = std::process::Command::new("git");
+        git.arg("-C").arg(repo);
+        git
+    };
+    let known = git().args(["rev-parse", "--verify", "--quiet"]).arg(format!("refs/heads/{branch}")).output()?.status.success();
+    let mut add = git();
+    add.args(["worktree", "add"]);
+    if known {
+        add.arg(&dir).arg(branch);
+    } else {
+        add.arg("-b").arg(branch).arg(&dir);
+    }
+    let out = add.output()?;
+    if !out.status.success() {
+        bail!("git worktree add {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(dir)
 }
 
 fn ago(at: u64) -> String {
@@ -589,10 +858,41 @@ fn line(t: &Task) -> String {
     meta.push(format!("for {}", t.for_));
     match &t.status {
         Status::Doing { by, since } => meta.push(format!("{by} since {}", ago(*since))),
+        Status::Review { by, at, .. } => meta.push(format!("delivered by {by} {}", ago(*at))),
         Status::Blocked { why } => meta.push(format!("blocked: {why}")),
         _ => {}
     }
+    if t.auto {
+        meta.push("auto".into());
+    }
+    if t.priority {
+        meta.push("priority".into());
+    }
+    if !t.branch.is_empty() {
+        meta.push(format!("branch {}", t.branch));
+    }
     format!("  #{:<4} {:<8} {}  ({})", t.id, t.status.word(), t.title, meta.join(" · "))
+}
+
+/// `in 2 h`, `in 5 min`, for reset times.
+fn until(at: u64) -> String {
+    let secs = at.saturating_sub(config::now_secs());
+    match secs {
+        0..60 => "now".into(),
+        60..3600 => format!("in {} min", secs / 60),
+        3600..172800 => format!("in {} h", secs / 3600),
+        _ => format!("in {} d", secs / 86400),
+    }
+}
+
+fn window(name: &str, w: &Option<et_proto::autopilot::Window>) -> String {
+    match w {
+        Some(w) => {
+            let resets = w.resets.map(|r| format!(", resets {}", until(r))).unwrap_or_default();
+            format!("{name} {:.0} %{resets}", w.used)
+        }
+        None => format!("{name} ?"),
+    }
 }
 
 fn message_lines(m: &Message) -> String {
@@ -603,7 +903,14 @@ fn message_lines(m: &Message) -> String {
 fn print(reply: &Reply, caller: &Caller) {
     let agent = matches!(caller, Caller::Agent { .. });
     match reply {
-        Reply::Overview { me, for_you, mine, agents, open, unread } => {
+        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot } => {
+            if !review.is_empty() {
+                println!("To review ({}): etd task accept N, or etd task revise N -m \"…\"", review.len());
+                for t in review {
+                    println!("{}", line(t));
+                }
+                println!();
+            }
             println!("For you ({})", for_you.len());
             for t in for_you {
                 println!("{}", line(t));
@@ -622,6 +929,37 @@ fn print(reply: &Reply, caller: &Caller) {
                 println!("  {:<24} {:<14} {state}{doing} · {}", a.agent.name, a.agent.project, ago(a.agent.seen));
             }
             println!("\n{open} open tasks (etd task) · {unread} unread messages for {me} (etd inbox)");
+            if autopilot.on {
+                println!("Autopilot on: {} running, {} free slot(s) (etd autopilot)", autopilot.running, autopilot.free);
+            }
+        }
+        Reply::Autopilot { on, machines, approvals, next } => {
+            println!("Autopilot {}", if *on { "on" } else { "off (etd autopilot on)" });
+            println!("\nMachines ({})", machines.len());
+            for m in machines {
+                let running: Vec<String> = m.running.iter().map(|id| format!("#{id}")).collect();
+                let running = if running.is_empty() { String::new() } else { format!(" {}", running.join(" ")) };
+                let why = if m.why.is_empty() { String::new() } else { format!(" · {}", m.why) };
+                let paused = m.paused_until.map(|p| format!(" until {}", until(p))).unwrap_or_default();
+                println!(
+                    "  {:<14} {}/{}{running} · {} · {}{why}{paused}",
+                    m.machine,
+                    m.running.len(),
+                    m.slots,
+                    window("5h", &m.five_hour),
+                    window("week", &m.weekly)
+                );
+            }
+            println!("\nStanding approvals ({})", approvals.len());
+            for a in approvals {
+                let for_ = a.for_.as_ref().map(|w| w.to_string()).unwrap_or_else(|| "anyone".into());
+                let end = a.until.map(|u| format!(" · ends {}", until(u))).unwrap_or_default();
+                println!("  {:<4} {:<16} for {for_} · {} a day ({} today){end}", a.id, a.project, a.per_day, a.used_today);
+            }
+            match next {
+                Some(id) => println!("\nNext: #{id}"),
+                None => println!("\nNext: none (a task runs on its own when marked auto or a standing approval covers it)"),
+            }
         }
         Reply::Tasks { tasks } => {
             if tasks.is_empty() {
@@ -636,6 +974,15 @@ fn print(reply: &Reply, caller: &Caller) {
             println!("  status   {}", t.status.word());
             if let Status::Blocked { why } = &t.status {
                 println!("  why      {why}");
+            }
+            if let Status::Review { by, delivery, .. } = &t.status {
+                println!("  by       {by}\n  delivery {}", delivery.replace('\n', "\n           "));
+            }
+            if let Some(b) = &t.budget {
+                println!("  budget   {} of {} tool calls, started {}", b.calls, b.limit_calls, ago(b.started));
+            }
+            if !t.branch.is_empty() {
+                println!("  branch   {}", t.branch);
             }
             println!("  for      {}", t.for_);
             println!("  by       {} · {}", t.by, ago(t.created));

@@ -130,6 +130,23 @@ Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/
 
 `etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. Every failure of a hook is a silent exit 0.
 
+### Autopilot: idle machines take approved tasks
+
+Unused subscription capacity does Board tasks on its own, inside limits you set once (design: et-ios `docs/PLAN-autopilot.md`):
+
+```
+etd autopilot allow et-ios --per-day 6 --until 2027-01-05   tasks for anyone in et-ios may run on their own
+etd task auto 14                            or mark one task (etd task priority 14: first)
+etd autopilot on                            the dispatcher starts work; etd autopilot: machines, usage, next
+etd task accept 14 · etd task revise 14 -m "also the widget"   what agents delivered (etd board: To review)
+```
+
+- Each machine's etd reads its Claude login's usage (the 5-hour and weekly windows) every 5 minutes and sends it to the Board's machine. A machine with no Claude login takes nothing.
+- Every 2 minutes, and after each Board change, the Board's machine starts the next approved task (priority first, then oldest; only tasks for anyone, with their `after` tasks done) on a machine with a free slot: 1 per machine, 2 when the 5-hour window resets within 90 minutes with more than 40 % left. It starts nothing at 80 % of the 5-hour window, 70 % of the weekly one, or where you typed a prompt in the last 10 minutes.
+- The agent runs in the manymux session `task-<id>`, in a git worktree `~/<repo>-task-<id>` on the branch `task-<id>` when another agent works in that repository there. Its hooks give it the Autopilot rules (only this task; never deploy, delete, publish or pay; end with deliver, a question, or block) and a budget of 150 tool calls and 2 hours, with a cue at half and a handoff at the end.
+- `etd task deliver` puts the task in review and pushes "#N delivered: …" with Accept and Revise. Accept makes it done, and merges its branch into main (if main has moved on, it goes back to the agent to rebase). Revise sends your text to the same agent, in its session again if that ended.
+- Standing approvals, Accept, Revise, auto and priority are yours only: an agent asking for them gets an error.
+
 ## Security
 
 A member of the network can do on **every** machine what you can do in a shell. Invite only your own devices. If you lose a device, use `etd revoke` immediately. See [docs/SECURITY.md](docs/SECURITY.md).

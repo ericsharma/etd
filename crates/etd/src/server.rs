@@ -299,11 +299,15 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         crate::board::set_env(&state.paths, state.env().clone());
         let state = state.clone();
         tokio::spawn(async move {
-            while let Some(note) = rx.recv().await {
-                events::deliver(&state, &note).await;
+            while let Some(push) = rx.recv().await {
+                events::deliver_with(&state, &push.note, &push.extra()).await;
             }
         });
     }
+    // Autopilot (et-ios PLAN-autopilot): this machine's Claude usage to the
+    // Board; the dispatcher, which acts only on the Board's machine.
+    tokio::spawn(crate::capacity::run(state.clone()));
+    tokio::spawn(crate::board::autopilot(state.endpoint().clone(), state.paths.clone(), state.connections().clone()));
     // Live Activities for working agents (PLAN-board 6.1), set on the
     // Board's machine only: one command at a time, in order.
     if let Some(command) = std::env::var("ETD_ACTIVITY_COMMAND").ok().filter(|c| !c.trim().is_empty()) {

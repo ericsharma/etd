@@ -2,6 +2,7 @@
 pub mod agentcfg;
 pub mod agents;
 pub mod board;
+pub mod capacity;
 pub mod config;
 pub mod events;
 pub mod files;

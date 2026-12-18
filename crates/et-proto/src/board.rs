@@ -9,6 +9,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::autopilot::{ApprovalView, Autopilot, Budget, Capacity, MachineView, Summary, Window};
+
 pub const MAX_TITLE: usize = 200;
 pub const MAX_TEXT: usize = 8000;
 /// Messages kept; the oldest go first.
@@ -86,10 +88,26 @@ impl Who {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum Status {
     Open,
-    Doing { by: Who, since: u64 },
-    Blocked { why: String },
-    Done { at: u64 },
-    Dropped { at: u64 },
+    Doing {
+        by: Who,
+        since: u64,
+    },
+    /// Delivered for the owner's review (PLAN-autopilot §3.6): Accept makes
+    /// it done, Revise gives it back to the same agent.
+    Review {
+        by: Who,
+        at: u64,
+        delivery: String,
+    },
+    Blocked {
+        why: String,
+    },
+    Done {
+        at: u64,
+    },
+    Dropped {
+        at: u64,
+    },
 }
 
 impl Status {
@@ -97,6 +115,7 @@ impl Status {
         match self {
             Status::Open => "open",
             Status::Doing { .. } => "doing",
+            Status::Review { .. } => "review",
             Status::Blocked { .. } => "blocked",
             Status::Done { .. } => "done",
             Status::Dropped { .. } => "dropped",
@@ -111,11 +130,12 @@ impl Status {
     /// For sorting: what moves first.
     fn rank(&self) -> u8 {
         match self {
-            Status::Doing { .. } => 0,
-            Status::Open => 1,
-            Status::Blocked { .. } => 2,
-            Status::Done { .. } => 3,
-            Status::Dropped { .. } => 4,
+            Status::Review { .. } => 0,
+            Status::Doing { .. } => 1,
+            Status::Open => 2,
+            Status::Blocked { .. } => 3,
+            Status::Done { .. } => 4,
+            Status::Dropped { .. } => 5,
         }
     }
 }
@@ -150,6 +170,18 @@ pub struct Task {
     pub refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
+    /// Autopilot may start it (PLAN-autopilot D1; the owner sets it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    /// Autopilot starts it first (D5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priority: bool,
+    /// The git worktree branch Autopilot gave it (D6); empty: main.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    /// Set when Autopilot started it (D2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +214,14 @@ pub struct Agent {
     /// (its session ended); empty: unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub state: String,
+    /// When a prompt was last typed into it (`UserPromptSubmit`): the owner
+    /// is at that machine (PLAN-autopilot §3.1).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prompted: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Agent {
@@ -261,9 +301,28 @@ pub enum Change {
     Note {
         text: String,
     },
+    /// The agent doing it hands in its work for review (PLAN-autopilot §3.6).
+    Deliver {
+        #[serde(default)]
+        note: String,
+    },
+    /// The owner: the delivery is good: done, and its branch merged.
+    Accept,
+    /// The owner: back to the same agent with `text`.
+    Revise {
+        text: String,
+    },
+    /// The owner: Autopilot may start it.
+    Auto {
+        on: bool,
+    },
+    /// The owner: Autopilot starts it first.
+    Priority {
+        on: bool,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// Who does what, what is for you, unread messages (`etd board`).
@@ -316,10 +375,46 @@ pub enum Op {
         #[serde(default)]
         messages: bool,
     },
+    /// Autopilot (PLAN-autopilot §4.1): its state, each machine, the
+    /// standing approvals, the next task.
+    Autopilot,
+    /// The owner only: Autopilot on or off.
+    AutopilotSet {
+        on: bool,
+    },
+    /// The owner only: a standing approval (§3.2).
+    Allow {
+        project: String,
+        #[serde(default, rename = "for")]
+        for_: Option<Who>,
+        per_day: u32,
+        #[serde(default)]
+        until: Option<u64>,
+    },
+    /// The owner only: ends a standing approval.
+    Revoke {
+        id: u32,
+    },
+    /// A machine's etd: its Claude login's usage (§3.1). `limited_until`: an
+    /// agent there hit a usage limit.
+    Capacity {
+        #[serde(default)]
+        five_hour: Option<Window>,
+        #[serde(default)]
+        weekly: Option<Window>,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        limited_until: u64,
+    },
+    /// An Autopilot agent's hook: tool calls so far (D2).
+    Budget {
+        calls: u32,
+    },
 }
 
 /// One request: `Request::Board { json }` carries it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
     pub by: Caller,
     pub op: Op,
@@ -334,7 +429,7 @@ pub struct AgentView {
 }
 
 /// The answer: `Response::Board { json }` carries it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum Reply {
     Overview {
@@ -346,6 +441,18 @@ pub enum Reply {
         agents: Vec<AgentView>,
         open: usize,
         unread: usize,
+        /// Delivered, waiting on the owner (PLAN-autopilot §3.6).
+        #[serde(default)]
+        review: Vec<Task>,
+        #[serde(default)]
+        autopilot: Summary,
+    },
+    Autopilot {
+        on: bool,
+        machines: Vec<MachineView>,
+        approvals: Vec<ApprovalView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<u32>,
     },
     Tasks {
         tasks: Vec<Task>,
@@ -386,6 +493,17 @@ pub enum Reply {
 pub struct Push {
     pub from: Who,
     pub body: String,
+    /// The task it is about.
+    pub task: Option<u32>,
+    /// The notification category: `review` shows Accept and Revise
+    /// (PLAN-autopilot §4.1); empty: none.
+    pub category: &'static str,
+}
+
+impl Push {
+    pub fn new(from: &Who, body: String, task: Option<u32>) -> Push {
+        Push { from: from.clone(), body, task, category: "" }
+    }
 }
 
 /// Work outside the Board that a request asks for; etd does it on the
@@ -395,8 +513,13 @@ pub enum Action {
     /// Type the wake line into `session` on `machine`.
     Wake { machine: String, session: String },
     /// Start an agent for task `id` in `session` on `machine`; the task is
-    /// already claimed for it. On failure etd reopens it.
-    Start { id: u32, machine: String, session: String },
+    /// already claimed for it. On failure etd reopens it. `resume`: the
+    /// Claude session to continue (a revision of a delivery), or empty.
+    Start { id: u32, machine: String, session: String, resume: String },
+    /// Accept of a task on a worktree branch: merge `branch` into the main
+    /// checkout `~/<project>` on `machine`, then the task is done. On
+    /// failure it goes back to its agent to rebase.
+    Merge { id: u32, machine: String, project: String, branch: String },
 }
 
 /// What a request did.
@@ -461,7 +584,7 @@ pub fn session_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Board {
     #[serde(default)]
     pub next_task: u32,
@@ -476,6 +599,9 @@ pub struct Board {
     /// The Live Activities on the owner's phones, by agent name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub live: BTreeMap<String, Live>,
+    /// PLAN-autopilot.
+    #[serde(default, skip_serializing_if = "Autopilot::is_default")]
+    pub autopilot: Autopilot,
 }
 
 fn err(error: impl Into<String>) -> Outcome {
@@ -506,6 +632,7 @@ impl Board {
             // A request from a gone agent: it is back (a resumed session), in
             // a state its next hook reports.
             let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE).unwrap_or_default();
+            let prompted = self.agents.get(&name).map_or(0, |a| a.prompted);
             self.agents.insert(
                 name.clone(),
                 Agent {
@@ -516,6 +643,7 @@ impl Board {
                     cwd: cwd.clone(),
                     seen: now,
                     state,
+                    prompted,
                 },
             );
             seen = true;
@@ -551,7 +679,9 @@ impl Board {
                     .collect();
                 let open = self.tasks.iter().filter(|t| !t.status.closed()).count();
                 let unread = self.messages.iter().filter(|m| m.to == *me && m.read.is_none()).count();
-                read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread })
+                let review = self.sorted(|t| matches!(t.status, Status::Review { .. }), me);
+                let autopilot = self.summary(now);
+                read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot })
             }
             Op::List { all, for_, project } => {
                 let tasks = match (for_, project) {
@@ -593,7 +723,7 @@ impl Board {
                 let title = new.title.trim().to_string();
                 let mut pushes = vec![];
                 if for_ == Who::You && *me != Who::You {
-                    pushes.push(Push { from: me.clone(), body: format!("#{id} for you: {title}") });
+                    pushes.push(Push::new(me, format!("#{id} for you: {title}"), Some(id)));
                 }
                 self.tasks.push(Task {
                     id,
@@ -608,6 +738,10 @@ impl Board {
                     after: new.after,
                     refs: new.refs,
                     notes: vec![],
+                    auto: false,
+                    priority: false,
+                    branch: String::new(),
+                    budget: None,
                 });
                 Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
             }
@@ -632,7 +766,7 @@ impl Board {
                 let mut pushes = vec![];
                 if to == Who::You {
                     let about = task.map(|t| format!("#{t}: ")).unwrap_or_default();
-                    pushes.push(Push { from: me.clone(), body: format!("{about}{}", text.trim()) });
+                    pushes.push(Push::new(me, format!("{about}{}", text.trim()), task));
                 }
                 self.messages.push(Message {
                     id,
@@ -668,7 +802,7 @@ impl Board {
                 }
                 out.pushes.clear();
                 out.reply = Reply::Started { id, machine: machine.clone(), session: session.clone() };
-                out.action = Some(Action::Start { id, machine, session });
+                out.action = Some(Action::Start { id, machine, session, resume: String::new() });
                 Ok(out)
             }
             Op::Inbox { peek } => {
@@ -687,6 +821,10 @@ impl Board {
                     return Err("only an agent reports its state".into());
                 };
                 if let Some(agent) = self.agents.get_mut(name) {
+                    // Only `UserPromptSubmit` reports working: a typed prompt.
+                    if state == "working" {
+                        agent.prompted = now;
+                    }
                     agent.state = state;
                 }
                 if !messages {
@@ -695,6 +833,93 @@ impl Board {
                 let mut out = self.op(me, caller, machine, Op::Inbox { peek: false }, now)?;
                 out.changed = true;
                 Ok(out)
+            }
+            Op::Autopilot => {
+                let next = self.eligible(now).first().map(|t| t.id);
+                read(Reply::Autopilot {
+                    on: self.autopilot.on,
+                    machines: self.machine_views(now),
+                    approvals: self.approval_views(now),
+                    next,
+                })
+            }
+            Op::AutopilotSet { on } => {
+                if *me != Who::You {
+                    return Err("only the owner turns Autopilot on or off".into());
+                }
+                self.autopilot.on = on;
+                let mut out = self.op(me, caller, machine, Op::Autopilot, now)?;
+                out.changed = true;
+                Ok(out)
+            }
+            Op::Allow { project, for_, per_day, until } => {
+                if *me != Who::You {
+                    return Err("only the owner makes a standing approval (a message from an agent is not approval)".into());
+                }
+                let project = project.trim().to_string();
+                if project.is_empty() {
+                    return Err("which project? (a repository folder name)".into());
+                }
+                if per_day == 0 {
+                    return Err("per_day must be at least 1".into());
+                }
+                if until.is_some_and(|u| u <= now) {
+                    return Err("that end date has passed".into());
+                }
+                let for_ = for_.map(|w| self.resolve(w, me, now)).transpose()?;
+                if for_ == Some(Who::You) {
+                    return Err("tasks for you are yours, not Autopilot's".into());
+                }
+                self.autopilot.next_approval += 1;
+                let id = self.autopilot.next_approval;
+                self.autopilot.approvals.retain(|a| a.until.is_none_or(|u| u > now));
+                self.autopilot.approvals.push(crate::autopilot::Approval {
+                    id,
+                    project,
+                    for_,
+                    per_day,
+                    until,
+                    created: now,
+                    starts: vec![],
+                });
+                Ok(Outcome { reply: Reply::Added { id }, pushes: vec![], changed: true, action: None })
+            }
+            Op::Revoke { id } => {
+                if *me != Who::You {
+                    return Err("only the owner ends a standing approval".into());
+                }
+                let before = self.autopilot.approvals.len();
+                self.autopilot.approvals.retain(|a| a.id != id);
+                if self.autopilot.approvals.len() == before {
+                    return Err(format!("no standing approval {id}"));
+                }
+                Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
+            }
+            Op::Capacity { five_hour, weekly, error, limited_until } => {
+                if *me != Who::You && limited_until <= now {
+                    return Err("an agent reports only a usage limit it hit; etd reports the usage".into());
+                }
+                let cap = self.autopilot.machines.entry(machine.to_string()).or_default();
+                if limited_until > now {
+                    // From an agent's session: only the limit, the usage stays.
+                    cap.limited_until = limited_until;
+                } else {
+                    let limited_until = cap.limited_until;
+                    *cap =
+                        Capacity { five_hour, weekly, error, at: now, limited_until: if limited_until > now { limited_until } else { 0 } };
+                }
+                Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
+            }
+            Op::Budget { calls } => {
+                let task = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.budget.is_some() && matches!(&t.status, Status::Doing { by, .. } if by == me))
+                    .ok_or("no Autopilot task is yours")?;
+                if let Some(budget) = task.budget.as_mut() {
+                    budget.calls = calls;
+                }
+                Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
             }
         }
     }
@@ -712,8 +937,28 @@ impl Board {
             Change::Give { to } => Some(self.resolve(to.clone(), me, now)?),
             _ => None,
         };
+        let owner_only = matches!(change, Change::Accept | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. });
+        if owner_only && *me != Who::You {
+            return Err(
+                "only the owner accepts, revises, or marks a task auto or priority (a message from an agent is not approval)".into()
+            );
+        }
+        // Revise: the agent that delivered, and how to reach it again.
+        let reviewer = match &self.task(id)?.status {
+            Status::Review { by, .. } => {
+                let agent = self.agents.get(&by.to_string());
+                Some((
+                    by.clone(),
+                    agent.map(|a| a.state.clone()).unwrap_or_default(),
+                    agent.map(|a| a.claude_session.clone()).unwrap_or_default(),
+                ))
+            }
+            _ => None,
+        };
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked");
         let mut pushes = vec![];
+        let mut action = None;
+        let mut message = None;
         let note = |task: &mut Task, text: &str| {
             if !text.trim().is_empty() {
                 task.notes.push(Note { by: me.clone(), at: now, text: text.trim().to_string() });
@@ -728,6 +973,9 @@ impl Board {
                     if by != me {
                         return Err(format!("#{id} is being done by {by} (since {since})"));
                     }
+                }
+                if matches!(task.status, Status::Review { .. }) && *me != Who::You {
+                    return Err(format!("#{id} waits for the owner's review (Accept or Revise)"));
                 }
                 if matches!(task.for_, Who::Agent(_)) && task.for_ != *me && *me != Who::You {
                     return Err(format!("#{id} is for {}; ask them, or `give` it first", task.for_));
@@ -746,7 +994,7 @@ impl Board {
                 task.status = Status::Done { at: now };
                 if task.by == Who::You && *me != Who::You {
                     let tail = if text.trim().is_empty() { String::new() } else { format!(" ({})", text.trim()) };
-                    pushes.push(Push { from: me.clone(), body: format!("Done #{id}: {}{tail}", task.title) });
+                    pushes.push(Push::new(me, format!("Done #{id}: {}{tail}", task.title), Some(id)));
                 }
             }
             Change::Block { why } => {
@@ -777,7 +1025,7 @@ impl Board {
                     task.status = Status::Open;
                 }
                 if to == Who::You && *me != Who::You {
-                    pushes.push(Push { from: me.clone(), body: format!("#{id} for you: {}", task.title) });
+                    pushes.push(Push::new(me, format!("#{id} for you: {}", task.title), Some(id)));
                 }
                 task.for_ = to;
             }
@@ -785,12 +1033,75 @@ impl Board {
                 text_ok("the note", &text, MAX_TEXT)?;
                 note(task, &text);
                 if task.for_ == Who::You && *me != Who::You {
-                    pushes.push(Push { from: me.clone(), body: format!("#{id}: {}", text.trim()) });
+                    pushes.push(Push::new(me, format!("#{id}: {}", text.trim()), Some(id)));
                 }
             }
+            Change::Deliver { note: text } => {
+                text_ok("the delivery (what changed, the commit, how it was checked)", &text, MAX_TEXT)?;
+                match &task.status {
+                    Status::Doing { by, .. } if by == me || *me == Who::You => {}
+                    Status::Doing { by, .. } => return Err(format!("#{id} is being done by {by}, not you")),
+                    other => return Err(format!("#{id} is {}; claim it first", other.word())),
+                }
+                let text = text.trim().to_string();
+                note(task, &format!("delivered: {text}"));
+                let first = text.lines().next().unwrap_or_default().chars().take(160).collect::<String>();
+                task.status = Status::Review { by: me.clone(), at: now, delivery: text };
+                pushes.push(Push { from: me.clone(), body: format!("#{id} delivered: {first}"), task: Some(id), category: "review" });
+            }
+            Change::Accept => {
+                let Status::Review { by, .. } = &task.status else {
+                    return Err(format!("#{id} is {}, not waiting for review", task.status.word()));
+                };
+                if task.branch.is_empty() {
+                    note(task, "accepted");
+                    task.status = Status::Done { at: now };
+                } else {
+                    // Done once the branch is merged (etd, Action::Merge).
+                    let machine = by.agent_parts().map(|(m, _)| m.to_string()).ok_or("the delivery has no agent to merge from")?;
+                    action = Some(Action::Merge { id, machine, project: task.project.clone(), branch: task.branch.clone() });
+                }
+            }
+            Change::Revise { text } => {
+                text_ok("the revision", &text, MAX_TEXT)?;
+                let Some((by, state, claude_session)) = reviewer else {
+                    return Err(format!("#{id} is {}, not waiting for review", task.status.word()));
+                };
+                note(task, &format!("revise: {}", text.trim()));
+                task.status = Status::Doing { by: by.clone(), since: now };
+                if let Some(budget) = task.budget.as_mut() {
+                    *budget = Budget { calls: 0, started: now, ..budget.clone() };
+                }
+                if let Some((machine, session)) = by.agent_parts().filter(|(m, s)| session_ok(m) && session_ok(s)) {
+                    let (machine, session) = (machine.to_string(), session.to_string());
+                    action = match state.as_str() {
+                        s if WAKEABLE.contains(&s) => Some(Action::Wake { machine, session }),
+                        // Its session ended (Autopilot ends it after a delivery): again, with its context.
+                        GONE | "" => {
+                            let resume = if session_ok(&claude_session) { claude_session } else { String::new() };
+                            Some(Action::Start { id, machine, session, resume })
+                        }
+                        // Working or at a prompt: it reads the message at its next stop.
+                        _ => None,
+                    };
+                }
+                message = Some((by, text.trim().to_string()));
+            }
+            Change::Auto { on } => task.auto = on,
+            Change::Priority { on } => task.priority = on,
         }
         task.updated = now;
-        Ok(Outcome { reply: Reply::Changed { task: task.clone() }, pushes, changed: true, action: None })
+        let task = task.clone();
+        if let Some((to, text)) = message {
+            self.next_message += 1;
+            let id = self.next_message;
+            self.messages.push(Message { id, from: me.clone(), to, task: Some(task.id), text, at: now, read: None });
+            if self.messages.len() > MAX_MESSAGES {
+                let extra = self.messages.len() - MAX_MESSAGES;
+                self.messages.drain(..extra);
+            }
+        }
+        Ok(Outcome { reply: Reply::Changed { task }, pushes, changed: true, action })
     }
 
     /// Drops old agents from the record, and the Live Activity records of
@@ -967,7 +1278,7 @@ mod tests {
         let mut board = Board::default();
         let out = add(&mut board, agent("claude", "nixos-config"), "trigkey", "Reconnect Spotify", Some("you"));
         assert_eq!(out.reply, Reply::Added { id: 1 });
-        assert_eq!(out.pushes, vec![Push { from: Who::Agent("trigkey/claude".into()), body: "#1 for you: Reconnect Spotify".into() }]);
+        assert_eq!(out.pushes, vec![Push::new(&Who::Agent("trigkey/claude".into()), "#1 for you: Reconnect Spotify".into(), Some(1))]);
         assert_eq!(board.tasks[0].project, "nixos-config", "the caller's project");
         assert!(board.agents.contains_key("trigkey/claude"), "the agent is registered");
         // The owner's own to-do: for them, and no push.
@@ -1109,7 +1420,7 @@ mod tests {
         assert!(error.contains("only the owner"), "{error}");
         let out = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "mac-mini".into() } }, "trigkey", 100);
         assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into() });
-        assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into() }));
+        assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
         assert_eq!(board.tasks[0].status, Status::Doing { by: Who::Agent("mac-mini/task-1".into()), since: 100 });
         let Reply::Error { error } = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "gmktec".into() } }, "trigkey", 110).reply
         else {

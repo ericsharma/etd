@@ -1,0 +1,864 @@
+//! Autopilot (et-ios docs/PLAN-autopilot.md): idle machines take Board tasks
+//! on their own, inside limits the owner set once. This is the record and its
+//! rules, with no I/O: each machine's capacity (its Claude login's usage, its
+//! slots, the owner's own activity), the owner's standing approvals, which
+//! tasks may run, and the dispatcher's choice. etd (`board.rs`) runs the
+//! dispatcher on the Board's machine and starts what it picks.
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::board::{session_ok, Action, Board, Note, Status, Task, Who, GONE};
+
+/// D4: start nothing at or above this much of the 5-hour window, in percent.
+pub const FIVE_HOUR_CEILING: f64 = 80.0;
+/// D4: the same for the weekly window.
+pub const WEEKLY_CEILING: f64 = 70.0;
+/// §3.1: a machine where the owner typed a prompt this recently is theirs.
+pub const OWNER_QUIET: u64 = 10 * 60;
+/// D2: tool calls per Autopilot task, then the handoff.
+pub const BUDGET_CALLS: u32 = 150;
+/// D2: wall time per Autopilot task.
+pub const BUDGET_SECS: u64 = 2 * 3600;
+/// D3: Autopilot agents at a time per machine.
+pub const SLOTS: u32 = 1;
+/// "Use it or lose it" (§3.1): a second slot when the 5-hour window resets in
+/// less than this with more than `LOSE_IT_LEFT` percent left.
+pub const LOSE_IT_SECS: u64 = 90 * 60;
+pub const LOSE_IT_LEFT: f64 = 40.0;
+/// A capacity report older than this says nothing: that machine starts nothing.
+pub const REPORT_FRESH: u64 = 20 * 60;
+/// An Autopilot session that no hook reported this long after its start
+/// did not start.
+pub const START_GRACE: u64 = 10 * 60;
+/// A standing approval's `per_day` counts starts in this window.
+const DAY: u64 = 24 * 3600;
+
+/// One usage window of a Claude login, as the usage API gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    /// Percent used.
+    pub used: f64,
+    /// When it resets, seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<u64>,
+}
+
+/// What a machine's etd reports about its Claude login (`Op::Capacity`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Capacity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<Window>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<Window>,
+    /// Why there is no usage (not logged in, the usage API failed), or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    /// When the report came.
+    #[serde(default)]
+    pub at: u64,
+    /// A usage limit an agent hit (its session said so): nothing starts here
+    /// until then.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub limited_until: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A standing approval (§3.2, D1): tasks of `project` may run on their own,
+/// `per_day` a day, until `until`. Only the owner makes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: u32,
+    pub project: String,
+    /// None: tasks for anyone.
+    #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
+    pub for_: Option<Who>,
+    pub per_day: u32,
+    /// Seconds since 1970; None: no end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    pub created: u64,
+    /// When it started tasks, the last day's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub starts: Vec<u64>,
+}
+
+impl Approval {
+    pub fn used_today(&self, now: u64) -> u32 {
+        self.starts.iter().filter(|t| now.saturating_sub(**t) < DAY).count() as u32
+    }
+
+    fn valid(&self, now: u64) -> bool {
+        self.until.is_none_or(|u| now < u)
+    }
+
+    fn matches(&self, task: &Task, now: u64) -> bool {
+        self.valid(now)
+            && self.project == task.project
+            && self.for_.as_ref().is_none_or(|w| *w == task.for_)
+            && self.used_today(now) < self.per_day
+    }
+}
+
+/// The Board's Autopilot state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Autopilot {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on: bool,
+    #[serde(default)]
+    pub next_approval: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<Approval>,
+    /// Each machine's last report, by its network name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machines: BTreeMap<String, Capacity>,
+    /// Slots per machine where not `SLOTS`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<String, u32>,
+}
+
+impl Autopilot {
+    pub fn is_default(&self) -> bool {
+        *self == Autopilot::default()
+    }
+}
+
+/// The budget of an Autopilot task (D2), while and after it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
+    /// Tool calls so far (the agent's hook reports them).
+    #[serde(default)]
+    pub calls: u32,
+    pub limit_calls: u32,
+    #[serde(default)]
+    pub limit_secs: u64,
+    /// When the agent started (again, after a revision).
+    pub started: u64,
+}
+
+impl Budget {
+    pub fn new(now: u64) -> Budget {
+        Budget { calls: 0, limit_calls: BUDGET_CALLS, limit_secs: BUDGET_SECS, started: now }
+    }
+}
+
+/// A machine in `Reply::Autopilot`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineView {
+    pub machine: String,
+    pub slots: u32,
+    /// The Autopilot tasks running there.
+    pub running: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<Window>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<Window>,
+    /// Nothing starts there until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until: Option<u64>,
+    /// Why nothing starts there now (paused, the owner is typing, no report),
+    /// or empty: a free slot or all slots in use.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
+/// A standing approval in `Reply::Autopilot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalView {
+    pub id: u32,
+    pub project: String,
+    #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
+    pub for_: Option<Who>,
+    pub per_day: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    pub used_today: u32,
+}
+
+/// The overview's short Autopilot line, for the widget and the Board's header.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub on: bool,
+    pub running: usize,
+    pub free: usize,
+}
+
+/// Why a machine starts nothing now, or how many it may start.
+#[derive(Debug, Clone, PartialEq)]
+enum Room {
+    Free(u32),
+    Full,
+    Paused { until: u64, why: String },
+    No(String),
+}
+
+fn pct(used: f64) -> String {
+    format!("{} %", used.round() as i64)
+}
+
+impl Board {
+    /// `machine/task-<id>` runs an Autopilot task: the task it does has a budget.
+    fn autopilot_task(&self, agent: &str) -> Option<&Task> {
+        let (_, session) = agent.split_once('/')?;
+        let id: u32 = session.strip_prefix("task-")?.parse().ok()?;
+        self.tasks.iter().find(|t| t.id == id && t.budget.is_some())
+    }
+
+    /// Autopilot tasks now running on `machine`.
+    pub fn running_on(&self, machine: &str) -> Vec<u32> {
+        self.tasks
+            .iter()
+            .filter(|t| t.budget.is_some())
+            .filter(|t| matches!(&t.status, Status::Doing { by, .. } if by.agent_parts().is_some_and(|(m, _)| m == machine)))
+            .map(|t| t.id)
+            .collect()
+    }
+
+    fn slots(&self, machine: &str) -> u32 {
+        self.autopilot.slots.get(machine).copied().unwrap_or(SLOTS)
+    }
+
+    /// The owner typed a prompt on `machine` in the last `OWNER_QUIET`.
+    fn owner_typing(&self, machine: &str, now: u64) -> bool {
+        self.agents.values().any(|a| {
+            a.machine == machine && a.prompted > 0 && now.saturating_sub(a.prompted) < OWNER_QUIET && self.autopilot_task(&a.name).is_none()
+        })
+    }
+
+    fn room(&self, machine: &str, now: u64) -> Room {
+        let Some(cap) = self.autopilot.machines.get(machine) else { return Room::No("no usage report".into()) };
+        if cap.limited_until > now {
+            return Room::Paused { until: cap.limited_until, why: "a usage limit was hit".into() };
+        }
+        if now.saturating_sub(cap.at) >= REPORT_FRESH {
+            return Room::No("no usage report in the last 20 min".into());
+        }
+        if !cap.error.is_empty() {
+            return Room::No(cap.error.clone());
+        }
+        let (Some(five), Some(week)) = (&cap.five_hour, &cap.weekly) else {
+            return Room::No("no usage windows in the report".into());
+        };
+        // A reset time in the past: the window has started again.
+        let live = |w: &Window| w.resets.is_none_or(|r| r > now);
+        if live(week) && week.used >= WEEKLY_CEILING {
+            return Room::Paused { until: week.resets.unwrap_or(0), why: format!("weekly window {} used", pct(week.used)) };
+        }
+        if live(five) && five.used >= FIVE_HOUR_CEILING {
+            return Room::Paused { until: five.resets.unwrap_or(0), why: format!("5-hour window {} used", pct(five.used)) };
+        }
+        if self.owner_typing(machine, now) {
+            return Room::No("you typed there in the last 10 min".into());
+        }
+        let mut slots = self.slots(machine);
+        let lose_it = live(five) && five.resets.is_some_and(|r| r.saturating_sub(now) < LOSE_IT_SECS) && 100.0 - five.used > LOSE_IT_LEFT;
+        if lose_it {
+            slots += 1;
+        }
+        let running = self.running_on(machine).len() as u32;
+        if running >= slots {
+            Room::Full
+        } else {
+            Room::Free(slots - running)
+        }
+    }
+
+    /// The approval that lets `task` run, or None; `Some(None)`: marked auto.
+    fn allowed(&self, task: &Task, now: u64) -> Option<Option<u32>> {
+        if task.auto {
+            return Some(None);
+        }
+        self.autopilot.approvals.iter().find(|a| a.matches(task, now)).map(|a| Some(a.id))
+    }
+
+    /// Tasks Autopilot may start now, in order (D5): open, for anyone (a task
+    /// for a named agent waits for it), its `after` tasks done, marked auto or
+    /// approved; priority first, then oldest.
+    pub fn eligible(&self, now: u64) -> Vec<&Task> {
+        let mut tasks: Vec<&Task> = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == Status::Open && t.for_ == Who::Anyone)
+            .filter(|t| t.after.iter().all(|a| self.tasks.iter().any(|d| d.id == *a && matches!(d.status, Status::Done { .. }))))
+            .filter(|t| self.allowed(t, now).is_some())
+            .collect();
+        tasks.sort_by_key(|t| (!t.priority, t.id));
+        tasks
+    }
+
+    /// Machines where `project` is checked out: an agent worked in it there.
+    fn has_project(&self, machine: &str, project: &str) -> bool {
+        project.is_empty() || self.agents.values().any(|a| a.machine == machine && a.project == project)
+    }
+
+    /// Another live agent works in `project` on `machine` (D6: then a worktree).
+    fn shared_repo(&self, machine: &str, project: &str, now: u64) -> bool {
+        !project.is_empty() && self.agents.values().any(|a| a.machine == machine && a.project == project && a.live(now))
+    }
+
+    /// The dispatcher (§3.3): tidies up Autopilot tasks whose session is
+    /// gone, then claims the next eligible tasks for free slots, best
+    /// machine first. Returns what etd must start, and whether the Board
+    /// changed. Does nothing while Autopilot is off, except tidying up.
+    pub fn dispatch(&mut self, now: u64) -> (Vec<Action>, bool) {
+        let mut changed = self.tidy(now);
+        if !self.autopilot.on {
+            return (vec![], changed);
+        }
+        let mut starts = vec![];
+        let mut free: BTreeMap<String, u32> = self
+            .autopilot
+            .machines
+            .keys()
+            .filter_map(|m| match self.room(m, now) {
+                Room::Free(n) if session_ok(m) => Some((m.clone(), n)),
+                _ => None,
+            })
+            .collect();
+        let ids: Vec<u32> = self.eligible(now).iter().map(|t| t.id).collect();
+        for id in ids {
+            if free.values().all(|n| *n == 0) {
+                break;
+            }
+            let task = self.tasks.iter().find(|t| t.id == id).expect("listed");
+            let headroom = |m: &str| self.autopilot.machines.get(m).and_then(|c| c.five_hour.as_ref()).map_or(100.0, |w| w.used);
+            // Best machine: has the repository, then the most headroom.
+            let Some(machine) = free
+                .iter()
+                .filter(|(m, n)| **n > 0 && self.has_project(m, &task.project))
+                .min_by(|(a, _), (b, _)| headroom(a).total_cmp(&headroom(b)))
+                .map(|(m, _)| m.clone())
+            else {
+                continue;
+            };
+            // An approval's count may have run out in this round.
+            let Some(approval) = self.allowed(task, now) else { continue };
+            let branch = if self.shared_repo(&machine, &task.project, now) { format!("task-{id}") } else { String::new() };
+            let used = headroom(&machine);
+            let session = format!("task-{id}");
+            let agent = Who::Agent(format!("{machine}/{session}"));
+            let why = match approval {
+                None => "marked auto".to_string(),
+                Some(a) => format!("standing approval {a}"),
+            };
+            let task = self.tasks.iter_mut().find(|t| t.id == id).expect("listed");
+            task.status = Status::Doing { by: agent, since: now };
+            task.budget = Some(Budget::new(now));
+            task.branch = branch.clone();
+            let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
+            task.notes.push(Note {
+                by: Who::You,
+                at: now,
+                text: format!("Autopilot started it on {machine} ({why}; 5h: {} used{place})", pct(used)),
+            });
+            task.updated = now;
+            if let Some(a) = approval.and_then(|a| self.autopilot.approvals.iter_mut().find(|x| x.id == a)) {
+                a.starts.retain(|t| now.saturating_sub(*t) < DAY);
+                a.starts.push(now);
+            }
+            *free.get_mut(&machine).expect("free") -= 1;
+            starts.push(Action::Start { id, machine, session, resume: String::new() });
+            changed = true;
+        }
+        (starts, changed)
+    }
+
+    /// Running Autopilot tasks whose session ended without delivering, or
+    /// never started: blocked, so the slot frees and the owner sees it.
+    fn tidy(&mut self, now: u64) -> bool {
+        let mut stuck = vec![];
+        for t in &self.tasks {
+            let (Some(_), Status::Doing { by, since }) = (&t.budget, &t.status) else { continue };
+            let agent = self.agents.get(&by.to_string());
+            let why = match agent {
+                Some(a) if a.state == GONE && a.seen >= *since => {
+                    "the Autopilot session ended without delivering (its transcript has the work)"
+                }
+                Some(a) if a.seen >= *since => continue,
+                _ if now.saturating_sub(*since) >= START_GRACE => "the Autopilot session did not start (no hook reported it in 10 min)",
+                _ => continue,
+            };
+            stuck.push((t.id, why));
+        }
+        for (id, why) in &stuck {
+            let task = self.tasks.iter_mut().find(|t| t.id == *id).expect("listed");
+            task.notes.push(Note { by: Who::You, at: now, text: format!("blocked: {why}") });
+            task.status = Status::Blocked { why: why.to_string() };
+            task.updated = now;
+        }
+        !stuck.is_empty()
+    }
+
+    pub fn machine_views(&self, now: u64) -> Vec<MachineView> {
+        self.autopilot
+            .machines
+            .iter()
+            .map(|(machine, cap)| {
+                let (paused_until, why) = match self.room(machine, now) {
+                    Room::Paused { until, why } => (Some(until).filter(|u| *u > 0), why),
+                    Room::No(why) => (None, why),
+                    Room::Free(_) | Room::Full => (None, String::new()),
+                };
+                MachineView {
+                    machine: machine.clone(),
+                    slots: self.slots(machine),
+                    running: self.running_on(machine),
+                    five_hour: cap.five_hour.clone(),
+                    weekly: cap.weekly.clone(),
+                    paused_until,
+                    why,
+                }
+            })
+            .collect()
+    }
+
+    pub fn approval_views(&self, now: u64) -> Vec<ApprovalView> {
+        self.autopilot
+            .approvals
+            .iter()
+            .filter(|a| a.valid(now))
+            .map(|a| ApprovalView {
+                id: a.id,
+                project: a.project.clone(),
+                for_: a.for_.clone(),
+                per_day: a.per_day,
+                until: a.until,
+                used_today: a.used_today(now),
+            })
+            .collect()
+    }
+
+    pub fn summary(&self, now: u64) -> Summary {
+        let running = self.tasks.iter().filter(|t| t.budget.is_some() && matches!(t.status, Status::Doing { .. })).count();
+        let free = if self.autopilot.on {
+            self.autopilot
+                .machines
+                .keys()
+                .map(|m| match self.room(m, now) {
+                    Room::Free(n) => n as usize,
+                    _ => 0,
+                })
+                .sum()
+        } else {
+            0
+        };
+        Summary { on: self.autopilot.on, running, free }
+    }
+}
+
+/// `2026-12-18T22:00:00.512+00:00` (or `Z`) to seconds since 1970.
+pub fn parse_time(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once(['T', ' '])?;
+    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time_end = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());
+    let (time, zone) = rest.split_at(time_end);
+    let mut t = time.splitn(3, ':');
+    let (h, min) = (t.next()?.parse::<i64>().ok()?, t.next()?.parse::<i64>().ok()?);
+    let sec = t.next().map(|s| s.split('.').next().unwrap_or("0").parse::<i64>().ok()).unwrap_or(Some(0))?;
+    let offset = match zone.chars().next() {
+        None | Some('Z' | 'z') => 0,
+        Some(sign) => {
+            let digits: String = zone[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+            let (oh, om) = (digits.get(..2)?.parse::<i64>().ok()?, digits.get(2..4).unwrap_or("00").parse::<i64>().ok()?);
+            let o = oh * 3600 + om * 60;
+            if sign == '-' {
+                -o
+            } else {
+                o
+            }
+        }
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + min * 60 + sec - offset).ok()
+}
+
+/// `2027-01-05`: the end of that day (UTC), for an approval's `until`.
+pub fn end_of_day(date: &str) -> Option<u64> {
+    parse_time(&format!("{}T00:00:00Z", date.trim())).map(|t| t + DAY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{Ask, Caller, Change, NewTask, Op, Outcome, Reply};
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn agent(session: &str, project: &str) -> Caller {
+        Caller::Agent { session: session.into(), claude_session: format!("{session}-uuid"), project: project.into(), cwd: String::new() }
+    }
+
+    fn you() -> Caller {
+        Caller::You { project: String::new() }
+    }
+
+    fn ask(board: &mut Board, by: Caller, machine: &str, op: Op, now: u64) -> Outcome {
+        board.apply(Ask { by, op }, machine, now)
+    }
+
+    fn add(board: &mut Board, title: &str, project: &str) -> u32 {
+        let task = NewTask {
+            title: title.into(),
+            body: String::new(),
+            project: Some(project.into()),
+            for_: Some(Who::Anyone),
+            after: vec![],
+            refs: vec![],
+        };
+        let Reply::Added { id } = ask(board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
+        id
+    }
+
+    fn report(board: &mut Board, machine: &str, five: f64, week: f64, now: u64) {
+        let op = Op::Capacity {
+            five_hour: Some(Window { used: five, resets: Some(now + 4 * 3600) }),
+            weekly: Some(Window { used: week, resets: Some(now + 5 * 86400) }),
+            error: String::new(),
+            limited_until: 0,
+        };
+        assert_eq!(ask(board, you(), machine, op, now).reply, Reply::Ok);
+    }
+
+    /// An agent seen in `project` on `machine`: the repository is there.
+    fn seen_in(board: &mut Board, machine: &str, session: &str, project: &str, state: &str, now: u64) {
+        ask(board, agent(session, project), machine, Op::Seen { state: state.into(), messages: false }, now);
+    }
+
+    fn change(board: &mut Board, by: Caller, machine: &str, id: u32, change: Change, now: u64) -> Outcome {
+        ask(board, by, machine, Op::Change { id, change }, now)
+    }
+
+    #[test]
+    fn times_parse() {
+        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_time("2026-12-18T22:00:00.512345+00:00"), Some(1_797_631_200));
+        assert_eq!(parse_time("2026-12-18T17:00:00-05:00"), Some(1_797_631_200));
+        assert_eq!(parse_time("2026-12-19T03:30:00+05:30"), Some(1_797_631_200));
+        assert_eq!(parse_time("soon"), None);
+        assert_eq!(end_of_day("2027-01-05"), Some(1_799_107_200 + 86400));
+    }
+
+    #[test]
+    fn nothing_runs_without_the_owners_consent() {
+        let mut board = Board::default();
+        let id = add(&mut board, "Bump deps", "et-ios");
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        seen_in(&mut board, "trigkey", "claude-a", "et-ios", GONE, NOW - 7200);
+        board.autopilot.on = true;
+        assert_eq!(board.dispatch(NOW).0, vec![], "D1: not auto, no approval");
+        // An agent can neither approve nor mark it auto.
+        let out = ask(
+            &mut board,
+            agent("x", "et-ios"),
+            "trigkey",
+            Op::Allow { project: "et-ios".into(), for_: None, per_day: 5, until: None },
+            NOW,
+        );
+        assert!(matches!(out.reply, Reply::Error { .. }));
+        let out = change(&mut board, agent("x", "et-ios"), "trigkey", id, Change::Auto { on: true }, NOW);
+        assert!(matches!(out.reply, Reply::Error { .. }));
+        let out = ask(&mut board, agent("x", "et-ios"), "trigkey", Op::AutopilotSet { on: false }, NOW);
+        assert!(matches!(out.reply, Reply::Error { .. }));
+        // The owner marks it auto: it starts, on the machine with the repository.
+        change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        let (starts, changed) = board.dispatch(NOW);
+        assert!(changed);
+        assert_eq!(starts, vec![Action::Start { id, machine: "trigkey".into(), session: format!("task-{id}"), resume: String::new() }]);
+        let task = &board.tasks[0];
+        assert_eq!(task.status, Status::Doing { by: Who::Agent(format!("trigkey/task-{id}")), since: NOW });
+        assert_eq!(task.budget, Some(Budget::new(NOW)));
+        assert_eq!(task.branch, format!("task-{id}"), "D6: the agent x is live in et-ios on trigkey");
+        assert!(task.notes[0].text.contains("Autopilot started it on trigkey (marked auto; 5h: 10 % used"), "{}", task.notes[0].text);
+        assert_eq!(board.dispatch(NOW + 60).0, vec![], "one slot (D3), in use");
+    }
+
+    #[test]
+    fn approvals_count_per_day_and_end() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        for m in ["trigkey", "gmktec", "mac-mini"] {
+            report(&mut board, m, 10.0, 10.0, NOW);
+            seen_in(&mut board, m, "old", "et-ios", GONE, NOW - 7200);
+        }
+        let until = NOW + 86400 * 3;
+        let Reply::Added { id: approval } =
+            ask(&mut board, you(), "trigkey", Op::Allow { project: "et-ios".into(), for_: None, per_day: 2, until: Some(until) }, NOW)
+                .reply
+        else {
+            panic!()
+        };
+        let a = add(&mut board, "One", "et-ios");
+        let b = add(&mut board, "Two", "et-ios");
+        let c = add(&mut board, "Three", "et-ios");
+        let other = add(&mut board, "Elsewhere", "nixos-config");
+        let (starts, _) = board.dispatch(NOW);
+        let ids: Vec<u32> = starts.iter().map(|s| if let Action::Start { id, .. } = s { *id } else { 0 }).collect();
+        assert_eq!(ids, vec![a, b], "2 a day, though 3 machines are free; {other} has no approval");
+        let Reply::Autopilot { approvals, next, machines, on } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW).reply else {
+            panic!()
+        };
+        assert!(on);
+        assert_eq!(approvals[0].used_today, 2);
+        assert_eq!(next, None, "{c} waits for tomorrow");
+        assert_eq!(machines.iter().map(|m| m.running.len()).sum::<usize>(), 2);
+        for m in ["trigkey", "gmktec", "mac-mini"] {
+            report(&mut board, m, 10.0, 10.0, NOW + 86400 + 1);
+        }
+        let (starts, _) = board.dispatch(NOW + 86400 + 1);
+        assert_eq!(starts.len(), 1, "a day later: {c}");
+        // Ended: nothing more; revoked: gone from the list.
+        let d = add(&mut board, "Four", "et-ios");
+        for m in ["trigkey", "gmktec", "mac-mini"] {
+            report(&mut board, m, 10.0, 10.0, until + 1);
+        }
+        assert_eq!(board.dispatch(until + 1).0, vec![], "#{d}: the approval ended");
+        assert_eq!(ask(&mut board, you(), "trigkey", Op::Revoke { id: approval }, NOW).reply, Reply::Ok);
+        assert!(board.autopilot.approvals.is_empty());
+    }
+
+    #[test]
+    fn capacity_decides_where_and_whether() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        let id = add(&mut board, "Task", "etd");
+        change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        seen_in(&mut board, "trigkey", "old", "etd", GONE, NOW - 7200);
+        seen_in(&mut board, "gmktec", "old", "etd", GONE, NOW - 7200);
+        // D4 ceilings.
+        report(&mut board, "trigkey", 85.0, 10.0, NOW);
+        report(&mut board, "gmktec", 30.0, 75.0, NOW);
+        assert_eq!(board.dispatch(NOW).0, vec![]);
+        let views = board.machine_views(NOW);
+        assert_eq!(views[0].machine, "gmktec");
+        assert_eq!(views[0].why, "weekly window 75 % used");
+        assert_eq!(views[0].paused_until, Some(NOW + 5 * 86400));
+        assert_eq!(views[1].why, "5-hour window 85 % used");
+        // The owner typing on the machine with headroom keeps it theirs.
+        report(&mut board, "gmktec", 30.0, 20.0, NOW);
+        report(&mut board, "trigkey", 50.0, 20.0, NOW);
+        seen_in(&mut board, "gmktec", "claude-mine", "etd", "working", NOW);
+        let (starts, _) = board.dispatch(NOW + 60);
+        assert!(matches!(&starts[..], [Action::Start { machine, .. }] if machine == "trigkey"), "{starts:?}");
+        assert_eq!(board.tasks[0].branch, "", "on trigkey no live agent is in etd");
+        // A stale report says nothing.
+        let id2 = add(&mut board, "Next", "etd");
+        change(&mut board, you(), "trigkey", id2, Change::Auto { on: true }, NOW);
+        assert_eq!(board.dispatch(NOW + REPORT_FRESH + 1).0, vec![]);
+        // Quiet for 10 minutes and fresh: gmktec, in a worktree (the owner's agent is in etd there).
+        report(&mut board, "gmktec", 30.0, 20.0, NOW + OWNER_QUIET);
+        let (starts, _) = board.dispatch(NOW + OWNER_QUIET);
+        assert!(matches!(&starts[..], [Action::Start { machine, .. }] if machine == "gmktec"), "{starts:?}");
+        assert_eq!(board.tasks[1].branch, format!("task-{id2}"), "D6");
+    }
+
+    #[test]
+    fn use_it_or_lose_it_opens_a_second_slot() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        seen_in(&mut board, "trigkey", "old", "etd", GONE, NOW - 7200);
+        for n in 0..3 {
+            let id = add(&mut board, &format!("T{n}"), "etd");
+            change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        }
+        let op = Op::Capacity {
+            five_hour: Some(Window { used: 30.0, resets: Some(NOW + 3600) }),
+            weekly: Some(Window { used: 10.0, resets: Some(NOW + 86400) }),
+            error: String::new(),
+            limited_until: 0,
+        };
+        ask(&mut board, you(), "trigkey", op, NOW);
+        assert_eq!(board.dispatch(NOW).0.len(), 2, "70 % left, resets in 1 h");
+    }
+
+    #[test]
+    fn priority_first_and_after_waits() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        let first = add(&mut board, "Old", "");
+        let urgent = add(&mut board, "Urgent", "");
+        for id in [first, urgent] {
+            change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        }
+        change(&mut board, you(), "trigkey", urgent, Change::Priority { on: true }, NOW);
+        let ids: Vec<u32> = board.eligible(NOW).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![urgent, first]);
+        let task = NewTask {
+            title: "Later".into(),
+            body: String::new(),
+            project: Some(String::new()),
+            for_: Some(Who::Anyone),
+            after: vec![first],
+            refs: vec![],
+        };
+        let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
+        change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
+        assert!(!board.eligible(NOW).iter().any(|t| t.id == later), "after #{first}");
+        // A task for a named agent waits for it (D5).
+        let task = NewTask {
+            title: "Mine".into(),
+            body: String::new(),
+            project: None,
+            for_: Some("trigkey/claude".parse().unwrap()),
+            after: vec![],
+            refs: vec![],
+        };
+        let Reply::Added { id: named } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
+        change(&mut board, you(), "trigkey", named, Change::Auto { on: true }, NOW);
+        assert!(!board.eligible(NOW).iter().any(|t| t.id == named));
+    }
+
+    #[test]
+    fn deliver_review_accept_and_revise() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        seen_in(&mut board, "trigkey", "old", "etd", GONE, NOW - 7200);
+        let id = add(&mut board, "Fix the hook", "etd");
+        change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        board.dispatch(NOW);
+        let me = agent(&format!("task-{id}"), "etd");
+        seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", "working", NOW + 5);
+        // Another agent cannot deliver it; the one doing it can.
+        let out = change(&mut board, agent("other", "etd"), "trigkey", id, Change::Deliver { note: "x".into() }, NOW + 10);
+        assert!(matches!(out.reply, Reply::Error { .. }));
+        assert_eq!(ask(&mut board, me.clone(), "trigkey", Op::Budget { calls: 40 }, NOW + 20).reply, Reply::Ok);
+        let out = change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Fixed in abc123\nTests pass".into() }, NOW + 30);
+        let push = &out.pushes[0];
+        assert_eq!(
+            (push.body.as_str(), push.task, push.category),
+            (format!("#{id} delivered: Fixed in abc123").as_str(), Some(id), "review")
+        );
+        let Reply::Changed { task } = out.reply else { panic!() };
+        assert_eq!(task.status.word(), "review");
+        assert_eq!(task.budget.as_ref().unwrap().calls, 40);
+        let Reply::Overview { review, autopilot, .. } = ask(&mut board, you(), "trigkey", Op::Overview, NOW + 40).reply else { panic!() };
+        assert_eq!(review.len(), 1);
+        assert_eq!(autopilot, Summary { on: true, running: 0, free: 1 }, "a delivery frees the slot");
+        // Only the owner accepts or revises.
+        let out = change(&mut board, me.clone(), "trigkey", id, Change::Accept, NOW + 50);
+        assert!(matches!(out.reply, Reply::Error { .. }));
+        // Revise while the agent is done at its prompt: wake it, with the text as a message.
+        seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", "done", NOW + 55);
+        let out = change(&mut board, you(), "trigkey", id, Change::Revise { text: "Also the Stop hook".into() }, NOW + 60);
+        assert_eq!(out.action, Some(Action::Wake { machine: "trigkey".into(), session: format!("task-{id}") }));
+        let Reply::Changed { task } = out.reply else { panic!() };
+        assert_eq!(task.status, Status::Doing { by: Who::Agent(format!("trigkey/task-{id}")), since: NOW + 60 });
+        assert_eq!(task.budget.as_ref().unwrap().calls, 0, "a revision gets a new budget");
+        let last = board.messages.last().unwrap();
+        assert_eq!((last.text.as_str(), last.task, last.from.clone()), ("Also the Stop hook", Some(id), Who::You));
+        // Delivered again; its session ended: Revise starts it again with its Claude session.
+        change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Both fixed".into() }, NOW + 70);
+        seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", GONE, NOW + 75);
+        let out = change(&mut board, you(), "trigkey", id, Change::Revise { text: "One more".into() }, NOW + 80);
+        assert_eq!(
+            out.action,
+            Some(Action::Start { id, machine: "trigkey".into(), session: format!("task-{id}"), resume: format!("task-{id}-uuid") })
+        );
+        change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Done".into() }, NOW + 90);
+        let out = change(&mut board, you(), "trigkey", id, Change::Accept, NOW + 100);
+        let Reply::Changed { task } = out.reply else { panic!() };
+        assert_eq!(task.status, Status::Done { at: NOW + 100 }, "on main: done at once");
+        assert_eq!(out.action, None);
+    }
+
+    #[test]
+    fn accept_of_a_branch_merges_first() {
+        let mut board = Board::default();
+        let id = add(&mut board, "Branch work", "etd");
+        let me = agent("task-1", "etd");
+        change(&mut board, me.clone(), "trigkey", id, Change::Claim, NOW);
+        board.tasks[0].branch = "task-1".into();
+        change(&mut board, me, "trigkey", id, Change::Deliver { note: "on task-1".into() }, NOW + 1);
+        let out = change(&mut board, you(), "trigkey", id, Change::Accept, NOW + 2);
+        assert_eq!(out.action, Some(Action::Merge { id, machine: "trigkey".into(), project: "etd".into(), branch: "task-1".into() }));
+        assert_eq!(board.tasks[0].status.word(), "review", "done after the merge");
+    }
+
+    #[test]
+    fn a_session_that_ends_without_delivering_is_blocked() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        let a = add(&mut board, "Ends early", "");
+        let b = add(&mut board, "Never starts", "");
+        for id in [a, b] {
+            change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        }
+        board.autopilot.slots.insert("trigkey".into(), 2);
+        assert_eq!(board.dispatch(NOW).0.len(), 2);
+        seen_in(&mut board, "trigkey", &format!("task-{a}"), "", "working", NOW + 10);
+        seen_in(&mut board, "trigkey", &format!("task-{a}"), "", GONE, NOW + 20);
+        let (_, changed) = board.dispatch(NOW + 30);
+        assert!(changed);
+        assert!(matches!(&board.tasks[0].status, Status::Blocked { why } if why.contains("ended without delivering")));
+        assert_eq!(board.tasks[1].status.word(), "doing", "still within the start grace");
+        report(&mut board, "trigkey", 10.0, 10.0, NOW + START_GRACE);
+        board.dispatch(NOW + START_GRACE);
+        assert!(matches!(&board.tasks[1].status, Status::Blocked { why } if why.contains("did not start")));
+    }
+
+    #[test]
+    fn a_hit_limit_pauses_and_agents_report_nothing_else() {
+        let mut board = Board::default();
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        let op = |limited_until| Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until };
+        let out = ask(&mut board, agent("a", ""), "trigkey", op(0), NOW);
+        assert!(matches!(out.reply, Reply::Error { .. }), "an agent does not report usage");
+        assert_eq!(ask(&mut board, agent("a", ""), "trigkey", op(NOW + 3600), NOW).reply, Reply::Ok);
+        let view = &board.machine_views(NOW)[0];
+        assert_eq!((view.paused_until, view.why.as_str()), (Some(NOW + 3600), "a usage limit was hit"));
+        assert!(view.five_hour.is_some(), "the usage stays");
+        report(&mut board, "trigkey", 10.0, 10.0, NOW + 60);
+        assert_eq!(board.machine_views(NOW + 60)[0].paused_until, Some(NOW + 3600), "a new report keeps the limit");
+        assert_eq!(board.machine_views(NOW + 3601)[0].paused_until, None);
+    }
+
+    #[test]
+    fn json_matches_the_apps_protocol() {
+        let review = Status::Review { by: Who::Agent("trigkey/task-3".into()), at: 5, delivery: "done".into() };
+        assert_eq!(serde_json::to_string(&review).unwrap(), r#"{"state":"review","by":"trigkey/task-3","at":5,"delivery":"done"}"#);
+        let change: Change = serde_json::from_str(r#"{"do":"revise","text":"more"}"#).unwrap();
+        assert_eq!(change, Change::Revise { text: "more".into() });
+        let op: Op = serde_json::from_str(r#"{"op":"allow","project":"et-ios","per_day":6,"until":1799280000}"#).unwrap();
+        assert_eq!(op, Op::Allow { project: "et-ios".into(), for_: None, per_day: 6, until: Some(1_799_280_000) });
+        assert_eq!(serde_json::from_str::<Op>(r#"{"op":"autopilot_set","on":true}"#).unwrap(), Op::AutopilotSet { on: true });
+        let view = MachineView {
+            machine: "trigkey".into(),
+            slots: 1,
+            running: vec![3],
+            five_hour: Some(Window { used: 34.0, resets: Some(9) }),
+            weekly: None,
+            paused_until: None,
+            why: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&view).unwrap(),
+            r#"{"machine":"trigkey","slots":1,"running":[3],"five_hour":{"used":34.0,"resets":9}}"#
+        );
+        // An older Board file and an older etd's task still decode.
+        let task: Task =
+            serde_json::from_str(r#"{"id":1,"title":"t","for":"anyone","status":{"state":"open"},"by":"you","created":1,"updated":1}"#)
+                .unwrap();
+        assert!(!task.auto && task.budget.is_none());
+    }
+}
