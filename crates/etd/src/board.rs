@@ -356,6 +356,10 @@ pub const USAGE: &str = "\
   etd task block N -m why
   etd task give N <you|anyone|agent>
   etd task note N -m text
+  etd task import [file.md…]   each `todo` row of a plan table (a table with a Status column; default:
+                               docs/*.md and plans/*.md of this repository) not on the Board yet
+                               becomes a task (Who C: for you; else anyone); `done` on it writes
+                               DONE back into the row here
   etd task start N [--on <machine>]
                                a new Claude Code agent works on N in the manymux session
                                task-N there (default: here); N is claimed for it (you only)
@@ -396,6 +400,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         ("task", ["start", _]) => Op::Start { id: id(1)?, on: args.on.clone().unwrap_or_default() },
         // Run by `start` in the new session: becomes claude.
         ("task", ["work", _]) => return work(paths, id(1)?).await,
+        ("task", ["import", files @ ..]) => return import(paths, files).await,
         ("task", [verb, _, ..]) => {
             let change = match *verb {
                 "claim" => Change::Claim,
@@ -411,13 +416,94 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         }
         _ => bail!("usage:\n{USAGE}"),
     };
+    let done = matches!(&op, Op::Change { change: Change::Done { .. }, .. });
     let reply = ask_as(paths, caller(), op).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&reply)?);
-        return Ok(());
+    } else {
+        print(&reply, &caller());
     }
-    print(&reply, &caller());
+    if let (true, Reply::Changed { task }) = (done, &reply) {
+        write_back(task);
+    }
     Ok(())
+}
+
+/// `etd task import`: see USAGE.
+async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let (root, project) = crate::plans::repo_of(&cwd).context("not in a git repository")?;
+    let files: Vec<PathBuf> = if files.is_empty() { crate::plans::plan_files(&root) } else { files.iter().map(|f| cwd.join(f)).collect() };
+    // Every task, closed ones too: the owner's list with `all`.
+    let owner = Caller::You { project: String::new() };
+    let Reply::Tasks { tasks: known } = ask_as(paths, owner, Op::List { all: true, for_: None, project: None }).await? else {
+        bail!("unexpected answer");
+    };
+    let (mut added, mut skipped) = (0, 0);
+    for file in files {
+        let Ok(md) = std::fs::read_to_string(&file) else { continue };
+        let rel = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
+        let stem = match file.file_stem().map(|s| s.to_string_lossy().into_owned()) {
+            Some(s) if s.eq_ignore_ascii_case("readme") => {
+                file.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or(s)
+            }
+            Some(s) => s,
+            None => continue,
+        };
+        for row in crate::plans::rows(&md).into_iter().filter(|r| r.is_todo()) {
+            let reference = crate::plans::row_ref(&rel, &row.id);
+            let on_board =
+                known.iter().find(|t| t.refs.contains(&reference) || (t.refs.contains(&rel) && t.title.contains(&format!("{}:", row.id))));
+            if let Some(t) = on_board {
+                println!("  on the Board as #{}: {stem} {}", t.id, row.id);
+                skipped += 1;
+                continue;
+            }
+            let mut refs = vec![reference];
+            if let Some(link) = row.link.as_ref().filter(|l| !l.contains("://")) {
+                let linked = file.parent().unwrap_or(&root).join(link);
+                refs.push(linked.strip_prefix(&root).unwrap_or(&linked).display().to_string());
+            }
+            let title: String = format!("{stem} {}: {}", row.id, row.work).chars().take(et_proto::board::MAX_TITLE).collect();
+            let task = NewTask {
+                title: title.clone(),
+                body: format!("From {rel}, row {}. `etd task done` writes DONE back into the row.", row.id),
+                project: Some(project.clone()),
+                for_: Some(if row.owners() { Who::You } else { Who::Anyone }),
+                after: vec![],
+                refs,
+            };
+            if let Reply::Added { id } = ask_as(paths, caller(), Op::Add { task }).await? {
+                println!("  #{id} {title}");
+                added += 1;
+            }
+        }
+    }
+    println!("{added} added, {skipped} already on the Board");
+    Ok(())
+}
+
+/// After `done`: a task from a plan row gets `DONE <date> (Board #N)` in that
+/// row, in this repository's working tree, if the file is here.
+fn write_back(task: &Task) {
+    let Some((root, _)) = std::env::current_dir().ok().and_then(|d| crate::plans::repo_of(&d)) else { return };
+    let note = task.notes.last().map(|n| n.text.as_str()).filter(|n| !n.is_empty() && n.chars().count() <= 60);
+    let status = match note {
+        Some(note) => format!("DONE {} (Board #{}: {note})", crate::plans::today(), task.id),
+        None => format!("DONE {} (Board #{})", crate::plans::today(), task.id),
+    };
+    for reference in &task.refs {
+        let Some((rel, id)) = reference.rsplit_once('#') else { continue };
+        let file = root.join(rel);
+        let Ok(md) = std::fs::read_to_string(&file) else { continue };
+        match crate::plans::set_status(&md, id, &status) {
+            Some(out) if out != md => match std::fs::write(&file, out) {
+                Ok(()) => println!("{rel} ({id}): {status}; commit it with your work"),
+                Err(e) => println!("{rel}: not written: {e}"),
+            },
+            _ => {}
+        }
+    }
 }
 
 /// `etd task work N`, in the session `etd task start` made: the task's

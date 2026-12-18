@@ -180,6 +180,51 @@ async fn agents_and_the_owner_share_one_board() {
         panic!()
     };
     assert_eq!(agents.iter().find(|a| a.agent.name == "laptop/work").unwrap().agent.state, "done");
+
+    // Plan tables: import the todo rows as the owner, once; done writes the row back.
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repo.path().join("docs")).unwrap();
+    let plan = repo.path().join("docs/PLAN-x.md");
+    std::fs::write(&plan, "| # | Work | Who | Status |\n|---|---|---|---|\n| X1 | Test on the phone | C | todo |\n| X2 | Build it | A | todo |\n| X3 | Old | A | DONE |\n").unwrap();
+    let etd = |args: &[&str]| {
+        let (home, args, dir) =
+            (laptop_files.path().to_path_buf(), args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), repo.path().to_path_buf());
+        async move {
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
+                .args(&args)
+                .current_dir(dir)
+                .env("ETD_HOME", home)
+                .env_remove("CLAUDECODE")
+                .env_remove("ETD_SOCKET")
+                .env_remove("ETD_BOARD")
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        }
+    };
+    let first = etd(&["task", "import"]).await;
+    assert!(first.contains("2 added, 0 already"), "{first}");
+    let again = etd(&["task", "import"]).await;
+    assert!(again.contains("0 added, 2 already"), "{again}");
+    let Reply::Tasks { tasks } =
+        board::ask_as(&hub_paths, Caller::You { project: String::new() }, Op::List { all: false, for_: None, project: None })
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    let x1 = tasks.iter().find(|t| t.title == "PLAN-x X1: Test on the phone").unwrap();
+    assert_eq!((x1.for_.clone(), x1.refs[0].as_str()), (Who::You, "docs/PLAN-x.md#X1"));
+    let x2 = tasks.iter().find(|t| t.title.starts_with("PLAN-x X2")).unwrap();
+    assert_eq!(x2.for_, Who::Anyone, "Who A: anyone");
+    let done = etd(&["task", "done", &x2.id.to_string(), "-m", "abc1234"]).await;
+    assert!(done.contains("docs/PLAN-x.md (X2): DONE"), "{done}");
+    let md = std::fs::read_to_string(&plan).unwrap();
+    assert!(md.contains(&format!("| X2 | Build it | A | DONE {} (Board #{}: abc1234) |", etd::plans::today(), x2.id)), "{md}");
+    assert!(md.contains("| X1 | Test on the phone | C | todo |"), "{md}");
 }
 
 /// A stand-in program on a machine's PATH: logs its arguments, fails on `fail`.

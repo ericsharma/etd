@@ -122,6 +122,8 @@ etd task start 5 --on mac-mini              a new Claude Code agent works on #5 
 etd tell mac-mini/task-5 "…" --wake         an agent done or idle at its prompt reads it now
 ```
 
+Plans: `etd task import` (in a repository) puts each `todo` row of a Markdown table with a Status column (in `docs/*.md` and `plans/*.md`) on the Board once: Who `C` is for you, other rows for anyone. `etd task done` on such a task writes `DONE <date> (Board #N)` back into the row, for the agent to commit with its work.
+
 `start` and `--wake` are yours only. `start` claims the task for the new agent before its session opens, so a second start is refused; if the start fails, the task is open again. `--wake` types one fixed line into the agent's session (never the message itself), and only when its hooks report it done or idle: an agent at a permission prompt is never typed into.
 
 Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval.

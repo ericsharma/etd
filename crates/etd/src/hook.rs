@@ -111,6 +111,7 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
                  - A thing only the owner can do (log in, approve, test hardware, run a denied deploy): `etd task add \"…\" --for you`, as well as saying it in your reply.\n\
                  - Before work, read `etd board`. Claim a task before you work on it (`etd task claim N`); at the end `etd task done N -m \"<commit or result>\"`.\n\
                  - Work for another agent: `etd task add \"…\" --for <machine>/<session>`. A short fact: `etd tell <agent> \"…\"`. Do not send a message only to say thanks.\n\
+                 - Plan tables with a Status column: `etd task import` puts new `todo` rows on the Board; `etd task done` writes DONE back into the row (commit it).\n\
                  - `etd task help` for the rest.\n"
             );
             let project = by.project();

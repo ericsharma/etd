@@ -16,6 +16,7 @@ pub mod mm;
 pub mod network;
 pub mod ops;
 pub mod pair;
+pub mod plans;
 pub mod portmap;
 pub mod proxy;
 pub mod server;
