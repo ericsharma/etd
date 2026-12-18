@@ -426,6 +426,7 @@ async fn autopilot_starts_delivers_and_merges() {
         weekly: Some(et_proto::autopilot::Window { used: 10.0, resets: None }),
         error: String::new(),
         limited_until: 0,
+        projects: vec!["proj".into()],
     };
     board::ask_as(&laptop_paths, owner(), usage(20.0)).await.unwrap();
     let Reply::Autopilot { on, machines, next, .. } = board::ask_as(&hub_paths, owner(), Op::Autopilot).await.unwrap() else { panic!() };

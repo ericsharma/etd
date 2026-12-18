@@ -406,6 +406,9 @@ pub enum Op {
         error: String,
         #[serde(default)]
         limited_until: u64,
+        /// Its git repositories (`~/<name>/.git`).
+        #[serde(default)]
+        projects: Vec<String>,
     },
     /// An Autopilot agent's hook: tool calls so far (D2).
     Budget {
@@ -895,7 +898,7 @@ impl Board {
                 }
                 Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
             }
-            Op::Capacity { five_hour, weekly, error, limited_until } => {
+            Op::Capacity { five_hour, weekly, error, limited_until, projects } => {
                 if *me != Who::You && limited_until <= now {
                     return Err("an agent reports only a usage limit it hit; etd reports the usage".into());
                 }
@@ -904,9 +907,8 @@ impl Board {
                     // From an agent's session: only the limit, the usage stays.
                     cap.limited_until = limited_until;
                 } else {
-                    let limited_until = cap.limited_until;
-                    *cap =
-                        Capacity { five_hour, weekly, error, at: now, limited_until: if limited_until > now { limited_until } else { 0 } };
+                    let limited_until = if cap.limited_until > now { cap.limited_until } else { 0 };
+                    *cap = Capacity { five_hour, weekly, error, at: now, limited_until, projects };
                 }
                 Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
             }
@@ -944,17 +946,19 @@ impl Board {
             );
         }
         // Revise: the agent that delivered, and how to reach it again.
+        let kept = self.task(id)?.budget.as_ref().map(|b| b.claude_session.clone()).unwrap_or_default();
         let reviewer = match &self.task(id)?.status {
             Status::Review { by, .. } => {
                 let agent = self.agents.get(&by.to_string());
                 Some((
                     by.clone(),
                     agent.map(|a| a.state.clone()).unwrap_or_default(),
-                    agent.map(|a| a.claude_session.clone()).unwrap_or_default(),
+                    agent.map(|a| a.claude_session.clone()).filter(|s| !s.is_empty()).unwrap_or(kept),
                 ))
             }
             _ => None,
         };
+        let my_session = self.agents.get(&me.to_string()).map(|a| a.claude_session.clone()).unwrap_or_default();
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked");
         let mut pushes = vec![];
         let mut action = None;
@@ -1047,6 +1051,9 @@ impl Board {
                 note(task, &format!("delivered: {text}"));
                 let first = text.lines().next().unwrap_or_default().chars().take(160).collect::<String>();
                 task.status = Status::Review { by: me.clone(), at: now, delivery: text };
+                if let Some(budget) = task.budget.as_mut().filter(|_| !my_session.is_empty()) {
+                    budget.claude_session = my_session;
+                }
                 pushes.push(Push { from: me.clone(), body: format!("#{id} delivered: {first}"), task: Some(id), category: "review" });
             }
             Change::Accept => {

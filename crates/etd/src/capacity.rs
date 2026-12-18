@@ -108,6 +108,18 @@ pub async fn read(env: &Env) -> Option<Usage> {
     })
 }
 
+/// The git repositories in the home folder: `~/<name>/.git` folders (a
+/// worktree's `.git` is a file: not listed), so Autopilot starts a task
+/// only where its repository is.
+pub fn projects() -> Vec<String> {
+    let Some(home) = dirs::home_dir() else { return vec![] };
+    let Ok(entries) = std::fs::read_dir(home) else { return vec![] };
+    let mut names: Vec<String> =
+        entries.flatten().filter(|e| e.path().join(".git").is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
 /// Every 5 minutes: this machine's usage to the Board's machine.
 pub async fn run(state: Arc<State>) {
     let mut said = false;
@@ -115,7 +127,13 @@ pub async fn run(state: Arc<State>) {
         let wait = match read(state.env()).await {
             None => EVERY,
             Some(usage) => {
-                let op = Op::Capacity { five_hour: usage.five_hour, weekly: usage.weekly, error: usage.error.clone(), limited_until: 0 };
+                let op = Op::Capacity {
+                    five_hour: usage.five_hour,
+                    weekly: usage.weekly,
+                    error: usage.error.clone(),
+                    limited_until: 0,
+                    projects: projects(),
+                };
                 let ask = Ask { by: Caller::You { project: String::new() }, op };
                 let json = serde_json::to_string(&ask).unwrap_or_default();
                 let reply =

@@ -336,7 +336,7 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
     // for an hour (the reset time is not in a form to read), and the owner sees why.
     if hit_limit(&last) {
         let until = config::now_secs() + 3600;
-        let op = Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until: until };
+        let op = Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until: until, projects: vec![] };
         let _ = board::ask_as(paths, by.clone(), op).await;
         if matches!(&task.status, Status::Doing { by, .. } if mine(by)) {
             let why = "Autopilot: a usage limit was hit mid-task; the session waits (after the reset: `etd tell <agent> \"go on\" --wake`)";

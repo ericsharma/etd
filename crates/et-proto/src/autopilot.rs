@@ -61,6 +61,9 @@ pub struct Capacity {
     /// until then.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub limited_until: u64,
+    /// The git repositories in its home folder (`~/<name>/.git`), by folder name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -141,11 +144,15 @@ pub struct Budget {
     pub limit_secs: u64,
     /// When the agent started (again, after a revision).
     pub started: u64,
+    /// The Claude session of its delivery, for a revision after its
+    /// session ended (the agent's record may be gone by then).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude_session: String,
 }
 
 impl Budget {
     pub fn new(now: u64) -> Budget {
-        Budget { calls: 0, limit_calls: BUDGET_CALLS, limit_secs: BUDGET_SECS, started: now }
+        Budget { calls: 0, limit_calls: BUDGET_CALLS, limit_secs: BUDGET_SECS, started: now, claude_session: String::new() }
     }
 }
 
@@ -293,9 +300,12 @@ impl Board {
         tasks
     }
 
-    /// Machines where `project` is checked out: an agent worked in it there.
+    /// `project` is checked out on `machine`: its etd lists it, or an agent
+    /// worked in it there.
     fn has_project(&self, machine: &str, project: &str) -> bool {
-        project.is_empty() || self.agents.values().any(|a| a.machine == machine && a.project == project)
+        project.is_empty()
+            || self.autopilot.machines.get(machine).is_some_and(|c| c.projects.iter().any(|p| p == project))
+            || self.agents.values().any(|a| a.machine == machine && a.project == project)
     }
 
     /// Another live agent works in `project` on `machine` (D6: then a worktree).
@@ -534,6 +544,7 @@ mod tests {
             weekly: Some(Window { used: week, resets: Some(now + 5 * 86400) }),
             error: String::new(),
             limited_until: 0,
+            projects: vec![],
         };
         assert_eq!(ask(board, you(), machine, op, now).reply, Reply::Ok);
     }
@@ -620,8 +631,16 @@ mod tests {
         assert_eq!(approvals[0].used_today, 2);
         assert_eq!(next, None, "{c} waits for tomorrow");
         assert_eq!(machines.iter().map(|m| m.running.len()).sum::<usize>(), 2);
+        // Old agent records are pruned by now: the repositories come from the reports.
         for m in ["trigkey", "gmktec", "mac-mini"] {
-            report(&mut board, m, 10.0, 10.0, NOW + 86400 + 1);
+            let op = Op::Capacity {
+                five_hour: Some(Window { used: 10.0, resets: None }),
+                weekly: Some(Window { used: 10.0, resets: None }),
+                error: String::new(),
+                limited_until: 0,
+                projects: vec!["et-ios".into()],
+            };
+            ask(&mut board, you(), m, op, NOW + 86400 + 1);
         }
         let (starts, _) = board.dispatch(NOW + 86400 + 1);
         assert_eq!(starts.len(), 1, "a day later: {c}");
@@ -671,6 +690,28 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_takes_only_tasks_of_repositories_it_has() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        let id = add(&mut board, "Task", "et-ios");
+        change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        report(&mut board, "gmktec", 5.0, 5.0, NOW);
+        let op = Op::Capacity {
+            five_hour: Some(Window { used: 50.0, resets: Some(NOW + 4 * 3600) }),
+            weekly: Some(Window { used: 10.0, resets: None }),
+            error: String::new(),
+            limited_until: 0,
+            projects: vec!["et-ios".into(), "etd".into()],
+        };
+        ask(&mut board, you(), "mac-mini", op, NOW);
+        let (starts, _) = board.dispatch(NOW);
+        assert!(
+            matches!(&starts[..], [Action::Start { machine, .. }] if machine == "mac-mini"),
+            "gmktec has more headroom, not the repository: {starts:?}"
+        );
+    }
+
+    #[test]
     fn use_it_or_lose_it_opens_a_second_slot() {
         let mut board = Board::default();
         board.autopilot.on = true;
@@ -684,6 +725,7 @@ mod tests {
             weekly: Some(Window { used: 10.0, resets: Some(NOW + 86400) }),
             error: String::new(),
             limited_until: 0,
+            projects: vec![],
         };
         ask(&mut board, you(), "trigkey", op, NOW);
         assert_eq!(board.dispatch(NOW).0.len(), 2, "70 % left, resets in 1 h");
@@ -821,7 +863,7 @@ mod tests {
     fn a_hit_limit_pauses_and_agents_report_nothing_else() {
         let mut board = Board::default();
         report(&mut board, "trigkey", 10.0, 10.0, NOW);
-        let op = |limited_until| Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until };
+        let op = |limited_until| Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until, projects: vec![] };
         let out = ask(&mut board, agent("a", ""), "trigkey", op(0), NOW);
         assert!(matches!(out.reply, Reply::Error { .. }), "an agent does not report usage");
         assert_eq!(ask(&mut board, agent("a", ""), "trigkey", op(NOW + 3600), NOW).reply, Reply::Ok);
