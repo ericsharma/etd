@@ -959,6 +959,16 @@ impl Board {
             _ => None,
         };
         let my_session = self.agents.get(&me.to_string()).map(|a| a.claude_session.clone()).unwrap_or_default();
+        // Another agent's claim lapses when its session ended, or when nobody
+        // has seen it for a day (an agent just started by Start is unknown at
+        // first: its claim counts from then). The owner's claim never does.
+        let lapsed = match &self.task(id)?.status {
+            Status::Doing { by: by @ Who::Agent(name), since } if by != me => match self.agents.get(name) {
+                Some(a) => a.state == GONE || now.saturating_sub(a.seen) >= AGENT_FRESH,
+                None => now.saturating_sub(*since) >= AGENT_FRESH,
+            },
+            _ => false,
+        };
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked");
         let mut pushes = vec![];
         let mut action = None;
@@ -974,7 +984,7 @@ impl Board {
                     return Err(format!("#{id} is {}; reopen it first", task.status.word()));
                 }
                 if let Status::Doing { by, since } = &task.status {
-                    if by != me {
+                    if by != me && !lapsed {
                         return Err(format!("#{id} is being done by {by} (since {since})"));
                     }
                 }
@@ -987,6 +997,10 @@ impl Board {
                 if !unfinished.is_empty() {
                     let list: Vec<String> = unfinished.iter().map(|a| format!("#{a}")).collect();
                     return Err(format!("#{id} comes after {}, not done yet", list.join(", ")));
+                }
+                if let (true, Status::Doing { by, .. }) = (lapsed, &task.status) {
+                    let text = format!("taken over from {by} (its session ended, or it was not seen for a day)");
+                    note(task, &text);
                 }
                 task.status = Status::Doing { by: me.clone(), since: now };
             }
@@ -1309,6 +1323,47 @@ mod tests {
         let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
         assert!(error.contains("reopen"), "{error}");
         assert_eq!(board.tasks[0].notes[0].text, "b80b7a4");
+    }
+
+    #[test]
+    fn a_claim_lapses_when_its_agent_is_gone_or_unseen() {
+        let mut board = Board::default();
+        let claim = |board: &mut Board, session: &str, now: u64| {
+            board.apply(Ask { by: agent(session, "etd"), op: Op::Change { id: 1, change: Change::Claim } }, "trigkey", now).reply
+        };
+        let report = |board: &mut Board, session: &str, state: &str, now: u64| {
+            board.apply(Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        };
+        add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+        assert!(matches!(claim(&mut board, "a", 100), Reply::Changed { .. }));
+        let Reply::Error { error } = claim(&mut board, "b", 200) else { panic!() };
+        assert!(error.contains("being done by trigkey/a"), "a live agent keeps its claim: {error}");
+        // a's session ends: b takes the task over, and the task says so.
+        report(&mut board, "a", GONE, 300);
+        let Reply::Changed { task } = claim(&mut board, "b", 400) else { panic!() };
+        assert_eq!(task.status, Status::Doing { by: Who::Agent("trigkey/b".into()), since: 400 });
+        assert!(task.notes.last().unwrap().text.starts_with("taken over from trigkey/a"), "{:?}", task.notes);
+        // b is not seen for a day: c may take it over.
+        let Reply::Error { .. } = claim(&mut board, "c", 400 + AGENT_FRESH - 1) else { panic!("a day has not passed") };
+        assert!(matches!(claim(&mut board, "c", 400 + AGENT_FRESH), Reply::Changed { .. }));
+        // An agent Start made is unknown at first: its claim holds for a day.
+        add(&mut board, you(), "trigkey", "Second", Some("anyone"));
+        board.apply(Ask { by: you(), op: Op::Start { id: 2, on: "gmktec".into() } }, "trigkey", 1000);
+        let take = |board: &mut Board, now: u64| {
+            board.apply(Ask { by: agent("d", "etd"), op: Op::Change { id: 2, change: Change::Claim } }, "trigkey", now).reply
+        };
+        let Reply::Error { error } = take(&mut board, 1001) else { panic!() };
+        assert!(error.contains("being done by gmktec/task-2"), "{error}");
+        assert!(matches!(take(&mut board, 1000 + AGENT_FRESH), Reply::Changed { .. }));
+        // The owner's claim never lapses.
+        add(&mut board, you(), "trigkey", "Mine", Some("anyone"));
+        board.apply(Ask { by: you(), op: Op::Change { id: 3, change: Change::Claim } }, "trigkey", 2000);
+        let Reply::Error { .. } = board
+            .apply(Ask { by: agent("e", "etd"), op: Op::Change { id: 3, change: Change::Claim } }, "trigkey", 2000 + 10 * AGENT_FRESH)
+            .reply
+        else {
+            panic!("the owner's claim holds")
+        };
     }
 
     #[test]
