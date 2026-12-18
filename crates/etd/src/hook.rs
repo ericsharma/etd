@@ -7,7 +7,7 @@
 //! - `Stop`: unread messages block the stop, so the agent reads them first.
 //!   At most `STOP_BLOCKS` times an hour per session: two agents must not
 //!   keep each other going. After that, messages wait for the next prompt.
-//! - `Notification`: needs-you. `SessionEnd`: idle.
+//! - `Notification`: needs-you. `SessionEnd`: gone, out of the overview.
 //!
 //! A hook must never hurt the agent: every failure is a silent exit 0, and
 //! all of it takes at most `LIMIT`.
@@ -175,7 +175,7 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             Ok(None)
         }
         "SessionEnd" => {
-            seen(paths, &by, "idle", false).await?;
+            seen(paths, &by, et_proto::board::GONE, false).await?;
             Ok(None)
         }
         _ => Ok(None),

@@ -16,6 +16,9 @@ const MAX_MESSAGES: usize = 2000;
 /// An agent not seen for this long leaves the overview and cannot be named
 /// by its machine alone.
 pub const AGENT_FRESH: u64 = 24 * 3600;
+/// The state of an agent whose session ended (`SessionEnd`): it leaves the
+/// overview at once. Any later request from it brings it back.
+pub const GONE: &str = "gone";
 
 /// Who did something, or whom a task or message is for. In JSON a string:
 /// `you`, `anyone`, or an agent `<machine>/<session>`.
@@ -172,9 +175,18 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
     pub seen: u64,
-    /// `working`, `needs-you`, `done`, `idle` (PLAN-multi-agent M3); empty: unknown.
+    /// `working`, `needs-you`, `done`, `idle` (PLAN-multi-agent M3), `gone`
+    /// (its session ended); empty: unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub state: String,
+}
+
+impl Agent {
+    /// In the overview and nameable by its machine alone: seen in the last
+    /// day, and its session has not ended.
+    pub fn live(&self, now: u64) -> bool {
+        self.state != GONE && now.saturating_sub(self.seen) < AGENT_FRESH
+    }
 }
 
 /// Who asks. The Board makes the agent's full name from the machine the
@@ -445,7 +457,9 @@ impl Board {
         let mut seen = false;
         if let Caller::Agent { claude_session, project, cwd, .. } = &ask.by {
             let name = me.to_string();
-            let state = self.agents.get(&name).map(|a| a.state.clone()).unwrap_or_default();
+            // A request from a gone agent: it is back (a resumed session), in
+            // a state its next hook reports.
+            let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE).unwrap_or_default();
             self.agents.insert(
                 name.clone(),
                 Agent {
@@ -477,7 +491,7 @@ impl Board {
                 let agents = self
                     .agents
                     .values()
-                    .filter(|a| now.saturating_sub(a.seen) < AGENT_FRESH)
+                    .filter(|a| a.live(now))
                     .map(|a| AgentView {
                         agent: a.clone(),
                         doing: self
@@ -748,6 +762,7 @@ impl Board {
             "working" => (None, format!("not woken: {to} is working; it reads the message when it stops")),
             "needs-you" => (None, format!("not woken: {to} waits on you in its session (a typed line could answer that prompt)")),
             "" => (None, format!("not woken: no hook has reported {to}'s state")),
+            GONE => (None, format!("not woken: {to}'s session has ended; it reads the message if it comes back")),
             other => (None, format!("not woken: {to} is {other}")),
         }
     }
@@ -756,7 +771,7 @@ impl Board {
         self.tasks.iter().find(|t| t.id == id).ok_or_else(|| format!("no task #{id}"))
     }
 
-    /// `me`, and a machine alone (its one agent seen in the last day), to
+    /// `me`, and a machine alone (its one live agent), to
     /// full names. An unknown `<machine>/<session>` stays: it may come later.
     pub fn resolve(&self, who: Who, me: &Who, now: u64) -> Result<Who, String> {
         let Who::Agent(name) = &who else { return Ok(who) };
@@ -766,7 +781,7 @@ impl Board {
         if name.contains('/') {
             return Ok(who);
         }
-        let found: Vec<&Agent> = self.agents.values().filter(|a| a.machine == *name && now.saturating_sub(a.seen) < AGENT_FRESH).collect();
+        let found: Vec<&Agent> = self.agents.values().filter(|a| a.machine == *name && a.live(now)).collect();
         match found.as_slice() {
             [one] => Ok(Who::Agent(one.name.clone())),
             [] => Err(format!("no agent seen on {name} in the last day; name one as <machine>/<session>")),
@@ -1032,5 +1047,33 @@ mod tests {
         assert_eq!(tell(&mut board, you()).action, Some(Action::Wake { machine: "mac-mini".into(), session: "work".into() }));
         let Reply::Error { error } = tell(&mut board, agent("other", "")).reply else { panic!() };
         assert!(error.contains("only the owner wakes"), "{error}");
+        report(&mut board, GONE);
+        let out = tell(&mut board, you());
+        assert_eq!(out.action, None, "an ended session has no prompt to type into");
+        let Reply::Told { wake, .. } = out.reply else { panic!() };
+        assert!(wake.contains("session has ended"), "{wake}");
+    }
+
+    #[test]
+    fn a_gone_agent_leaves_the_overview_until_it_comes_back() {
+        let mut board = Board::default();
+        let names = |board: &mut Board| {
+            let Reply::Overview { agents, .. } = board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 120).reply else { panic!() };
+            agents.into_iter().map(|a| a.agent.name).collect::<Vec<_>>()
+        };
+        let report = |board: &mut Board, session: &str, state: &str| {
+            board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100);
+        };
+        report(&mut board, "claude-1234abcd", "idle");
+        report(&mut board, "task-7", "working");
+        assert_eq!(names(&mut board), ["trigkey/claude-1234abcd", "trigkey/task-7"]);
+        report(&mut board, "claude-1234abcd", GONE);
+        assert_eq!(names(&mut board), ["trigkey/task-7"], "SessionEnd hides it at once, not after a day");
+        assert_eq!(board.resolve("trigkey".parse().unwrap(), &Who::You, 120), Ok("trigkey/task-7".parse().unwrap()));
+        // A resumed session: any request brings it back, its state unknown
+        // until its next hook.
+        board.apply(Ask { by: agent("claude-1234abcd", ""), op: Op::Inbox { peek: true } }, "trigkey", 110);
+        assert_eq!(board.agents["trigkey/claude-1234abcd"].state, "");
+        assert_eq!(names(&mut board), ["trigkey/claude-1234abcd", "trigkey/task-7"]);
     }
 }
