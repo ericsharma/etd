@@ -53,27 +53,49 @@ pub fn parse(json: &str) -> Usage {
     Usage { five_hour: None, weekly: None, error, rate_limited: v["error"]["type"] == "rate_limit_error" }
 }
 
-/// The Claude login's access token: `~/.claude/.credentials.json`, or on
-/// macOS the keychain item Claude Code keeps. None: no Claude login here.
+/// The Claude login's access token: `~/.claude/.credentials.json`, and on
+/// macOS also the keychain item Claude Code keeps. None: no Claude login here.
+/// On macOS Claude Code refreshes the keychain item, so a credentials file
+/// left there goes stale: the login with the later `expiresAt` wins.
 async fn token(env: &Env) -> Option<String> {
     let home = dirs::home_dir()?;
-    let creds = match std::fs::read_to_string(home.join(".claude/.credentials.json")) {
-        Ok(text) => text,
-        Err(_) if cfg!(target_os = "macos") => {
-            let out = Command::new("security")
-                .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
-                .env_clear()
-                .envs(env)
-                .stdin(Stdio::null())
-                .output()
-                .await
-                .ok()?;
-            String::from_utf8(out.stdout).ok()?
-        }
-        Err(_) => return None,
-    };
-    let v: serde_json::Value = serde_json::from_str(creds.trim()).ok()?;
-    v["claudeAiOauth"]["accessToken"].as_str().filter(|t| !t.is_empty()).map(String::from)
+    let file = std::fs::read_to_string(home.join(".claude/.credentials.json")).ok();
+    let keychain = if cfg!(target_os = "macos") { keychain(env).await } else { None };
+    best(keychain.as_deref(), file.as_deref())
+}
+
+/// The macOS keychain item Claude Code keeps its login in.
+async fn keychain(env: &Env) -> Option<String> {
+    let out = Command::new("security")
+        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// A login's access token and its `expiresAt` (ms; 0 when not given).
+fn login(text: &str) -> Option<(String, i64)> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let oauth = &v["claudeAiOauth"];
+    let token = oauth["accessToken"].as_str().filter(|t| !t.is_empty())?;
+    Some((token.to_string(), oauth["expiresAt"].as_i64().unwrap_or(0)))
+}
+
+/// Of the logins found, the token that expires last; on a tie the first
+/// (the keychain's).
+fn best(first: Option<&str>, second: Option<&str>) -> Option<String> {
+    match (first.and_then(login), second.and_then(login)) {
+        (Some(a), Some(b)) => Some(if b.1 > a.1 { b.0 } else { a.0 }),
+        (a, b) => a.or(b).map(|l| l.0),
+    }
 }
 
 /// Asks the usage API with `token`; curl reads the header from stdin.
@@ -170,5 +192,17 @@ mod tests {
         assert!(limited.rate_limited);
         assert_eq!(limited.error, "Rate limited");
         assert_eq!(parse("<html>").error, "the usage API gave no JSON");
+    }
+
+    #[test]
+    fn the_later_login_wins() {
+        let at = |token: &str, expires: i64| format!(r#"{{"claudeAiOauth":{{"accessToken":"{token}","expiresAt":{expires}}}}}"#);
+        let (fresh, stale) = (at("fresh", 2_000), at("stale", 1_000));
+        assert_eq!(best(Some(&fresh), Some(&stale)).as_deref(), Some("fresh"));
+        assert_eq!(best(Some(&stale), Some(&fresh)).as_deref(), Some("fresh"));
+        assert_eq!(best(Some(&at("keychain", 5)), Some(&at("file", 5))).as_deref(), Some("keychain"));
+        assert_eq!(best(None, Some(&stale)).as_deref(), Some("stale"));
+        assert_eq!(best(Some("not json"), Some(&stale)).as_deref(), Some("stale"));
+        assert_eq!(best(None, None), None);
     }
 }
