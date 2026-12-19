@@ -62,6 +62,9 @@ struct Event {
     /// The session's transcript (JSON lines), for the handoff note.
     #[serde(default)]
     transcript_path: String,
+    /// `SessionStart`: `startup`, `resume`, `clear` or `compact`.
+    #[serde(default)]
+    source: String,
 }
 
 /// `etd hook claude`: never an error.
@@ -145,6 +148,7 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             }
             let line = |t: &et_proto::board::Task| {
                 let state = match &t.status {
+                    Status::Starting { by, .. } => format!(", starting for {by}"),
                     Status::Doing { by, .. } => format!(", doing by {by}"),
                     Status::Blocked { why } => format!(", blocked: {why}"),
                     _ => String::new(),
@@ -162,6 +166,16 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
                 text.push_str(&messages_text(&messages));
             }
             if let Some(ap) = Autopilot::from_env() {
+                // A new claude process for the task: the Board must show the
+                // task as this agent's (its first report just made it doing).
+                let fresh = matches!(event.source.as_str(), "startup" | "resume");
+                if let Ok(Reply::Task { task, .. }) = board::ask_as(paths, by.clone(), Op::Show { id: ap.task }).await {
+                    if let Some(why) = not_mine(&task, &me, fresh) {
+                        mark_stale(paths, &event.session_id);
+                        end_later(session_of(&by));
+                        return Ok(Some(context("SessionStart", stop_text(ap.task, &why))));
+                    }
+                }
                 text.push_str(&autopilot_rules(ap.task, &ap.branch));
                 // Its budget runs from its first prompt; a resumed session keeps its count.
                 let mut budget = Spent::load(paths, ap.task);
@@ -173,8 +187,13 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             Ok(Some(context("SessionStart", text)))
         }
         "UserPromptSubmit" => {
-            // A new prompt (the task, or a revision): a new budget.
             if let Some(ap) = Autopilot::from_env() {
+                // One agent at a time: no work on a task that is not this one's.
+                if let Some(why) = refused(paths, &by, &event.session_id, ap.task).await {
+                    end_later(session_of(&by));
+                    return Ok(Some(serde_json::json!({ "decision": "block", "reason": stop_text(ap.task, &why) }).to_string()));
+                }
+                // A new prompt (the task, or a revision): a new budget.
                 Spent { started: config::now_secs(), ..Spent::default() }.save(paths, ap.task);
             }
             let messages = seen(paths, &by, "working", true).await?;
@@ -210,6 +229,62 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
         }
         _ => Ok(None),
     }
+}
+
+/// Why the Autopilot agent `me` must not work on `task`, or None. Another
+/// agent has it; or, `strict` (a new claude process for it), it is not
+/// `me`'s at all: its start was blocked after 10 min with no report (a
+/// prompt held the session), or it was taken back meanwhile.
+fn not_mine(task: &et_proto::board::Task, me: &Who, strict: bool) -> Option<String> {
+    match task.status.holder() {
+        Some(holder) if holder == me => None,
+        Some(holder) => Some(format!("{holder} has it now")),
+        None if strict => Some(format!("it is {} now, not yours", task.status.word())),
+        None => None,
+    }
+}
+
+/// `UserPromptSubmit` in an Autopilot session: why the prompt must not run,
+/// or None. A session that `SessionStart` found stale stays so; else only
+/// another agent holding the task stops it (blocked and waiting for the
+/// owner's answer, it goes on).
+async fn refused(paths: &Paths, by: &Caller, session_id: &str, id: u32) -> Option<String> {
+    if is_stale(paths, session_id) {
+        return Some("this session was not started for its current run".into());
+    }
+    let Ok(Reply::Overview { me, .. }) = board::ask_as(paths, by.clone(), Op::Overview).await else { return None };
+    let Ok(Reply::Task { task, .. }) = board::ask_as(paths, by.clone(), Op::Show { id }).await else { return None };
+    not_mine(&task, &me, false)
+}
+
+fn session_of(by: &Caller) -> &str {
+    match by {
+        Caller::Agent { session, .. } => session,
+        Caller::You { .. } => "",
+    }
+}
+
+fn stop_text(id: u32, why: &str) -> String {
+    format!(
+        "STOP. This session was started as the Autopilot agent for Board task #{id}, but the task is not yours: {why}. \
+         One agent works on a task at a time. Do no work on it: no file changes, no commits, no `etd task` changes. \
+         End your turn now; this session ends."
+    )
+}
+
+fn stale_file(paths: &Paths, session_id: &str) -> Option<PathBuf> {
+    et_proto::board::session_ok(session_id).then(|| paths.state.join("autopilot-stale").join(session_id))
+}
+
+fn mark_stale(paths: &Paths, session_id: &str) {
+    if let Some(file) = stale_file(paths, session_id) {
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, b"");
+    }
+}
+
+fn is_stale(paths: &Paths, session_id: &str) -> bool {
+    stale_file(paths, session_id).is_some_and(|f| f.exists())
 }
 
 /// An Autopilot session's task and limits, from the environment `etd task
@@ -650,6 +725,45 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/x\n").unwrap();
         assert_eq!(board::project_of(&sub), "x");
+    }
+
+    #[test]
+    fn an_autopilot_session_works_only_on_its_own_task() {
+        let me = Who::Agent("gmktec/task-7".into());
+        let other = Who::Agent("mac-mini/task-7".into());
+        let mut task = et_proto::board::Task {
+            id: 7,
+            title: "t".into(),
+            body: String::new(),
+            project: String::new(),
+            for_: Who::Anyone,
+            status: Status::Doing { by: me.clone(), since: 1 },
+            by: Who::You,
+            created: 1,
+            updated: 1,
+            after: vec![],
+            refs: vec![],
+            notes: vec![],
+            auto: false,
+            priority: false,
+            branch: String::new(),
+            budget: None,
+        };
+        assert_eq!(not_mine(&task, &me, true), None);
+        task.status = Status::Starting { by: other.clone(), since: 1 };
+        assert!(not_mine(&task, &me, false).unwrap().contains("mac-mini/task-7"), "another agent has it");
+        // Blocked: a new process for it is stale (its start timed out); a
+        // prompt in a waiting session (the owner's answer) goes on.
+        task.status = Status::Blocked { why: "did not start".into() };
+        assert!(not_mine(&task, &me, true).unwrap().contains("blocked"));
+        assert_eq!(not_mine(&task, &me, false), None);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        assert!(!is_stale(&paths, "0b1c-uuid"));
+        mark_stale(&paths, "0b1c-uuid");
+        assert!(is_stale(&paths, "0b1c-uuid") && !is_stale(&paths, "other"));
+        mark_stale(&paths, "../escape");
+        assert!(!dir.path().parent().unwrap().join("escape").exists(), "a session id is a file name only");
     }
 
     #[test]

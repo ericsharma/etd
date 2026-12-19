@@ -88,6 +88,15 @@ impl Who {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum Status {
     Open,
+    /// Claimed for an agent that Autopilot or `etd task start` started and
+    /// that has not reported yet: its first Board request makes it doing.
+    /// Nobody else takes it meanwhile. No report in `START_GRACE`: blocked,
+    /// and etd ends that session, so it cannot wake up later as a second
+    /// agent on the task.
+    Starting {
+        by: Who,
+        since: u64,
+    },
     Doing {
         by: Who,
         since: u64,
@@ -114,6 +123,7 @@ impl Status {
     pub fn word(&self) -> &'static str {
         match self {
             Status::Open => "open",
+            Status::Starting { .. } => "starting",
             Status::Doing { .. } => "doing",
             Status::Review { .. } => "review",
             Status::Blocked { .. } => "blocked",
@@ -127,11 +137,19 @@ impl Status {
         matches!(self, Status::Done { .. } | Status::Dropped { .. })
     }
 
+    /// The one agent (or the owner) the task is claimed for: starting or doing.
+    pub fn holder(&self) -> Option<&Who> {
+        match self {
+            Status::Starting { by, .. } | Status::Doing { by, .. } => Some(by),
+            _ => None,
+        }
+    }
+
     /// For sorting: what moves first.
     fn rank(&self) -> u8 {
         match self {
             Status::Review { .. } => 0,
-            Status::Doing { .. } => 1,
+            Status::Starting { .. } | Status::Doing { .. } => 1,
             Status::Open => 2,
             Status::Blocked { .. } => 3,
             Status::Done { .. } => 4,
@@ -526,6 +544,9 @@ pub enum Action {
     /// checkout `~/<project>` on `machine`, then the task is done. On
     /// failure it goes back to its agent to rebase.
     Merge { id: u32, machine: String, project: String, branch: String },
+    /// End the manymux `session` on `machine`: an Autopilot start that never
+    /// reported (it must not wake up later beside the task's next agent).
+    End { machine: String, session: String },
 }
 
 /// What a request did.
@@ -653,6 +674,18 @@ impl Board {
                 },
             );
             seen = true;
+            // Its first request: the agent a task was started for runs. A
+            // "gone" report is never that: it comes from an earlier session
+            // by the same name, ended for this start (`Op::Seen` drops it).
+            let gone = matches!(&ask.op, Op::Seen { state, .. } if state == GONE);
+            for task in self.tasks.iter_mut().filter(|_| !gone) {
+                if let Status::Starting { by, since } = &task.status {
+                    if *by == me {
+                        task.status = Status::Doing { by: me.clone(), since: *since };
+                        task.updated = now;
+                    }
+                }
+            }
         }
         let mut out = match self.op(&me, &ask.by, machine, ask.op, now) {
             Ok(out) => out,
@@ -678,7 +711,7 @@ impl Board {
                         doing: self
                             .tasks
                             .iter()
-                            .filter(|t| matches!(&t.status, Status::Doing { by, .. } if by.to_string() == a.name))
+                            .filter(|t| t.status.holder().is_some_and(|by| by.to_string() == a.name))
                             .map(|t| (t.id, t.title.clone()))
                             .collect(),
                     })
@@ -804,6 +837,7 @@ impl Board {
                 let claimed = self.change(&agent, id, Change::Claim, now)?;
                 let mut out = claimed;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    task.status = Status::Starting { by: agent, since: now };
                     task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session})") });
                 }
                 out.pushes.clear();
@@ -826,6 +860,10 @@ impl Board {
                 let Who::Agent(name) = me else {
                     return Err("only an agent reports its state".into());
                 };
+                if state == GONE && self.tasks.iter().any(|t| matches!(&t.status, Status::Starting { by, .. } if by == me)) {
+                    // An earlier session by this name ended; the new one starts.
+                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
+                }
                 if let Some(agent) = self.agents.get_mut(name) {
                     // Only `UserPromptSubmit` reports working: a typed prompt.
                     if state == "working" {
@@ -971,12 +1009,20 @@ impl Board {
         // has seen it for a day (an agent just started by Start is unknown at
         // first: its claim counts from then). The owner's claim never does.
         let lapsed = match &self.task(id)?.status {
+            // Not reported yet: an agent by that name is an earlier session.
+            Status::Starting { by, since } if by != me => now.saturating_sub(*since) >= AGENT_FRESH,
             Status::Doing { by: by @ Who::Agent(name), since } if by != me => match self.agents.get(name) {
                 Some(a) => a.state == GONE || now.saturating_sub(a.seen) >= AGENT_FRESH,
                 None => now.saturating_sub(*since) >= AGENT_FRESH,
             },
             _ => false,
         };
+        // One agent at a time: while its claim holds, only that agent or the
+        // owner takes the task from it (reopen, give, block), or the Board
+        // could start a second agent on it.
+        let held = self.task(id)?.status.holder().filter(|by| *by != me && !lapsed && *me != Who::You).cloned();
+        let refuse =
+            |verb: &str, by: &Who| Err(format!("#{id} is being done by {by}: only it or the owner can {verb} it (`etd tell {by} \"…\"`)"));
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked");
         let mut pushes = vec![];
         let mut action = None;
@@ -991,10 +1037,14 @@ impl Board {
                 if task.status.closed() {
                     return Err(format!("#{id} is {}; reopen it first", task.status.word()));
                 }
-                if let Status::Doing { by, since } = &task.status {
-                    if by != me && !lapsed {
+                match &task.status {
+                    Status::Starting { by, since } if by != me && !lapsed => {
+                        return Err(format!("#{id} is starting for {by} (since {since})"));
+                    }
+                    Status::Doing { by, since } if by != me && !lapsed => {
                         return Err(format!("#{id} is being done by {by} (since {since})"));
                     }
+                    _ => {}
                 }
                 if matches!(task.status, Status::Review { .. }) && *me != Who::You {
                     return Err(format!("#{id} waits for the owner's review (Accept or Revise)"));
@@ -1006,7 +1056,7 @@ impl Board {
                     let list: Vec<String> = unfinished.iter().map(|a| format!("#{a}")).collect();
                     return Err(format!("#{id} comes after {}, not done yet", list.join(", ")));
                 }
-                if let (true, Status::Doing { by, .. }) = (lapsed, &task.status) {
+                if let (true, Some(by)) = (lapsed, task.status.holder()) {
                     let text = format!("taken over from {by} (its session ended, or it was not seen for a day)");
                     note(task, &text);
                 }
@@ -1025,6 +1075,9 @@ impl Board {
             }
             Change::Block { why } => {
                 text_ok("the reason", &why, MAX_TEXT)?;
+                if let Some(by) = &held {
+                    return refuse("block", by);
+                }
                 if task.status.closed() {
                     return Err(format!("#{id} is {}; reopen it first", task.status.word()));
                 }
@@ -1034,6 +1087,9 @@ impl Board {
             Change::Reopen => {
                 if task.status == Status::Open {
                     return Err(format!("#{id} is already open"));
+                }
+                if let Some(by) = &held {
+                    return refuse("reopen", by);
                 }
                 task.status = Status::Open;
             }
@@ -1045,9 +1101,12 @@ impl Board {
                 task.status = Status::Dropped { at: now };
             }
             Change::Give { .. } => {
+                if let Some(by) = &held {
+                    return refuse("give", by);
+                }
                 let to = to.expect("resolved above");
                 note(task, &format!("given to {to}"));
-                if matches!(task.status, Status::Doing { .. }) {
+                if task.status.holder().is_some() {
                     task.status = Status::Open;
                 }
                 if to == Who::You && *me != Who::You {
@@ -1108,6 +1167,7 @@ impl Board {
                         // Its session ended (Autopilot ends it after a delivery): again, with its context.
                         GONE | "" => {
                             let resume = if session_ok(&claude_session) { claude_session } else { String::new() };
+                            task.status = Status::Starting { by: by.clone(), since: now };
                             Some(Action::Start { id, machine, session, resume })
                         }
                         // Working or at a prompt: it reads the message at its next stop.
@@ -1135,6 +1195,30 @@ impl Board {
 
     /// Drops old agents from the record, and the Live Activity records of
     /// agents it no longer has (iOS ends those within 8 h). True if any went.
+    /// Sessions an earlier agent of task `id` may still run in
+    /// (`<machine>/task-<id>`, not known to have ended): etd ends them before
+    /// the task's next agent starts, so the task never has two.
+    pub fn earlier_sessions(&self, id: u32) -> Vec<(String, String)> {
+        let session = format!("task-{id}");
+        self.agents
+            .values()
+            .filter(|a| a.state != GONE)
+            .filter_map(|a| a.name.split_once('/').filter(|(_, s)| *s == session))
+            .map(|(m, s)| (m.to_string(), s.to_string()))
+            .collect()
+    }
+
+    /// etd ended `<machine>/<session>`: its agent is gone. True if the Board changed.
+    pub fn ended(&mut self, machine: &str, session: &str) -> bool {
+        match self.agents.get_mut(&format!("{machine}/{session}")) {
+            Some(a) if a.state != GONE => {
+                a.state = GONE.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn prune(&mut self, now: u64) -> bool {
         let (agents, live) = (self.agents.len(), self.live.len());
         self.agents.retain(|_, a| {
@@ -1361,7 +1445,7 @@ mod tests {
             board.apply(Ask { by: agent("d", "etd"), op: Op::Change { id: 2, change: Change::Claim } }, "trigkey", now).reply
         };
         let Reply::Error { error } = take(&mut board, 1001) else { panic!() };
-        assert!(error.contains("being done by gmktec/task-2"), "{error}");
+        assert!(error.contains("starting for gmktec/task-2"), "{error}");
         assert!(matches!(take(&mut board, 1000 + AGENT_FRESH), Reply::Changed { .. }));
         // The owner's claim never lapses.
         add(&mut board, you(), "trigkey", "Mine", Some("anyone"));
@@ -1491,12 +1575,12 @@ mod tests {
         let out = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "mac-mini".into() } }, "trigkey", 100);
         assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into() });
         assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
-        assert_eq!(board.tasks[0].status, Status::Doing { by: Who::Agent("mac-mini/task-1".into()), since: 100 });
+        assert_eq!(board.tasks[0].status, Status::Starting { by: Who::Agent("mac-mini/task-1".into()), since: 100 });
         let Reply::Error { error } = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "gmktec".into() } }, "trigkey", 110).reply
         else {
             panic!()
         };
-        assert!(error.contains("being done by mac-mini/task-1"), "{error}");
+        assert!(error.contains("starting for mac-mini/task-1"), "{error}");
         // No `on`: the asker's machine. A bad name never reaches a script.
         add(&mut board, you(), "trigkey", "Other", Some("anyone"));
         let out = board.apply(Ask { by: you(), op: Op::Start { id: 2, on: String::new() } }, "gmktec", 120);

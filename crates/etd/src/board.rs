@@ -250,19 +250,51 @@ async fn act(here: &Here<'_>, store: &Store, action: Action, reply: Reply) -> Re
             Ok(()) => reply,
             Err(e) => Reply::Error { error: format!("{e}; #{id} is open again") },
         },
+        Action::End { machine, session } => {
+            if let Err(e) = end(here, store, &machine, &session).await {
+                warn!("board: {machine}/{session} was not ended: {e:#}");
+            }
+            reply
+        }
         Action::Merge { .. } => reply,
     }
 }
 
+/// A shell script that ends this machine's manymux `session` (SIGHUP to
+/// its processes) and waits until it is gone. No such session: done.
+fn end_script(session: &str) -> String {
+    format!(
+        "if mm kill {session} >/dev/null 2>&1; then\n\
+         i=0\n\
+         while mm ls local 2>/dev/null | awk 'NR > 1 {{ print $1 }}' | grep -qx {session}; do\n\
+         i=$((i + 1)); [ $i -ge 20 ] && {{ echo '{session} still runs 10 s after SIGHUP'; exit 1; }}\n\
+         sleep 0.5\n\
+         done\n\
+         fi"
+    )
+}
+
+/// Ends `session` on `machine`; its agent is gone on the Board.
+async fn end(here: &Here<'_>, store: &Store, machine: &str, session: &str) -> anyhow::Result<()> {
+    if !et_proto::board::session_ok(machine) || !et_proto::board::session_ok(session) {
+        bail!("{machine}/{session}: not a safe machine or session name");
+    }
+    run_on(here, store, machine, &end_script(session)).await?;
+    let mut board = store.board.lock().await;
+    if board.ended(machine, session) {
+        write_atomic(&store.file, &board)?;
+    }
+    Ok(())
+}
+
 /// Starts the agent of task `id` (claimed for it already) in a new manymux
-/// session on `machine`. On failure the task is open again, or blocked when
-/// Autopilot started it (else the dispatcher would try again and again).
+/// session on `machine`. One agent at a time: an earlier session of the task
+/// (on any machine, and a leftover `session` there) ends first; one that
+/// cannot be ended stops the start. On failure the task is open again, or
+/// blocked when Autopilot started it (else the dispatcher would try again
+/// and again).
 async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str, autopilot: bool) -> Result<(), String> {
-    // A login shell finds etd and claude; `local`: this machine's node.
-    let resume = if resume.is_empty() { String::new() } else { format!(" --resume {resume}") };
-    let script = format!("mm new -d -n {session} local \"$SHELL\" -lc 'etd task work {id}{resume}'");
-    let Err(e) = run_on(here, store, machine, &script).await else { return Ok(()) };
-    let why = format!("start on {machine} failed: {e:#}");
+    let Err(why) = start_once(here, store, id, machine, session, resume).await else { return Ok(()) };
     if autopilot {
         as_owner(here, store, id, Change::Block { why: why.clone() }).await;
     } else {
@@ -270,6 +302,24 @@ async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: 
         as_owner(here, store, id, Change::Reopen).await;
     }
     Err(why)
+}
+
+async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str) -> Result<(), String> {
+    let earlier = store.board.lock().await.earlier_sessions(id);
+    for (m, s) in earlier.iter().filter(|(m, _)| m != machine) {
+        end(here, store, m, s).await.map_err(|e| format!("an earlier session of #{id}, {m}/{s}, was not ended: {e:#}"))?;
+    }
+    // Gone before the new session can report under the same name.
+    {
+        let mut board = store.board.lock().await;
+        if earlier.iter().any(|(m, s)| m == machine && board.ended(m, s)) {
+            let _ = write_atomic(&store.file, &board);
+        }
+    }
+    // A login shell finds etd and claude; `local`: this machine's node.
+    let resume = if resume.is_empty() { String::new() } else { format!(" --resume {resume}") };
+    let script = format!("{}\nmm new -d -n {session} local \"$SHELL\" -lc 'etd task work {id}{resume}'", end_script(session));
+    run_on(here, store, machine, &script).await.map_err(|e| format!("start on {machine} failed: {e:#}"))
 }
 
 /// Exit code of the merge script when the branch is not ahead of main.
@@ -346,11 +396,16 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
             starts
         };
         for action in starts {
-            if let Action::Start { id, machine, session, resume } = action {
-                match start(&here, &store, id, &machine, &session, &resume, true).await {
+            match action {
+                Action::End { machine, session } => match end(&here, &store, &machine, &session).await {
+                    Ok(()) => tracing::info!("autopilot: ended {machine}/{session} (it never reported)"),
+                    Err(e) => warn!("autopilot: {machine}/{session} was not ended: {e:#}"),
+                },
+                Action::Start { id, machine, session, resume } => match start(&here, &store, id, &machine, &session, &resume, true).await {
                     Ok(()) => tracing::info!("autopilot: #{id} started on {machine} ({session})"),
                     Err(e) => warn!("autopilot: #{id}: {e}"),
-                }
+                },
+                _ => {}
             }
         }
     }
@@ -948,6 +1003,7 @@ fn line(t: &Task) -> String {
     meta.push(format!("for {}", t.for_));
     match &t.status {
         Status::Doing { by, since } => meta.push(format!("{by} since {}", ago(*since))),
+        Status::Starting { by, since } => meta.push(format!("starting for {by} since {}", ago(*since))),
         Status::Review { by, at, .. } => meta.push(format!("delivered by {by} {}", ago(*at))),
         Status::Blocked { why } => meta.push(format!("blocked: {why}")),
         _ => {}

@@ -310,9 +310,12 @@ async fn start_and_wake_run_on_the_agents_machine() {
     let started = board::ask_as(&hub_paths, owner(), Op::Start { id: 1, on: "laptop".into() }).await.unwrap();
     assert_eq!(started, Reply::Started { id: 1, machine: "laptop".into(), session: "task-1".into() });
     let log = std::fs::read_to_string(&mm_log).unwrap();
-    assert!(log.contains("new -d -n task-1 local /bin/sh -lc etd task work 1"), "{log}");
+    assert!(
+        log.starts_with("kill task-1\nls local\nnew -d -n task-1 local /bin/sh -lc etd task work 1"),
+        "a leftover session first: {log}"
+    );
     let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
-    assert_eq!(task.status.word(), "doing");
+    assert_eq!(task.status.word(), "starting", "until the new agent reports");
 
     // A start that fails there reopens the task and says why.
     let err = board::ask_as(&hub_paths, owner(), Op::Start { id: 2, on: "laptop".into() }).await.unwrap_err().to_string();
@@ -440,14 +443,14 @@ async fn autopilot_starts_delivers_and_merges() {
     let mut log = String::new();
     for _ in 0..100 {
         log = std::fs::read_to_string(&mm_log).unwrap_or_default();
-        if !log.is_empty() {
+        if log.contains("new -d") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(log.contains("new -d -n task-1 local /bin/sh -lc etd task work 1"), "{log:?}");
     let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
-    assert_eq!(task.status.word(), "doing");
+    assert_eq!(task.status.word(), "starting");
     assert_eq!(task.branch, "task-1", "the owner's agent is in proj on the laptop");
     assert!(task.budget.is_some());
 

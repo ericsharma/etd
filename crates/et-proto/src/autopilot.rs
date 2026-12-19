@@ -225,12 +225,12 @@ impl Board {
         self.tasks.iter().find(|t| t.id == id && t.budget.is_some())
     }
 
-    /// Autopilot tasks now running on `machine`.
+    /// Autopilot tasks now starting or running on `machine`.
     pub fn running_on(&self, machine: &str) -> Vec<u32> {
         self.tasks
             .iter()
             .filter(|t| t.budget.is_some())
-            .filter(|t| matches!(&t.status, Status::Doing { by, .. } if by.agent_parts().is_some_and(|(m, _)| m == machine)))
+            .filter(|t| t.status.holder().and_then(Who::agent_parts).is_some_and(|(m, _)| m == machine))
             .map(|t| t.id)
             .collect()
     }
@@ -335,14 +335,13 @@ impl Board {
 
     /// The dispatcher (§3.3): tidies up Autopilot tasks whose session is
     /// gone, then claims the next eligible tasks for free slots, best
-    /// machine first. Returns what etd must start, and whether the Board
-    /// changed. Does nothing while Autopilot is off, except tidying up.
+    /// machine first. Returns what etd must end and start, and whether the
+    /// Board changed. Does nothing while Autopilot is off, except tidying up.
     pub fn dispatch(&mut self, now: u64) -> (Vec<Action>, bool) {
-        let mut changed = self.tidy(now);
+        let (mut starts, mut changed) = self.tidy(now);
         if !self.autopilot.on {
-            return (vec![], changed);
+            return (starts, changed);
         }
-        let mut starts = vec![];
         let mut free: BTreeMap<String, u32> = self
             .autopilot
             .machines
@@ -380,7 +379,8 @@ impl Board {
                 Some(a) => format!("standing approval {a}"),
             };
             let task = self.tasks.iter_mut().find(|t| t.id == id).expect("listed");
-            task.status = Status::Doing { by: agent, since: now };
+            // Claimed for that agent until it reports (its first hook): then doing.
+            task.status = Status::Starting { by: agent, since: now };
             task.budget = Some(Budget::new(now));
             task.branch = branch.clone();
             let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
@@ -401,19 +401,30 @@ impl Board {
         (starts, changed)
     }
 
-    /// Running Autopilot tasks whose session ended without delivering, or
-    /// never started: blocked, so the slot frees and the owner sees it.
-    fn tidy(&mut self, now: u64) -> bool {
+    /// Started agents that never reported (in `START_GRACE`), and running
+    /// Autopilot tasks whose session ended without delivering: blocked, so
+    /// the slot frees and the owner sees it. A start that never reported is
+    /// also ended (`Action::End`): a session stuck at a prompt must not wake
+    /// up later beside the task's next agent.
+    fn tidy(&mut self, now: u64) -> (Vec<Action>, bool) {
         let mut stuck = vec![];
+        let mut ends = vec![];
         for t in &self.tasks {
-            let (Some(_), Status::Doing { by, since }) = (&t.budget, &t.status) else { continue };
-            let agent = self.agents.get(&by.to_string());
-            let why = match agent {
-                Some(a) if a.state == GONE && a.seen >= *since => {
-                    "the Autopilot session ended without delivering (its transcript has the work)"
+            let why = match &t.status {
+                Status::Starting { by, since } if now.saturating_sub(*since) >= START_GRACE => {
+                    if let Some((machine, session)) = by.agent_parts().filter(|(m, s)| session_ok(m) && session_ok(s)) {
+                        ends.push(Action::End { machine: machine.to_string(), session: session.to_string() });
+                    }
+                    "the session did not start (no hook reported it in 10 min); etd ended it"
                 }
-                Some(a) if a.seen >= *since => continue,
-                _ if now.saturating_sub(*since) >= START_GRACE => "the Autopilot session did not start (no hook reported it in 10 min)",
+                Status::Doing { by, since } if t.budget.is_some() => match self.agents.get(&by.to_string()) {
+                    Some(a) if a.state == GONE && a.seen >= *since => {
+                        "the Autopilot session ended without delivering (its transcript has the work)"
+                    }
+                    Some(a) if a.seen >= *since => continue,
+                    _ if now.saturating_sub(*since) >= START_GRACE => "the Autopilot session did not start (no hook reported it in 10 min)",
+                    _ => continue,
+                },
                 _ => continue,
             };
             stuck.push((t.id, why));
@@ -424,7 +435,7 @@ impl Board {
             task.status = Status::Blocked { why: why.to_string() };
             task.updated = now;
         }
-        !stuck.is_empty()
+        (ends, !stuck.is_empty())
     }
 
     pub fn machine_views(&self, now: u64) -> Vec<MachineView> {
@@ -468,7 +479,7 @@ impl Board {
     }
 
     pub fn summary(&self, now: u64) -> Summary {
-        let running = self.tasks.iter().filter(|t| t.budget.is_some() && matches!(t.status, Status::Doing { .. })).count();
+        let running = self.tasks.iter().filter(|t| t.budget.is_some() && t.status.holder().is_some()).count();
         let free = if self.autopilot.on {
             self.autopilot
                 .machines
@@ -617,7 +628,7 @@ mod tests {
         assert!(changed);
         assert_eq!(starts, vec![Action::Start { id, machine: "trigkey".into(), session: format!("task-{id}"), resume: String::new() }]);
         let task = &board.tasks[0];
-        assert_eq!(task.status, Status::Doing { by: Who::Agent(format!("trigkey/task-{id}")), since: NOW });
+        assert_eq!(task.status, Status::Starting { by: Who::Agent(format!("trigkey/task-{id}")), since: NOW });
         assert_eq!(task.budget, Some(Budget::new(NOW)));
         assert_eq!(task.branch, format!("task-{id}"), "D6: the agent x is live in et-ios on trigkey");
         assert!(task.notes[0].text.contains("Autopilot started it on trigkey (marked auto; 5h: 10 % used"), "{}", task.notes[0].text);
@@ -669,14 +680,17 @@ mod tests {
             };
             ask(&mut board, you(), m, op, NOW + 86400 + 1);
         }
-        let (starts, _) = board.dispatch(NOW + 86400 + 1);
+        let (actions, _) = board.dispatch(NOW + 86400 + 1);
+        let starts: Vec<&Action> = actions.iter().filter(|a| matches!(a, Action::Start { .. })).collect();
         assert_eq!(starts.len(), 1, "a day later: {c}");
+        assert_eq!(actions.len(), 3, "{a} and {b} never reported: blocked and ended");
         // Ended: nothing more; revoked: gone from the list.
         let d = add(&mut board, "Four", "et-ios");
         for m in ["trigkey", "gmktec", "mac-mini"] {
             report(&mut board, m, 10.0, 10.0, until + 1);
         }
-        assert_eq!(board.dispatch(until + 1).0, vec![], "#{d}: the approval ended");
+        let (actions, _) = board.dispatch(until + 1);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Start { .. })), "#{d}: the approval ended; {actions:?}");
         assert_eq!(ask(&mut board, you(), "trigkey", Op::Revoke { id: approval }, NOW).reply, Reply::Ok);
         assert!(board.autopilot.approvals.is_empty());
     }
@@ -705,6 +719,8 @@ mod tests {
         let (starts, _) = board.dispatch(NOW + 60);
         assert!(matches!(&starts[..], [Action::Start { machine, .. }] if machine == "trigkey"), "{starts:?}");
         assert_eq!(board.tasks[0].branch, "", "on trigkey no live agent is in etd");
+        seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", "idle", NOW + 70);
+        assert_eq!(board.tasks[0].status.word(), "doing", "its first report");
         // A stale report says nothing.
         let id2 = add(&mut board, "Next", "etd");
         change(&mut board, you(), "trigkey", id2, Change::Auto { on: true }, NOW);
@@ -911,10 +927,69 @@ mod tests {
         let (_, changed) = board.dispatch(NOW + 30);
         assert!(changed);
         assert!(matches!(&board.tasks[0].status, Status::Blocked { why } if why.contains("ended without delivering")));
-        assert_eq!(board.tasks[1].status.word(), "doing", "still within the start grace");
+        assert_eq!(board.tasks[1].status.word(), "starting", "still within the start grace");
         report(&mut board, "trigkey", 10.0, 10.0, NOW + START_GRACE);
-        board.dispatch(NOW + START_GRACE);
+        let (actions, _) = board.dispatch(NOW + START_GRACE);
         assert!(matches!(&board.tasks[1].status, Status::Blocked { why } if why.contains("did not start")));
+        assert_eq!(actions, vec![Action::End { machine: "trigkey".into(), session: format!("task-{b}") }], "it must not wake up later");
+    }
+
+    #[test]
+    fn one_agent_per_task() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        report(&mut board, "gmktec", 20.0, 10.0, NOW);
+        let id = add(&mut board, "Fix it", "");
+        change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        let (starts, _) = board.dispatch(NOW);
+        assert!(matches!(&starts[..], [Action::Start { machine, .. }] if machine == "trigkey"), "{starts:?}");
+        let holder = Who::Agent(format!("trigkey/task-{id}"));
+        assert_eq!(board.tasks[0].status, Status::Starting { by: holder.clone(), since: NOW });
+        assert_eq!(board.dispatch(NOW + 5).0, vec![], "starting: no second start, on any machine");
+        // While it starts, no other agent takes it, or takes it away.
+        let other = agent("claude", "");
+        for c in [Change::Claim, Change::Reopen, Change::Give { to: Who::Anyone }, Change::Block { why: "no".into() }] {
+            let out = change(&mut board, other.clone(), "gmktec", id, c.clone(), NOW + 10);
+            assert!(matches!(&out.reply, Reply::Error { error } if error.contains(&holder.to_string())), "{c:?}: {:?}", out.reply);
+        }
+        // A "gone" report under its name is an earlier session's: ignored.
+        seen_in(&mut board, "trigkey", &format!("task-{id}"), "", GONE, NOW + 20);
+        assert_eq!(board.tasks[0].status.word(), "starting");
+        assert_ne!(board.agents[&holder.to_string()].state, GONE);
+        // Its first report: doing, since the start.
+        seen_in(&mut board, "trigkey", &format!("task-{id}"), "", "idle", NOW + 30);
+        assert_eq!(board.tasks[0].status, Status::Doing { by: holder.clone(), since: NOW });
+        let out = change(&mut board, other.clone(), "gmktec", id, Change::Reopen, NOW + 40);
+        assert!(matches!(out.reply, Reply::Error { .. }), "doing: the same");
+        // It blocks (it waits for the owner); the owner reopens: the earlier
+        // session is still there, and etd ends it before the next start.
+        change(&mut board, agent(&format!("task-{id}"), ""), "trigkey", id, Change::Block { why: "a question".into() }, NOW + 50);
+        change(&mut board, you(), "trigkey", id, Change::Reopen, NOW + 60);
+        assert_eq!(board.earlier_sessions(id), vec![("trigkey".to_string(), format!("task-{id}"))]);
+        assert!(board.ended("trigkey", &format!("task-{id}")));
+        assert!(board.earlier_sessions(id).is_empty());
+        assert!(!board.ended("trigkey", &format!("task-{id}")), "once");
+    }
+
+    #[test]
+    fn the_owner_takes_a_task_back_from_its_agent() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        let id = add(&mut board, "Fix it", "");
+        change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        board.dispatch(NOW);
+        let out = change(&mut board, you(), "trigkey", id, Change::Give { to: Who::You }, NOW + 10);
+        assert!(matches!(out.reply, Reply::Changed { .. }), "{:?}", out.reply);
+        assert_eq!(board.tasks[0].status, Status::Open, "starting: no longer held");
+        // The holder itself may give it up.
+        change(&mut board, you(), "trigkey", id, Change::Give { to: Who::Anyone }, NOW + 20);
+        report(&mut board, "trigkey", 10.0, 10.0, NOW + 20);
+        board.dispatch(NOW + 20);
+        seen_in(&mut board, "trigkey", &format!("task-{id}"), "", "idle", NOW + 30);
+        let out = change(&mut board, agent(&format!("task-{id}"), ""), "trigkey", id, Change::Give { to: Who::You }, NOW + 40);
+        assert!(matches!(out.reply, Reply::Changed { .. }), "{:?}", out.reply);
     }
 
     #[test]
