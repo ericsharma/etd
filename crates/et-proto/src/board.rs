@@ -10,6 +10,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::autopilot::{ApprovalView, Autopilot, Budget, Capacity, MachineView, Summary, Window};
+use crate::confirm::{Confirm, ConfirmView};
 
 pub const MAX_TITLE: usize = 200;
 pub const MAX_TEXT: usize = 8000;
@@ -435,6 +436,17 @@ pub enum Op {
     Budget {
         calls: u32,
     },
+    /// The app only: the answer to a shell's owner-only change (Board #41,
+    /// `confirm.rs`). Confirm makes it; its answer is the change's.
+    Confirm {
+        id: u32,
+        yes: bool,
+    },
+    /// The shell that asked: is pending change `id` answered? `pending`
+    /// while it waits, else the change's answer, or an error (denied, expired).
+    Pending {
+        id: u32,
+    },
 }
 
 /// One request: `Request::Board { json }` carries it.
@@ -470,6 +482,9 @@ pub enum Reply {
         review: Vec<Task>,
         #[serde(default)]
         autopilot: Summary,
+        /// Owner-only changes from a shell, waiting for the app (Board #41).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        confirms: Vec<ConfirmView>,
     },
     Autopilot {
         on: bool,
@@ -506,6 +521,12 @@ pub enum Reply {
     Inbox {
         messages: Vec<Message>,
     },
+    /// An owner-only change from a shell: kept until the app confirms it
+    /// (`Op::Pending` asks again).
+    Pending {
+        id: u32,
+        what: String,
+    },
     Ok,
     Error {
         error: String,
@@ -520,13 +541,15 @@ pub struct Push {
     /// The task it is about.
     pub task: Option<u32>,
     /// The notification category: `review` shows Accept and Revise
-    /// (PLAN-autopilot §4.1); empty: none.
+    /// (PLAN-autopilot §4.1), `confirm` Confirm and Deny; empty: none.
     pub category: &'static str,
+    /// The pending change a `confirm` push asks about.
+    pub confirm: Option<u32>,
 }
 
 impl Push {
     pub fn new(from: &Who, body: String, task: Option<u32>) -> Push {
-        Push { from: from.clone(), body, task, category: "" }
+        Push { from: from.clone(), body, task, category: "", confirm: None }
     }
 }
 
@@ -629,6 +652,11 @@ pub struct Board {
     /// PLAN-autopilot.
     #[serde(default, skip_serializing_if = "Autopilot::is_default")]
     pub autopilot: Autopilot,
+    /// Owner-only changes from a shell, waiting for the app (`confirm.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirms: Vec<Confirm>,
+    #[serde(default, skip_serializing_if = "crate::confirm::none_yet")]
+    pub next_confirm: u32,
 }
 
 fn err(error: impl Into<String>) -> Outcome {
@@ -687,11 +715,12 @@ impl Board {
                 }
             }
         }
+        let expired = self.prune_confirms(now);
         let mut out = match self.op(&me, &ask.by, machine, ask.op, now) {
             Ok(out) => out,
             Err(e) => err(e),
         };
-        out.changed |= seen;
+        out.changed |= seen | expired;
         out.changed |= self.prune(now);
         out
     }
@@ -720,7 +749,8 @@ impl Board {
                 let unread = self.messages.iter().filter(|m| m.to == *me && m.read.is_none()).count();
                 let review = self.sorted(|t| matches!(t.status, Status::Review { .. }), me);
                 let autopilot = self.summary(now);
-                read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot })
+                let confirms = if *me == Who::You { self.confirm_views() } else { vec![] };
+                read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot, confirms })
             }
             Op::List { all, for_, project } => {
                 let tasks = match (for_, project) {
@@ -969,6 +999,8 @@ impl Board {
                 }
                 Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
             }
+            Op::Confirm { .. } => Err("only the app confirms a change: Confirm on your phone".into()),
+            Op::Pending { id } => read(self.pending(id)?),
         }
     }
 
@@ -1135,7 +1167,13 @@ impl Board {
                 if let Some(budget) = task.budget.as_mut().filter(|_| !my_session.is_empty()) {
                     budget.claude_session = my_session;
                 }
-                pushes.push(Push { from: me.clone(), body: format!("#{id} delivered: {first}"), task: Some(id), category: "review" });
+                pushes.push(Push {
+                    from: me.clone(),
+                    body: format!("#{id} delivered: {first}"),
+                    task: Some(id),
+                    category: "review",
+                    confirm: None,
+                });
             }
             Change::Accept => {
                 let Status::Review { by, .. } = &task.status else {
