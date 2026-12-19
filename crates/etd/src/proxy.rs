@@ -12,11 +12,18 @@
 //!   networks in `ETD_PROXY_ROUTE`, go through etd; everything else DIRECT.
 //!   Not 192.168.0.x by default: a café's Wi-Fi often uses it too.
 //!
-//! Every request but the PAC file needs `Proxy-Authorization: Basic` for user
-//! `etd` and the password in `<state>/proxy-password` (made at the first
+//! At home, a `.local` name this machine resolves itself (mDNS answers on its
+//! own network) is opened directly, with no password: then the proxy gives
+//! nothing the LAN does not already give. The PAC file stays the same on
+//! every network; the proxy decides per request.
+//!
+//! The way through the via machine needs `Proxy-Authorization: Basic` for
+//! user `etd` and the password in `<state>/proxy-password` (made at the first
 //! start, mode 0600): every user of the machine can reach a loopback port.
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use et_proto::{read_frame, write_frame, Request, Response};
@@ -29,12 +36,19 @@ use crate::config::Paths;
 use crate::server::State;
 
 const MAX_HEAD: usize = 16 * 1024;
+/// mDNS answers on the home network in milliseconds. Away, macOS waits
+/// seconds before it gives up on a `.local` name; the proxy does not.
+const LOOKUP: Duration = Duration::from_millis(800);
+const CONNECT: Duration = Duration::from_secs(1);
+/// After a name did not resolve here, go through the via machine without a
+/// new lookup for this long: a page's many requests pay the wait once.
+const MISS: Duration = Duration::from_secs(15);
 
 /// Listen address, forwarding machine, extra PAC networks.
 type Settings = (SocketAddr, String, Vec<(Ipv4Addr, u8)>);
 pub const USER: &str = "etd";
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Proxy {
     pub listen: SocketAddr,
     /// The machine whose etd opens the LAN connections.
@@ -42,6 +56,10 @@ pub struct Proxy {
     /// Extra IPv4 networks for the PAC file, besides `*.local`.
     pub routes: Vec<(Ipv4Addr, u8)>,
     password: String,
+    /// Names opened directly when this machine resolves them: `.local`.
+    direct_suffix: String,
+    /// Names that did not resolve here, and when.
+    misses: Mutex<HashMap<String, Instant>>,
 }
 
 impl Proxy {
@@ -64,7 +82,47 @@ impl Proxy {
     pub fn new(listen: &str, via: &str, routes: &str, paths: &Paths) -> anyhow::Result<Self> {
         let (listen, via, routes) = Self::parse(listen, via, routes)?;
         let password = password(paths).context("password")?;
-        Ok(Self { listen, via, routes, password })
+        Ok(Self::with(listen, via, routes, password))
+    }
+
+    fn with(listen: SocketAddr, via: String, routes: Vec<(Ipv4Addr, u8)>, password: String) -> Self {
+        Self { listen, via, routes, password, direct_suffix: ".local".into(), misses: Mutex::default() }
+    }
+
+    /// Open names that end in `suffix` directly when they resolve here, in
+    /// place of `.local`. For tests: `localhost` resolves without mDNS.
+    pub fn direct_suffix(mut self, suffix: &str) -> Self {
+        self.direct_suffix = suffix.to_ascii_lowercase();
+        self
+    }
+
+    /// A LAN connection made by this machine itself, when `host` is a
+    /// `.local` name it resolves and reaches (at home). None: go through the
+    /// via machine.
+    async fn direct(&self, host: &str, port: u16) -> Option<TcpStream> {
+        let name = host.trim_end_matches('.').to_ascii_lowercase();
+        if !name.ends_with(&self.direct_suffix) {
+            return None;
+        }
+        {
+            let mut misses = self.misses.lock().unwrap();
+            misses.retain(|_, at| at.elapsed() < MISS);
+            if misses.contains_key(&name) {
+                return None;
+            }
+        }
+        let addrs: Vec<SocketAddr> = match tokio::time::timeout(LOOKUP, tokio::net::lookup_host((name.as_str(), port))).await {
+            Ok(Ok(addrs)) => addrs.collect(),
+            _ => Vec::new(),
+        };
+        for addr in &addrs {
+            if let Ok(Ok(tcp)) = tokio::time::timeout(CONNECT, TcpStream::connect(addr)).await {
+                debug!("proxy: {name}:{port} directly at {addr}");
+                return Some(tcp);
+            }
+        }
+        self.misses.lock().unwrap().insert(name, Instant::now());
+        None
     }
 
     fn parse(listen: &str, via: &str, routes: &str) -> anyhow::Result<Settings> {
@@ -259,31 +317,32 @@ async fn client(proxy: &Proxy, state: &State, mut tcp: TcpStream) -> anyhow::Res
             reply(&mut tcp, "404 Not Found", "", "etd proxy: only /proxy.pac is served here\n").await
         };
     }
-    if !proxy.authorized(head.header("Proxy-Authorization")) {
-        return reply(&mut tcp, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"etd\"\r\n", "").await;
-    }
     let (host, port, path) = match target(&head) {
         Ok(t) => t,
         Err(e) => return reply(&mut tcp, "400 Bad Request", "", &format!("etd proxy: {e:#}\n")).await,
     };
+    // At home: this machine reaches the name itself, so no password.
+    if let Some(mut lan) = proxy.direct(&host, port).await {
+        match &path {
+            None => tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?,
+            Some(path) => lan.write_all(request_head(&head, path).as_bytes()).await?,
+        }
+        if !head.rest.is_empty() {
+            lan.write_all(&head.rest).await?;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut lan).await;
+        return Ok(());
+    }
+    if !proxy.authorized(head.header("Proxy-Authorization")) {
+        return reply(&mut tcp, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"etd\"\r\n", "").await;
+    }
     let (mut send, recv) = match open(state, &proxy.via, &host, port).await {
         Ok(streams) => streams,
         Err(e) => return reply(&mut tcp, "502 Bad Gateway", "", &format!("etd proxy: {e:#}\n")).await,
     };
     match path {
         None => tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?,
-        Some(path) => {
-            let mut out = format!("{} {path} {}\r\n", head.method, head.version);
-            for (k, v) in &head.headers {
-                let k_low = k.to_ascii_lowercase();
-                if k_low.starts_with("proxy-") || k_low == "connection" || k_low == "keep-alive" {
-                    continue;
-                }
-                out.push_str(&format!("{k}: {v}\r\n"));
-            }
-            out.push_str("Connection: close\r\n\r\n");
-            send.write_all(out.as_bytes()).await?;
-        }
+        Some(path) => send.write_all(request_head(&head, &path).as_bytes()).await?,
     }
     if !head.rest.is_empty() {
         send.write_all(&head.rest).await?;
@@ -292,13 +351,41 @@ async fn client(proxy: &Proxy, state: &State, mut tcp: TcpStream) -> anyhow::Res
     Ok(())
 }
 
+/// A plain http request as the LAN server gets it: the path only, no
+/// `Proxy-*` headers, one request per connection.
+fn request_head(head: &Head, path: &str) -> String {
+    let mut out = format!("{} {path} {}\r\n", head.method, head.version);
+    for (k, v) in &head.headers {
+        let k_low = k.to_ascii_lowercase();
+        if k_low.starts_with("proxy-") || k_low == "connection" || k_low == "keep-alive" {
+            continue;
+        }
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn proxy(routes: &str) -> Proxy {
         let (listen, via, routes) = Proxy::parse("127.0.0.1:8080", "trigkey", routes).unwrap();
-        Proxy { listen, via, routes, password: "secret".into() }
+        Proxy::with(listen, via, routes, "secret".into())
+    }
+
+    #[tokio::test]
+    async fn opens_only_local_names_directly() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let p = proxy("").direct_suffix("localhost");
+        assert!(p.direct("localhost", port).await.is_some(), "resolves and answers here");
+        assert!(p.direct("127.0.0.1", port).await.is_none(), "an address is not a LAN name");
+        assert!(proxy("").direct("localhost", port).await.is_none(), "not .local");
+        drop(listener);
+        assert!(p.direct("LocalHost.", port).await.is_none(), "nothing listens now");
+        assert!(p.misses.lock().unwrap().contains_key("localhost"), "the miss is kept");
     }
 
     #[test]

@@ -105,7 +105,8 @@ On a computer that is a member of the network, etd can run an HTTP proxy, so the
 | `etd install` | `ETD_PROXY=127.0.0.1:8080 ETD_PROXY_VIA=trigkey etd install` |
 
 - Point the system or the browser at the auto-config file `http://127.0.0.1:8080/proxy.pac` (macOS: System Settings → Network → your network → Details → Proxies → Automatic proxy configuration). It sends `*.local` names through etd and everything else direct. Add networks with `ETD_PROXY_ROUTE=192.168.0.0/24`; it is not the default because a café's Wi-Fi often uses the same addresses.
-- The proxy asks for user `etd` and the password in etd's state directory (`proxy-password`; `etd status` shows where). Every user of the computer can reach a loopback port. The browser asks once and can keep it.
+- At home the proxy opens a `.local` name directly, with no password: the computer resolves it itself (mDNS), so the way through the other machine is not needed. Leave the auto-config on; the proxy decides per request.
+- Away, the proxy asks for user `etd` and the password in etd's state directory (`proxy-password`; `etd status` shows where; macOS: `cat ~/Library/Application\ Support/etd/proxy-password`). Every user of the computer can reach a loopback port. The browser asks once and can keep it.
 - https goes through as a tunnel (CONNECT); plain http is passed on one request per connection.
 
 ## The Board: tasks and messages for you and your agents

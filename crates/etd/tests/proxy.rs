@@ -77,7 +77,7 @@ async fn a_browser_reaches_a_lan_page_through_the_proxy() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let at = listener.local_addr().unwrap();
     let p = Arc::new(proxy::Proxy::new(&at.to_string(), "hub", "", &laptop_paths).unwrap());
-    tokio::spawn(proxy::serve(p, laptop_state, listener));
+    tokio::spawn(proxy::serve(p, laptop_state.clone(), listener));
     let password = std::fs::read_to_string(laptop_paths.proxy_password()).unwrap();
     let auth = format!("Proxy-Authorization: Basic {}\r\n", data_encoding::BASE64.encode(format!("etd:{}", password.trim()).as_bytes()));
 
@@ -107,4 +107,28 @@ async fn a_browser_reaches_a_lan_page_through_the_proxy() {
     // A target the hub does not allow: 502 with its reason.
     let refused = ask(at, &format!("GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: x\r\n{auth}\r\n", web + 1)).await;
     assert!(refused.starts_with("HTTP/1.1 502") && refused.contains("not allowed"), "{refused}");
+
+    // Away: a `.local` name this machine does not resolve goes through the
+    // hub, so it needs the password.
+    let away = ask(at, "GET http://etd-test-nowhere.local/ HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    assert!(away.starts_with("HTTP/1.1 407"), "{away}");
+
+    // At home: a LAN name this machine resolves itself opens directly, with
+    // no password, even a server the hub would refuse (it allows only `web`).
+    // `localhost` stands in for `.local`, which needs mDNS.
+    let other = web_server().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let home = listener.local_addr().unwrap();
+    let p = proxy::Proxy::new(&home.to_string(), "hub", "", &laptop_paths).unwrap().direct_suffix("localhost");
+    tokio::spawn(proxy::serve(Arc::new(p), laptop_state, listener));
+    let got = ask(home, &format!("GET http://localhost:{other}/home?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")).await;
+    assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("/home?x=1"), "{got}");
+    let mut tcp = TcpStream::connect(home).await.unwrap();
+    tcp.write_all(format!("CONNECT localhost:{other} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+    tcp.read_exact(&mut ok).await.unwrap();
+    assert_eq!(&ok, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    tcp.write_all(b"GET /home-tunnel HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut out = Vec::new();
+    tcp.read_to_end(&mut out).await.unwrap();
+    assert!(String::from_utf8_lossy(&out).ends_with("/home-tunnel"));
 }
