@@ -611,6 +611,8 @@ pub const USAGE: &str = "\
                                does what, open tasks, unread messages
   etd task [list] [--all] [--for you|me|anyone|<agent>] [--project P]
   etd task add <title> [-m body] [--for you|me|anyone|<agent>] [--project P] [--after N]… [--ref R]…
+                               for you: numbered steps; each command the owner runs alone in a
+                               ```sh block (E.T. shows a Copy button)
   etd task show|claim|reopen N
   etd task done|drop N [-m note]
   etd task block N -m why

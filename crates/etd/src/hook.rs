@@ -124,7 +124,8 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             };
             let mut text = format!(
                 "The Board (etd) is one task list and message line for the owner and every AI agent of their network. You are {me}.\n\
-                 - A thing only the owner can do (log in, approve, test hardware, run a denied deploy): `etd task add \"…\" --for you`, as well as saying it in your reply.\n\
+                 - A thing only the owner can do (log in, approve, test hardware, run a denied deploy): `etd task add \"<short title>\" --for you -m \"<steps>\"`, as well as saying it in your reply.\n\
+                 - Anything the owner has to run (a task for you, a note, `etd tell you`): numbered steps, each command alone in a fenced ```sh block, exactly as it is pasted, nothing else in the block. E.T. gives every block a Copy button.\n\
                  - Before work, read `etd board`. Claim a task before you work on it (`etd task claim N`); at the end `etd task done N -m \"<commit or result>\"`.\n\
                  - Work for another agent: `etd task add \"…\" --for <machine>/<session>`. A short fact: `etd tell <agent> \"…\"`. Do not send a message only to say thanks.\n\
                  - Plan tables with a Status column: `etd task import` puts new `todo` rows on the Board; `etd task done` writes DONE back into the row (commit it).\n\
