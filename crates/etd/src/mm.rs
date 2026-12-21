@@ -18,14 +18,30 @@ fn command(env: &Env, program: &str) -> Command {
     cmd
 }
 
+/// `mm` on the login environment's PATH, else where manymux's installer and
+/// Homebrew put it. A bash login shell on macOS reads no ~/.bashrc, so its
+/// PATH often lacks ~/.local/bin (seen on a new Mac: E.T. had no sessions
+/// on its own machine).
+fn mm_path(env: &Env) -> Option<PathBuf> {
+    let mut places: Vec<PathBuf> = env.get("PATH").map(|p| std::env::split_paths(p).map(|d| d.join("mm")).collect()).unwrap_or_default();
+    if let Some(home) = env.get("HOME").map(PathBuf::from).or_else(dirs::home_dir) {
+        places.push(home.join(".local/bin/mm"));
+    }
+    places.extend(["/usr/local/bin/mm".into(), "/opt/homebrew/bin/mm".into()]);
+    places.into_iter().find(|p| p.is_file())
+}
+
+fn mm(env: &Env) -> Command {
+    match mm_path(env) {
+        Some(path) => command(env, &path.to_string_lossy()),
+        None => command(env, "mm"),
+    }
+}
+
 /// `mm hosts`: the machines the node here watches (`mm add <host>`).
 pub async fn machines(env: &Env) -> anyhow::Result<Vec<String>> {
-    let output = command(env, "mm")
-        .arg("hosts")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("run `mm hosts` (is manymux installed?)")?;
+    let output =
+        mm(env).arg("hosts").stdin(std::process::Stdio::null()).output().await.context("run `mm hosts` (is manymux installed?)")?;
     if !output.status.success() {
         bail!("mm hosts: {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -49,13 +65,13 @@ pub async fn node_running(env: &Env) -> bool {
     tokio::net::UnixStream::connect(node_socket(env)).await.is_ok()
 }
 
-/// `mm` is on the login environment's PATH.
+/// `mm` is installed (`mm_path`).
 pub fn available(env: &Env) -> bool {
-    env.get("PATH").is_some_and(|path| std::env::split_paths(path).any(|d| d.join("mm").is_file()))
+    mm_path(env).is_some()
 }
 
 pub fn agent_local(env: &Env) -> Command {
-    let mut cmd = command(env, "mm");
+    let mut cmd = mm(env);
     cmd.arg("agent");
     cmd
 }
@@ -189,6 +205,23 @@ mod tests {
     fn typed_paths_quote_only_when_needed() {
         let paths = ["/h/etd-downloads/a.png".to_string(), "/h/etd-downloads/notes (2).md".to_string(), "/h/it's".to_string()];
         assert_eq!(typed_paths(&paths), "/h/etd-downloads/a.png '/h/etd-downloads/notes (2).md' '/h/it'\\''s' ");
+    }
+
+    /// A login PATH without ~/.local/bin (bash on macOS) still finds mm.
+    #[test]
+    fn mm_is_found_in_local_bin_off_the_path() {
+        let home = tempfile::tempdir().unwrap();
+        let env: Env = [("PATH".to_string(), "/nowhere-etd-test".to_string()), ("HOME".to_string(), home.path().display().to_string())]
+            .into_iter()
+            .collect();
+        let local = home.path().join(".local/bin/mm");
+        if !std::path::Path::new("/usr/local/bin/mm").is_file() && !std::path::Path::new("/opt/homebrew/bin/mm").is_file() {
+            assert!(!available(&env));
+        }
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, "").unwrap();
+        assert!(available(&env));
+        assert_eq!(mm_path(&env), Some(local));
     }
 
     #[test]
