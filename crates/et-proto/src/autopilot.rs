@@ -712,6 +712,11 @@ mod tests {
         assert_eq!(views[0].why, "weekly window 75 % used");
         assert_eq!(views[0].paused_until, Some(NOW + 5 * 86400));
         assert_eq!(views[1].why, "5-hour window 85 % used");
+        // A login that does not work: the machine takes nothing and says why.
+        let broken = Op::Capacity { five_hour: None, weekly: None, error: "login expired".into(), limited_until: 0, projects: vec![] };
+        assert_eq!(ask(&mut board, you(), "gmktec", broken, NOW).reply, Reply::Ok);
+        assert_eq!(board.dispatch(NOW).0, vec![]);
+        assert_eq!(board.machine_views(NOW)[0].why, "login expired");
         // The owner typing on the machine with headroom keeps it theirs.
         report(&mut board, "gmktec", 30.0, 20.0, NOW);
         report(&mut board, "trigkey", 50.0, 20.0, NOW);

@@ -6,17 +6,20 @@
 //! goes on a command line: curl reads it from its standard input.
 //!
 //! A machine with no Claude login sends nothing, so Autopilot never starts
-//! an agent there.
+//! an agent there. A login that is there but does not work (Claude Code blanks
+//! the token when it cannot refresh it, the keychain refuses, the usage API
+//! says no) is sent as the report's `error`, which the Board shows.
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use et_proto::autopilot::{parse_time, Window};
-use et_proto::board::{Ask, Caller, Op};
+use et_proto::board::{Ask, Caller, Op, Reply};
+use et_proto::Response;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::server::State;
 use crate::tmux::Env;
@@ -24,6 +27,11 @@ use crate::tmux::Env;
 const EVERY: Duration = Duration::from_secs(5 * 60);
 /// After the usage API said "rate limited".
 const BACK_OFF: Duration = Duration::from_secs(15 * 60);
+/// `security` may wait for an answer to a keychain dialog nobody sees.
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// `security`'s exit status for "no such item" (errSecItemNotFound).
+const NO_ITEM: i32 = 44;
+const LOGGED_OUT: &str = "Claude Code's login expired or was logged out: run claude there, then /login";
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
 /// One reading of the usage API.
@@ -35,11 +43,17 @@ pub struct Usage {
     pub rate_limited: bool,
 }
 
+impl Usage {
+    fn failed(error: String) -> Usage {
+        Usage { five_hour: None, weekly: None, error, rate_limited: false }
+    }
+}
+
 /// The usage API's answer, read: `five_hour` and `seven_day`, each
 /// `{utilization, resets_at}`; or `{error: {type, message}}`.
 pub fn parse(json: &str) -> Usage {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return Usage { five_hour: None, weekly: None, error: "the usage API gave no JSON".into(), rate_limited: false };
+        return Usage::failed("the usage API gave no JSON".into());
     };
     let window = |key: &str| {
         let w = v.get(key)?;
@@ -53,48 +67,78 @@ pub fn parse(json: &str) -> Usage {
     Usage { five_hour: None, weekly: None, error, rate_limited: v["error"]["type"] == "rate_limit_error" }
 }
 
-/// The Claude login's access token: `~/.claude/.credentials.json`, and on
-/// macOS also the keychain item Claude Code keeps. None: no Claude login here.
-/// On macOS Claude Code refreshes the keychain item, so a credentials file
-/// left there goes stale: the login with the later `expiresAt` wins.
-async fn token(env: &Env) -> Option<String> {
-    let home = dirs::home_dir()?;
-    let file = std::fs::read_to_string(home.join(".claude/.credentials.json")).ok();
-    let keychain = if cfg!(target_os = "macos") { keychain(env).await } else { None };
-    best(keychain.as_deref(), file.as_deref())
+/// The Claude login on this machine.
+#[derive(Debug, PartialEq)]
+enum Login {
+    /// Claude Code has never logged in here, or `/logout` removed the login.
+    None,
+    Token(String),
+    /// There is a login, and why it gives no token.
+    Broken(String),
 }
 
-/// The macOS keychain item Claude Code keeps its login in.
-async fn keychain(env: &Env) -> Option<String> {
-    let out = Command::new("security")
+/// The Claude login's access token: `~/.claude/.credentials.json`, and on
+/// macOS also the keychain item Claude Code keeps.
+/// On macOS Claude Code refreshes the keychain item, so a credentials file
+/// left there goes stale: the login with the later `expiresAt` wins.
+async fn login(env: &Env) -> Login {
+    let file = dirs::home_dir().and_then(|home| std::fs::read_to_string(home.join(".claude/.credentials.json")).ok());
+    let keychain = if cfg!(target_os = "macos") { keychain(env, KEYCHAIN_TIMEOUT).await } else { Ok(None) };
+    best(keychain, file.as_deref())
+}
+
+/// The macOS keychain item Claude Code keeps its login in; None: no such item.
+async fn keychain(env: &Env, limit: Duration) -> Result<Option<String>, String> {
+    let run = Command::new("security")
         .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(limit, run).await {
+        Err(_) => return Err(format!("the keychain did not give Claude Code's login in {} s", limit.as_secs())),
+        Ok(Err(e)) => return Err(format!("the keychain could not be read: {e}")),
+        Ok(Ok(out)) => out,
+    };
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+        Some(NO_ITEM) => Ok(None),
+        _ => Err(format!("the keychain did not give Claude Code's login (security: {})", out.status)),
     }
-    String::from_utf8(out.stdout).ok()
 }
 
 /// A login's access token and its `expiresAt` (ms; 0 when not given).
-fn login(text: &str) -> Option<(String, i64)> {
+fn token(text: &str) -> Option<(String, i64)> {
     let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let oauth = &v["claudeAiOauth"];
     let token = oauth["accessToken"].as_str().filter(|t| !t.is_empty())?;
     Some((token.to_string(), oauth["expiresAt"].as_i64().unwrap_or(0)))
 }
 
-/// Of the logins found, the token that expires last; on a tie the first
-/// (the keychain's).
-fn best(first: Option<&str>, second: Option<&str>) -> Option<String> {
-    match (first.and_then(login), second.and_then(login)) {
-        (Some(a), Some(b)) => Some(if b.1 > a.1 { b.0 } else { a.0 }),
-        (a, b) => a.or(b).map(|l| l.0),
+/// `text` holds a Claude login, with a token or (expired) without. A file
+/// with only the logins of MCP servers holds none.
+fn holds_login(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text.trim()).is_ok_and(|v| v["claudeAiOauth"].is_object())
+}
+
+/// Of the logins found, the token that expires last; on a tie the
+/// keychain's. No token: why, if there is a login all the same.
+fn best(keychain: Result<Option<String>, String>, file: Option<&str>) -> Login {
+    let (keychain, refused) = match keychain {
+        Ok(text) => (text, None),
+        Err(e) => (None, Some(e)),
+    };
+    let texts = [keychain.as_deref(), file];
+    match texts.map(|t| t.and_then(token)) {
+        [Some(a), Some(b)] => Login::Token(if b.1 > a.1 { b.0 } else { a.0 }),
+        [Some(a), None] | [None, Some(a)] => Login::Token(a.0),
+        [None, None] => match refused {
+            Some(why) => Login::Broken(why),
+            None if texts.iter().flatten().any(|t| holds_login(t)) => Login::Broken(LOGGED_OUT.into()),
+            None => Login::None,
+        },
     }
 }
 
@@ -121,12 +165,16 @@ async fn ask(env: &Env, token: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// This machine's usage now, or None when there is no Claude login.
+/// This machine's usage now (or why there is none), or None when there is no
+/// Claude login.
 pub async fn read(env: &Env) -> Option<Usage> {
-    let token = token(env).await?;
-    Some(match ask(env, &token).await {
-        Ok(json) => parse(&json),
-        Err(e) => Usage { five_hour: None, weekly: None, error: format!("{e:#}"), rate_limited: false },
+    Some(match login(env).await {
+        Login::None => return None,
+        Login::Broken(why) => Usage::failed(why),
+        Login::Token(token) => match ask(env, &token).await {
+            Ok(json) => parse(&json),
+            Err(e) => Usage::failed(format!("{e:#}")),
+        },
     })
 }
 
@@ -142,37 +190,58 @@ pub fn projects() -> Vec<String> {
     names
 }
 
-/// Every 5 minutes: this machine's usage to the Board's machine.
+/// Every 5 minutes: this machine's usage to the Board's machine. The log
+/// says each change once: that reports go out, why there is no usage, why
+/// the Board did not take one.
 pub async fn run(state: Arc<State>) {
-    let mut said = false;
+    let mut said = None;
+    let mut reported = false;
     loop {
-        let wait = match read(state.env()).await {
-            None => EVERY,
+        let usage = match read(state.env()).await {
+            // It had a login since etd started: the Board shows that machine.
+            None if reported => Some(Usage::failed(LOGGED_OUT.into())),
+            usage => usage,
+        };
+        let mut wait = EVERY;
+        let now = match usage {
+            None => "autopilot: no Claude login here, so no usage goes to the Board".to_string(),
             Some(usage) => {
-                let op = Op::Capacity {
-                    five_hour: usage.five_hour,
-                    weekly: usage.weekly,
-                    error: usage.error.clone(),
-                    limited_until: 0,
-                    projects: projects(),
-                };
-                let ask = Ask { by: Caller::You { project: String::new() }, op };
-                let json = serde_json::to_string(&ask).unwrap_or_default();
-                let reply =
-                    crate::board::handle(state.endpoint(), state.paths(), state.connections(), crate::board::Source::Socket, &json).await;
-                if !said {
-                    info!("autopilot: this machine's Claude usage goes to the Board every 5 min");
-                    said = true;
-                }
-                debug!("capacity: {reply:?}");
+                reported = true;
                 if usage.rate_limited {
-                    BACK_OFF
-                } else {
-                    EVERY
+                    wait = BACK_OFF;
+                }
+                let error = usage.error.clone();
+                let refused = send(&state, usage).await;
+                match (refused, error.is_empty()) {
+                    (Some(e), _) => format!("autopilot: the Board did not take this machine's Claude usage: {e}"),
+                    (None, false) => format!("autopilot: no Claude usage: {error}"),
+                    (None, true) => "autopilot: this machine's Claude usage goes to the Board every 5 min".to_string(),
                 }
             }
         };
+        if said.as_ref() != Some(&now) {
+            if now.contains("goes to the Board every") || !reported {
+                info!("{now}");
+            } else {
+                warn!("{now}");
+            }
+            said = Some(now);
+        }
         tokio::time::sleep(wait).await;
+    }
+}
+
+/// Sends one report; the Board's error, if it gave one.
+async fn send(state: &State, usage: Usage) -> Option<String> {
+    let op = Op::Capacity { five_hour: usage.five_hour, weekly: usage.weekly, error: usage.error, limited_until: 0, projects: projects() };
+    let ask = Ask { by: Caller::You { project: String::new() }, op };
+    let json = serde_json::to_string(&ask).unwrap_or_default();
+    let reply = crate::board::handle(state.endpoint(), state.paths(), state.connections(), crate::board::Source::Socket, &json).await;
+    debug!("capacity: {reply:?}");
+    let Response::Board { json } = reply else { return Some("an unexpected answer".into()) };
+    match serde_json::from_str(&json) {
+        Ok(Reply::Error { error }) => Some(error),
+        _ => None,
     }
 }
 
@@ -198,11 +267,43 @@ mod tests {
     fn the_later_login_wins() {
         let at = |token: &str, expires: i64| format!(r#"{{"claudeAiOauth":{{"accessToken":"{token}","expiresAt":{expires}}}}}"#);
         let (fresh, stale) = (at("fresh", 2_000), at("stale", 1_000));
-        assert_eq!(best(Some(&fresh), Some(&stale)).as_deref(), Some("fresh"));
-        assert_eq!(best(Some(&stale), Some(&fresh)).as_deref(), Some("fresh"));
-        assert_eq!(best(Some(&at("keychain", 5)), Some(&at("file", 5))).as_deref(), Some("keychain"));
-        assert_eq!(best(None, Some(&stale)).as_deref(), Some("stale"));
-        assert_eq!(best(Some("not json"), Some(&stale)).as_deref(), Some("stale"));
-        assert_eq!(best(None, None), None);
+        let token = |t: &str| Login::Token(t.into());
+        let item = |text: &str| Ok(Some(text.to_string()));
+        assert_eq!(best(item(&fresh), Some(&stale)), token("fresh"));
+        assert_eq!(best(item(&stale), Some(&fresh)), token("fresh"));
+        assert_eq!(best(item(&at("keychain", 5)), Some(&at("file", 5))), token("keychain"));
+        assert_eq!(best(Ok(None), Some(&stale)), token("stale"));
+        assert_eq!(best(item("not json"), Some(&stale)), token("stale"));
+        assert_eq!(best(Err("locked".into()), Some(&stale)), token("stale"));
+        assert_eq!(best(Ok(None), None), Login::None);
+    }
+
+    #[test]
+    fn a_login_without_a_token_says_why() {
+        // What Claude Code leaves when it cannot refresh the login (mac-mini, 2026-12-20).
+        let blank = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#;
+        let expired = || Login::Broken(LOGGED_OUT.into());
+        assert_eq!(best(Ok(Some(blank.into())), None), expired());
+        assert_eq!(best(Ok(None), Some(blank)), expired());
+        assert_eq!(best(Err("locked".into()), None), Login::Broken("locked".into()));
+        assert_eq!(best(Ok(None), Some(r#"{"mcpOAuth":{}}"#)), Login::None, "only MCP logins");
+    }
+
+    #[tokio::test]
+    async fn the_keychain_answers_or_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let security = dir.path().join("security");
+        std::fs::write(&security, "#!/bin/sh\neval \"$ANSWER\"\n").unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let ask = |answer: &str| {
+            let env: Env = [("PATH".to_string(), path.clone()), ("ANSWER".to_string(), answer.to_string())].into_iter().collect();
+            async move { keychain(&env, Duration::from_secs(1)).await }
+        };
+        assert_eq!(ask("echo item").await, Ok(Some("item\n".into())));
+        assert_eq!(ask("exit 44").await, Ok(None));
+        assert!(ask("exit 36").await.unwrap_err().contains("36"));
+        assert!(ask("exec sleep 20").await.unwrap_err().contains("in 1 s"), "a dialog nobody answers");
     }
 }
