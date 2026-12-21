@@ -5,7 +5,8 @@
 //!
 //! Who asks: the app is the owner; on a machine, a shell inside Claude Code
 //! (`CLAUDECODE`) is the agent `<machine>/<MM_SESSION>`, any other shell the
-//! owner. The Board's machine takes an agent's machine from the connection.
+//! owner, but its owner-only changes wait for the app's Confirm (`gate`,
+//! Board #41). The Board's machine takes an agent's machine from the connection.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -13,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use et_proto::board::{Action, ActivityEvent, Ask, Board, Caller, Change, Message, NewTask, Op, Push, Reply, Status, Task, Who};
+use et_proto::confirm::Routed;
 use et_proto::network::Kind;
 use et_proto::{read_frame, write_frame, Note, Request, Response};
 use iroh::{Endpoint, EndpointId};
@@ -42,13 +44,15 @@ fn own_name(paths: &Paths, me: EndpointId) -> anyhow::Result<String> {
     Ok(signed.network.member(&me).context("this machine is not in its network")?.name.to_string())
 }
 
-/// A Board push for this machine's push command: `ETD_TASK` and
+/// A Board push for this machine's push command: `ETD_TASK`, `ETD_CONFIRM` and
 /// `ETD_CATEGORY` besides the note (events::deliver_with).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardPush {
     pub note: Note,
     pub task: Option<u32>,
     pub category: &'static str,
+    /// The pending change a `confirm` push asks about (Board #41).
+    pub confirm: Option<u32>,
 }
 
 impl BoardPush {
@@ -59,6 +63,9 @@ impl BoardPush {
         }
         if !self.category.is_empty() {
             extra.push(("ETD_CATEGORY", self.category.to_string()));
+        }
+        if let Some(id) = self.confirm {
+            extra.push(("ETD_CONFIRM", id.to_string()));
         }
         extra
     }
@@ -169,6 +176,7 @@ fn note(push: Push) -> BoardPush {
         note: Note { kind: "board".into(), machine, session, title: "Board".into(), body: push.body },
         task: push.task,
         category: push.category,
+        confirm: push.confirm,
     }
 }
 
@@ -185,6 +193,58 @@ struct Here<'a> {
     paths: &'a Paths,
     connections: &'a Connections,
     own: &'a str,
+}
+
+/// Owner-only changes from a shell wait for the app (Board #41,
+/// et-proto `confirm`): kept as pending and pushed with Confirm and Deny.
+/// The app's Confirm makes the change; only the app answers.
+async fn gate(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
+    match ask.op {
+        Op::Confirm { id, yes } if app => confirm(here, id, yes).await,
+        ref op if !app && op.owner_only() && matches!(ask.by, Caller::You { .. }) => {
+            let store = store(here.paths);
+            let out = {
+                let mut board = store.board.lock().await;
+                let out = board.hold(ask, machine, config::now_secs());
+                if let Err(e) = save(&store, &board) {
+                    return Reply::Error { error: format!("the Board was not saved: {e:#}") };
+                }
+                out
+            };
+            push_all(&store, out.pushes);
+            out.reply
+        }
+        _ => apply(here, ask, machine).await,
+    }
+}
+
+/// The app's answer to pending change `id`: Confirm makes it now.
+async fn confirm(here: &Here<'_>, id: u32, yes: bool) -> Reply {
+    let store = store(here.paths);
+    let now = config::now_secs();
+    let held = {
+        let mut board = store.board.lock().await;
+        let held = board.answer(id, yes, now);
+        if held.is_ok() {
+            if let Err(e) = save(&store, &board) {
+                warn!("board: not saved: {e:#}");
+            }
+        }
+        held
+    };
+    match held {
+        Err(error) => Reply::Error { error },
+        Ok(None) => Reply::Ok,
+        Ok(Some((ask, machine))) => {
+            let reply = apply(here, ask, &machine).await;
+            let mut board = store.board.lock().await;
+            board.answered(id, reply.clone(), config::now_secs());
+            if let Err(e) = write_atomic(&store.file, &board) {
+                warn!("board: not saved: {e:#}");
+            }
+            reply
+        }
+    }
 }
 
 /// Applies `ask` here, where the Board is kept, then does what it asks
@@ -462,31 +522,33 @@ pub async fn handle(endpoint: &Endpoint, paths: &Paths, connections: &Connection
 }
 
 async fn route(endpoint: &Endpoint, paths: &Paths, connections: &Connections, from: Source<'_>, json: &str) -> anyhow::Result<String> {
-    let mut ask: Ask = serde_json::from_str(json).context("not a Board request")?;
+    let Routed { mut ask, app } = serde_json::from_str(json).context("not a Board request")?;
     let own = own_name(paths, endpoint.id())?;
     // The agent's machine: this one for the socket, the asker for a machine.
-    // A device is the owner, whatever it says.
-    let machine = match from {
-        Source::Socket => own.clone(),
+    // A device is the owner, whatever it says, and the app (Board #41). The
+    // socket never is the app, whatever it says: an agent can unset
+    // CLAUDECODE. A machine's etd says when it sends on a device's request.
+    let (machine, app) = match from {
+        Source::Socket => (own.clone(), false),
         Source::Peer { kind: Kind::Device, .. } => {
             ask.by = Caller::You { project: String::new() };
-            own.clone()
+            (own.clone(), true)
         }
-        Source::Peer { name, .. } => name.to_string(),
+        Source::Peer { name, kind: Kind::Machine } => (name.to_string(), app),
     };
     let hub = hub(paths).context(
         "no machine keeps the Board: there is no Logbook archive in the network (`etd logbook archive on` on one) and ETD_BOARD is not set",
     )?;
     if hub == own {
         let here = Here { endpoint, paths, connections, own: &own };
-        return Ok(serde_json::to_string(&apply(&here, ask, &machine).await)?);
+        return Ok(serde_json::to_string(&gate(&here, ask, &machine, app).await)?);
     }
     // One hop only: a machine sends here what it thinks is the Board's machine.
     if matches!(from, Source::Peer { kind: Kind::Machine, .. }) {
         bail!("{own} does not keep the Board; {hub} does");
     }
     // The Board's machine takes the agent's machine (this one) from the connection.
-    forward(endpoint, paths, connections, &hub, &serde_json::to_string(&ask)?).await
+    forward(endpoint, paths, connections, &hub, &serde_json::to_string(&Routed { ask, app })?).await
 }
 
 async fn forward(endpoint: &Endpoint, paths: &Paths, connections: &Connections, hub: &str, json: &str) -> anyhow::Result<String> {
@@ -643,7 +705,9 @@ pub const USAGE: &str = "\
                                (you) a standing approval: tasks for anyone in <project> may run
                                on their own (default 3 a day, no end); --on: only on those
                                machines (a project that needs a Mac: --on mac-mini)
-  etd autopilot revoke ID      (you)";
+  etd autopilot revoke ID      (you)
+  (you) from a shell: pending until you Confirm on your phone (an agent can unset CLAUDECODE);
+                               etd waits up to 60 s; Deny, or no answer in 10 minutes: nothing changes";
 
 /// `etd board`, `etd task …`, `etd tell …`, `etd inbox …`.
 pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<()> {
@@ -722,7 +786,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         _ => bail!("usage:\n{USAGE}"),
     };
     let done = matches!(&op, Op::Change { change: Change::Done { .. }, .. });
-    let reply = ask_as(paths, caller(), op).await?;
+    let reply = wait_for_app(paths, ask_as(paths, caller(), op).await?).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&reply)?);
     } else {
@@ -732,6 +796,30 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         write_back(task);
     }
     Ok(())
+}
+
+/// How long a shell waits for the app's answer to an owner-only change.
+const CONFIRM_POLL: Duration = Duration::from_secs(60);
+
+/// An owner-only change from a shell waits for the app (Board #41): says
+/// so, then asks again every second for up to 60 s. The answer: the
+/// change's reply; Deny or no answer: an error, and nothing changed.
+async fn wait_for_app(paths: &Paths, reply: Reply) -> anyhow::Result<Reply> {
+    let Reply::Pending { id, what } = reply else { return Ok(reply) };
+    eprintln!("pending: confirm it on your phone ({what})");
+    let wait = std::env::var("ETD_CONFIRM_POLL_SECS").ok().and_then(|s| s.parse().ok()).map_or(CONFIRM_POLL, Duration::from_secs);
+    let until = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match ask_as(paths, caller(), Op::Pending { id }).await? {
+            Reply::Pending { .. } => continue,
+            answer => return Ok(answer),
+        }
+    }
+    bail!(
+        "no answer in {} s: nothing changed yet. Confirm on your phone still makes it, until 10 minutes after the ask (`etd board` lists it)",
+        wait.as_secs()
+    )
 }
 
 /// `etd task import`: see USAGE.
@@ -1051,7 +1139,14 @@ fn message_lines(m: &Message) -> String {
 fn print(reply: &Reply, caller: &Caller) {
     let agent = matches!(caller, Caller::Agent { .. });
     match reply {
-        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot } => {
+        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot, confirms } => {
+            if !confirms.is_empty() {
+                println!("Waiting for your phone ({}): Confirm or Deny there", confirms.len());
+                for c in confirms {
+                    println!("  {} · {}", c.what, ago(c.asked));
+                }
+                println!();
+            }
             if !review.is_empty() {
                 println!("To review ({}): etd task accept N, or etd task revise N -m \"…\"", review.len());
                 for t in review {
@@ -1186,6 +1281,7 @@ fn print(reply: &Reply, caller: &Caller) {
             }
         }
         Reply::Ok => println!("ok"),
+        Reply::Pending { what, .. } => println!("pending: confirm it on your phone ({what})"),
         Reply::Error { error } => println!("error: {error}"),
     }
 }

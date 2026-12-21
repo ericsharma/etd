@@ -21,7 +21,7 @@
 //! user `etd` and the password in `<state>/proxy-password` (made at the first
 //! start, mode 0600): every user of the machine can reach a loopback port.
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,9 @@ use crate::config::Paths;
 use crate::server::State;
 
 const MAX_HEAD: usize = 16 * 1024;
-/// mDNS answers on the home network in milliseconds. Away, macOS waits
-/// seconds before it gives up on a `.local` name; the proxy does not.
+/// mDNS answers on the home network in milliseconds (asked for one address
+/// family, see `lookup`). Away, macOS waits seconds before it gives up on a
+/// `.local` name; the proxy does not.
 const LOOKUP: Duration = Duration::from_millis(800);
 const CONNECT: Duration = Duration::from_secs(1);
 /// After a name did not resolve here, go through the via machine without a
@@ -111,14 +112,28 @@ impl Proxy {
                 return None;
             }
         }
-        let addrs: Vec<SocketAddr> = match tokio::time::timeout(LOOKUP, tokio::net::lookup_host((name.as_str(), port))).await {
-            Ok(Ok(addrs)) => addrs.collect(),
-            _ => Vec::new(),
-        };
-        for addr in &addrs {
-            if let Ok(Ok(tcp)) = tokio::time::timeout(CONNECT, TcpStream::connect(addr)).await {
-                debug!("proxy: {name}:{port} directly at {addr}");
-                return Some(tcp);
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let addrs = match tokio::time::timeout(LOOKUP, lookup(name.clone(), port, family)).await {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(e)) => {
+                    debug!("proxy: look up {name} (family {family}): {e}");
+                    continue;
+                }
+                // The other family would only add to the wait.
+                Err(_) => {
+                    debug!("proxy: look up {name} (family {family}): no answer in {LOOKUP:?}");
+                    break;
+                }
+            };
+            for addr in addrs {
+                match tokio::time::timeout(CONNECT, TcpStream::connect(addr)).await {
+                    Ok(Ok(tcp)) => {
+                        debug!("proxy: {name}:{port} directly at {addr}");
+                        return Some(tcp);
+                    }
+                    Ok(Err(e)) => debug!("proxy: connect {name} at {addr}: {e}"),
+                    Err(_) => debug!("proxy: connect {name} at {addr}: no answer in {CONNECT:?}"),
+                }
             }
         }
         self.misses.lock().unwrap().insert(name, Instant::now());
@@ -169,6 +184,57 @@ impl Proxy {
         // Compare every byte: the time taken does not tell how much matched.
         decoded.len() == want.len() && decoded.iter().zip(want.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
     }
+}
+
+/// The addresses of `name` in one family (`AF_INET`, `AF_INET6`), from the
+/// system's resolver. Not `lookup_host`, which asks for
+/// both at once: macOS then holds a `.local` name's IPv4 address back for
+/// about 5 s while it waits for an IPv6 one that most LAN hosts do not have.
+async fn lookup(name: String, port: u16, family: libc::c_int) -> anyhow::Result<Vec<SocketAddr>> {
+    tokio::task::spawn_blocking(move || lookup_blocking(&name, port, family)).await?
+}
+
+fn lookup_blocking(name: &str, port: u16, family: libc::c_int) -> anyhow::Result<Vec<SocketAddr>> {
+    let name = std::ffi::CString::new(name)?;
+    // SAFETY: all zeros is a valid `addrinfo`: no flags, null pointers.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = family;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    let mut list: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: `name` ends in NUL, and `hints` and `list` outlive the call.
+    let code = unsafe { libc::getaddrinfo(name.as_ptr(), std::ptr::null(), &hints, &mut list) };
+    if code != 0 {
+        // SAFETY: `gai_strerror` returns a static string for every code.
+        bail!("{}", unsafe { std::ffi::CStr::from_ptr(libc::gai_strerror(code)) }.to_string_lossy());
+    }
+    let mut addrs = Vec::new();
+    let mut at = list;
+    while !at.is_null() {
+        // SAFETY: `at` is an entry of the list, which is freed only below.
+        // `ai_addr` has the type its `ai_family` names; it is read unaligned.
+        unsafe {
+            let info = &*at;
+            if !info.ai_addr.is_null() {
+                match info.ai_family {
+                    libc::AF_INET => {
+                        let sa = info.ai_addr.cast::<libc::sockaddr_in>().read_unaligned();
+                        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+                        addrs.push(SocketAddr::from((ip, port)));
+                    }
+                    libc::AF_INET6 => {
+                        let sa = info.ai_addr.cast::<libc::sockaddr_in6>().read_unaligned();
+                        // The scope: a link-local address needs its interface.
+                        addrs.push(SocketAddrV6::new(sa.sin6_addr.s6_addr.into(), port, 0, sa.sin6_scope_id).into());
+                    }
+                    _ => {}
+                }
+            }
+            at = info.ai_next;
+        }
+    }
+    // SAFETY: `list` came from a successful `getaddrinfo`; nothing uses it now.
+    unsafe { libc::freeaddrinfo(list) };
+    Ok(addrs)
 }
 
 /// The proxy password, made at the first start (`<state>/proxy-password`, 0600).
@@ -386,6 +452,16 @@ mod tests {
         drop(listener);
         assert!(p.direct("LocalHost.", port).await.is_none(), "nothing listens now");
         assert!(p.misses.lock().unwrap().contains_key("localhost"), "the miss is kept");
+    }
+
+    #[tokio::test]
+    async fn looks_up_one_family() {
+        let v4 = lookup("localhost".into(), 80, libc::AF_INET).await.unwrap();
+        assert!(v4.contains(&"127.0.0.1:80".parse().unwrap()), "{v4:?}");
+        assert!(v4.iter().all(SocketAddr::is_ipv4), "{v4:?}");
+        assert_eq!(lookup("::1".into(), 80, libc::AF_INET6).await.unwrap(), vec!["[::1]:80".parse().unwrap()]);
+        assert!(lookup("::1".into(), 80, libc::AF_INET).await.is_err(), "no IPv4 address");
+        assert!(lookup("a\0b".into(), 80, libc::AF_INET).await.is_err());
     }
 
     #[test]

@@ -48,6 +48,20 @@ async fn socket(endpoint: &Endpoint, paths: &Paths) -> Arc<Connections> {
     connections
 }
 
+/// The owner in the app: a device's request to this machine's etd, as
+/// `etd task` gets it (an error answer is an error).
+async fn app(endpoint: &Endpoint, paths: &Paths, connections: &Connections, op: Op) -> anyhow::Result<Reply> {
+    let ask = Ask { by: Caller::You { project: String::new() }, op };
+    let from = Source::Peer { name: "phone", kind: Kind::Device };
+    let Response::Board { json } = board::handle(endpoint, paths, connections, from, &serde_json::to_string(&ask)?).await else {
+        anyhow::bail!("not a Board answer")
+    };
+    match serde_json::from_str::<Reply>(&json)? {
+        Reply::Error { error } => anyhow::bail!("{error}"),
+        reply => Ok(reply),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_and_the_owner_share_one_board() {
     let book = MemoryLookup::new();
@@ -282,7 +296,7 @@ async fn start_and_wake_run_on_the_agents_machine() {
     let hub_env = machine_env(hub_home.path(), hub_bin.path());
     let _hub_router = server::serve(hub.clone(), server::State::new(hub_paths.clone(), hub_env.clone()));
     board::set_env(&hub_paths, hub_env);
-    socket(&hub, &hub_paths).await;
+    let hub_connections = socket(&hub, &hub_paths).await;
 
     let (laptop_home, laptop_files, laptop_bin) =
         (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -307,7 +321,7 @@ async fn start_and_wake_run_on_the_agents_machine() {
     board::ask_as(&hub_paths, owner(), new("Widget")).await.unwrap();
 
     // Start #1 on the laptop: mm there makes the session; the task is the new agent's.
-    let started = board::ask_as(&hub_paths, owner(), Op::Start { id: 1, on: "laptop".into() }).await.unwrap();
+    let started = app(&hub, &hub_paths, &hub_connections, Op::Start { id: 1, on: "laptop".into() }).await.unwrap();
     assert_eq!(started, Reply::Started { id: 1, machine: "laptop".into(), session: "task-1".into() });
     let log = std::fs::read_to_string(&mm_log).unwrap();
     assert!(
@@ -318,7 +332,7 @@ async fn start_and_wake_run_on_the_agents_machine() {
     assert_eq!(task.status.word(), "starting", "until the new agent reports");
 
     // A start that fails there reopens the task and says why.
-    let err = board::ask_as(&hub_paths, owner(), Op::Start { id: 2, on: "laptop".into() }).await.unwrap_err().to_string();
+    let err = app(&hub, &hub_paths, &hub_connections, Op::Start { id: 2, on: "laptop".into() }).await.unwrap_err().to_string();
     assert!(err.contains("start on laptop failed") && err.contains("boom") && err.contains("#2 is open again"), "{err}");
     let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 2 }).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "open");
@@ -327,11 +341,11 @@ async fn start_and_wake_run_on_the_agents_machine() {
     let agent_work = Caller::Agent { session: "work".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
     let tell = || Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "rebase first".into(), wake: true };
     board::ask_as(&laptop_paths, agent_work.clone(), Op::Seen { state: "working".into(), messages: false }).await.unwrap();
-    let Reply::Told { wake, .. } = board::ask_as(&hub_paths, owner(), tell()).await.unwrap() else { panic!() };
+    let Reply::Told { wake, .. } = app(&hub, &hub_paths, &hub_connections, tell()).await.unwrap() else { panic!() };
     assert!(wake.contains("is working"), "{wake}");
     assert!(!etd_log.exists(), "nothing typed into a working agent");
     board::ask_as(&laptop_paths, agent_work, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
-    let Reply::Told { wake, .. } = board::ask_as(&hub_paths, owner(), tell()).await.unwrap() else { panic!() };
+    let Reply::Told { wake, .. } = app(&hub, &hub_paths, &hub_connections, tell()).await.unwrap() else { panic!() };
     assert_eq!(wake, "woken: typed a line into laptop/work");
     assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake work");
 }
@@ -381,7 +395,7 @@ async fn autopilot_starts_delivers_and_merges() {
     let (tx, mut pushes) = tokio::sync::mpsc::unbounded_channel();
     board::set_pushes(&hub_paths, tx);
     let hub_connections = socket(&hub, &hub_paths).await;
-    tokio::spawn(board::autopilot(hub.clone(), hub_paths.clone(), hub_connections));
+    tokio::spawn(board::autopilot(hub.clone(), hub_paths.clone(), hub_connections.clone()));
 
     let (laptop_home, laptop_files, laptop_bin) =
         (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -422,7 +436,7 @@ async fn autopilot_starts_delivers_and_merges() {
     };
     board::ask_as(&hub_paths, owner(), new("Add b.txt")).await.unwrap();
     let auto = |id| Op::Change { id, change: et_proto::board::Change::Auto { on: true } };
-    board::ask_as(&hub_paths, owner(), auto(1)).await.unwrap();
+    app(&hub, &hub_paths, &hub_connections, auto(1)).await.unwrap();
     // The laptop's etd reports its Claude usage (capacity.rs does it every 5 min).
     let usage = |used| Op::Capacity {
         five_hour: Some(et_proto::autopilot::Window { used, resets: Some(etd::config::now_secs() + 4 * 3600) }),
@@ -439,7 +453,7 @@ async fn autopilot_starts_delivers_and_merges() {
     assert!(err.contains("only the owner"), "{err}");
 
     // On: the dispatcher starts #1 on the laptop within seconds.
-    board::ask_as(&hub_paths, owner(), Op::AutopilotSet { on: true }).await.unwrap();
+    app(&hub, &hub_paths, &hub_connections, Op::AutopilotSet { on: true }).await.unwrap();
     let mut log = String::new();
     for _ in 0..100 {
         log = std::fs::read_to_string(&mm_log).unwrap_or_default();
@@ -476,7 +490,7 @@ async fn autopilot_starts_delivers_and_merges() {
     git(&repo, &["commit", "-q", "-m", "c"]);
     board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "done".into(), messages: false }).await.unwrap();
     let accept = || Op::Change { id: 1, change: et_proto::board::Change::Accept };
-    let Reply::Changed { task } = board::ask_as(&hub_paths, owner(), accept()).await.unwrap() else { panic!() };
+    let Reply::Changed { task } = app(&hub, &hub_paths, &hub_connections, accept()).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "doing", "{task:?}");
     assert!(task.notes.last().unwrap().text.contains("rebase task-1 on main"), "{:?}", task.notes);
     assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake task-1");
@@ -484,10 +498,129 @@ async fn autopilot_starts_delivers_and_merges() {
     // Rebased and delivered again: Accept merges it into main and removes the worktree.
     git(&worktree, &["rebase", "-q", "main"]);
     board::ask_as(&laptop_paths, worker.clone(), deliver("rebased")).await.unwrap();
-    let Reply::Changed { task } = board::ask_as(&hub_paths, owner(), accept()).await.unwrap() else { panic!() };
+    let Reply::Changed { task } = app(&hub, &hub_paths, &hub_connections, accept()).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "done", "{task:?}");
     assert!(task.notes.last().unwrap().text.contains("task-1 merged into main on laptop"), "{:?}", task.notes);
     assert!(repo.join("b.txt").exists() && repo.join("c.txt").exists());
     assert!(!worktree.exists(), "the worktree is removed");
     assert!(!git(&repo, &["branch"]).contains("task-1"), "the branch is deleted");
+}
+
+/// Board #41: a shell is the owner when CLAUDECODE is not set, and an agent
+/// can unset it. So an owner-only change from a shell waits for the app:
+/// pending and pushed; the app's Confirm makes it, Deny or no answer does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_only_changes_from_a_shell_wait_for_the_app() {
+    let book = MemoryLookup::new();
+    let env = |home: &std::path::Path| [("HOME".to_string(), home.display().to_string())].into_iter().collect();
+
+    let (hub_home, hub_files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hub_paths = Paths::at(hub_files.path().into());
+    let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&hub));
+    etd::network::ensure(&hub_paths, hub.id(), "hub").unwrap();
+    archive_is_hub(&hub_paths);
+    let _hub_router = server::serve(hub.clone(), server::State::new(hub_paths.clone(), env(hub_home.path())));
+    let (tx, mut pushes) = tokio::sync::mpsc::unbounded_channel();
+    board::set_pushes(&hub_paths, tx);
+    let hub_connections = socket(&hub, &hub_paths).await;
+
+    let (laptop_home, laptop_files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop_paths = Paths::at(laptop_files.path().into());
+    let laptop = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&laptop));
+    let invite = pair::invite_url(&hub_paths, &local_addr(&hub), "hub", Kind::Machine).unwrap();
+    etd::network::join(&laptop, &laptop_paths, &invite, "laptop").await.unwrap();
+    archive_is_hub(&laptop_paths);
+    let _laptop_router = server::serve(laptop.clone(), server::State::new(laptop_paths.clone(), env(laptop_home.path())));
+    let laptop_connections = socket(&laptop, &laptop_paths).await;
+
+    let owner = || Caller::You { project: String::new() };
+    let task = NewTask { title: "Ship it".into(), body: String::new(), project: None, for_: None, after: vec![], refs: vec![] };
+    board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
+    let auto = || async {
+        let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
+        task.auto
+    };
+    let autopilot_on = || async {
+        let Reply::Autopilot { on, .. } = board::ask_as(&hub_paths, owner(), Op::Autopilot).await.unwrap() else { panic!() };
+        on
+    };
+
+    // An agent's shell on the laptop with CLAUDECODE unset: `etd …` as the owner.
+    let shell = |args: &[&str], poll: &str| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
+            .args(args)
+            .env("ETD_HOME", laptop_files.path())
+            .env("ETD_CONFIRM_POLL_SECS", poll)
+            .env_remove("CLAUDECODE")
+            .env_remove("ETD_SOCKET")
+            .env_remove("ETD_BOARD")
+            .output()
+    };
+    let confirm_push = |pushes: &mut tokio::sync::mpsc::UnboundedReceiver<board::BoardPush>| {
+        let push = pushes.try_recv().expect("a confirm push");
+        assert_eq!(push.category, "confirm");
+        push
+    };
+    let wait_pending = || async {
+        for _ in 0..100 {
+            let Reply::Overview { confirms, .. } = board::ask_as(&hub_paths, owner(), Op::Overview).await.unwrap() else { panic!() };
+            if !confirms.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no pending change");
+    };
+    // Auto from the shell: pending, pushed, nothing changes; the app's Confirm
+    // (through the laptop, which sends it on) makes it, and the shell says so.
+    let cli = tokio::spawn(shell(&["task", "auto", "1"], "30"));
+    wait_pending().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let push = confirm_push(&mut pushes);
+    assert_eq!(push.note.body, "Confirm: Auto on for #1 Ship it (from a shell on laptop)?");
+    assert_eq!(
+        push.extra(),
+        vec![("ETD_TASK", "1".to_string()), ("ETD_CATEGORY", "confirm".to_string()), ("ETD_CONFIRM", "1".to_string())]
+    );
+    assert!(!auto().await, "nothing changes before Confirm");
+    let Reply::Overview { confirms, .. } = board::ask_as(&hub_paths, owner(), Op::Overview).await.unwrap() else { panic!() };
+    assert_eq!(confirms.len(), 1, "the overview lists it for the app");
+    // A shell cannot confirm, whatever its request says.
+    let err = board::ask_as(&laptop_paths, owner(), Op::Confirm { id: 1, yes: true }).await.unwrap_err().to_string();
+    assert!(err.contains("only the app"), "{err}");
+    let forged = r#"{"by":{"kind":"you"},"op":{"op":"confirm","id":1,"yes":true},"app":true}"#;
+    let Response::Board { json } = board::handle(&hub, &hub_paths, &hub_connections, Source::Socket, forged).await else { panic!() };
+    assert!(json.contains("only the app"), "{json}");
+    assert!(!auto().await);
+    let Reply::Changed { task } = app(&laptop, &laptop_paths, &laptop_connections, Op::Confirm { id: 1, yes: true }).await.unwrap() else {
+        panic!()
+    };
+    assert!(task.auto);
+    let out = cli.await.unwrap().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("pending: confirm it on your phone (Auto on for #1 Ship it"), "{stderr}");
+    assert!(stdout.contains("#1"), "{stdout}");
+    assert!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 1, yes: true }).await.is_err(), "not twice");
+
+    // Deny: nothing; the shell says so and fails.
+    let cli = tokio::spawn(shell(&["autopilot", "on"], "30"));
+    wait_pending().await;
+    assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 2, yes: false }).await.unwrap(), Reply::Ok);
+    let out = cli.await.unwrap().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("denied on the phone: nothing changed"), "{stderr}");
+    assert!(!autopilot_on().await);
+
+    // No answer while the shell waits: nothing (10 minutes later it expires; et-proto tests that).
+    let out = shell(&["autopilot", "on"], "1").await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("no answer in 1 s: nothing changed yet"), "{stderr}");
+    assert!(!autopilot_on().await);
+
+    // Not owner-only: as before, at once.
+    let out = shell(&["task", "note", "1", "-m", "fine"], "1").await.unwrap();
+    assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("pending"));
 }

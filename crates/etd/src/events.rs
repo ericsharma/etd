@@ -72,7 +72,8 @@ pub async fn deliver(state: &State, note: &Note) {
 
 /// `deliver`, with more variables for the push command: a Board push sets
 /// `ETD_TASK` (its task number) and `ETD_CATEGORY` (`review`: Accept and
-/// Revise on the notification, PLAN-autopilot §4.1).
+/// Revise on the notification, PLAN-autopilot §4.1; `confirm`: Confirm and
+/// Deny, with `ETD_CONFIRM`, the pending change, Board #41).
 pub async fn deliver_with(state: &State, note: &Note, extra: &[(&str, String)]) {
     let Some(command) = state.notify_command() else {
         return;
