@@ -385,29 +385,50 @@ async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, sess
 /// Exit code of the merge script when the branch is not ahead of main.
 const NOT_FAST_FORWARD: i32 = 3;
 
-/// Accept of a worktree branch (PLAN-autopilot D6): fast-forward main in
-/// `~/<project>` on `machine`, push, remove the worktree; then done. If main
-/// has moved on, the task goes back to its agent to rebase.
-async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: &str, branch: &str) -> Reply {
-    if !et_proto::board::session_ok(project) || !et_proto::board::session_ok(branch) {
-        return Reply::Error { error: format!("#{id}: {project} / {branch}: not a safe repository or branch name") };
-    }
-    let script = format!(
+/// The merge script's words before git's reason, when main was not pushed.
+const NOT_PUSHED: &str = "etd: not pushed:";
+
+/// Fast-forwards main in `~/<project>` to `branch`, pushes it, and removes
+/// the worktree and the branch. A failed push is no error (main has the
+/// work, and a second Accept could do no better): the script says why after
+/// `NOT_PUSHED`, and leaves the remote's copy of the branch, then the only
+/// one off this machine.
+fn merge_script(project: &str, branch: &str) -> String {
+    format!(
         "cd ~/{project} || exit 1\n\
          main=$(git symbolic-ref --short HEAD) || exit 1\n\
          case \"$main\" in main|master) ;; *) echo \"~/{project} is on $main, not main\"; exit 1;; esac\n\
          git merge-base --is-ancestor HEAD {branch} || exit {NOT_FAST_FORWARD}\n\
          git merge --ff-only -q {branch} || exit 1\n\
-         git push -q origin \"$main\" 2>&1 || echo 'not pushed'\n\
+         why=$(GIT_TERMINAL_PROMPT=0 git push -q origin \"$main\" 2>&1); pushed=$?\n\
          git worktree remove ~/{project}-{branch} 2>/dev/null\n\
          git branch -d -q {branch} 2>/dev/null\n\
-         git push -q origin --delete {branch} 2>/dev/null\n\
+         if [ $pushed -eq 0 ]; then git push -q origin --delete {branch} 2>/dev/null\n\
+         else echo \"{NOT_PUSHED} $why\"; fi\n\
          exit 0"
-    );
-    match run_on(here, store, machine, &script).await {
-        Ok(()) => {
-            let out = as_owner(here, store, id, Change::Done { note: format!("accepted; {branch} merged into main on {machine}") }).await;
-            out.reply
+    )
+}
+
+/// The note of an accepted task, from what the merge script printed.
+fn merged_note(machine: &str, project: &str, branch: &str, output: &str) -> String {
+    let merged = format!("accepted; {branch} merged into main on {machine}");
+    let Some((_, why)) = output.split_once(NOT_PUSHED) else { return merged };
+    let why: String = why.trim().chars().take(1000).collect();
+    let why = if why.is_empty() { "git gave no reason" } else { &why };
+    format!("{merged}, but NOT pushed: push main in ~/{project} there by hand. git push said: {why}")
+}
+
+/// Accept of a worktree branch (PLAN-autopilot D6): `merge_script` on
+/// `machine`; then done, with a note that says if the push failed. If main
+/// has moved on, the task goes back to its agent to rebase.
+async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: &str, branch: &str) -> Reply {
+    if !et_proto::board::session_ok(project) || !et_proto::board::session_ok(branch) {
+        return Reply::Error { error: format!("#{id}: {project} / {branch}: not a safe repository or branch name") };
+    }
+    match output_on(here, store, machine, &merge_script(project, branch)).await {
+        Ok(output) => {
+            let note = merged_note(machine, project, branch, &output);
+            as_owner(here, store, id, Change::Done { note }).await.reply
         }
         Err(e) if format!("{e:#}").contains(&format!("exit {NOT_FAST_FORWARD}:")) => {
             let text = format!(
@@ -473,6 +494,11 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
 
 /// Runs `script` on `machine` (`Exec`, in its daemon's login environment).
 async fn run_on(here: &Here<'_>, store: &Store, machine: &str, script: &str) -> anyhow::Result<()> {
+    output_on(here, store, machine, script).await.map(drop)
+}
+
+/// `run_on`, with what the script printed.
+async fn output_on(here: &Here<'_>, store: &Store, machine: &str, script: &str) -> anyhow::Result<String> {
     let response = if machine == here.own {
         let env = match store.env.get() {
             Some(env) => env.clone(),
@@ -491,7 +517,7 @@ async fn run_on(here: &Here<'_>, store: &Store, machine: &str, script: &str) -> 
         tokio::time::timeout(FORWARD_TIMEOUT, asked).await.with_context(|| format!("{machine} did not answer in 20 s"))??
     };
     match response {
-        Response::ExecResult { exit_code: Some(0), .. } => Ok(()),
+        Response::ExecResult { output, exit_code: Some(0), .. } => Ok(String::from_utf8_lossy(&output).into_owned()),
         Response::ExecResult { output, exit_code, .. } => {
             let code = exit_code.map_or("a signal".to_string(), |c| format!("exit {c}"));
             bail!("{machine}: {code}: {}", String::from_utf8_lossy(&output).trim())
@@ -1357,5 +1383,51 @@ mod tests {
         std::fs::create_dir_all(&lone).unwrap();
         git(&lone, &["init", "-q"]);
         assert!(update(&lone).await.contains("not updated"));
+    }
+
+    /// Accept's script on a real repository: pushed, then with a push that fails.
+    #[tokio::test]
+    async fn accept_says_when_main_was_not_pushed_and_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (origin, repo) = (home.join("origin"), home.join("etd"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        let mut env: crate::tmux::Env = std::env::vars().collect();
+        env.insert("HOME".into(), home.to_str().unwrap().into());
+        let work = |branch: &str| {
+            let tree = home.join(format!("etd-{branch}"));
+            git(&repo, &["worktree", "add", "-q", "-b", branch, tree.to_str().unwrap()]);
+            git(&tree, &["commit", "-q", "--allow-empty", "-m", branch]);
+            git(&tree, &["push", "-q", "origin", branch]);
+        };
+        let accept = async |branch: &str| match crate::ops::exec(&env, &merge_script("etd", branch)).await {
+            Response::ExecResult { output, exit_code: Some(0), .. } => {
+                merged_note("gmktec", "etd", branch, &String::from_utf8_lossy(&output))
+            }
+            other => panic!("{other:?}"),
+        };
+        let commit = |dir: &Path, name: &str| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "-q", "--verify", name]).output().unwrap();
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+
+        work("task-1");
+        assert_eq!(accept("task-1").await, "accepted; task-1 merged into main on gmktec");
+        assert_eq!(commit(&origin, "main"), commit(&repo, "main"));
+        assert_eq!(commit(&origin, "task-1"), None, "the remote's branch is gone");
+
+        work("task-2");
+        git(&repo, &["remote", "set-url", "--push", "origin", home.join("nowhere").to_str().unwrap()]);
+        let note = accept("task-2").await;
+        assert!(note.starts_with("accepted; task-2 merged into main on gmktec, but NOT pushed"), "{note}");
+        assert!(note.contains("does not appear to be a git repository"), "git's reason: {note}");
+        assert_ne!(commit(&origin, "main"), commit(&repo, "main"));
+        assert!(commit(&origin, "task-2").is_some(), "the only copy elsewhere stays");
+        assert!(!home.join("etd-task-2").exists(), "the worktree is gone");
+        assert_eq!(commit(&repo, "task-2"), None);
     }
 }
