@@ -202,6 +202,45 @@ fn written_by_etd(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|t| t.contains(MARK))
 }
 
+/// The environment of etd's service as `etd install` wrote it (none if
+/// something else wrote the file).
+fn installed_env() -> Vec<(String, String)> {
+    let path = if cfg!(target_os = "macos") { plist_path(ETD_LABEL) } else { unit_dir().map(|d| d.join(ETD_UNIT)) };
+    let text = path.ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    if text.contains(MARK) {
+        service_env(&text)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The environment in a plist from `launchd_plist` or a unit from `systemd_unit`.
+pub fn service_env(text: &str) -> Vec<(String, String)> {
+    let xml_unescape = |t: &str| t.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    let mut env = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(quoted) = line.strip_prefix("Environment=") {
+            let raw = quoted.strip_prefix('"').and_then(|q| q.strip_suffix('"')).unwrap_or(quoted);
+            let mut pair = String::new();
+            let mut chars = raw.chars();
+            while let Some(c) = chars.next() {
+                pair.push(if c == '\\' { chars.next().unwrap_or('\\') } else { c });
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                env.push((k.to_string(), v.to_string()));
+            }
+        } else if let Some(rest) = line.strip_prefix("<key>EnvironmentVariables</key><dict>") {
+            let dict = rest.split("</dict>").next().unwrap_or_default();
+            for item in dict.split("<key>").skip(1) {
+                let Some((k, rest)) = item.split_once("</key><string>") else { continue };
+                let Some((v, _)) = rest.split_once("</string>") else { continue };
+                env.push((xml_unescape(k), xml_unescape(v)));
+            }
+        }
+    }
+    env
+}
+
 /// Who runs the etd at `exe`: `nix` (a Nix module), `app` (E.T. for macOS,
 /// from its bundle), `cli` (`etd install`), or `manual`.
 pub fn manager(exe: &Path) -> &'static str {
@@ -245,17 +284,35 @@ pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
         }
         Some(_) => {}
     }
+    // A setting the shell does not have comes from the service installed now:
+    // an update (install.sh) runs `etd install` in a shell with none of them,
+    // and so dropped the proxy. Set to empty, the shell drops it.
+    let installed = installed_env();
+    let mut kept = Vec::new();
+    let mut from_installed = |name: &str| {
+        let value = installed.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        if std::env::var_os(name).is_none() && value.is_some() {
+            kept.push(name.to_string());
+            return value;
+        }
+        None
+    };
     // Own relays: `ETD_RELAYS=… etd install` keeps the setting in the service.
     let relays = config::relays_from_env()?;
     if !relays.is_empty() {
         let list: Vec<&str> = relays.iter().map(|u| u.as_str()).collect();
         etd_env.push(("ETD_RELAYS".to_string(), list.join(",")));
+    } else if let Some(value) = from_installed("ETD_RELAYS") {
+        etd_env.push(("ETD_RELAYS".to_string(), value));
     }
     // LAN forwarding, `etd proxy`, the Board's machine, a fixed port: `etd install` keeps these too.
     for name in ["ETD_FORWARD", "ETD_LAN_BOOKMARKS", "ETD_PROXY", "ETD_PROXY_VIA", "ETD_PROXY_ROUTE", "ETD_BOARD", "ETD_PORT"] {
-        if let Some(value) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+        if let Some(value) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()).or_else(|| from_installed(name)) {
             etd_env.push((name.to_string(), value));
         }
+    }
+    if !kept.is_empty() {
+        println!("kept from the installed service: {} (set one to empty to drop it)", kept.join(", "));
     }
     let etd = Service {
         description: "etd: reach this machine from E.T. over iroh".into(),
@@ -466,6 +523,22 @@ mod tests {
         assert!(plist.contains("<key>MM_SSH</key><string>/home/a b/.local/bin/etd-ssh</string>"));
         assert!(plist.contains(MARK));
         assert!(!plist.contains("a&b"));
+    }
+
+    /// An update reads the settings back from what it wrote before.
+    #[test]
+    fn the_environment_reads_back_from_the_plist_and_the_unit() {
+        let mut s = service();
+        s.env = vec![
+            ("ETD_PROXY".into(), "127.0.0.1:8080".into()),
+            ("ETD_PROXY_VIA".into(), "trigkey".into()),
+            ("ETD_LAN_BOOKMARKS".into(), r#"A&B=http://a.local/?x=<1>,Q="q"\z"#.into()),
+        ];
+        assert_eq!(service_env(&launchd_plist(ETD_LABEL, &s)), s.env);
+        assert_eq!(service_env(&systemd_unit(&s)), s.env);
+        s.env.clear();
+        assert!(service_env(&launchd_plist(ETD_LABEL, &s)).is_empty());
+        assert!(service_env(&systemd_unit(&s)).is_empty());
     }
 
     #[test]
