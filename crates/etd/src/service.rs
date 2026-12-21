@@ -357,14 +357,41 @@ fn install_launchd(label: &str, service: &Service, restart: bool) -> anyhow::Res
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(&path, launchd_plist(label, service))?;
     let domain = format!("gui/{}", uid());
-    let loaded = Command::new("launchctl").args(["print", &format!("{domain}/{label}")]).output().is_ok_and(|o| o.status.success());
-    if loaded && restart {
-        let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{label}")]).status();
-    }
-    if !loaded || restart {
-        run("launchctl", &["bootstrap", &domain, &path.display().to_string()])?;
-    } else {
+    let target = format!("{domain}/{label}");
+    let plist = path.display().to_string();
+    let loaded = || Command::new("launchctl").args(["print", &target]).output().is_ok_and(|o| o.status.success());
+    if loaded() && !restart {
         println!("note: {label} is loaded; it uses the new settings from its next start (a restart ends its sessions)");
+        println!("installed {}", path.display());
+        return Ok(());
+    }
+    if loaded() {
+        let _ = Command::new("launchctl").args(["bootout", &target]).status();
+        // bootout returns before launchd lets the label go, and a bootstrap
+        // until then fails with "5: Input/output error" (etd stayed stopped).
+        for _ in 0..40 {
+            if !loaded() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    let mut failed = None;
+    for _ in 0..5 {
+        match run("launchctl", &["bootstrap", &domain, &plist]) {
+            Ok(()) => {
+                failed = None;
+                break;
+            }
+            Err(e) => failed = Some(e),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if let Some(e) = failed {
+        // Still loaded: start that one again (the same plist path and binary).
+        if !(loaded() && run("launchctl", &["kickstart", "-k", &target]).is_ok()) {
+            return Err(e.context(format!("launchd did not start {label}. Run: launchctl bootstrap {domain} {plist}")));
+        }
     }
     println!("installed {}", path.display());
     Ok(())
