@@ -15,15 +15,16 @@
 //! At home, a `.local` name this machine resolves itself (mDNS answers on its
 //! own network) is opened directly, with no password: then the proxy gives
 //! nothing the LAN does not already give. The PAC file stays the same on
-//! every network; the proxy decides per request.
+//! every network; the proxy decides per request. One lost mDNS answer does
+//! not ask for the password: the name's last good address is tried (`Good`).
 //!
 //! The way through the via machine needs `Proxy-Authorization: Basic` for
 //! user `etd` and the password in `<state>/proxy-password` (made at the first
 //! start, mode 0600): every user of the machine can reach a loopback port.
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context};
 use et_proto::{read_frame, write_frame, Request, Response};
@@ -41,9 +42,30 @@ const MAX_HEAD: usize = 16 * 1024;
 /// `.local` name; the proxy does not.
 const LOOKUP: Duration = Duration::from_millis(800);
 const CONNECT: Duration = Duration::from_secs(1);
-/// After a name did not resolve here, go through the via machine without a
-/// new lookup for this long: a page's many requests pay the wait once.
+/// After a name did not resolve here, do not look it up again for this long
+/// (or until a late answer comes): a page's many requests pay the wait once.
 const MISS: Duration = Duration::from_secs(15);
+/// How long after the resolver last gave it a name's address is still tried
+/// when a lookup gets no answer.
+const GOOD: Duration = Duration::from_secs(60 * 60);
+
+/// The system's resolver, for one address family. Blocks. Tests use their own.
+type Resolve = fn(&str, u16, libc::c_int) -> anyhow::Result<Vec<SocketAddr>>;
+
+/// Where a name was last reached. Another network can have a stranger's
+/// machine at the same address, and a browser would send it the name's
+/// cookies. So it counts for `GOOD` only, and only while this machine still
+/// has the address it had then.
+#[derive(Debug, Clone, Copy)]
+struct Good {
+    /// Its port is that of the request then; only the address counts.
+    at: SocketAddr,
+    /// This machine's own address on that connection.
+    from: IpAddr,
+    /// When the resolver gave it. The wall clock: `Instant` stands still
+    /// while a laptop sleeps, on its way to another network.
+    seen: SystemTime,
+}
 
 /// Listen address, forwarding machine, extra PAC networks.
 type Settings = (SocketAddr, String, Vec<(Ipv4Addr, u8)>);
@@ -60,7 +82,10 @@ pub struct Proxy {
     /// Names opened directly when this machine resolves them: `.local`.
     direct_suffix: String,
     /// Names that did not resolve here, and when.
-    misses: Mutex<HashMap<String, Instant>>,
+    misses: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Names opened directly, and where.
+    good: Mutex<HashMap<String, Good>>,
+    resolve: Resolve,
 }
 
 impl Proxy {
@@ -87,7 +112,16 @@ impl Proxy {
     }
 
     fn with(listen: SocketAddr, via: String, routes: Vec<(Ipv4Addr, u8)>, password: String) -> Self {
-        Self { listen, via, routes, password, direct_suffix: ".local".into(), misses: Mutex::default() }
+        Self {
+            listen,
+            via,
+            routes,
+            password,
+            direct_suffix: ".local".into(),
+            misses: Arc::default(),
+            good: Mutex::default(),
+            resolve: lookup_blocking,
+        }
     }
 
     /// Open names that end in `suffix` directly when they resolve here, in
@@ -105,38 +139,90 @@ impl Proxy {
         if !name.ends_with(&self.direct_suffix) {
             return None;
         }
-        {
+        let missed = {
             let mut misses = self.misses.lock().unwrap();
             misses.retain(|_, at| at.elapsed() < MISS);
-            if misses.contains_key(&name) {
-                return None;
+            misses.contains_key(&name)
+        };
+        let addrs = if missed { Vec::new() } else { self.lookup(&name, port).await };
+        for addr in &addrs {
+            match connect(&name, *addr).await {
+                Ok(tcp) => {
+                    debug!("proxy: {name}:{port} directly at {addr}");
+                    if let Ok(from) = tcp.local_addr() {
+                        self.good.lock().unwrap().insert(name, Good { at: *addr, from: from.ip(), seen: SystemTime::now() });
+                    }
+                    return Some(tcp);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => self.miss(&name),
+                // Refused, for example: that costs no wait, and the name did
+                // resolve, so the next request (or port) tries again.
+                Err(_) => {}
             }
         }
+        self.last_good(&name, port, &addrs).await
+    }
+
+    fn miss(&self, name: &str) {
+        self.misses.lock().unwrap().insert(name.to_string(), Instant::now());
+    }
+
+    /// The addresses of `name`: IPv4 first, IPv6 only if it has none. No
+    /// answer: a miss is kept, and a late answer ends it.
+    async fn lookup(&self, name: &str, port: u16) -> Vec<SocketAddr> {
         for family in [libc::AF_INET, libc::AF_INET6] {
-            let addrs = match tokio::time::timeout(LOOKUP, lookup(name.clone(), port, family)).await {
-                Ok(Ok(addrs)) => addrs,
-                Ok(Err(e)) => {
-                    debug!("proxy: look up {name} (family {family}): {e}");
-                    continue;
-                }
+            let (resolve, asked) = (self.resolve, name.to_string());
+            let mut answer = tokio::task::spawn_blocking(move || resolve(&asked, port, family));
+            match tokio::time::timeout(LOOKUP, &mut answer).await {
+                Ok(Ok(Ok(addrs))) if !addrs.is_empty() => return addrs,
+                Ok(Ok(Ok(_))) => debug!("proxy: look up {name} (family {family}): no address"),
+                Ok(Ok(Err(e))) => debug!("proxy: look up {name} (family {family}): {e}"),
+                Ok(Err(e)) => debug!("proxy: look up {name} (family {family}): {e}"),
                 // The other family would only add to the wait.
                 Err(_) => {
                     debug!("proxy: look up {name} (family {family}): no answer in {LOOKUP:?}");
-                    break;
-                }
-            };
-            for addr in addrs {
-                match tokio::time::timeout(CONNECT, TcpStream::connect(addr)).await {
-                    Ok(Ok(tcp)) => {
-                        debug!("proxy: {name}:{port} directly at {addr}");
-                        return Some(tcp);
-                    }
-                    Ok(Err(e)) => debug!("proxy: connect {name} at {addr}: {e}"),
-                    Err(_) => debug!("proxy: connect {name} at {addr}: no answer in {CONNECT:?}"),
+                    self.miss(name);
+                    let (misses, name) = (self.misses.clone(), name.to_string());
+                    tokio::spawn(async move {
+                        if matches!(answer.await, Ok(Ok(addrs)) if !addrs.is_empty()) {
+                            debug!("proxy: look up {name}: a late answer; look it up again");
+                            misses.lock().unwrap().remove(&name);
+                        }
+                    });
+                    return Vec::new();
                 }
             }
         }
-        self.misses.lock().unwrap().insert(name, Instant::now());
+        self.miss(name);
+        Vec::new()
+    }
+
+    /// A connection to the address where `name` was last reached, when the
+    /// lookup gave none that answers (`tried`). See `Good` for its limits.
+    async fn last_good(&self, name: &str, port: u16, tried: &[SocketAddr]) -> Option<TcpStream> {
+        let good = {
+            let mut good = self.good.lock().unwrap();
+            // A clock set back gives no age: too old.
+            good.retain(|_, g| g.seen.elapsed().is_ok_and(|age| age < GOOD));
+            *good.get(name)?
+        };
+        let mut addr = good.at;
+        addr.set_port(port);
+        if tried.contains(&addr) {
+            return None;
+        }
+        match connect(name, addr).await {
+            Ok(tcp) if tcp.local_addr().is_ok_and(|a| a.ip() == good.from) => {
+                debug!("proxy: {name}:{port} directly at its last good address {addr}");
+                return Some(tcp);
+            }
+            Ok(_) => debug!("proxy: {name}: this machine's address is no longer {}: another network", good.from),
+            // Refused, for example: fast, and another port may still answer.
+            Err(e) if e.kind() != std::io::ErrorKind::TimedOut => return None,
+            Err(_) => {}
+        }
+        // Not kept: the next request must not wait for it again.
+        self.good.lock().unwrap().remove(name);
         None
     }
 
@@ -186,14 +272,22 @@ impl Proxy {
     }
 }
 
+/// Connects to `addr`, `name`'s address, within `CONNECT`.
+async fn connect(name: &str, addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let out = match tokio::time::timeout(CONNECT, TcpStream::connect(addr)).await {
+        Ok(out) => out,
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer in {CONNECT:?}"))),
+    };
+    if let Err(e) = &out {
+        debug!("proxy: connect {name} at {addr}: {e}");
+    }
+    out
+}
+
 /// The addresses of `name` in one family (`AF_INET`, `AF_INET6`), from the
 /// system's resolver. Not `lookup_host`, which asks for
 /// both at once: macOS then holds a `.local` name's IPv4 address back for
 /// about 5 s while it waits for an IPv6 one that most LAN hosts do not have.
-async fn lookup(name: String, port: u16, family: libc::c_int) -> anyhow::Result<Vec<SocketAddr>> {
-    tokio::task::spawn_blocking(move || lookup_blocking(&name, port, family)).await?
-}
-
 fn lookup_blocking(name: &str, port: u16, family: libc::c_int) -> anyhow::Result<Vec<SocketAddr>> {
     let name = std::ffi::CString::new(name)?;
     // SAFETY: all zeros is a valid `addrinfo`: no flags, null pointers.
@@ -441,9 +535,13 @@ mod tests {
         Proxy::with(listen, via, routes, "secret".into())
     }
 
+    async fn listener() -> TcpListener {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+    }
+
     #[tokio::test]
     async fn opens_only_local_names_directly() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let listener = listener().await;
         let port = listener.local_addr().unwrap().port();
         let p = proxy("").direct_suffix("localhost");
         assert!(p.direct("localhost", port).await.is_some(), "resolves and answers here");
@@ -451,17 +549,86 @@ mod tests {
         assert!(proxy("").direct("localhost", port).await.is_none(), "not .local");
         drop(listener);
         assert!(p.direct("LocalHost.", port).await.is_none(), "nothing listens now");
-        assert!(p.misses.lock().unwrap().contains_key("localhost"), "the miss is kept");
+        assert!(!p.misses.lock().unwrap().contains_key("localhost"), "refused, but the name did resolve");
+    }
+
+    fn answers(_: &str, port: u16, _: libc::c_int) -> anyhow::Result<Vec<SocketAddr>> {
+        Ok(vec![(Ipv4Addr::LOCALHOST, port).into()])
+    }
+
+    fn no_answer(_: &str, _: u16, _: libc::c_int) -> anyhow::Result<Vec<SocketAddr>> {
+        std::thread::sleep(LOOKUP * 2);
+        bail!("no answer")
+    }
+
+    fn late(name: &str, port: u16, family: libc::c_int) -> anyhow::Result<Vec<SocketAddr>> {
+        std::thread::sleep(LOOKUP + Duration::from_millis(300));
+        answers(name, port, family)
     }
 
     #[tokio::test]
-    async fn looks_up_one_family() {
-        let v4 = lookup("localhost".into(), 80, libc::AF_INET).await.unwrap();
+    async fn a_lost_answer_opens_the_last_good_address() {
+        let (web, other) = (listener().await, listener().await);
+        let (port, other_port) = (web.local_addr().unwrap().port(), other.local_addr().unwrap().port());
+        let mut p = proxy("");
+        p.resolve = answers;
+        assert!(p.direct("seerr.local", port).await.is_some());
+
+        p.resolve = no_answer;
+        assert!(p.direct("seerr.local", port).await.is_some(), "its last good address");
+        assert!(p.misses.lock().unwrap().contains_key("seerr.local"), "the miss is kept");
+        assert!(p.direct("adguard.local", port).await.is_none(), "never reached: no address to try");
+
+        // While the miss is kept: at once (no lookup), and on any port.
+        let start = Instant::now();
+        assert!(p.direct("Seerr.local.", other_port).await.is_some());
+        drop(other);
+        assert!(p.direct("seerr.local", other_port).await.is_none(), "refused");
+        assert!(p.direct("seerr.local", port).await.is_some(), "another port still opens");
+        assert!(start.elapsed() < LOOKUP, "{:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_last_good_address_ends_with_time_and_network() {
+        let web = listener().await;
+        let port = web.local_addr().unwrap().port();
+        let mut p = proxy("");
+        p.resolve = no_answer;
+        let good = Good { at: web.local_addr().unwrap(), from: Ipv4Addr::LOCALHOST.into(), seen: SystemTime::now() };
+        let open = async |good: Good| {
+            p.miss("seerr.local");
+            p.good.lock().unwrap().insert("seerr.local".into(), good);
+            let opened = p.direct("seerr.local", port).await.is_some();
+            (opened, p.good.lock().unwrap().contains_key("seerr.local"))
+        };
+        assert_eq!(open(good).await, (true, true));
+        assert_eq!(open(Good { seen: SystemTime::now() - GOOD, ..good }).await, (false, false), "too old");
+        assert_eq!(open(Good { seen: SystemTime::now() + GOOD, ..good }).await, (false, false), "the clock was set back");
+        let elsewhere = Good { from: "192.168.0.23".parse().unwrap(), ..good };
+        assert_eq!(open(elsewhere).await, (false, false), "another network");
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_ends_the_miss() {
+        let web = listener().await;
+        let port = web.local_addr().unwrap().port();
+        let mut p = proxy("");
+        p.resolve = late;
+        assert!(p.direct("seerr.local", port).await.is_none(), "nothing in time, no last good address");
+        assert!(p.misses.lock().unwrap().contains_key("seerr.local"));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        p.resolve = answers;
+        assert!(p.direct("seerr.local", port).await.is_some(), "looked up again, before MISS is over");
+    }
+
+    #[test]
+    fn looks_up_one_family() {
+        let v4 = lookup_blocking("localhost", 80, libc::AF_INET).unwrap();
         assert!(v4.contains(&"127.0.0.1:80".parse().unwrap()), "{v4:?}");
         assert!(v4.iter().all(SocketAddr::is_ipv4), "{v4:?}");
-        assert_eq!(lookup("::1".into(), 80, libc::AF_INET6).await.unwrap(), vec!["[::1]:80".parse().unwrap()]);
-        assert!(lookup("::1".into(), 80, libc::AF_INET).await.is_err(), "no IPv4 address");
-        assert!(lookup("a\0b".into(), 80, libc::AF_INET).await.is_err());
+        assert_eq!(lookup_blocking("::1", 80, libc::AF_INET6).unwrap(), vec!["[::1]:80".parse().unwrap()]);
+        assert!(lookup_blocking("::1", 80, libc::AF_INET).is_err(), "no IPv4 address");
+        assert!(lookup_blocking("a\0b", 80, libc::AF_INET).is_err());
     }
 
     #[test]
