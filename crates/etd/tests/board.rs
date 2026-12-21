@@ -420,6 +420,10 @@ async fn autopilot_starts_delivers_and_merges() {
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "first"]);
+    let origin = laptop_home.path().join("origin.git");
+    git(laptop_home.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "main"]);
     let mine = Caller::Agent { session: "claude-mine".into(), claude_session: String::new(), project: "proj".into(), cwd: String::new() };
     board::ask_as(&laptop_paths, mine, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
 
@@ -484,10 +488,13 @@ async fn autopilot_starts_delivers_and_merges() {
     let Reply::Overview { review, autopilot, .. } = board::ask_as(&hub_paths, owner(), Op::Overview).await.unwrap() else { panic!() };
     assert_eq!((review.len(), autopilot.running), (1, 0));
 
-    // Main moved on meanwhile: Accept sends it back to the agent (done at its prompt: woken).
+    // Main moved on meanwhile, with a b.txt of its own: Accept sends it back
+    // to the agent (done at its prompt: woken).
+    std::fs::write(repo.join("b.txt"), "b from main\n").unwrap();
     std::fs::write(repo.join("c.txt"), "c\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "c"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
     board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "done".into(), messages: false }).await.unwrap();
     let accept = || Op::Change { id: 1, change: et_proto::board::Change::Accept };
     let Reply::Changed { task } = app(&hub, &hub_paths, &hub_connections, accept()).await.unwrap() else { panic!() };
@@ -495,12 +502,16 @@ async fn autopilot_starts_delivers_and_merges() {
     assert!(task.notes.last().unwrap().text.contains("rebase task-1 on main"), "{:?}", task.notes);
     assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake task-1");
 
-    // Rebased and delivered again: Accept merges it into main and removes the worktree.
-    git(&worktree, &["rebase", "-q", "main"]);
+    // Rebased (the conflict fixed) and delivered again: Accept merges it into
+    // origin's main, and removes the worktree.
+    git(&worktree, &["reset", "-q", "--hard", "main"]);
+    std::fs::write(worktree.join("b.txt"), "b from main\nb\n").unwrap();
+    git(&worktree, &["commit", "-q", "-am", "b"]);
     board::ask_as(&laptop_paths, worker.clone(), deliver("rebased")).await.unwrap();
     let Reply::Changed { task } = app(&hub, &hub_paths, &hub_connections, accept()).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "done", "{task:?}");
-    assert!(task.notes.last().unwrap().text.contains("task-1 merged into main on laptop"), "{:?}", task.notes);
+    assert!(task.notes.last().unwrap().text.contains("is in origin's main: laptop read it back"), "{:?}", task.notes);
+    assert_eq!(git(&origin, &["show", "main:b.txt"]), "b from main\nb\n");
     assert!(repo.join("b.txt").exists() && repo.join("c.txt").exists());
     assert!(!worktree.exists(), "the worktree is removed");
     assert!(!git(&repo, &["branch"]).contains("task-1"), "the branch is deleted");
