@@ -284,6 +284,12 @@ pub enum Request {
         note: Note,
         ask: logbook::Ask,
     },
+    /// `NetworkRotate` for a managed machine (since 0.0.38): the key changes
+    /// without the new key's secret, which a managed machine never holds.
+    /// It moves to the last key's document. `Pong`.
+    NetworkMoved {
+        chain: Vec<network::Rotation>,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -608,6 +614,7 @@ mod tests {
         assert_eq!(index(&Request::ConfigWrite { path: String::new(), base: String::new(), content: String::new() }), 39);
         let (session, ask_id, text) = (String::new(), String::new(), String::new());
         assert_eq!(index(&Request::Answer { session, ask_id, text }), 44);
+        assert_eq!(index(&Request::NetworkMoved { chain: Vec::new() }), 46);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }

@@ -682,9 +682,14 @@ impl RemoteHost {
                 signed.verify().map_err(|e| LinkError::Protocol { message: format!("{e:#}") })?;
                 // Machines that moved to other relays are reached there now.
                 self.shared.learn(&signed.network).await;
+                // A managed device (plans/003) sees only what it may reach:
+                // the owner's machines refuse it. Any other: every member.
+                let me = self.shared.endpoint.id();
+                let managed = signed.network.member(&me).is_some_and(|m| m.managed);
                 let members = signed
                     .network
                     .members()
+                    .filter(|m| !managed || signed.network.may_reach(&me, &m.id))
                     .map(|m| NetworkMember {
                         endpoint_id: m.id.to_string(),
                         name: m.name.to_string(),

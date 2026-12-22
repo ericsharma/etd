@@ -25,6 +25,9 @@ pub async fn exec(env: &Env, script: &str) -> Response {
         .arg(format!("exec 2>&1\n{script}"))
         .env_clear()
         .envs(env)
+        // The running etd's version, for `etd manage` (since 0.0.38): an
+        // older etd leaves it unset, and so counts as too old.
+        .env("ETD_VERSION", env!("CARGO_PKG_VERSION"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

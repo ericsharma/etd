@@ -7,6 +7,10 @@
 //! stamp (counter, then author). So two machines that change the document at
 //! the same time both keep their changes, without clocks. A removal is a
 //! record too, so it travels like any other change.
+//!
+//! A member can be managed (after rayfish's managed machines): a managed
+//! machine runs etd and the others reach it, but it holds no network key and
+//! reaches only managed members. For a relative's Mac you help with.
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Context};
@@ -33,6 +37,16 @@ pub enum State {
     /// the others dial it without an address lookup. A machine on n0's
     /// relays keeps `Member`.
     MemberAt {
+        name: String,
+        kind: Kind,
+        relays: Vec<RelayUrl>,
+    },
+    /// A managed member (since 0.0.38, `etd manage`): a machine that holds
+    /// no network key, or a device on one. It reaches only managed members;
+    /// every other member reaches it. The last variant: a document without
+    /// one decodes on older peers, one with it does not, so every etd and
+    /// app must be new before a member is made managed.
+    Managed {
         name: String,
         kind: Kind,
         relays: Vec<RelayUrl>,
@@ -111,12 +125,29 @@ pub struct Member<'a> {
     /// Where it is reached: empty for a member on n0's relays (found by
     /// its id) and for devices.
     pub relays: &'a [RelayUrl],
+    /// Holds no network key and reaches only managed members (`State::Managed`).
+    pub managed: bool,
 }
 
 impl Member<'_> {
     /// The address to dial: the id and the member's relays.
     pub fn addr(&self) -> EndpointAddr {
         self.relays.iter().fold(EndpointAddr::new(self.id), |addr, url| addr.with_relay_url(url.clone()))
+    }
+
+    /// A machine that holds the network key: it may change the network.
+    pub fn holds_key(&self) -> bool {
+        self.kind == Kind::Machine && !self.managed
+    }
+
+    /// This member's record with other relays, managed or not as before.
+    fn with_relays(&self, relays: Vec<RelayUrl>) -> State {
+        let (name, kind) = (self.name.to_string(), self.kind);
+        if self.managed {
+            State::Managed { name, kind, relays }
+        } else {
+            State::member(name, kind, relays)
+        }
     }
 }
 
@@ -141,8 +172,9 @@ impl Network {
 
     pub fn member(&self, id: &EndpointId) -> Option<Member<'_>> {
         match &self.records.get(id)?.state {
-            State::Member { name, kind } => Some(Member { id: *id, name, kind: *kind, relays: &[] }),
-            State::MemberAt { name, kind, relays } => Some(Member { id: *id, name, kind: *kind, relays }),
+            State::Member { name, kind } => Some(Member { id: *id, name, kind: *kind, relays: &[], managed: false }),
+            State::MemberAt { name, kind, relays } => Some(Member { id: *id, name, kind: *kind, relays, managed: false }),
+            State::Managed { name, kind, relays } => Some(Member { id: *id, name, kind: *kind, relays, managed: true }),
             State::Removed => None,
         }
     }
@@ -171,17 +203,56 @@ impl Network {
         if m.relays == relays {
             return false;
         }
-        let state = State::member(m.name.to_string(), m.kind, relays.to_vec());
+        let state = m.with_relays(relays.to_vec());
         self.set(id, state, author);
         true
+    }
+
+    /// Makes member `id` managed (a new record, by `author`). True if it
+    /// changed; an error for a member that is not in the document.
+    pub fn manage(&mut self, id: EndpointId, author: EndpointId) -> anyhow::Result<bool> {
+        let m = self.member(&id).context("not a member of the network")?;
+        if m.managed {
+            return Ok(false);
+        }
+        let state = State::Managed { name: m.name.to_string(), kind: m.kind, relays: m.relays.to_vec() };
+        self.set(id, state, author);
+        Ok(true)
+    }
+
+    /// Whether member `from` may make requests of member `to`: a managed
+    /// member reaches only managed members, any other member reaches all.
+    /// False for an id that is not a member.
+    pub fn may_reach(&self, from: &EndpointId, to: &EndpointId) -> bool {
+        match (self.member(from), self.member(to)) {
+            (Some(from), Some(to)) => !from.managed || to.managed,
+            _ => false,
+        }
     }
 
     pub fn members(&self) -> impl Iterator<Item = Member<'_>> {
         self.records.keys().filter_map(|id| self.member(id))
     }
 
+    /// Every machine: each runs etd and is reached by its name, managed or not.
     pub fn machines(&self) -> impl Iterator<Item = Member<'_>> {
         self.members().filter(|m| m.kind == Kind::Machine)
+    }
+
+    /// The other machines that `me` may make requests of (`may_reach`): all
+    /// of them for one of the owner's members, the managed ones for a managed
+    /// machine. What manymux's `hosts.toml` lists.
+    pub fn reachable_machines(&self, me: EndpointId) -> impl Iterator<Item = Member<'_>> {
+        self.machines().filter(move |m| m.id != me && self.may_reach(&me, &m.id))
+    }
+
+    /// The other machines on `me`'s side: managed if `me` is, else the
+    /// owner's. What a machine sends on its own goes only to these: pushes,
+    /// questions, Logbook transcripts. The owner's never go to a managed
+    /// machine, and a managed machine's would be refused by the owner's.
+    pub fn same_side_machines(&self, me: EndpointId) -> impl Iterator<Item = Member<'_>> {
+        let managed = self.member(&me).is_some_and(|m| m.managed);
+        self.machines().filter(move |m| m.id != me && m.managed == managed)
     }
 
     /// Members whose name is `who`, or whose id starts with `who` (8+ chars).
@@ -299,6 +370,77 @@ mod tests {
         let mut one = Network::new(&id(1).0, "one", a, "t");
         let two = Network::new(&id(7).0, "two", a, "t");
         assert!(one.merge(&two).is_err());
+    }
+
+    #[test]
+    fn a_managed_member_reaches_only_managed_members() {
+        let (net, _) = id(1);
+        let (_, mine) = id(2);
+        let (_, phone) = id(3);
+        let (_, dads) = id(4);
+        let (_, dads_app) = id(5);
+        let mut doc = Network::new(&net, "home", mine, "trigkey");
+        doc.set(phone, State::Member { name: "iPhone".into(), kind: Kind::Device }, mine);
+        doc.set(dads, State::Member { name: "Dad".into(), kind: Kind::Machine }, mine);
+        doc.set(dads_app, State::Member { name: "Dad app".into(), kind: Kind::Device }, mine);
+        assert!(doc.may_reach(&dads, &mine), "before: every member reaches every member");
+
+        assert!(doc.manage(dads, mine).unwrap());
+        assert!(doc.manage(dads_app, mine).unwrap());
+        assert!(!doc.manage(dads, mine).unwrap(), "already managed: no new record");
+        assert!(doc.manage(id(9).1, mine).is_err(), "not a member");
+
+        let dad = doc.member(&dads).unwrap();
+        assert!(dad.managed && dad.kind == Kind::Machine && !dad.holds_key());
+        assert_eq!(dad.name, "Dad", "the name is kept");
+        assert!(doc.member(&mine).unwrap().holds_key());
+        assert!(!doc.member(&phone).unwrap().holds_key(), "a device never holds it");
+
+        // The owner's members reach everything.
+        for from in [mine, phone] {
+            for to in [mine, phone, dads, dads_app] {
+                assert!(doc.may_reach(&from, &to));
+            }
+        }
+        // Managed members reach only managed members.
+        for from in [dads, dads_app] {
+            assert!(!doc.may_reach(&from, &mine), "nothing of the owner's");
+            assert!(!doc.may_reach(&from, &phone));
+            assert!(doc.may_reach(&from, &dads), "the app reaches its own Mac");
+        }
+        assert!(!doc.may_reach(&id(9).1, &mine), "not a member: nothing");
+
+        assert_eq!(doc.machines().count(), 2, "a managed machine is still a machine");
+        let names = |it: Vec<Member<'_>>| it.iter().map(|m| m.name.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(doc.reachable_machines(mine).collect()), ["Dad"]);
+        assert!(doc.reachable_machines(dads).next().is_none(), "the managed Mac reaches none of the owner's");
+        assert!(doc.same_side_machines(mine).next().is_none(), "the owner's pushes never go to Dad");
+        assert!(doc.same_side_machines(dads).next().is_none());
+
+        // New relays keep it managed; a merge carries it; it signs.
+        let relay: RelayUrl = "https://relay.example./".parse().unwrap();
+        assert!(doc.set_relays(dads, std::slice::from_ref(&relay), mine));
+        assert!(doc.member(&dads).unwrap().managed);
+        let mut other = Network::new(&net, "home", mine, "trigkey");
+        assert!(other.merge(&doc).unwrap());
+        assert!(other.member(&dads).unwrap().managed);
+        doc.sign(&net).unwrap().verify().unwrap();
+    }
+
+    #[test]
+    fn managed_is_the_last_variant() {
+        let (net, _) = id(1);
+        let (_, a) = id(2);
+        let (_, dads) = id(4);
+        let mut doc = Network::new(&net, "home", a, "trigkey");
+        doc.set(dads, State::Member { name: "Dad".into(), kind: Kind::Machine }, a);
+        let before = postcard::to_stdvec(&doc).unwrap();
+        doc.manage(dads, a).unwrap();
+        // After Member (0), Removed (1) and MemberAt (2): older documents
+        // keep their bytes, and decode here as before.
+        assert_eq!(postcard::to_stdvec(&doc.records[&dads].state).unwrap()[0], 3);
+        let back: Network = postcard::from_bytes(&before).unwrap();
+        assert!(!back.member(&dads).unwrap().managed);
     }
 
     #[test]

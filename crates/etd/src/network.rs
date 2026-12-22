@@ -179,26 +179,75 @@ pub fn revoke(paths: &Paths, me: EndpointId, who: &str) -> anyhow::Result<Vec<(E
         if found.iter().any(|(id, _, _)| *id == me) {
             bail!("{who} is this machine; revoke it from another machine");
         }
+        // A managed machine never held the current key: no new key for it.
+        a_machine = found.iter().any(|(id, _, _)| network.member(id).is_some_and(|m| m.holds_key()));
         for (id, _, _) in &found {
             network.set(*id, State::Removed, me);
         }
-        a_machine = found.iter().any(|(_, _, kind)| *kind == Kind::Machine);
         removed = found.into_iter().map(|(id, name, _)| (id, name)).collect();
         Ok(())
     })?;
     if a_machine {
-        let key = SecretKey::generate();
-        let mut network = signed.network.clone();
-        network.key = key.public();
-        let rotation = Rotation { old: signed, new: network.sign(&key)? };
-        let mut chain = load_rotations(paths)?;
-        chain.push(rotation.clone());
-        config::write_json(&paths.rotations(), &chain)?;
-        save_key(paths, &key)?;
-        save(paths, &rotation.new)?;
-        info!("network key changed: {} → {}", short(&rotation.old.network.key), short(&rotation.new.network.key));
+        new_key_locked(paths, signed)?;
     }
     Ok(removed)
+}
+
+/// Makes members managed (`etd manage`, plans/003): by name or id prefix,
+/// each one at least one member. A machine among them knew the network key,
+/// so the network moves to a new one, as for a revoke; the managed machine
+/// gets the new document without its secret (`NetworkMoved`). Returns the
+/// members made managed now (not those that already were).
+pub fn manage(paths: &Paths, me: EndpointId, who: &[&str]) -> anyhow::Result<Vec<(EndpointId, String)>> {
+    if who.is_empty() {
+        bail!("name the members to make managed; see `etd members`");
+    }
+    let _lock = Lock::take(paths)?;
+    let mut made = Vec::new();
+    let mut a_machine = false;
+    let signed = change_locked(paths, |network| {
+        for one in who {
+            let found: Vec<(EndpointId, String, bool)> =
+                network.find(one).iter().map(|m| (m.id, m.name.to_string(), m.holds_key())).collect();
+            if found.is_empty() {
+                bail!("no member matches {one:?}; see `etd members`");
+            }
+            if found.iter().any(|(id, _, _)| *id == me) {
+                bail!("{one} is this machine; make it managed from another machine");
+            }
+            for (id, name, held) in found {
+                if network.manage(id, me)? {
+                    a_machine |= held;
+                    made.push((id, name));
+                }
+            }
+        }
+        if network.machines().all(|m| !m.holds_key()) {
+            bail!("no machine would hold the network key");
+        }
+        Ok(())
+    })?;
+    if a_machine {
+        new_key_locked(paths, signed)?;
+    }
+    Ok(made)
+}
+
+/// Moves the network to a new key after `signed`: one more step in
+/// `rotations.json`, the new secret and the new document saved. The caller
+/// holds the lock.
+fn new_key_locked(paths: &Paths, signed: Signed) -> anyhow::Result<()> {
+    let key = SecretKey::generate();
+    let mut network = signed.network.clone();
+    network.key = key.public();
+    let rotation = Rotation { old: signed, new: network.sign(&key)? };
+    let mut chain = load_rotations(paths)?;
+    chain.push(rotation.clone());
+    config::write_json(&paths.rotations(), &chain)?;
+    save_key(paths, &key)?;
+    save(paths, &rotation.new)?;
+    info!("network key changed: {} → {}", short(&rotation.old.network.key), short(&rotation.new.network.key));
+    Ok(())
 }
 
 /// The network's key changes, oldest first (empty if it never changed).
@@ -266,6 +315,49 @@ pub fn apply_rotation(paths: &Paths, me: EndpointId, chain: &[Rotation], key: &[
     save_key(paths, &key)?;
     save(paths, &signed)?;
     info!("network key changed: {} → {}", short(&current), short(&last.new.network.key));
+    Ok(true)
+}
+
+/// Key changes from a machine with the key, on a managed machine
+/// (`NetworkMoved`): `chain` as for `apply_rotation`, without a secret. This
+/// machine takes the last document as it is (it cannot sign a merge) and
+/// deletes any network key it still has from before it was made managed.
+/// True if its copy changed.
+pub fn apply_moved(paths: &Paths, me: EndpointId, chain: &[Rotation]) -> anyhow::Result<bool> {
+    let last = chain.last().context("an empty key change")?;
+    for (i, step) in chain.iter().enumerate() {
+        step.verify()?;
+        if i > 0 && chain[i - 1].new.network.key != step.old.network.key {
+            bail!("the key changes do not follow each other");
+        }
+    }
+    let _lock = Lock::take(paths)?;
+    let local = load(paths)?.context("no network")?;
+    let current = local.network.key;
+    if current == last.new.network.key {
+        return Ok(false);
+    }
+    if load_rotations(paths)?.iter().any(|r| r.old.network.key == last.new.network.key) {
+        return Ok(false);
+    }
+    if !chain.iter().any(|r| r.old.network.key == current || r.new.network.key == current) {
+        bail!("network key fork: this machine has {}, the key changes do not pass through it", short(&current));
+    }
+    match last.new.network.member(&me) {
+        None => bail!("this machine is removed from the network"),
+        Some(m) if !m.managed => bail!("this machine is not managed in the new document: it needs the key (NetworkRotate)"),
+        Some(_) => {}
+    }
+    // An old key from before: `apply` would sign with it, and nothing here
+    // may change the network now.
+    match fs::remove_file(paths.network_key()) {
+        Ok(()) => info!("network key deleted: this machine is managed"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("deleting the old network key"),
+    }
+    config::write_json(&paths.rotations(), &chain)?;
+    save(paths, &last.new)?;
+    info!("network key changed: {} → {} (managed: no key here)", short(&current), short(&last.new.network.key));
     Ok(true)
 }
 
@@ -339,6 +431,11 @@ pub async fn join(endpoint: &Endpoint, paths: &Paths, url: &str, name: &str) -> 
 /// True if every machine got it.
 pub async fn push(endpoint: &Endpoint, paths: &Paths, signed: &Signed) -> bool {
     let me = endpoint.id();
+    // It holds no key, so it has no changes of its own to send, and the
+    // owner's machines refuse its requests.
+    if signed.network.member(&me).is_some_and(|m| m.managed) {
+        return true;
+    }
     let mut tasks = tokio::task::JoinSet::new();
     for id in signed.network.machines().map(|m| m.id).filter(|id| *id != me) {
         let endpoint = endpoint.clone();
@@ -383,8 +480,13 @@ async fn push_one(endpoint: &Endpoint, paths: &Paths, id: EndpointId, signed: Si
     // first; for one that has, they change nothing.
     let chain = load_rotations(paths)?;
     if chain.last().is_some_and(|r| r.new.network.key == signed.network.key) {
-        let key = key_for(paths, id)?.with_context(|| format!("{} is not a machine of the network now", id.fmt_short()))?;
-        call(&conn, Request::NetworkRotate { chain, key }).await?;
+        if load(paths)?.and_then(|s| s.network.member(&id).map(|m| m.managed)).unwrap_or(false) {
+            // Managed: the key changes, never the key.
+            call(&conn, Request::NetworkMoved { chain }).await?;
+        } else {
+            let key = key_for(paths, id)?.with_context(|| format!("{} is not a machine of the network now", id.fmt_short()))?;
+            call(&conn, Request::NetworkRotate { chain, key }).await?;
+        }
     }
     call(&conn, Request::NetworkUpdate { network: signed }).await?;
     conn.close(0u32.into(), b"sent");
@@ -399,7 +501,7 @@ async fn push_one(endpoint: &Endpoint, paths: &Paths, id: EndpointId, signed: Si
 fn key_for(paths: &Paths, id: EndpointId) -> anyhow::Result<Option<[u8; 32]>> {
     let Some(current) = load(paths)? else { return Ok(None) };
     let Some(key) = load_key(paths)? else { return Ok(None) };
-    let machine = current.network.member(&id).is_some_and(|m| m.kind == Kind::Machine);
+    let machine = current.network.member(&id).is_some_and(|m| m.holds_key());
     Ok((machine && key.public() == current.network.key).then(|| key.to_bytes()))
 }
 

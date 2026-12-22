@@ -41,6 +41,7 @@ On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do 
 | `etd join <link>` | Join the network that made the link. |
 | `etd members` | List the machines and devices. |
 | `etd revoke <name>` | Remove a member from all machines. |
+| `etd manage <name>…` | Make members managed (a relative's Mac and its app): you reach them, they reach none of your machines. See [docs/SECURITY.md](docs/SECURITY.md). |
 | `etd send <path>… <machine>[:<session>]` | Send files to another machine. With a session, etd types the file paths into it. |
 | `etd status` | Show this machine's id, addresses, and connections. |
 | `etd uninstall` | Stop and remove the services. |

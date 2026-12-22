@@ -188,7 +188,7 @@ async fn shared_everywhere(endpoint: &Endpoint, paths: &Paths, connections: &Con
     let Ok(Some(signed)) = network::load(paths) else { return Vec::new() };
     let mine = signed.network.member(&me).map(|m| m.name.to_string()).unwrap_or_default();
     let mut all = crate::files::shared(paths, &mine);
-    for m in signed.network.machines().filter(|m| m.id != me) {
+    for m in signed.network.reachable_machines(me) {
         let asked = async {
             let conn = connections.to(endpoint, m.id).await?;
             let (mut up, mut down) = conn.open_bi().await?;

@@ -153,7 +153,8 @@ pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>,
         return (found, here_paused, silent);
     };
     let mut asks = tokio::task::JoinSet::new();
-    for m in signed.network.machines().filter(|m| m.id != me) {
+    // Transcripts never go to an archive on the other side (plans/003, D5).
+    for m in signed.network.same_side_machines(me) {
         let (id, name, net) = (m.id, m.name.to_string(), net.clone());
         asks.spawn(async move {
             let asked = async {

@@ -19,6 +19,9 @@ usage:
   etd join <link> [--name N]   join the network of the machine that made the link
   etd members                  list the network's machines and devices
   etd revoke <name|id>         remove a member everywhere and close its connections
+  etd manage <name|id>… [--force]
+                               make members managed (a relative's Mac): they reach none of your
+                               machines, and a managed machine holds no network key
   etd send <path>… <machine>[:<session>]
                                send files or folders to ~/etd-downloads/ on another machine
                                of the network; prints the paths there
@@ -101,7 +104,9 @@ fn status_json(paths: &Paths) -> anyhow::Result<String> {
         let members: Vec<_> = signed
             .network
             .members()
-            .map(|m| serde_json::json!({ "name": m.name.to_string(), "kind": kind_word(m.kind), "id": m.id.to_string() }))
+            .map(|m| {
+                serde_json::json!({ "name": m.name.to_string(), "kind": kind_word(m.kind), "managed": m.managed, "id": m.id.to_string() })
+            })
             .collect();
         out["network"] = serde_json::json!({ "name": signed.network.name.to_string(), "members": members });
     }
@@ -113,6 +118,88 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::Machine => "machine",
         Kind::Device => "device",
     }
+}
+
+/// "machine", "device", or with ", managed" (plans/003).
+fn member_word(m: &et_proto::network::Member<'_>) -> String {
+    if m.managed {
+        format!("{}, managed", kind_word(m.kind))
+    } else {
+        kind_word(m.kind).to_string()
+    }
+}
+
+/// The first etd that knows managed members (plans/003). An older etd or app
+/// cannot read a document that has one.
+const MANAGED_SINCE: (u32, u32, u32) = (0, 0, 38);
+
+fn version_triple(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.trim().split('.').map(|p| p.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// `etd manage <who>… [--force]`: makes members managed (plans/003). Every
+/// other machine must run an etd that reads managed members first: each is
+/// asked its version through the running etd (`ExecOn`), and one that is
+/// older or does not answer stops the change, unless `--force`.
+async fn manage(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
+    let force = args.contains(&"--force");
+    let who: Vec<&str> = args.iter().copied().filter(|a| *a != "--force").collect();
+    if who.is_empty() {
+        bail!("{USAGE}");
+    }
+    let me = config::load_or_create_key(&paths.key())?.public();
+    let signed = network::load(paths)?.context("no network yet; start etd once")?;
+    if network::load_key(paths)?.is_none() {
+        bail!("this machine has no network key; run `etd manage` on a machine that has it");
+    }
+    let mut behind = Vec::new();
+    for m in signed.network.machines().filter(|m| m.id != me) {
+        let asked = async {
+            let socket = etd::local::socket_path(paths);
+            let mut stream = tokio::net::UnixStream::connect(&socket)
+                .await
+                .with_context(|| format!("etd is not running here ({})", socket.display()))?;
+            let script = r#"printf '%s' "$ETD_VERSION""#.to_string();
+            etd::local::send(&mut stream, &et_proto::Request::ExecOn { host: m.name.to_string(), script }).await?;
+            match etd::local::receive::<_, et_proto::Response>(&mut stream).await?.context("etd closed the connection")? {
+                et_proto::Response::ExecResult { output, .. } => Ok(String::from_utf8_lossy(&output).trim().to_string()),
+                et_proto::Response::Error(e) => bail!("{e}"),
+                other => bail!("unexpected answer: {other:?}"),
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(20), asked).await {
+            Ok(Ok(v)) if version_triple(&v).is_some_and(|t| t >= MANAGED_SINCE) => println!("  {:<20} etd {v}", m.name),
+            Ok(Ok(v)) => behind.push(format!("{}: etd {}", m.name, if v.is_empty() { "older than 0.0.38" } else { &v })),
+            Ok(Err(e)) => behind.push(format!("{}: {e:#}", m.name)),
+            Err(_) => behind.push(format!("{}: no answer in 20 s", m.name)),
+        }
+    }
+    if !behind.is_empty() && !force {
+        bail!(
+            "every machine must run etd 0.0.38 or newer first, or it can no longer read the network:
+  {}
+             Update them (or run again with --force if you know they are new).",
+            behind.join(
+                "
+  "
+            )
+        );
+    }
+    let made = network::manage(paths, me, &who)?;
+    if made.is_empty() {
+        println!("nothing changed: already managed");
+        return Ok(());
+    }
+    for (id, name) in &made {
+        println!("managed {name} ({id})");
+    }
+    println!(
+        "They reach none of your machines now, and a managed machine holds no network key.
+         The E.T. apps on your devices must be 0.0.38 or newer to read the network.
+         To undo: `etd revoke` the member, then invite it again."
+    );
+    Ok(())
 }
 
 /// `etd send <path>… <machine>[:<session>]`, through the running etd.
@@ -393,7 +480,7 @@ async fn main() -> anyhow::Result<()> {
             let signed = joined?;
             println!("joined the network {} as {name}", signed.network.name);
             for m in signed.network.members() {
-                println!("  {:<20} {}", m.name, kind_word(m.kind));
+                println!("  {:<20} {}", m.name, member_word(&m));
             }
             let own = signed.network.relays();
             if !own.is_empty() && config::relays_from_env()?.is_empty() {
@@ -415,7 +502,7 @@ async fn main() -> anyhow::Result<()> {
             println!("network {} ({})", signed.network.name, signed.network.key.fmt_short());
             for m in signed.network.members() {
                 let here = if m.id == me { "  (this machine)" } else { "" };
-                println!("  {:<20} {:<8} {}{here}", m.name, kind_word(m.kind), m.id);
+                println!("  {:<20} {:<8} {}{here}", m.name, member_word(&m), m.id);
             }
             Ok(())
         }
@@ -427,6 +514,7 @@ async fn main() -> anyhow::Result<()> {
             println!("Every machine of the network closes its connections within seconds of hearing it.");
             Ok(())
         }
+        ["manage", rest @ ..] => manage(&paths, rest).await,
         [cmd @ ("board" | "task" | "tell" | "inbox" | "autopilot"), rest @ ..] => etd::board::cli(&paths, cmd, rest).await,
         // Run by Claude Code: never an error, whatever happens.
         ["hook", "claude"] => {

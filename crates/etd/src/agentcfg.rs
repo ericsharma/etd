@@ -431,7 +431,9 @@ pub async fn everywhere_of(
     let Ok(Some(signed)) = network::load(paths) else { return Vec::new() };
     // All at once: a machine that is off costs its time limit once.
     let wanted = |name: &str| only.is_none_or(|o| o.contains(name));
-    let asks = signed.network.machines().filter(|m| wanted(m.name)).map(|m| async move {
+    // This machine and those it may reach (a managed one: none of the owner's).
+    let reach = |m: &et_proto::network::Member<'_>| m.id == me || signed.network.may_reach(&me, &m.id);
+    let asks = signed.network.machines().filter(|m| wanted(m.name) && reach(m)).map(|m| async move {
         let mut snapshot = if m.id == me {
             match home(&Env::new()) {
                 Ok(home) => tokio::task::spawn_blocking(move || snapshot(&home)).await.unwrap_or_default(),

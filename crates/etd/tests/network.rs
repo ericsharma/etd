@@ -260,3 +260,89 @@ async fn revoking_a_machine_changes_the_network_key() {
     assert!(network::admit(&a.paths, a.endpoint.id(), id, "two words", Kind::Machine).is_err());
     assert!(network::admit(&a.paths, a.endpoint.id(), id, "Eric's iPad", Kind::Device).is_ok());
 }
+
+/// plans/003: Dad's Mac and its app made managed. The others reach it; it
+/// reaches none of them, and it holds no network key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_managed_machine_holds_no_key_and_reaches_only_managed_members() {
+    let book = MemoryLookup::new();
+    let a = Machine::start("trigkey", &book).await;
+    let b = Machine::start("gmktec", &book).await;
+    let c = Machine::start("dads-mac", &book).await;
+    network::join(&b.endpoint, &b.paths, &a.invite(Kind::Machine), "gmktec").await.unwrap();
+    network::join(&c.endpoint, &c.paths, &a.invite(Kind::Machine), "dads-mac").await.unwrap();
+    eventually("three machines", &[&a, &b, &c], |m| m.network().machines().count() == 3).await;
+    let (a_id, c_id) = (a.endpoint.id(), c.endpoint.id());
+    let old_key = a.network().key;
+    assert!(network::load_key(&c.paths).unwrap().is_some(), "a machine: it has the key");
+
+    // The owner's phone, and the app on Dad's Mac.
+    let phone_ep = phone(&book).await;
+    let app_ep = phone(&book).await;
+    network::admit(&a.paths, a_id, phone_ep.id(), "iPhone", Kind::Device).unwrap();
+    network::admit(&a.paths, a_id, app_ep.id(), "dads-mac app", Kind::Device).unwrap();
+    eventually("both devices", &[&a, &b, &c], |m| m.network().members().count() == 5).await;
+    let hello = || Request::Hello { app: "test".into() };
+
+    // A connection from Dad's Mac to trigkey, open from before.
+    let before = c.endpoint.connect(a_id, ALPN).await.unwrap();
+    assert!(matches!(call(&before, hello()).await.unwrap(), Response::HostInfo(_)));
+
+    assert!(network::manage(&a.paths, a_id, &[]).is_err());
+    assert!(network::manage(&a.paths, a_id, &["nobody"]).is_err());
+    assert!(network::manage(&a.paths, a_id, &["trigkey"]).is_err(), "not this machine");
+    let made = network::manage(&a.paths, a_id, &["dads-mac", "dads-mac app"]).unwrap();
+    assert_eq!(made.len(), 2);
+    assert!(network::manage(&a.paths, a_id, &["dads-mac"]).unwrap().is_empty(), "already managed");
+    let new_key = a.network().key;
+    assert_ne!(new_key, old_key, "Dad's Mac knew the key: a new one");
+
+    // gmktec gets the new key; Dad's Mac gets the new document, not the key.
+    eventually("the new key on gmktec", &[&b], |m| m.network().key == new_key).await;
+    assert_eq!(network::load_key(&b.paths).unwrap().unwrap().public(), new_key);
+    eventually("the new document on Dad's Mac", &[&c], |m| m.network().key == new_key).await;
+    assert!(network::load_key(&c.paths).unwrap().is_none(), "the old key is deleted");
+    assert!(c.network().member(&c_id).unwrap().managed);
+    assert!(network::manage(&c.paths, c_id, &["gmktec"]).is_err(), "no key: it changes nothing");
+    assert!(b.network().member(&app_ep.id()).unwrap().managed);
+
+    // The open connection is closed; a new one gets only Ping and Network.
+    let why = tokio::time::timeout(Duration::from_secs(10), before.closed()).await.expect("closed after manage");
+    assert!(format!("{why}").contains("revoked"), "{why}");
+    let from_c = c.endpoint.connect(a_id, ALPN).await.unwrap();
+    match call(&from_c, hello()).await.unwrap() {
+        Response::Error(e) => assert!(e.contains("managed"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    let exec = Request::Exec { script: "echo hi".into() };
+    assert!(matches!(call(&from_c, exec.clone()).await.unwrap(), Response::Error(_)));
+    assert!(matches!(call(&from_c, Request::Ping).await.unwrap(), Response::Pong));
+    assert!(matches!(call(&from_c, Request::Network).await.unwrap(), Response::NetworkDoc(_)));
+    // It cannot change the network, even with a document it made.
+    let doc = network::load(&c.paths).unwrap().unwrap();
+    assert!(matches!(call(&from_c, Request::NetworkUpdate { network: doc }).await.unwrap(), Response::Error(_)));
+
+    // Dad's app: his Mac yes, the owner's machines no.
+    let app_to_c = app_ep.connect(c_id, ALPN).await.unwrap();
+    assert!(matches!(call(&app_to_c, hello()).await.unwrap(), Response::HostInfo(_)));
+    let app_to_b = app_ep.connect(b.endpoint.id(), ALPN).await.unwrap();
+    assert!(matches!(call(&app_to_b, hello()).await.unwrap(), Response::Error(_)));
+
+    // The owner's machines and phone still reach Dad's Mac.
+    let phone_to_c = phone_ep.connect(c_id, ALPN).await.unwrap();
+    assert!(matches!(call(&phone_to_c, hello()).await.unwrap(), Response::HostInfo(_)));
+    let a_to_c = a.endpoint.connect(c_id, ALPN).await.unwrap();
+    match call(&a_to_c, exec).await.unwrap() {
+        Response::ExecResult { output, .. } => assert_eq!(String::from_utf8_lossy(&output).trim(), "hi"),
+        other => panic!("{other:?}"),
+    }
+
+    // A later change reaches Dad's Mac too (it pulls, or gets pushed).
+    let spare = SecretKey::generate().public();
+    network::admit(&b.paths, b.endpoint.id(), spare, "iPad", Kind::Device).unwrap();
+    eventually("the iPad everywhere", &[&a, &b, &c], |m| m.network().member(&spare).is_some()).await;
+
+    // Revoking the managed Mac changes no key: it held none.
+    network::revoke(&a.paths, a_id, "dads-mac").unwrap();
+    assert_eq!(a.network().key, new_key);
+}

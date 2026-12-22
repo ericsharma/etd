@@ -162,7 +162,8 @@ async fn forward(state: &State, request: &Request) {
         return;
     };
     let mut tasks = tokio::task::JoinSet::new();
-    for addr in signed.network.machines().filter(|m| m.id != me).map(|m| m.addr()) {
+    // The owner's notes never go to a managed machine (plans/003, D5).
+    for addr in signed.network.same_side_machines(me).map(|m| m.addr()) {
         let (endpoint, request, id) = (endpoint.clone(), request.clone(), addr.id);
         tasks.spawn(async move {
             let sent = async {

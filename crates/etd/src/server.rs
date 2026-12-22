@@ -201,14 +201,18 @@ impl State {
         &self.logbook
     }
 
-    /// The member's name and kind. Read on each connection, so joins and
-    /// revokes apply at once.
-    pub(crate) fn member(&self, id: &EndpointId) -> Option<(String, Kind)> {
+    /// The member's record as this machine serves it: name, kind, managed,
+    /// and whether it may make requests here (`Network::may_reach`). Read on
+    /// each connection, so joins, revokes and `etd manage` apply at once.
+    pub(crate) fn peer(&self, id: &EndpointId) -> Option<Peer> {
         let network = network::load(&self.paths).unwrap_or_else(|e| {
             warn!("{e:#}");
             None
         });
-        network.as_ref().and_then(|s| s.network.member(id)).map(|m| (m.name.to_string(), m.kind))
+        let network = &network.as_ref()?.network;
+        let m = network.member(id)?;
+        let reaches = network.may_reach(id, &self.endpoint().id());
+        Some(Peer { name: m.name.to_string(), kind: m.kind, managed: m.managed, reaches })
     }
 
     pub(crate) fn add_live(&self, id: EndpointId, name: &str, conn: &Connection) {
@@ -239,13 +243,15 @@ impl State {
         true
     }
 
-    /// Closes connections of members that are no longer in the network.
+    /// Closes connections of members that are no longer in the network, or
+    /// that may no longer make requests here (made managed).
     fn apply_revokes(&self, network: &Network) {
+        let me = self.endpoint().id();
         let mut live = self.live.lock().unwrap();
         live.retain(|id, (name, conns)| {
-            let keep = network.member(id).is_some();
+            let keep = network.member(id).is_some() && network.may_reach(id, &me);
             if !keep {
-                info!("{name} ({}) revoked: closing {} connection(s)", id.fmt_short(), conns.len());
+                info!("{name} ({}) revoked or managed: closing {} connection(s)", id.fmt_short(), conns.len());
                 for conn in conns.iter() {
                     conn.close(2u32.into(), b"revoked");
                 }
@@ -446,7 +452,9 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
                 state.apply_revokes(&signed.network);
                 if sent.as_ref() != Some(&signed) && manage_mm_hosts {
                     let me = endpoint.id();
-                    let names: Vec<String> = signed.network.machines().filter(|m| m.id != me).map(|m| m.name.to_string()).collect();
+                    // Only machines this one may reach: a managed machine
+                    // watches none of the owner's (plans/003, D5).
+                    let names: Vec<String> = signed.network.reachable_machines(me).map(|m| m.name.to_string()).collect();
                     match mm::hosts_file(&state.env).map(|path| mm::write_hosts(&path, &names)) {
                         Some(Ok(true)) => info!("manymux machines: {}", names.join(", ")),
                         Some(Err(e)) => warn!("manymux hosts.toml: {e:#}"),
@@ -494,6 +502,18 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
     }
 }
 
+/// A member as this machine serves it (`State::peer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Peer {
+    pub name: String,
+    pub kind: Kind,
+    /// `State::Managed`: no network key; reaches only managed members.
+    pub managed: bool,
+    /// May make requests of this machine (plans/003: a managed member may
+    /// not of the owner's machines; it gets only `Ping` and `Network`).
+    pub reaches: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Handler(Arc<State>);
 
@@ -501,14 +521,14 @@ impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let state = &self.0;
         let id = conn.remote_id();
-        let (name, kind) = match state.member(&id) {
-            Some(member) => member,
+        let (name, kind, managed) = match state.peer(&id) {
+            Some(p) => (p.name, p.kind, p.managed),
             None => match admission(state, &conn).await {
-                Some(member) => member,
+                Some((name, kind)) => (name, kind, false),
                 None => return Ok(()),
             },
         };
-        info!("{name} ({}) connected", id.fmt_short());
+        info!("{name} ({}) connected{}", id.fmt_short(), if managed { " (managed)" } else { "" });
         state.add_live(id, &name, &conn);
         if let Some(hints) = state.hints.get() {
             hints.watch(conn.clone());
@@ -523,7 +543,7 @@ impl ProtocolHandler for Handler {
             };
             let (state, conn) = (state.clone(), conn.clone());
             tokio::spawn(async move {
-                if let Err(e) = serve_stream(&state, &conn, id, kind, send, recv).await {
+                if let Err(e) = serve_stream(&state, &conn, id, (kind, managed), send, recv).await {
                     debug!("stream ended: {e:#}");
                 }
             });
@@ -620,7 +640,7 @@ async fn serve_stream(
     state: &State,
     conn: &Connection,
     peer: EndpointId,
-    kind: Kind,
+    (kind, managed): (Kind, bool),
     mut send: SendStream,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {
@@ -637,10 +657,12 @@ async fn serve_stream(
     };
     // A revoke between the connection's start and this stream: `kind` was
     // read at the start. Read the network again so a revoked member (or a
-    // machine made a device) gets nothing, not even a stream already open.
-    let now = match network::load(&state.paths) {
-        Ok(Some(signed)) => signed.network.member(&peer).map(|m| m.kind),
-        Ok(None) => None,
+    // machine made a device, or a member made managed) gets nothing, not
+    // even a stream already open.
+    let me = state.endpoint().id();
+    let (now, reaches) = match network::load(&state.paths) {
+        Ok(Some(signed)) => (signed.network.member(&peer).map(|m| (m.kind, m.managed)), signed.network.may_reach(&peer, &me)),
+        Ok(None) => (None, false),
         Err(e) => {
             warn!("{e:#}");
             let _ = write_frame(&mut send, &Response::Error("this machine cannot read its network document".into())).await;
@@ -648,9 +670,18 @@ async fn serve_stream(
             return Ok(());
         }
     };
-    if now != Some(kind) {
+    if now != Some((kind, managed)) {
         info!("{} is no longer a {} of the network: closing", peer.fmt_short(), kind_word(kind));
         conn.close(2u32.into(), b"revoked");
+        return Ok(());
+    }
+    // A managed member reaches only managed machines (plans/003, D3). It
+    // still pulls the document at its start, and may ping.
+    if !reaches && !matches!(request, Request::Ping | Request::Network) {
+        info!("refused a request from managed member {}", peer.fmt_short());
+        let why = "this machine does not take requests from a managed member".to_string();
+        write_frame(&mut send, &Response::Error(why)).await?;
+        send.finish()?;
         return Ok(());
     }
     // Never a secret in the log: no `Debug` of a request that carries one.
@@ -722,7 +753,9 @@ async fn serve_stream(
             Err(e) => Response::Error(format!("{e:#}")),
         },
         // Only machines change the network (D1).
-        Request::NetworkUpdate { .. } if kind != Kind::Machine => Response::Error("only machines send network updates".into()),
+        Request::NetworkUpdate { .. } if kind != Kind::Machine || managed => {
+            Response::Error("only machines with the network key send network updates".into())
+        }
         Request::NetworkUpdate { network } => match network::apply(&state.paths, &network) {
             Ok(changed) => {
                 if changed {
@@ -732,7 +765,21 @@ async fn serve_stream(
             }
             Err(e) => Response::Error(format!("{e:#}")),
         },
-        Request::NetworkRotate { .. } if kind != Kind::Machine => Response::Error("only machines change the network key".into()),
+        Request::NetworkRotate { .. } | Request::NetworkMoved { .. } if kind != Kind::Machine || managed => {
+            Response::Error("only machines with the network key change the network key".into())
+        }
+        Request::NetworkMoved { chain } => match network::apply_moved(&state.paths, me, &chain) {
+            Ok(changed) => {
+                if changed {
+                    info!("network key changed by {} (managed: no key here)", peer.fmt_short());
+                }
+                Response::Pong
+            }
+            Err(e) => {
+                warn!("network key change from {} refused: {e:#}", peer.fmt_short());
+                Response::Error(format!("{e:#}"))
+            }
+        },
         Request::NetworkRotate { chain, key } => match network::apply_rotation(&state.paths, state.endpoint().id(), &chain, &key) {
             Ok(changed) => {
                 if changed {

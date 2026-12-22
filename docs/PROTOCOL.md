@@ -15,6 +15,7 @@ postcard is positional: an enum is a bare index, and a struct is its fields in o
 
 - A new request or response goes **at the end** of its enum. An older peer still decodes everything it knows, and it never sends what it does not know.
 - The same holds for a new record state (`MemberAt`, 0.0.26): it is the last variant, and it is written only with own relays, so an older peer never sees one unless the owner turns them on.
+- `Managed` (0.0.38) is after it, and is written only by `etd manage`. `etd manage` asks every other machine its etd version (`ExecOn` with `$ETD_VERSION`) and stops while one is older or does not answer (`--force` skips this). Apps are not asked: update them first.
 - Any other change (reorder, remove, a new field in a struct) is a new ALPN.
 - There are no users yet, so there is no compatibility code.
 
@@ -27,6 +28,7 @@ Network { key: PublicKey, name, records: { EndpointId → Record } }
 Record  { state: Member { name, kind: Machine | Device }
                | Removed
                | MemberAt { name, kind, relays: [RelayUrl] },    // since 0.0.26, see Relays
+               | Managed { name, kind, relays: [RelayUrl] },     // since 0.0.38, see Access
           stamp: Stamp }
 Stamp   { counter: u64, author: EndpointId }        // compared counter first, then author
 Signed  { network: Network, signature }              // signed by the network key
@@ -63,6 +65,7 @@ etd reads the peer's `EndpointId` from the connection and looks it up in the net
 
 - Not a member: the first stream must be `Join` or `Pair` with a valid invite secret. Anything else closes the connection with the reason `not paired`. 5 tries per minute per peer.
 - Removed (`etd revoke` on any machine): every machine closes its open connections, with the reason `revoked`, within seconds of getting the document.
+- Managed (`etd manage <who>…` on a machine with the key; plans/003): the member reaches only managed members (`Network::may_reach`). A machine that is not managed answers a managed member's request with `Error`, except `Ping` and `Network`, and closes its UDP connections; its open connections close with the reason `revoked`. The others reach a managed member as before. A managed machine holds no network key: when the key changes, a machine with the key sends it `NetworkMoved { chain }` (the key changes, no secret) in place of `NetworkRotate`; it checks the chain from its own key, takes the last document, and deletes its old key. With no key it merges nothing: from a `NetworkUpdate` it keeps the newer document. It sends no document pushes, and its `hosts.toml` lists only managed machines. The owner's machines send it no notes, questions or Logbook transcripts, and ask it for no archive. Revoking a managed machine does not change the key. A managed device's app lists only the members it may reach.
 
 ## UDP forwards (`et-udp/1`)
 
@@ -137,6 +140,7 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 43 | `Forward { to, ports }` | local socket only (`etd forward`) | `Forwarding { ports }`, then `ForwardLog(line)` frames while the stream is open | — |
 | 44 | `Answer { session, ask_id, text }` | device | `Answered { typed }` | — |
 | 45 | `NotifyAsk { note, ask }` | machine | `Pong` | — |
+| 46 | `NetworkMoved { chain }` | machine with the key, to a managed machine | `Pong` | — |
 
 Any request can get `Error(message)` instead.
 

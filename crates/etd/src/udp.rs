@@ -184,11 +184,18 @@ impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let state = &self.0;
         let id = conn.remote_id();
-        let Some((name, _)) = state.member(&id) else {
+        let Some(peer) = state.peer(&id) else {
             info!("udp: refused {}: not paired", id.fmt_short());
             conn.close(1u32.into(), b"not paired");
             return Ok(());
         };
+        // A managed member reaches only managed machines (plans/003, D3).
+        if !peer.reaches {
+            info!("udp: refused {}: a managed member", id.fmt_short());
+            conn.close(1u32.into(), b"managed");
+            return Ok(());
+        }
+        let name = peer.name;
         info!("{name} ({}) connected for UDP", id.fmt_short());
         // For revokes.
         state.add_live(id, &name, &conn);

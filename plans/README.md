@@ -10,6 +10,7 @@ update your row when done.
 |------|-------|----------|--------|------------|--------|
 | 001 | [One missed answer does not make a machine lose the Board](001-keep-the-board-machine.md) | P1 | S | — | DONE |
 | 002 | [Only the owner moves a delivered task out of review](002-review-is-the-owners.md) | P1 | S | — | DONE |
+| 003 | [Managed machines: Dad's Mac reaches nothing of yours](003-managed-machines.md) | P1 | M | — | CODE DONE; rollout is the owner's (Board #107) |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJECTED (with one-line reason)
 
