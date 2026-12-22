@@ -74,10 +74,10 @@ Who: A = an agent on etd, C = the owner.
 | # | Work | Who | Time | Status |
 |---|---|---|---|---|
 | U0 | At the father's Mac: install Sunshine (LizardByte tap, `sunshine-beta` if the stable build fails), allow Screen Recording, set the web UI password. On the same Wi-Fi, connect Moonlight from your Air to his Mac's LAN address. Say yes/no: does it stream? | C | 30 min | DROPPED 2026-12-21: the father's Mac gets RustDesk with a self-hosted relay |
-| U1 | etd: `et-udp/1` (§4.1, §4.2): control stream, flows, datagram header, fragments; `udp/` rules and port ranges in `forward.rs`; tests | A | 1 day | todo |
-| U2 | etd: `etd expose` and `expose.json`, read live; preset `sunshine`; docs | A | ½ day | todo |
+| U1 | etd: `et-udp/1` (§4.1, §4.2): control stream, flows, datagram header, fragments; `udp/` rules and port ranges in `forward.rs`; tests | A | 1 day | DONE 2026-12-21 (Board #72) |
+| U2 | etd: `etd expose` and `expose.json`, read live; preset `sunshine`; docs | A | ½ day | DONE 2026-12-21 (Board #73) |
 | U3 | etd: `etd forward <machine> <preset or ports>`: local request, TCP and UDP listeners on `127.0.0.1`; docs | A | ½ day | DONE 2026-12-21 (Board #77) |
-| U4 | Release etd; deploy trigkey and gmktec (nixos-config pin); bump et-ios `Vendor/etd` (Board #69) | A | 1 h | todo |
+| U4 | Release etd; deploy trigkey and gmktec (nixos-config pin); bump et-ios `Vendor/etd` (Board #69) | A | 1 h | DONE 2026-12-22 (Board #74); the `Vendor/etd` bump is open in #69 |
 | U5 | Away from home: on gmktec `etd expose sunshine`; on the Air `etd forward gmktec sunshine`; Moonlight → `127.0.0.1`, pair, stream. Say yes/no and how it feels | C | 15 min | todo |
 | U6 | The same for the father's Mac, after U0 and an E.T. for Mac build with U1-U3: on his Mac `etd expose sunshine`; on the Air `etd forward Dad-m6-16gb sunshine` | C | 15 min | DROPPED 2026-12-21: RustDesk instead (see U0) |
 
