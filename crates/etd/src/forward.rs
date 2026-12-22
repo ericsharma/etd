@@ -204,8 +204,8 @@ fn guarded(ip: &IpAddr) -> bool {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
         IpAddr::V6(v6) => {
             v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
-                // IPv4-mapped loopback (::ffff:127.0.0.1).
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_link_local())
+                // IPv4-mapped (::ffff:127.0.0.1, ::ffff:0.0.0.0): as the IPv4 address.
+                || v6.to_ipv4_mapped().is_some_and(|v4| guarded(&IpAddr::V4(v4)))
         }
     }
 }
@@ -443,6 +443,10 @@ mod tests {
             ("ll", "fe80::1"),
             ("ll4", "169.254.1.1"),
             ("m", "::ffff:127.0.0.1"),
+            ("m-ll4", "::ffff:169.254.1.1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("::", "::"),
+            ("::ffff:0.0.0.0", "::ffff:0.0.0.0"),
         ] {
             assert!(!allowed(&wild, Proto::Tcp, host, 80, &ip(addr)), "{host} {addr} must need an exact rule");
         }
