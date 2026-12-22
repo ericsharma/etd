@@ -269,6 +269,21 @@ pub enum Request {
         to: String,
         ports: Vec<ForwardPort>,
     },
+    /// The owner's answer to the question `ask_id` (`logbook::Ask::id`) of
+    /// the agent in this machine's manymux session `session` (devices only;
+    /// et-ios docs/PLAN-focus.md §3.4). Typed only while the agent still
+    /// waits at that message. `Answered`.
+    Answer {
+        session: String,
+        ask_id: String,
+        text: String,
+    },
+    /// `Notify` for an agent that asks something: `note.body` is the
+    /// question (machines only).
+    NotifyAsk {
+        note: Note,
+        ask: logbook::Ask,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -436,6 +451,10 @@ pub enum Response {
     },
     /// `Forward`: a line for the person who runs `etd forward`.
     ForwardLog(String),
+    /// `Answer`: typed and sent, or not typed because the agent has moved on.
+    Answered {
+        typed: bool,
+    },
 }
 
 /// A LAN web page a machine offers to the app (`ETD_LAN_BOOKMARKS`).
@@ -587,6 +606,8 @@ mod tests {
         assert_eq!(index(&Request::Meta { refresh: false }), 37);
         assert_eq!(index(&Request::MetaDecision { json: String::new() }), 38);
         assert_eq!(index(&Request::ConfigWrite { path: String::new(), base: String::new(), content: String::new() }), 39);
+        let (session, ask_id, text) = (String::new(), String::new(), String::new());
+        assert_eq!(index(&Request::Answer { session, ask_id, text }), 44);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }

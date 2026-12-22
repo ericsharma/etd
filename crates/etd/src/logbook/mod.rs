@@ -6,6 +6,7 @@
 //! (`logbook.json`). The other machines ask each machine with `LogInfo`, at
 //! start and every minute. With no archive in the network, nothing is read
 //! and nothing is sent.
+pub mod ask;
 pub mod capture;
 pub mod claude;
 pub mod overview;

@@ -10,11 +10,16 @@
 //! login environment and `ETD_KIND` (`bell`, `notify`, `exit`), `ETD_MACHINE`
 //! (the network's name for the machine), `ETD_SESSION`, `ETD_TITLE`,
 //! `ETD_BODY`. It does not run while the app says it is open (`Foreground`).
+//!
+//! A session whose agent asks something (logbook/ask.rs): the body is the
+//! question, `ETD_ASK` its id and `ETD_CATEGORY` `ask-yes` (Yes and Reply on
+//! the notification) or `ask` (Reply), et-ios docs/PLAN-focus.md §3.4.
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use et_proto::logbook::Ask;
 use et_proto::network::Network;
 use et_proto::{read_frame, write_frame, Note, Request, Response, ALPN};
 use iroh::EndpointId;
@@ -25,6 +30,9 @@ use tracing::{debug, info, warn};
 use crate::server::State;
 use crate::tmux::Env;
 use crate::{mm, network, tmux};
+
+/// Longest question in a push: it goes through Apple's servers.
+const PUSHED: usize = 160;
 
 /// What a notification says, or None when an event is not worth one.
 /// `machine` is the event's host as the node names it.
@@ -85,6 +93,12 @@ pub async fn deliver_with(state: &State, note: &Note, extra: &[(&str, String)]) 
     run(state.env(), command, note, extra).await;
 }
 
+/// `deliver` for an agent that asks something.
+pub async fn deliver_ask(state: &State, note: &Note, ask: &Ask) {
+    let category = if ask.yes { "ask-yes" } else { "ask" };
+    deliver_with(state, note, &[("ETD_ASK", ask.id.clone()), ("ETD_CATEGORY", category.into())]).await
+}
+
 /// Runs `command` for one note. Its output goes to the log.
 pub async fn run(env: &Env, command: &str, note: &Note, extra: &[(&str, String)]) {
     let result = Command::new("/bin/sh")
@@ -140,8 +154,8 @@ pub async fn activity(env: &Env, command: &str, event: &et_proto::board::Activit
     }
 }
 
-/// Sends `note` to every other machine of the network.
-async fn forward(state: &State, note: &Note) {
+/// Sends `request` (a note) to every other machine of the network.
+async fn forward(state: &State, request: &Request) {
     let endpoint = state.endpoint().clone();
     let me = endpoint.id();
     let Ok(Some(signed)) = network::load(state.paths()) else {
@@ -149,12 +163,12 @@ async fn forward(state: &State, note: &Note) {
     };
     let mut tasks = tokio::task::JoinSet::new();
     for addr in signed.network.machines().filter(|m| m.id != me).map(|m| m.addr()) {
-        let (endpoint, note, id) = (endpoint.clone(), note.clone(), addr.id);
+        let (endpoint, request, id) = (endpoint.clone(), request.clone(), addr.id);
         tasks.spawn(async move {
             let sent = async {
                 let conn = tokio::time::timeout(Duration::from_secs(15), endpoint.connect(addr, ALPN)).await.context("timed out")??;
                 let (mut send, mut recv) = conn.open_bi().await?;
-                write_frame(&mut send, &Request::Notify { note }).await?;
+                write_frame(&mut send, &request).await?;
                 send.finish()?;
                 let reply = read_frame::<Response>(&mut recv).await?;
                 conn.close(0u32.into(), b"sent");
@@ -169,6 +183,23 @@ async fn forward(state: &State, note: &Note) {
         });
     }
     tasks.join_all().await;
+}
+
+/// This machine's session wants someone: pushes here and tells the others.
+async fn own(state: Arc<State>, mut note: Note) {
+    let ask = if note.kind == "exit" { None } else { crate::answer::for_push(state.env(), &note.session).await };
+    let request = match ask {
+        Some(ask) => {
+            note.body = crate::logbook::ask::cut(&ask.text, PUSHED);
+            deliver_ask(&state, &note, &ask).await;
+            Request::NotifyAsk { note, ask }
+        }
+        None => {
+            deliver(&state, &note).await;
+            Request::Notify { note }
+        }
+    };
+    forward(&state, &request).await;
 }
 
 /// Follows this machine's node until the feed ends. Errors say why.
@@ -212,10 +243,7 @@ async fn follow_once(state: &Arc<State>) -> anyhow::Result<()> {
                 // In the background: a machine that is off must not hold up
                 // the next events.
                 let state = state.clone();
-                tokio::spawn(async move {
-                    deliver(&state, &note).await;
-                    forward(&state, &note).await;
-                });
+                tokio::spawn(own(state, note));
             }
             Route::Skip => {}
         }

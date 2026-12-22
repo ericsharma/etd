@@ -71,6 +71,8 @@ pub struct State {
     hints: OnceLock<Arc<crate::hints::Hints>>,
     /// `etd proxy`, when it is on.
     proxy: OnceLock<Arc<crate::proxy::Proxy>>,
+    /// Agents' questions answered from the app.
+    answered: crate::answer::Answered,
 }
 
 /// The longest a single `Foreground` holds pushes back.
@@ -96,6 +98,7 @@ impl State {
             lan_bookmarks: OnceLock::new(),
             hints: OnceLock::new(),
             proxy: OnceLock::new(),
+            answered: Default::default(),
         })
     }
 
@@ -162,6 +165,10 @@ impl State {
     /// This machine sends pushes with `command`.
     pub fn set_notify_command(&self, command: String) {
         let _ = self.notify.set(command);
+    }
+
+    pub(crate) fn answered(&self) -> &crate::answer::Answered {
+        &self.answered
     }
 
     pub(crate) fn notify_command(&self) -> Option<&str> {
@@ -743,6 +750,17 @@ async fn serve_stream(
             debug!("note from {}: {} {}/{}", peer.fmt_short(), note.kind, note.machine, note.session);
             events::deliver(state, &note).await;
             Response::Pong
+        }
+        Request::NotifyAsk { .. } if kind != Kind::Machine => Response::Error("only machines send notes".into()),
+        Request::NotifyAsk { note, ask } => {
+            debug!("question from {}: {}/{}", peer.fmt_short(), note.machine, note.session);
+            events::deliver_ask(state, &note, &ask).await;
+            Response::Pong
+        }
+        // The words of the owner: an agent's machine must not send them.
+        Request::Answer { .. } if kind != Kind::Device => Response::Error("only the owner's devices answer an agent".into()),
+        Request::Answer { session, ask_id, text } => {
+            crate::answer::answer(state, &member_name(state, peer), &session, &ask_id, &text).await
         }
         Request::Foreground { until } => {
             let until = until.min(config::now_secs() + FOREGROUND_MAX);

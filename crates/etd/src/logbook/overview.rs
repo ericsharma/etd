@@ -10,12 +10,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use et_proto::logbook::Ask;
 use et_proto::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::warn;
 
+use super::ask::{self, cut};
 use super::settings;
 use super::store::{read_lines, Entry, Store};
 use crate::config::{self, Paths};
@@ -37,7 +39,17 @@ struct Seen {
     asked: Option<String>,
     said: Option<String>,
     prompts: u32,
+    /// The question it waits with.
+    #[serde(default)]
+    ask: Option<Ask>,
+    /// `READS` when these lines were read.
+    #[serde(default)]
+    reads: u32,
 }
+
+/// Goes up when `Seen` finds more in the same lines: live transcripts are
+/// then read again (1: `ask`).
+const READS: u32 = 1;
 
 /// One transcript in the `Overview` JSON (§4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +71,15 @@ pub struct Session {
     /// The first line of the agent's last text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
+    /// The question the agent waits with, and the id of that message, for
+    /// `Answer` (ask.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    /// "Yes" answers it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_yes: bool,
     /// `busy`, `idle` or `gone`.
     pub state: String,
     pub prompts: u32,
@@ -86,20 +107,6 @@ fn one_line(text: &str, max: usize) -> Option<String> {
     Some(cut(line, max))
 }
 
-/// At most `max` characters, cut at a word with "…".
-fn cut(text: &str, max: usize) -> String {
-    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= max {
-        return text;
-    }
-    let head: String = text.chars().take(max - 1).collect();
-    let head = match head.rfind(' ') {
-        Some(at) if at > max / 2 => &head[..at],
-        _ => &head,
-    };
-    format!("{}…", head.trim_end_matches([',', ';', ':', '.', ' ']))
-}
-
 /// A user line that is not the owner's prompt: a slash command or its
 /// output, an interrupt, a background task's note to the agent.
 fn not_a_prompt(text: &str) -> bool {
@@ -115,6 +122,7 @@ impl Seen {
                 continue;
             }
             let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
+            ask::follow(&mut self.ask, &entry);
             let flag = |name: &str| entry.get(name).and_then(Value::as_bool) == Some(true);
             if flag("isSidechain") || flag("isMeta") || flag("isCompactSummary") {
                 continue;
@@ -173,9 +181,11 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
     for (e, file) in entries {
         let key = format!("{}/{}", e.machine, e.session_id);
         let seen = cache.entry(key.clone()).or_default();
-        if seen.offset > e.bytes {
-            // The archive's copy is new (not the one read before).
-            *seen = Seen::default();
+        let live = e.meta.status != "gone";
+        // The archive's copy is new (not the one read before), or read by
+        // an etd that did not look for all of this.
+        if seen.offset > e.bytes || (live && seen.reads < READS) {
+            *seen = Seen { reads: READS, ..Default::default() };
         }
         while seen.offset < e.bytes {
             let (start, bytes) = read_lines(file, seen.offset, CHUNK)?;
@@ -192,6 +202,7 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
             (None, None, Some(prompt)) => (Some(prompt.clone()), Some("prompt")),
             _ => (None, None),
         };
+        let ask = seen.ask.clone().filter(|_| live);
         let friction = signals.get(&key).map(|s| super::signals::counts(s)).unwrap_or_default();
         sessions.push(Session {
             key,
@@ -202,6 +213,9 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
             headline_from: from.map(String::from),
             asked: seen.asked.clone(),
             said: seen.said.clone(),
+            ask: ask.as_ref().map(|a| a.text.clone()),
+            ask_id: ask.as_ref().map(|a| a.id.clone()),
+            ask_yes: ask.is_some_and(|a| a.yes),
             state: e.meta.status.clone(),
             prompts: seen.prompts,
             trivial: e.meta.status == "gone" && seen.prompts < 2,

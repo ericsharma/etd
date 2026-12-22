@@ -27,6 +27,18 @@ pub struct LogMeta {
     pub previous: Option<String>,
 }
 
+/// The question an agent's last reply ends with, while it waits for an
+/// answer (etd logbook/ask.rs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ask {
+    /// The `uuid` of that message in the transcript.
+    pub id: String,
+    /// At most 300 characters.
+    pub text: String,
+    /// "Yes" answers it.
+    pub yes: bool,
+}
+
 /// One transcript on an archive (`LogSessions`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogEntry {

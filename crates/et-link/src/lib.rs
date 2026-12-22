@@ -643,6 +643,16 @@ impl RemoteHost {
         }
     }
 
+    /// Answers the question `ask_id` (the overview's or the push's) of the
+    /// agent in this machine's manymux session `session`. False: the agent
+    /// has moved on, and nothing was typed (et-ios docs/PLAN-focus.md §3.4).
+    pub async fn answer(&self, session: String, ask_id: String, text: String) -> Result<bool, LinkError> {
+        match self.call(Request::Answer { session, ask_id, text }).await? {
+            Response::Answered { typed } => Ok(typed),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// One request round trip, in milliseconds.
     pub async fn ping(&self) -> Result<f64, LinkError> {
         let start = Instant::now();

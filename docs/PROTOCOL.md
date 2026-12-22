@@ -135,6 +135,8 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 41 | `LanBookmarks` | member | `LanBookmarks([LanBookmark])` | — |
 | 42 | `Board { json }` | member | `Board { json }` | — |
 | 43 | `Forward { to, ports }` | local socket only (`etd forward`) | `Forwarding { ports }`, then `ForwardLog(line)` frames while the stream is open | — |
+| 44 | `Answer { session, ask_id, text }` | device | `Answered { typed }` | — |
+| 45 | `NotifyAsk { note, ask }` | machine | `Pong` | — |
 
 Any request can get `Error(message)` instead.
 
@@ -188,6 +190,14 @@ In a network, the app connects to each machine's etd and uses `Agent { host: Non
 Each etd follows its own manymux node. For a session that nobody is attached to, a bell, a notification request (OSC 9/777) or a non-zero exit becomes a `Note { kind, machine, session, title, body }` (`machine`: the network's name for the machine). etd runs its push command (`ETD_NOTIFY_COMMAND`) if it has one, and sends `Notify` to every other machine; a machine with a push command runs it. A machine that etd's node reaches by ssh but that is not in the network is pushed for locally.
 
 The push command runs through `/bin/sh -c` with `ETD_KIND` (`bell`, `notify`, `exit`), `ETD_MACHINE`, `ETD_SESSION`, `ETD_TITLE` and `ETD_BODY`.
+
+When the session's agent waits with a question, the note goes as `NotifyAsk` instead: `body` is the question (at most 160 characters), and the push command also gets `ETD_ASK` (`ask.id`) and `ETD_CATEGORY` (`ask-yes`: "Yes" answers it; `ask`: only a text does).
+
+### Questions (`Answer`)
+
+An agent asks when its last reply ended the turn (`stop_reason: end_turn`), one of that reply's last two lines has a question, and no line of a new turn follows. `Ask { id, text, yes }`: the message's `uuid`, the question (at most 300 characters), and if "Yes" answers it ("Want me to deploy?" yes; "A or B?" no). It is read from the transcript (`logbook/ask.rs`) for three users: the `Overview` JSON of a live session (`ask`, `ask_id`, `ask_yes`; absent when it asks nothing), `NotifyAsk`, and `Answer`.
+
+`Answer` goes to the agent's own machine, from a device only. etd reads the transcript there again: if the agent still waits at the message `ask_id`, it types `text` (one line, control characters removed, at most 4000 characters) into the session, waits 300 ms and sends Enter. If the agent has moved on, or the same question was answered less than 60 s ago, nothing is typed and `typed` is false. A permission prompt or a menu is not a question: its transcript ends with a tool.
 
 Live Activities (et-ios docs/PLAN-board.md 6.1): the Board's machine, if it has `ETD_ACTIVITY_COMMAND`, runs it for each Live Activity push of an agent, one at a time and in order, also while the app is open: `ETD_EVENT` (`start` when the agent begins `working` or `needs-you`, `update` when its state or task changes, `end` when it is `gone` or `done`/`idle` for 30 minutes), `ETD_AGENT` (`<machine>/<session>`), `ETD_MACHINE`, `ETD_SESSION`, `ETD_PROJECT`, `ETD_STATE`, `ETD_TASK` (`#<id> <title>` or empty) and `ETD_SINCE` (Unix seconds of the state). What was sent is kept in `board.json` (`live`).
 

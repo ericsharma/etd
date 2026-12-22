@@ -1,6 +1,7 @@
 //! etd: reach tmux on this machine from E.T. over iroh.
 pub mod agentcfg;
 pub mod agents;
+pub mod answer;
 pub mod board;
 pub mod capacity;
 pub mod config;

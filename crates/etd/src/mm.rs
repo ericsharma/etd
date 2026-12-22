@@ -106,6 +106,14 @@ pub async fn type_into(env: &Env, name: &str, text: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Types `text` into the session `name` and sends it. Enter comes apart, so
+/// the agent's input box takes the line as typed, not as a paste.
+pub async fn submit(env: &Env, name: &str, text: &str) -> anyhow::Result<()> {
+    type_into(env, name, text).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    type_into(env, name, "\r").await
+}
+
 /// (name, leader pid) of each session on this machine's node, asked on its
 /// socket (the Logbook asks every 2 seconds). A node answers one request per
 /// connection, and `mm agent` is only a pipe to that socket, so this opens

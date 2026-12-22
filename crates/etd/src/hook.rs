@@ -527,22 +527,17 @@ pub async fn end(session: &str) -> anyhow::Result<()> {
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let env = crate::tmux::login_env().await;
-    crate::mm::type_into(&env, session, "/exit").await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    crate::mm::type_into(&env, session, "\r").await
+    crate::mm::submit(&env, session, "/exit").await
 }
 
 /// `etd hook wake <session>` (run by the Board's machine, T4): types the
-/// fixed wake line into this machine's manymux session, then Enter apart,
-/// so the agent's input box takes the line as typed, not as a paste.
+/// fixed wake line into this machine's manymux session.
 pub async fn wake(session: &str) -> anyhow::Result<()> {
     if !et_proto::board::session_ok(session) {
         bail!("{session}: not a session name");
     }
     let env = crate::tmux::login_env().await;
-    crate::mm::type_into(&env, session, et_proto::board::WAKE_LINE).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    crate::mm::type_into(&env, session, "\r").await
+    crate::mm::submit(&env, session, et_proto::board::WAKE_LINE).await
 }
 
 /// When each session's `Stop` was last blocked for messages.
