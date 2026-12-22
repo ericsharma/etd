@@ -140,10 +140,13 @@ pub(crate) fn machine(paths: &Paths, me: EndpointId, name: &str) -> anyhow::Resu
     Ok(found.id)
 }
 
-async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, connections: &Connections) -> anyhow::Result<()> {
+async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, connections: &Arc<Connections>) -> anyhow::Result<()> {
     let Some(request) = receive::<_, Request>(&mut stream).await? else {
         return Ok(());
     };
+    if let Request::Forward { to, ports } = request {
+        return crate::listen::serve(stream, endpoint, paths, connections, &to, ports).await;
+    }
     if let Request::Send { paths: sent, to, session } = request {
         let sent: Vec<PathBuf> = sent.iter().map(PathBuf::from).collect();
         let reply = match send_files(endpoint, paths, connections, &sent, &to, session, &mut stream).await {

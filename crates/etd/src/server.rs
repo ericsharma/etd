@@ -759,6 +759,7 @@ async fn serve_stream(
         },
         Request::Deliver { hash, session } => return deliver(state, conn, peer, hash, session, send).await,
         Request::Send { .. } => Response::Error("Send is for the local socket (`etd send`)".into()),
+        Request::Forward { .. } => Response::Error("Forward is for the local socket (`etd forward`)".into()),
         Request::Shared => Response::SharedList(files::shared(&state.paths, &member_name(state, state.endpoint().id()))),
         Request::Offer { path } => return offer(state, &path, send, recv).await,
         Request::Blobs => {

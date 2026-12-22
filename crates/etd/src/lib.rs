@@ -11,6 +11,7 @@ pub mod forward;
 pub mod hook;
 /// Saved paths to members; shared with the app, so it lives in et-proto.
 pub use et_proto::hints;
+pub mod listen;
 pub mod local;
 pub mod logbook;
 pub mod meta;

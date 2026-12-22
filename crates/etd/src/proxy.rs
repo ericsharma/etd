@@ -27,7 +27,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context};
-use et_proto::{read_frame, write_frame, Request, Response};
 use iroh::endpoint::{RecvStream, SendStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -458,14 +457,7 @@ async fn open(state: &State, via: &str, host: &str, port: u16) -> anyhow::Result
     let endpoint = state.endpoint();
     let id = crate::local::machine(state.paths(), endpoint.id(), via)?;
     let conn = state.connections().to(endpoint, id).await?;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    write_frame(&mut send, &Request::Connect { host: host.to_string(), port }).await?;
-    match read_frame::<Response>(&mut recv).await? {
-        Some(Response::Connected) => Ok((send, recv)),
-        Some(Response::Error(e)) => bail!("{via}: {e}"),
-        Some(other) => bail!("{via}: unexpected answer {other:?}"),
-        None => bail!("{via}: no answer (its etd may be older than LAN forwarding)"),
-    }
+    crate::forward::open_on(&conn, host, port).await.map_err(|e| anyhow::anyhow!("{via}: {e:#}"))
 }
 
 async fn client(proxy: &Proxy, state: &State, mut tcp: TcpStream) -> anyhow::Result<()> {

@@ -112,6 +112,21 @@ etd expose off               close them again
 - Each `etd expose` replaces the last list. etd keeps it in `expose.json` in its state directory and allows what `ETD_FORWARD` lists and what `etd expose` lists. `etd status` shows both.
 - Any member of the network can reach an exposed port, as with `ETD_FORWARD`. Sunshine still asks for its PIN when a new Moonlight pairs.
 
+## Ports of another machine here: etd forward
+
+`etd forward` opens ports on `127.0.0.1` of this machine that reach loopback of another machine of the network, while the command runs. That machine lets them through with `etd expose`. Moonlight to gmktec's Sunshine from anywhere:
+
+```
+etd expose sunshine            on gmktec, once
+etd forward gmktec sunshine    on the laptop; then add the host 127.0.0.1 in Moonlight
+```
+
+- Ports: a preset (`sunshine`), or `tcp:` and `udp:` lists with ranges (`tcp:80,8000-8001`, `udp:47998-48000`). `local=remote` listens on another port here (`tcp:8080=80`).
+- Ctrl-C stops the forward and closes its connections.
+- The ports have the same numbers here as on the other machine. A machine that runs Sunshine itself cannot forward Sunshine's ports.
+- Every user of this machine can use the ports while the command runs.
+- UDP goes as QUIC datagrams on its own iroh connection (`et-udp/1`, docs/PROTOCOL.md); a packet larger than one datagram is split.
+
 ## LAN web pages on a computer: etd proxy
 
 On a computer that is a member of the network, etd can run an HTTP proxy, so the normal browser opens the LAN pages of another machine (one with `ETD_FORWARD`) from anywhere, at the names they have there:

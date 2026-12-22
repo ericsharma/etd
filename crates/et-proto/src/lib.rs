@@ -261,6 +261,23 @@ pub enum Request {
     Board {
         json: String,
     },
+    /// Local socket only (`etd forward`): listen on `127.0.0.1` here for
+    /// `ports`, and carry each to loopback of the machine `to` (TCP with
+    /// `Connect`, UDP with et-udp/1). `Forwarding`, then `ForwardLog` lines,
+    /// while the stream stays open (docs/PLAN-udp-forward.md §4.3).
+    Forward {
+        to: String,
+        ports: Vec<ForwardPort>,
+    },
+}
+
+/// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
+/// on loopback of the other machine.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardPort {
+    pub udp: bool,
+    pub local: u16,
+    pub port: u16,
 }
 
 /// A file or folder delivered to a machine (`Shared`).
@@ -413,6 +430,12 @@ pub enum Response {
     Board {
         json: String,
     },
+    /// `Forward`: the listeners are open.
+    Forwarding {
+        ports: Vec<ForwardPort>,
+    },
+    /// `Forward`: a line for the person who runs `etd forward`.
+    ForwardLog(String),
 }
 
 /// A LAN web page a machine offers to the app (`ETD_LAN_BOOKMARKS`).

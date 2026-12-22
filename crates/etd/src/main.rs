@@ -28,6 +28,12 @@ usage:
                                restart): rules as ETD_FORWARD (`127.0.0.1:47989`, `udp/…`,
                                ranges `47998-48000`) or a preset (`sunshine`); replaces the last
                                list; no argument shows it. Any member can then use them
+  etd forward <machine> <preset|tcp:ports|udp:ports>…
+                               while this runs, ports on 127.0.0.1 here reach loopback of
+                               <machine>, which lets them through with `etd expose`: a preset
+                               (`sunshine`: then add the host 127.0.0.1 in Moonlight) or ports
+                               (`tcp:80,8000-8001`, `udp:9`, `tcp:8080=80` for another port
+                               here). Every user of this machine can use them while it runs
   etd agents                   list the AI agent CLIs here (Claude Code, Codex, Gemini CLI, Grok
                                Build): version, and what E.T. can do with each
   etd logbook                  show what the Logbook sends from here (and keeps, on an archive)
@@ -110,6 +116,30 @@ fn kind_word(kind: Kind) -> &'static str {
 }
 
 /// `etd send <path>… <machine>[:<session>]`, through the running etd.
+/// `etd forward`: the daemon holds the listeners while this runs.
+async fn forward(paths: &Paths, to: &str, words: &[&str]) -> anyhow::Result<()> {
+    let ports = etd::listen::ports(words)?;
+    let socket = etd::local::socket_path(paths);
+    let mut stream =
+        tokio::net::UnixStream::connect(&socket).await.with_context(|| format!("etd is not running here ({})", socket.display()))?;
+    etd::local::send(&mut stream, &et_proto::Request::Forward { to: to.to_string(), ports }).await?;
+    loop {
+        let reply = etd::local::receive::<_, et_proto::Response>(&mut stream).await?;
+        match reply.context("etd closed the connection (an etd here older than `etd forward`?)")? {
+            et_proto::Response::Forwarding { ports } => {
+                println!("{to}: {} → 127.0.0.1 here", etd::listen::describe(&ports));
+                if words.contains(&"sunshine") {
+                    println!("In Moonlight, add the host 127.0.0.1.");
+                }
+                println!("Ctrl-C stops the forward.");
+            }
+            et_proto::Response::ForwardLog(line) => eprintln!("{line}"),
+            et_proto::Response::Error(e) => bail!("{e}"),
+            other => bail!("unexpected answer {other:?}"),
+        }
+    }
+}
+
 async fn send(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
     let (target, files) = args.split_last().context(USAGE)?;
     let (to, session) = match target.split_once(':') {
@@ -459,6 +489,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         ["expose", rest @ ..] => etd::expose::cli(&paths, rest),
+        ["forward", to, rest @ ..] if !rest.is_empty() => forward(&paths, to, rest).await,
         ["send", rest @ ..] if rest.len() >= 2 => send(&paths, rest).await,
         ["files"] => files(&paths).await,
         ["agents"] => agents().await,

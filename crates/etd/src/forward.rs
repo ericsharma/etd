@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::{write_frame, Response};
-use iroh::endpoint::{RecvStream, SendStream};
+use et_proto::{read_frame, write_frame, Request, Response};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
@@ -60,6 +60,14 @@ impl std::fmt::Display for Rule {
 }
 
 impl Rule {
+    pub fn proto(&self) -> Proto {
+        self.proto
+    }
+
+    pub fn ports(&self) -> RangeInclusive<u16> {
+        self.ports.clone()
+    }
+
     fn covers(&self, proto: Proto, port: u16) -> bool {
         self.proto == proto && self.ports.contains(&port)
     }
@@ -246,6 +254,19 @@ async fn open(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<TcpStream
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
+/// Asks the machine at the other end of `conn` for a TCP connection to
+/// `host:port` (its `Connect`). Used by `etd proxy` and `etd forward`.
+pub(crate) async fn open_on(conn: &Connection, host: &str, port: u16) -> anyhow::Result<(SendStream, RecvStream)> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    write_frame(&mut send, &Request::Connect { host: host.to_string(), port }).await?;
+    match read_frame::<Response>(&mut recv).await? {
+        Some(Response::Connected) => Ok((send, recv)),
+        Some(Response::Error(e)) => bail!("{e}"),
+        Some(other) => bail!("unexpected answer {other:?}"),
+        None => bail!("no answer (its etd may be older than LAN forwarding)"),
+    }
 }
 
 /// Serves one `Connect`: the answer, then bytes both ways.

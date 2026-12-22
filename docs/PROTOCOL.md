@@ -74,6 +74,8 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 - **Parts.** A packet that does not fit in one datagram is split into at most 15 parts with the same `seq`; a larger one is dropped. The receiver holds one incomplete packet for each flow: a part of another packet drops it.
 - **Idle.** A flow with no packet in either direction for 120 s closes.
 
+`etd forward <machine> <ports>` sends `Forward` on the local socket. The local etd binds each `ForwardPort` on `127.0.0.1` (`local`) and keeps the listeners while the stream stays open: a TCP connection becomes a `Connect` to `127.0.0.1:<port>` on that machine, UDP goes as flows of one `et-udp/1` connection to it. A port in use here, or a name that is not a machine, answers `Error`. At the start it opens one TCP and one UDP port once and sends a `ForwardLog` line if the machine refuses.
+
 ## Invite ticket
 
 `et://pair?t=<BASE32>`: upper-case base32 (no padding) of the postcard `Ticket`:
@@ -129,6 +131,10 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 37 | `Meta { refresh }` | member (archive) | `ReportProgress` frames, then `Meta { json }` | — |
 | 38 | `MetaDecision { json }` | member (archive) | `Pong` | — |
 | 39 | `ConfigWrite { path, base, content }` | member | `ConfigWritten { backup }` | — |
+| 40 | `Connect { host, port }` | member; target allowed by `ETD_FORWARD` or `etd expose` | `Connected`, then raw bytes both ways | — |
+| 41 | `LanBookmarks` | member | `LanBookmarks([LanBookmark])` | — |
+| 42 | `Board { json }` | member | `Board { json }` | — |
+| 43 | `Forward { to, ports }` | local socket only (`etd forward`) | `Forwarding { ports }`, then `ForwardLog(line)` frames while the stream is open | — |
 
 Any request can get `Error(message)` instead.
 
