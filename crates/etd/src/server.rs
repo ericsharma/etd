@@ -677,7 +677,7 @@ async fn serve_stream(
             TmuxStatus::NotFound(why) => Response::Error(format!("tmux not found: {why}")),
         },
         Request::Control { target } => return control(state, target, send, recv).await,
-        Request::Connect { host, port } => return crate::forward::handle(&state.forward(), host, port, send, recv).await,
+        Request::Connect { host, port } => return crate::forward::handle(state, host, port, send, recv).await,
         Request::LanBookmarks => Response::LanBookmarks(state.lan_bookmarks().to_vec()),
         Request::Board { json } => {
             let name = member_name(state, peer);

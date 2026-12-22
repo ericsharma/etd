@@ -163,6 +163,42 @@ async fn an_idle_flow_closes() {
     client.open("127.0.0.1", echo).await.unwrap();
 }
 
+/// `etd expose off` closes an open flow, also a busy one; a flow that
+/// `ETD_FORWARD` allows goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn expose_off_closes_an_open_flow() {
+    let (exposed, listed) = (echo_server().await, echo_server().await);
+    let host = host(&format!("udp/127.0.0.1:{listed}"), udp::IDLE).await;
+    etd::expose::cli(&host.paths, &[&format!("udp/127.0.0.1:{exposed}")]).unwrap();
+    let endpoint = member(&host).await;
+    let client = Client::connect(&endpoint, host.addr.clone()).await.unwrap();
+    let mut flow = client.open("127.0.0.1", exposed).await.unwrap();
+    let mut other = client.open("127.0.0.1", listed).await.unwrap();
+    // Past the first check, both still work.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for flow in [&mut flow, &mut other] {
+        flow.send(b"on").unwrap();
+        assert_eq!(tokio::time::timeout(SOON, flow.recv()).await.unwrap().unwrap(), &b"on"[..]);
+    }
+
+    etd::expose::cli(&host.paths, &["off"]).unwrap();
+    // Its packets go round until the host closes it.
+    flow.send(b"on").unwrap();
+    let closed = async {
+        while flow.recv().await.is_some() {
+            flow.send(b"on").unwrap();
+        }
+    };
+    let goes_on = async {
+        other.send(b"on").unwrap();
+        assert_eq!(other.recv().await.unwrap(), &b"on"[..]);
+    };
+    tokio::time::timeout(SOON, async { tokio::join!(closed, goes_on) }).await.expect("the open flow must close");
+    other.send(b"still").unwrap();
+    assert_eq!(tokio::time::timeout(SOON, other.recv()).await.unwrap().unwrap(), &b"still"[..]);
+    assert!(refusal(&client, exposed).await.contains("not allowed"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn members_only_and_a_revoke_closes_it() {
     let echo = echo_server().await;

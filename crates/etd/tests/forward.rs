@@ -147,3 +147,41 @@ async fn expose_opens_and_closes_without_a_restart() {
         other => panic!("closed again: {other:?}"),
     }
 }
+
+/// A connection that is already open closes when its rule goes, and one that
+/// a rule still allows goes on (docs/SECURITY.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn expose_off_closes_what_is_open() {
+    let soon = std::time::Duration::from_secs(10);
+    let (exposed, listed) = (echo_server().await, echo_server().await);
+    let (files, _daemon, _phone, conn) = daemon_and_phone(&format!("127.0.0.1:{listed}")).await;
+    let paths = Paths::at(files.path().into());
+    etd::expose::cli(&paths, &[&format!("127.0.0.1:{exposed}")]).unwrap();
+
+    let mut streams = Vec::new();
+    for port in [exposed, listed] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Request::Connect { host: "127.0.0.1".into(), port }).await.unwrap();
+        let reply: Response = read_frame(&mut recv).await.unwrap().unwrap();
+        assert!(matches!(reply, Response::Connected), "{reply:?}");
+        streams.push((send, recv));
+    }
+    let mut got = [0u8; 2];
+    // Past the first check, both still work.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    for (send, recv) in &mut streams {
+        send.write_all(b"on").await.unwrap();
+        tokio::time::timeout(soon, recv.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(&got, b"on");
+    }
+
+    etd::expose::cli(&paths, &["off"]).unwrap();
+    let (_send, recv) = &mut streams[0];
+    let end = tokio::time::timeout(soon, recv.read(&mut got)).await.expect("the open connection must close");
+    assert!(matches!(end, Ok(None) | Err(_)), "{end:?}");
+
+    let (send, recv) = &mut streams[1];
+    send.write_all(b"on").await.unwrap();
+    tokio::time::timeout(soon, recv.read_exact(&mut got)).await.unwrap().unwrap();
+    assert_eq!(&got, b"on", "ETD_FORWARD still lists it");
+}

@@ -248,8 +248,9 @@ async fn host_control(
 
 async fn host_flow(state: Arc<State>, mut flow: Flow, host: String, port: u16) {
     let id = flow.id;
-    let socket = match open(&state.forward(), &host, port).await {
-        Ok(socket) => socket,
+    let opened = open(&state.forward(), &host, port).await.and_then(|socket| Ok((socket.peer_addr()?.ip(), socket)));
+    let (addr, socket) = match opened {
+        Ok(opened) => opened,
         Err(e) => {
             debug!("udp {host}:{port}: {e:#}");
             // `Refused` closes the flow; no `Close` after it.
@@ -262,6 +263,8 @@ async fn host_flow(state: Arc<State>, mut flow: Flow, host: String, port: u16) {
     let _ = flow.control.send(Control::Opened { flow: id });
     debug!("udp: {host}:{port} opened (flow {id})");
     let mut idle = Idle::new(state.udp_idle());
+    let withdrawn = forward::withdrawn(&state, Proto::Udp, &host, port, addr);
+    tokio::pin!(withdrawn);
     let mut buf = vec![0u8; PACKET];
     let why = loop {
         tokio::select! {
@@ -289,6 +292,7 @@ async fn host_flow(state: Arc<State>, mut flow: Flow, host: String, port: u16) {
                 }
             },
             _ = idle.over() => break "idle",
+            _ = &mut withdrawn => break "no longer allowed",
         }
     };
     debug!("udp: {host}:{port} {why} (flow {id})");

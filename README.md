@@ -109,7 +109,7 @@ etd expose off               close them again
 
 - Rules as `ETD_FORWARD`, plus port ranges (`127.0.0.1:47998-48000`) and `udp/` for UDP (`udp/127.0.0.1:48010`). A TCP rule does not open UDP, and a `udp/` rule does not open TCP.
 - `sunshine` is TCP 47984, 47989, 47990, 48010 and UDP 47998-48000, 48002, 48010, on `127.0.0.1`.
-- Each `etd expose` replaces the last list. etd keeps it in `expose.json` in its state directory and allows what `ETD_FORWARD` lists and what `etd expose` lists. `etd status` shows both.
+- Each `etd expose` replaces the last list. Open connections to a port that is no longer listed close within about a second. etd keeps it in `expose.json` in its state directory and allows what `ETD_FORWARD` lists and what `etd expose` lists. `etd status` shows both.
 - Any member of the network can reach an exposed port, as with `ETD_FORWARD`. Sunshine still asks for its PIN when a new Moonlight pairs.
 
 ## Ports of another machine here: etd forward

@@ -25,11 +25,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
+use crate::server::State;
+
 /// Name lookup, then each address: at most this long.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// No byte in either direction for this long closes the stream.
 pub const IDLE: Duration = Duration::from_secs(600);
+/// How often an open connection or flow checks that a rule still allows it.
+const RECHECK: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Host {
@@ -217,12 +221,25 @@ fn allowed(rules: &[Rule], proto: Proto, host: &str, port: u16, addr: &IpAddr) -
     })
 }
 
+/// `host` without the brackets of an IPv6 address.
+fn bare(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Ends when no rule allows `host:port` at `addr` any more (`etd expose off`,
+/// or another list): what is open there must close. TCP and UDP (udp.rs).
+pub(crate) async fn withdrawn(state: &State, proto: Proto, host: &str, port: u16, addr: IpAddr) {
+    while allowed(&state.forward(), proto, bare(host), port, &addr) {
+        tokio::time::sleep(RECHECK).await;
+    }
+}
+
 /// The addresses of `host:port` this machine may connect to, best first.
 pub async fn targets(rules: &[Rule], proto: Proto, host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
     if rules.is_empty() {
         bail!("LAN forwarding is off on this machine (set ETD_FORWARD, or run `etd expose` there)");
     }
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = bare(host);
     let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((host, port)))
@@ -269,10 +286,12 @@ pub(crate) async fn open_on(conn: &Connection, host: &str, port: u16) -> anyhow:
     }
 }
 
-/// Serves one `Connect`: the answer, then bytes both ways.
-pub async fn handle(rules: &[Rule], host: String, port: u16, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
-    let tcp = match open(rules, &host, port).await {
-        Ok(tcp) => tcp,
+/// Serves one `Connect`: the answer, then bytes both ways while a rule
+/// allows it.
+pub(crate) async fn handle(state: &State, host: String, port: u16, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
+    let opened = open(&state.forward(), &host, port).await.and_then(|tcp| Ok((tcp.peer_addr()?.ip(), tcp)));
+    let (addr, tcp) = match opened {
+        Ok(opened) => opened,
         Err(e) => {
             debug!("connect {host}:{port}: {e:#}");
             write_frame(&mut send, &Response::Error(format!("{e:#}"))).await?;
@@ -281,8 +300,12 @@ pub async fn handle(rules: &[Rule], host: String, port: u16, mut send: SendStrea
         }
     };
     write_frame(&mut send, &Response::Connected).await?;
-    debug!("lan: {host}:{port} opened");
-    pump(tcp, send, recv, &format!("{host}:{port}")).await;
+    let label = format!("{host}:{port}");
+    debug!("lan: {label} opened");
+    tokio::select! {
+        _ = pump(tcp, send, recv, &label) => {}
+        _ = withdrawn(state, Proto::Tcp, &host, port, addr) => debug!("lan: {label} no longer allowed, closed"),
+    }
     Ok(())
 }
 
