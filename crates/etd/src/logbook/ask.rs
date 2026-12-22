@@ -152,9 +152,18 @@ fn wants_a_reply(after: &[&String]) -> bool {
 
 /// "Want me to deploy?" yes; "A or B?", "Which one?", "Can you paste it?" no.
 fn yes_answers(question: &str) -> bool {
-    // "Separately: want me to …?": what comes after the last colon counts.
-    let lead = question.rsplit(": ").next().unwrap_or(question);
-    let words: Vec<String> = words(lead).collect();
+    match question.rsplit_once(": ") {
+        // "Separately: want me to …?" and "Want me to delete these: a, b?"
+        Some((_, last)) => offers(last) || (offers(question) && !words(last).next().is_some_and(|w| OPEN.contains(&w.as_str()))),
+        None => offers(question),
+    }
+}
+
+/// Words that ask for more than yes.
+const OPEN: [&str; 9] = ["which", "what", "where", "when", "how", "who", "whose", "why", "whom"];
+
+fn offers(question: &str) -> bool {
+    let words: Vec<String> = words(question).collect();
     if words.iter().any(|w| w == "or") {
         return false;
     }
@@ -174,7 +183,6 @@ fn yes_answers(question: &str) -> bool {
         &["ok", "if"],
         &["ready", "for"],
     ];
-    const OPEN: [&str; 9] = ["which", "what", "where", "when", "how", "who", "whose", "why", "whom"];
     let offer =
         (0..words.len()).find(|&i| OFFERS.iter().any(|o| words[i..].iter().map(String::as_str).take(o.len()).eq(o.iter().copied())));
     match offer {
@@ -226,6 +234,7 @@ mod tests {
             "Is `etd` in that list?",
             "Is `etd` in that list? If not, tell me, because then the fix is in etd.",
             "Start with option 1?",
+            "Want me to delete the three old items on mac-mini: ~/.cache/uv, ~/etd/target and ~/x/target?",
         ] {
             let (_, yes) = asks(reply).unwrap_or_else(|| panic!("no question in {reply:?}"));
             assert!(yes, "{reply}");
@@ -237,6 +246,8 @@ mod tests {
             "Can you paste the first failing line?",
             "Does this look right? Should I deploy it?",
             "What next?",
+            "Want me to do one of these: the icons, the tests, or the docs?",
+            "Is the plan clear: which step should I do first?",
         ] {
             let (_, yes) = asks(reply).unwrap_or_else(|| panic!("no question in {reply:?}"));
             assert!(!yes, "{reply}");
