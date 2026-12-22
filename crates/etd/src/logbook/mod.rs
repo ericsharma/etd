@@ -131,12 +131,14 @@ pub async fn append(paths: &Paths, local: &Local, from: &str, session_id: &str, 
     }
 }
 
-/// The archives of the network now, and the sessions this machine's own
-/// archive does not record. A machine that does not answer is left out.
-pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>, HashSet<String>) {
+/// The archives of the network now, the sessions this machine's own archive
+/// does not record, and the machines that gave no answer, each with the
+/// reason: such a machine can still be an archive.
+pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>, HashSet<String>, Vec<(String, String)>) {
     let me = net.endpoint.id();
     let mut found = Vec::new();
     let mut here_paused = HashSet::new();
+    let mut silent = Vec::new();
     if settings(paths).archive {
         match local.get(paths).await {
             Ok(store) => {
@@ -147,7 +149,7 @@ pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>,
         }
     }
     let Ok(Some(signed)) = network::load(paths) else {
-        return (found, here_paused);
+        return (found, here_paused, silent);
     };
     let mut asks = tokio::task::JoinSet::new();
     for m in signed.network.machines().filter(|m| m.id != me) {
@@ -162,18 +164,35 @@ pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>,
             };
             match tokio::time::timeout(Duration::from_secs(10), asked).await {
                 Ok(Ok(Response::LogInfo { archive: true, paused })) => {
-                    Some(Archive::There { id, name, paused: paused.into_iter().collect() })
+                    Ok(Some(Archive::There { id, name, paused: paused.into_iter().collect() }))
                 }
-                Ok(Ok(_)) => None,
-                other => {
-                    debug!("logbook: no LogInfo from {name}: {other:?}");
-                    None
-                }
+                // An archive that cannot open its store (`info`).
+                Ok(Ok(Response::Error(e))) => Err((name, e)),
+                Ok(Ok(_)) => Ok(None),
+                Ok(Err(e)) => Err((name, format!("{e:#}"))),
+                Err(_) => Err((name, "timed out".to_string())),
             }
         });
     }
-    found.extend(asks.join_all().await.into_iter().flatten());
-    (found, here_paused)
+    for asked in asks.join_all().await {
+        match asked {
+            Ok(archive) => found.extend(archive),
+            Err(no_answer) => silent.push(no_answer),
+        }
+    }
+    (found, here_paused, silent)
+}
+
+/// The archives to show, and to find the Board by: those that answered, and
+/// those known before that gave no answer now. One that says it is no
+/// archive is gone, and so is one that left the network (nobody asks it).
+fn keep_silent(mut answered: Vec<String>, silent: &[String], before: &[String]) -> Vec<String> {
+    for name in before {
+        if silent.contains(name) && !answered.contains(name) {
+            answered.push(name.clone());
+        }
+    }
+    answered
 }
 
 /// What `etd logbook` shows (`logbook-status.json`).
@@ -196,7 +215,8 @@ pub async fn run(state: Arc<State>) {
     };
     let mut capture = Capture::new(vec![Box::new(claude)], state.env().clone()).remember_in(state.paths().logbook_rekeyed());
     let (mut archives, mut here_paused) = (Vec::new(), HashSet::new());
-    let mut names: Vec<String> = Vec::new();
+    // From the last run: a restart while the archive is slow keeps the Board.
+    let mut names = config::read_json::<Status>(&state.paths().logbook_status()).ok().flatten().unwrap_or_default().archives;
     let mut ticks = 0u32;
     loop {
         let me =
@@ -207,8 +227,20 @@ pub async fn run(state: Arc<State>) {
             Some(me) => {
                 let net = Net { endpoint: state.endpoint().clone(), connections: state.connections().clone(), me };
                 if ticks.is_multiple_of(DISCOVER_EVERY) {
-                    (archives, here_paused) = self::archives(state.paths(), state.logbook(), &net).await;
-                    let now: Vec<String> = archives.iter().map(|a| a.name(&net.me).to_string()).collect();
+                    let no_answer;
+                    (archives, here_paused, no_answer) = self::archives(state.paths(), state.logbook(), &net).await;
+                    let mut silent = Vec::new();
+                    for (name, why) in no_answer {
+                        // Laptops are asleep most of the time: only an archive is news.
+                        if names.contains(&name) {
+                            info!("logbook: no answer from {name}: {why}");
+                        } else {
+                            debug!("logbook: no answer from {name}: {why}");
+                        }
+                        silent.push(name);
+                    }
+                    let answered = archives.iter().map(|a| a.name(&net.me).to_string()).collect();
+                    let now = keep_silent(answered, &silent, &names);
                     if now != names {
                         info!("logbook: archives: {}", if now.is_empty() { "none".into() } else { now.join(", ") });
                         names = now;
@@ -218,7 +250,11 @@ pub async fn run(state: Arc<State>) {
                 ticks = ticks.wrapping_add(1);
                 status.archives = names.clone();
                 if archives.is_empty() {
-                    status.note = Some("no archive in the network (etd logbook archive on)".into());
+                    status.note = Some(if names.is_empty() {
+                        "no archive in the network (etd logbook archive on)".into()
+                    } else {
+                        format!("no answer from {}; sending waits", names.join(", "))
+                    });
                 } else {
                     match mm::sessions(state.env()).await {
                         Ok(sessions) => status.transcripts = capture.tick(&sessions, &archives, &net, &here_paused).await,
@@ -231,5 +267,34 @@ pub async fn run(state: Arc<State>) {
             warn!("logbook status: {e:#}");
         }
         tokio::time::sleep(TICK).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_silent;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_known_archive_that_gives_no_answer_stays() {
+        assert_eq!(keep_silent(names(&[]), &names(&["trigkey"]), &names(&["trigkey"])), ["trigkey"]);
+    }
+
+    #[test]
+    fn a_known_archive_that_says_it_is_none_is_gone() {
+        assert!(keep_silent(names(&[]), &names(&["air"]), &names(&["trigkey"])).is_empty());
+    }
+
+    #[test]
+    fn a_silent_machine_not_known_as_an_archive_is_not_added() {
+        assert_eq!(keep_silent(names(&["trigkey"]), &names(&["air"]), &names(&["trigkey"])), ["trigkey"]);
+    }
+
+    #[test]
+    fn a_known_archive_that_answers_is_there_once() {
+        assert_eq!(keep_silent(names(&["trigkey"]), &names(&[]), &names(&["trigkey"])), ["trigkey"]);
     }
 }

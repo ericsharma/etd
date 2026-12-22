@@ -84,10 +84,10 @@ async fn transcripts_go_to_the_archive() {
     let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
 
     // No archive yet: nothing to send to.
-    let (none, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (none, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
     assert!(none.is_empty());
     logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
-    let (archives, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
     assert_eq!(archives.iter().map(|a| a.name("gmktec")).collect::<Vec<_>>(), ["trigkey"]);
 
     // The session: `sh` (the leader) with the agent under it. `; true`
@@ -228,7 +228,7 @@ async fn the_apps_read_the_archive() {
     logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
     let env: etd::tmux::Env = std::env::vars().collect();
     let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
-    let (archives, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
 
     // The agent is the session's leader here (as `ws` starts claude).
     let agent = Proc(Command::new("sleep").arg("60").spawn().unwrap());
@@ -397,7 +397,7 @@ async fn a_resumed_session_brings_its_earlier_transcript() {
     logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
     let env: etd::tmux::Env = std::env::vars().collect();
     let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
-    let (archives, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
 
     let old = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
     let new = "fcca3b1b-6946-4e74-98f0-44205e969389";
@@ -433,4 +433,26 @@ async fn a_resumed_session_brings_its_earlier_transcript() {
     assert_eq!(archived(&trigkey, old), earlier);
     let entries = Store::read_entries(&trigkey.paths.logbook()).unwrap();
     assert_eq!(entries.iter().find(|e| e.session_id == new).unwrap().meta.previous.as_deref(), Some(old));
+}
+
+/// "No answer" is not "I am no archive": the machine is named, so that the
+/// one that keeps the Board is not forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_that_does_not_answer_is_named() {
+    let book = MemoryLookup::new();
+    let trigkey = Machine::start("trigkey", &book).await;
+    let gmktec = Machine::start("gmktec", &book).await;
+    let url = pair::invite_url(&trigkey.paths, &local_addr(&trigkey.endpoint), "trigkey", Kind::Machine).unwrap();
+    network::join(&gmktec.endpoint, &gmktec.paths, &url, "gmktec").await.unwrap();
+    logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
+    let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
+
+    let (archives, _, silent) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    assert_eq!(archives.iter().map(|a| a.name("gmktec")).collect::<Vec<_>>(), ["trigkey"]);
+    assert!(silent.is_empty(), "{silent:?}");
+
+    trigkey.endpoint.close().await;
+    let (archives, _, silent) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    assert!(archives.is_empty());
+    assert_eq!(silent.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["trigkey"], "{silent:?}");
 }

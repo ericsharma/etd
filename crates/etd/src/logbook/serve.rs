@@ -35,7 +35,7 @@ pub async fn archive_names(state: &State) -> Response {
         .and_then(|s| s.network.member(&state.endpoint().id()).map(|m| m.name.to_string()))
         .unwrap_or_default();
     let net = Net { endpoint: state.endpoint().clone(), connections: state.connections().clone(), me };
-    let (archives, _) = super::archives(state.paths(), state.logbook(), &net).await;
+    let (archives, _, _) = super::archives(state.paths(), state.logbook(), &net).await;
     let names: Vec<String> = archives.iter().map(|a| a.name(&net.me).to_string()).collect();
     state.logbook().set_names(names.clone());
     Response::Machines(names)
