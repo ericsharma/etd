@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use et_proto::board::{Ask, Caller, NewTask, Op, Reply, Who};
+use et_proto::board::{Ask, Caller, Change, NewTask, Op, Reply, Who};
 use et_proto::network::Kind;
 use et_proto::{Response, ALPN};
 use etd::board::{self, Source};
@@ -634,4 +634,15 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     // Not owner-only: as before, at once.
     let out = shell(&["task", "note", "1", "-m", "fine"], "1").await.unwrap();
     assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("pending"));
+
+    // A delivered task: `done` from the shell waits too, and it stays in review.
+    let worker = || Caller::Agent { session: "worker".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+    for change in [Change::Claim, Change::Deliver { note: "abc1234, tests pass".into() }] {
+        board::ask_as(&hub_paths, worker(), Op::Change { id: 1, change }).await.unwrap();
+    }
+    let out = shell(&["task", "done", "1"], "1").await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("(mark #1 Ship it done without your review"), "{stderr}");
+    let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
+    assert_eq!(task.status.word(), "review");
 }

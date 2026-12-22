@@ -202,9 +202,11 @@ struct Here<'a> {
 /// et-proto `confirm`): kept as pending and pushed with Confirm and Deny.
 /// The app's Confirm makes the change; only the app answers.
 async fn gate(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
+    // The lock is free again before the match: `apply` and `confirm` take it.
+    let waits = !app && matches!(ask.by, Caller::You { .. }) && store(here.paths).board.lock().await.needs_confirm(&ask.op);
     match ask.op {
         Op::Confirm { id, yes } if app => confirm(here, id, yes).await,
-        ref op if !app && op.owner_only() && matches!(ask.by, Caller::You { .. }) => {
+        _ if waits => {
             let store = store(here.paths);
             let out = {
                 let mut board = store.board.lock().await;

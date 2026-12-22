@@ -9,7 +9,7 @@ update your row when done.
 | Plan | Title | Priority | Effort | Depends on | Status |
 |------|-------|----------|--------|------------|--------|
 | 001 | [One missed answer does not make a machine lose the Board](001-keep-the-board-machine.md) | P1 | S | — | DONE |
-| 002 | [Only the owner moves a delivered task out of review](002-review-is-the-owners.md) | P1 | S | — | TODO |
+| 002 | [Only the owner moves a delivered task out of review](002-review-is-the-owners.md) | P1 | S | — | DONE |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJECTED (with one-line reason)
 

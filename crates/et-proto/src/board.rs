@@ -341,6 +341,14 @@ pub enum Change {
     },
 }
 
+impl Change {
+    /// Takes a task out of the state it is in, other than by a claim or the
+    /// review itself.
+    pub fn moves(&self) -> bool {
+        matches!(self, Change::Done { .. } | Change::Drop { .. } | Change::Block { .. } | Change::Reopen | Change::Give { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -1023,6 +1031,11 @@ impl Board {
                 "only the owner accepts, revises, or marks a task auto or priority (a message from an agent is not approval)".into()
             );
         }
+        // A delivery is the owner's to judge: `done` here would skip the review
+        // and the merge, and free the tasks after it.
+        if change.moves() && *me != Who::You && matches!(self.task(id)?.status, Status::Review { .. }) {
+            return Err(format!("#{id} waits for the owner's review (Accept or Revise)"));
+        }
         // Revise: the agent that delivered, and how to reach it again.
         let kept = self.task(id)?.budget.as_ref().map(|b| b.claude_session.clone()).unwrap_or_default();
         let reviewer = match &self.task(id)?.status {
@@ -1050,8 +1063,9 @@ impl Board {
             _ => false,
         };
         // One agent at a time: while its claim holds, only that agent or the
-        // owner takes the task from it (reopen, give, block), or the Board
-        // could start a second agent on it.
+        // owner takes the task from it (done, drop, block, reopen, give), or
+        // the Board could start a second agent on it, or free the tasks after
+        // it too early.
         let held = self.task(id)?.status.holder().filter(|by| *by != me && !lapsed && *me != Who::You).cloned();
         let refuse =
             |verb: &str, by: &Who| Err(format!("#{id} is being done by {by}: only it or the owner can {verb} it (`etd tell {by} \"…\"`)"));
@@ -1098,6 +1112,9 @@ impl Board {
                 if matches!(task.status, Status::Done { .. }) {
                     return Err(format!("#{id} is already done"));
                 }
+                if let Some(by) = &held {
+                    return refuse("finish", by);
+                }
                 note(task, &text);
                 task.status = Status::Done { at: now };
                 if task.by == Who::You && *me != Who::You {
@@ -1128,6 +1145,9 @@ impl Board {
             Change::Drop { note: text } => {
                 if matches!(task.status, Status::Dropped { .. }) {
                     return Err(format!("#{id} is already dropped"));
+                }
+                if let Some(by) = &held {
+                    return refuse("drop", by);
                 }
                 note(task, &text);
                 task.status = Status::Dropped { at: now };
@@ -1453,6 +1473,26 @@ mod tests {
         let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
         assert!(error.contains("reopen"), "{error}");
         assert_eq!(board.tasks[0].notes[0].text, "b80b7a4");
+    }
+
+    #[test]
+    fn only_the_agent_doing_a_task_finishes_or_drops_it() {
+        let ends = || [Change::Done { note: String::new() }, Change::Drop { note: String::new() }];
+        for end in ends() {
+            let mut board = Board::default();
+            add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+            change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Claim);
+            let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, end.clone()) else { panic!("{end:?}") };
+            assert!(error.contains("being done by trigkey/a"), "{error}");
+            assert_eq!(board.tasks[0].status.word(), "doing");
+            assert!(matches!(change(&mut board, agent("a", "etd"), "trigkey", 1, end), Reply::Changed { .. }));
+        }
+        // An open task: any agent, as before.
+        for end in ends() {
+            let mut board = Board::default();
+            add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+            assert!(matches!(change(&mut board, agent("b", "etd"), "m1-mini", 1, end), Reply::Changed { .. }));
+        }
     }
 
     #[test]

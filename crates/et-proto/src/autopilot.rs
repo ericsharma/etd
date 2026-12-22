@@ -916,6 +916,48 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_cannot_move_a_delivered_task() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        let id = add(&mut board, "Branch work", "");
+        let task = NewTask {
+            title: "Later".into(),
+            body: String::new(),
+            project: Some(String::new()),
+            for_: Some(Who::Anyone),
+            after: vec![id],
+            refs: vec![],
+        };
+        let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
+        change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
+        change(&mut board, agent("task-1", ""), "trigkey", id, Change::Claim, NOW);
+        board.tasks[0].branch = "task-1".into();
+        change(&mut board, agent("task-1", ""), "trigkey", id, Change::Deliver { note: "on task-1".into() }, NOW);
+        let moves = [
+            Change::Done { note: String::new() },
+            Change::Drop { note: String::new() },
+            Change::Block { why: "x".into() },
+            Change::Reopen,
+            Change::Give { to: Who::Anyone },
+        ];
+        for by in ["task-1", "other"] {
+            for m in &moves {
+                let Reply::Error { error } = change(&mut board, agent(by, ""), "trigkey", id, m.clone(), NOW).reply else {
+                    panic!("{by}: {m:?}")
+                };
+                assert!(error.contains("waits for the owner's review"), "{error}");
+                assert_eq!(board.tasks[0].status.word(), "review", "{by}: {m:?}");
+            }
+        }
+        assert!(!board.eligible(NOW).iter().any(|t| t.id == later), "not before the review");
+        // The owner (and etd after the merge) still finishes it.
+        change(&mut board, you(), "trigkey", id, Change::Done { note: String::new() }, NOW);
+        assert_eq!(board.tasks[0].status.word(), "done");
+        assert!(board.eligible(NOW).iter().any(|t| t.id == later));
+    }
+
+    #[test]
     fn a_session_that_ends_without_delivering_is_blocked() {
         let mut board = Board::default();
         board.autopilot.on = true;

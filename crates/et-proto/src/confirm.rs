@@ -8,7 +8,7 @@
 //! nothing happens.
 use serde::{Deserialize, Serialize};
 
-use crate::board::{Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Who};
+use crate::board::{Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Who};
 
 /// How long a pending change waits for the app's answer.
 pub const CONFIRM_WAIT: u64 = 10 * 60;
@@ -109,7 +109,15 @@ impl Board {
         }
     }
 
-    /// What an owner-only op does, in words.
+    /// Waits for the owner's Confirm when it comes from a shell: an owner-only
+    /// change, or one that takes a delivered task out of review.
+    pub fn needs_confirm(&self, op: &Op) -> bool {
+        op.owner_only()
+            || matches!(op, Op::Change { id, change }
+                if change.moves() && self.tasks.iter().any(|t| t.id == *id && matches!(t.status, Status::Review { .. })))
+    }
+
+    /// What an op that waits for Confirm does, in words.
     pub fn what(&self, op: &Op, machine: &str) -> String {
         let on_off = |on: bool| if on { "on" } else { "off" };
         match op {
@@ -141,6 +149,11 @@ impl Board {
                 Change::Revise { text } => format!("revise {}: {}", self.named(*id), short(text, 80)),
                 Change::Auto { on } => format!("Auto {} for {}", on_off(*on), self.named(*id)),
                 Change::Priority { on } => format!("priority {} for {}", on_off(*on), self.named(*id)),
+                Change::Done { .. } => format!("mark {} done without your review", self.named(*id)),
+                Change::Drop { .. } => format!("drop {} without your review", self.named(*id)),
+                Change::Block { why } => format!("block {}: {}", self.named(*id), short(why, 80)),
+                Change::Reopen => format!("reopen {} without your review", self.named(*id)),
+                Change::Give { to } => format!("give {} to {to}", self.named(*id)),
                 other => format!("{other:?} {}", self.named(*id)),
             },
             other => format!("{other:?}"),
@@ -245,6 +258,21 @@ mod tests {
         assert!(!Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: false }.owner_only());
         assert!(!Op::Change { id: 1, change: Change::Claim }.owner_only());
         assert!(!Op::Overview.owner_only());
+    }
+
+    #[test]
+    fn moving_a_delivered_task_needs_confirm() {
+        let mut board = board_with_task();
+        let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
+        assert!(!board.needs_confirm(&done), "an open task");
+        for change in [Change::Claim, Change::Deliver { note: "abc1234".into() }] {
+            board.apply(Ask { by: owner(), op: Op::Change { id: 1, change } }, "trigkey", 200);
+        }
+        assert_eq!(board.tasks[0].status.word(), "review");
+        assert!(board.needs_confirm(&done));
+        assert!(board.needs_confirm(&Op::Change { id: 1, change: Change::Accept }));
+        assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Note { text: "x".into() } }));
+        assert_eq!(board.what(&done, "gmktec"), "mark #1 Fix it done without your review");
     }
 
     #[test]
