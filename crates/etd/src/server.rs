@@ -59,9 +59,9 @@ pub struct State {
     logbook: logbook::Local,
     /// This machine's own relays (`$ETD_RELAYS`). Unset or empty: n0's.
     relays: OnceLock<Vec<RelayUrl>>,
-    /// What a member may reach through this machine (`$ETD_FORWARD`).
-    /// Empty: LAN forwarding is off.
-    forward: OnceLock<Vec<crate::forward::Rule>>,
+    /// What a member may reach through this machine: `$ETD_FORWARD` and
+    /// `etd expose`. Empty: LAN forwarding is off.
+    forward: OnceLock<crate::expose::Allowed>,
     /// LAN web pages for the app (`$ETD_LAN_BOOKMARKS`).
     lan_bookmarks: OnceLock<Vec<et_proto::LanBookmark>>,
     /// The paths that worked to each member, saved across restarts.
@@ -102,14 +102,15 @@ impl State {
         let _ = self.relays.set(relays);
     }
 
-    /// LAN forwarding rules (`crate::forward`); set once, at the start.
+    /// LAN forwarding rules from `$ETD_FORWARD` (`crate::forward`); set
+    /// once, at the start. `etd expose` adds rules while etd runs.
     pub fn set_forward(&self, rules: Vec<crate::forward::Rule>) {
-        let _ = self.forward.set(rules);
+        let _ = self.forward.set(crate::expose::Allowed::new(rules, self.paths.expose()));
     }
 
-    /// Empty: LAN forwarding is off.
-    pub fn forward(&self) -> &[crate::forward::Rule] {
-        self.forward.get().map(Vec::as_slice).unwrap_or_default()
+    /// `$ETD_FORWARD` ∪ `etd expose`, as they are now. Empty: LAN forwarding is off.
+    pub fn forward(&self) -> Arc<Vec<crate::forward::Rule>> {
+        self.forward.get().map(|a| a.all()).unwrap_or_default()
     }
 
     /// Saves each member connection's working paths (in and out); set once.
@@ -282,7 +283,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     state.set_hints(hints);
     let forward = crate::forward::from_env();
     if forward.is_empty() {
-        info!("lan forwarding: off (set ETD_FORWARD to turn it on)");
+        info!("lan forwarding: off (set ETD_FORWARD, or `etd expose`, to turn it on)");
     } else {
         info!("lan forwarding: {}", forward.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", "));
     }
@@ -448,7 +449,8 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
             host_name: tmux::host_name(),
             addr: state.public_addr(&endpoint),
             relays: state.relays().to_vec(),
-            forward: state.forward().iter().map(|r| r.to_string()).collect(),
+            forward: state.forward.get().map(|a| a.env().iter().map(|r| r.to_string()).collect()).unwrap_or_default(),
+            exposed: state.forward.get().map(|a| a.file().iter().map(|r| r.to_string()).collect()).unwrap_or_default(),
             proxy: state.proxy.get().map(|p| p.describe(&state.paths)),
             tmux: tmux.clone(),
             connected: state.connected_names(),
@@ -658,7 +660,7 @@ async fn serve_stream(
             TmuxStatus::NotFound(why) => Response::Error(format!("tmux not found: {why}")),
         },
         Request::Control { target } => return control(state, target, send, recv).await,
-        Request::Connect { host, port } => return crate::forward::handle(state.forward(), host, port, send, recv).await,
+        Request::Connect { host, port } => return crate::forward::handle(&state.forward(), host, port, send, recv).await,
         Request::LanBookmarks => Response::LanBookmarks(state.lan_bookmarks().to_vec()),
         Request::Board { json } => {
             let name = member_name(state, peer);

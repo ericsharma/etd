@@ -194,7 +194,7 @@ fn allowed(rules: &[Rule], host: &str, port: u16, addr: &IpAddr) -> bool {
 /// The addresses of `host:port` this machine may connect to, best first.
 pub async fn targets(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
     if rules.is_empty() {
-        bail!("LAN forwarding is off on this machine (set ETD_FORWARD)");
+        bail!("LAN forwarding is off on this machine (set ETD_FORWARD, or run `etd expose` there)");
     }
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
@@ -208,7 +208,7 @@ pub async fn targets(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<Ve
     let ok: Vec<SocketAddr> = addrs.iter().filter(|a| allowed(rules, host, port, &a.ip())).copied().collect();
     if ok.is_empty() {
         let found: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
-        bail!("{host}:{port} ({}) is not allowed by this machine's ETD_FORWARD", found.join(", "));
+        bail!("{host}:{port} ({}) is not allowed by this machine's ETD_FORWARD or `etd expose`", found.join(", "));
     }
     Ok(ok)
 }

@@ -117,3 +117,33 @@ async fn lan_bookmarks_reach_the_app() {
         other => panic!("{other:?}"),
     }
 }
+
+async fn connect(conn: &Connection, port: u16) -> Response {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Connect { host: "127.0.0.1".into(), port }).await.unwrap();
+    send.finish().unwrap();
+    read_frame(&mut recv).await.unwrap().unwrap()
+}
+
+/// `etd expose` opens a port while the daemon runs, and `etd expose off`
+/// closes it again: no restart (docs/PLAN-udp-forward.md U2).
+#[tokio::test(flavor = "multi_thread")]
+async fn expose_opens_and_closes_without_a_restart() {
+    let echo = echo_server().await;
+    let (files, _daemon, _phone, conn) = daemon_and_phone("").await;
+    let paths = Paths::at(files.path().into());
+    match connect(&conn, echo).await {
+        Response::Error(e) => assert!(e.contains("off"), "{e}"),
+        other => panic!("nothing is exposed yet: {other:?}"),
+    }
+
+    etd::expose::cli(&paths, &[&format!("127.0.0.1:{echo}")]).unwrap();
+    let reply = connect(&conn, echo).await;
+    assert!(matches!(reply, Response::Connected), "{reply:?}");
+
+    etd::expose::cli(&paths, &["off"]).unwrap();
+    match connect(&conn, echo).await {
+        Response::Error(e) => assert!(e.contains("etd expose"), "{e}"),
+        other => panic!("closed again: {other:?}"),
+    }
+}

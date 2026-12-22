@@ -107,6 +107,11 @@ impl Paths {
         self.state.join("proxy-password")
     }
 
+    /// What `etd expose` opens to members (`crate::expose`).
+    pub fn expose(&self) -> PathBuf {
+        self.state.join("expose.json")
+    }
+
     /// The paths that worked to each member (`crate::hints`).
     pub fn hints(&self) -> PathBuf {
         self.state.join("hints.json")
@@ -295,6 +300,9 @@ pub struct Status {
     /// LAN forwarding rules (`$ETD_FORWARD`); empty: off.
     #[serde(default)]
     pub forward: Vec<String>,
+    /// The rules of `etd expose` (`expose.json`); allowed too.
+    #[serde(default)]
+    pub exposed: Vec<String>,
     /// `etd proxy` (`$ETD_PROXY`), described; None: off.
     #[serde(default)]
     pub proxy: Option<String>,

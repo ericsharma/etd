@@ -23,6 +23,11 @@ usage:
                                send files or folders to ~/etd-downloads/ on another machine
                                of the network; prints the paths there
   etd files                    list the files sent to every machine of the network
+  etd expose [<preset|rule>…|off]
+                               let members reach ports through this machine, while etd runs (no
+                               restart): rules as ETD_FORWARD (`127.0.0.1:47989`, `udp/…`,
+                               ranges `47998-48000`) or a preset (`sunshine`); replaces the last
+                               list; no argument shows it. Any member can then use them
   etd agents                   list the AI agent CLIs here (Claude Code, Codex, Gemini CLI, Grok
                                Build): version, and what E.T. can do with each
   etd logbook                  show what the Logbook sends from here (and keeps, on an archive)
@@ -426,6 +431,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             );
             println!("forward     {}", if s.forward.is_empty() { "off (ETD_FORWARD not set)".into() } else { s.forward.join(", ") });
+            println!("exposed     {}", if s.exposed.is_empty() { "nothing (etd expose)".into() } else { s.exposed.join(", ") });
             println!("proxy       {}", s.proxy.as_deref().unwrap_or("off (ETD_PROXY not set)"));
             for ip in s.addr.ip_addrs() {
                 println!("direct      {ip}");
@@ -452,6 +458,7 @@ async fn main() -> anyhow::Result<()> {
             println!("allowed {name} ({id})");
             Ok(())
         }
+        ["expose", rest @ ..] => etd::expose::cli(&paths, rest),
         ["send", rest @ ..] if rest.len() >= 2 => send(&paths, rest).await,
         ["files"] => files(&paths).await,
         ["agents"] => agents().await,

@@ -5,6 +5,7 @@ pub mod board;
 pub mod capacity;
 pub mod config;
 pub mod events;
+pub mod expose;
 pub mod files;
 pub mod forward;
 pub mod hook;

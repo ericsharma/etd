@@ -95,6 +95,22 @@ A machine can open TCP connections on its LAN for the members of its network, so
 - `etd status` shows the rules. A connection with no traffic for 10 minutes closes.
 - Bookmarks for the app's Browser: `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` (Home Manager: `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`).
 
+## Ports open while you want them: etd expose
+
+`ETD_FORWARD` is set when etd starts, and E.T. for Mac starts etd with no way to set it. `etd expose` sets rules on the machine itself, and the running etd uses them at once, with no restart:
+
+```
+etd expose sunshine          Sunshine's ports, for Moonlight on another machine of the network
+etd expose 127.0.0.1:8096    one port (rules as ETD_FORWARD)
+etd expose                   what is exposed now
+etd expose off               close them again
+```
+
+- Rules as `ETD_FORWARD`, plus port ranges (`127.0.0.1:47998-48000`) and `udp/` for UDP (`udp/127.0.0.1:48010`). A TCP rule does not open UDP, and a `udp/` rule does not open TCP.
+- `sunshine` is TCP 47984, 47989, 47990, 48010 and UDP 47998-48000, 48002, 48010, on `127.0.0.1`.
+- Each `etd expose` replaces the last list. etd keeps it in `expose.json` in its state directory and allows what `ETD_FORWARD` lists and what `etd expose` lists. `etd status` shows both.
+- Any member of the network can reach an exposed port, as with `ETD_FORWARD`. Sunshine still asks for its PIN when a new Moonlight pairs.
+
 ## LAN web pages on a computer: etd proxy
 
 On a computer that is a member of the network, etd can run an HTTP proxy, so the normal browser opens the LAN pages of another machine (one with `ETD_FORWARD`) from anywhere, at the names they have there:
