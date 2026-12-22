@@ -64,6 +64,16 @@ etd reads the peer's `EndpointId` from the connection and looks it up in the net
 - Not a member: the first stream must be `Join` or `Pair` with a valid invite secret. Anything else closes the connection with the reason `not paired`. 5 tries per minute per peer.
 - Removed (`etd revoke` on any machine): every machine closes its open connections, with the reason `revoked`, within seconds of getting the document.
 
+## UDP forwards (`et-udp/1`)
+
+The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides are in `crates/etd/src/udp.rs`. UDP goes on its own connection (ALPN `et-udp/1`), not on `et/1`. Members only: anyone else is closed with `not paired`, and there is no pairing on this ALPN. A revoke closes it, as above.
+
+- **Control stream.** The client opens one bidirectional stream. Both sides send `Control` frames on it (framing as in et/1): `Open { flow, host, port }` (client) → `Opened { flow }` or `Refused { flow, message }` (host); `Close { flow }` (either side). Answers can come in another order than the `Open`s: the host looks names up at the same time.
+- **Flow.** One source address at the client, one connected UDP socket at the host. The client picks the number (`u32`), and sends packets after `Opened`. At most 256 flows for each connection. The target must match a `udp/` rule of the host (`ETD_FORWARD` or `etd expose`).
+- **Datagram.** `flow: u32`, `seq: u16`, `frag: u8` (high 4 bits: index from 0; low 4 bits: count, 1 to 15), big-endian, then the payload. `seq` goes up by one for each packet of the flow in that direction.
+- **Parts.** A packet that does not fit in one datagram is split into at most 15 parts with the same `seq`; a larger one is dropped. The receiver holds one incomplete packet for each flow: a part of another packet drops it.
+- **Idle.** A flow with no packet in either direction for 120 s closes.
+
 ## Invite ticket
 
 `et://pair?t=<BASE32>`: upper-case base32 (no padding) of the postcard `Ticket`:

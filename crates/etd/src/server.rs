@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use et_proto::network::{Kind, Network, Signed};
+use et_proto::udp::UDP_ALPN;
 use et_proto::{read_frame, write_frame, ControlFrame, HostInfo, Request, Response, Target, TmuxStatus, ALPN};
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -62,6 +63,8 @@ pub struct State {
     /// What a member may reach through this machine: `$ETD_FORWARD` and
     /// `etd expose`. Empty: LAN forwarding is off.
     forward: OnceLock<crate::expose::Allowed>,
+    /// When a UDP flow with no packets closes. Unset: `udp::IDLE`.
+    udp_idle: OnceLock<Duration>,
     /// LAN web pages for the app (`$ETD_LAN_BOOKMARKS`).
     lan_bookmarks: OnceLock<Vec<et_proto::LanBookmark>>,
     /// The paths that worked to each member, saved across restarts.
@@ -89,6 +92,7 @@ impl State {
             logbook: logbook::Local::default(),
             relays: OnceLock::new(),
             forward: OnceLock::new(),
+            udp_idle: OnceLock::new(),
             lan_bookmarks: OnceLock::new(),
             hints: OnceLock::new(),
             proxy: OnceLock::new(),
@@ -111,6 +115,15 @@ impl State {
     /// `$ETD_FORWARD` ∪ `etd expose`, as they are now. Empty: LAN forwarding is off.
     pub fn forward(&self) -> Arc<Vec<crate::forward::Rule>> {
         self.forward.get().map(|a| a.all()).unwrap_or_default()
+    }
+
+    /// For tests: a shorter idle time for UDP flows.
+    pub fn set_udp_idle(&self, idle: Duration) {
+        let _ = self.udp_idle.set(idle);
+    }
+
+    pub(crate) fn udp_idle(&self) -> Duration {
+        self.udp_idle.get().copied().unwrap_or(crate::udp::IDLE)
     }
 
     /// Saves each member connection's working paths (in and out); set once.
@@ -181,13 +194,23 @@ impl State {
         &self.logbook
     }
 
-    fn add_live(&self, id: EndpointId, name: &str, conn: &Connection) {
+    /// The member's name and kind. Read on each connection, so joins and
+    /// revokes apply at once.
+    pub(crate) fn member(&self, id: &EndpointId) -> Option<(String, Kind)> {
+        let network = network::load(&self.paths).unwrap_or_else(|e| {
+            warn!("{e:#}");
+            None
+        });
+        network.as_ref().and_then(|s| s.network.member(id)).map(|m| (m.name.to_string(), m.kind))
+    }
+
+    pub(crate) fn add_live(&self, id: EndpointId, name: &str, conn: &Connection) {
         let mut live = self.live.lock().unwrap();
         let entry = live.entry(id).or_insert_with(|| (name.to_string(), Vec::new()));
         entry.1.push(conn.clone());
     }
 
-    fn remove_live(&self, id: EndpointId, conn: &Connection) {
+    pub(crate) fn remove_live(&self, id: EndpointId, conn: &Connection) {
         let mut live = self.live.lock().unwrap();
         if let Some((_, conns)) = live.get_mut(&id) {
             conns.retain(|c| c.stable_id() != conn.stable_id());
@@ -249,7 +272,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     let mut builder = et_proto::relays::builder(&relays)
         .address_lookup(hints.lookup())
         .secret_key(key)
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), UDP_ALPN.to_vec()])
         .transport_config(transport);
     // A fixed port, forwarded by the router: direct paths from outside the LAN.
     let port = config::port_from_env()?;
@@ -374,10 +397,10 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     Ok(())
 }
 
-/// Accepts et/1 on `endpoint`. Revokes, status and network sync run in [`watch`].
+/// Accepts et/1 and et-udp/1 on `endpoint`. Revokes, status and network sync run in [`watch`].
 pub fn serve(endpoint: Endpoint, state: Arc<State>) -> Router {
     let _ = state.endpoint.set(endpoint.clone());
-    Router::builder(endpoint).accept(ALPN, Handler(state)).spawn()
+    Router::builder(endpoint).accept(ALPN, Handler(state.clone())).accept(UDP_ALPN, crate::udp::Handler(state)).spawn()
 }
 
 /// Every `WATCH_EVERY`: applies revokes, sends a changed network document to
@@ -471,13 +494,7 @@ impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let state = &self.0;
         let id = conn.remote_id();
-        // Read on each connection, so joins and revokes apply at once.
-        let network = network::load(&state.paths).unwrap_or_else(|e| {
-            warn!("{e:#}");
-            None
-        });
-        let member = network.as_ref().and_then(|s| s.network.member(&id)).map(|m| (m.name.to_string(), m.kind));
-        let (name, kind) = match member {
+        let (name, kind) = match state.member(&id) {
             Some(member) => member,
             None => match admission(state, &conn).await {
                 Some(member) => member,

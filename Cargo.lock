@@ -1024,6 +1024,7 @@ name = "et-proto"
 version = "0.0.35"
 dependencies = [
  "anyhow",
+ "bytes",
  "data-encoding",
  "iroh",
  "iroh-blobs",
@@ -1041,6 +1042,7 @@ name = "etd"
 version = "0.0.35"
 dependencies = [
  "anyhow",
+ "bytes",
  "data-encoding",
  "dirs",
  "et-proto",

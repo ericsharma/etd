@@ -89,7 +89,8 @@ A machine can open TCP connections on its LAN for the members of its network, so
 | `etd install` | `ETD_FORWARD='*.local:*,192.168.0.0/24:*' etd install` |
 | By hand | `ETD_FORWARD` in etd's environment: `host:port` rules, separated by commas or spaces |
 
-- A host is a name with `*` for any run of characters, an address, or a network (`192.168.0.0/24`, `[fd00::]/8`). A port is a number or `*`.
+- A host is a name with `*` for any run of characters, an address, or a network (`192.168.0.0/24`, `[fd00::]/8`). A port is a number, a range (`47998-48000`) or `*`.
+- A rule is for TCP. `udp/` before it makes it a rule for UDP (`udp/127.0.0.1:47998-48000`); neither opens the other.
 - Names resolve on the machine, with its own resolver: `.local` names work through mDNS there.
 - Loopback and link-local addresses are refused unless a rule names them exactly (`127.0.0.1:5435`, `localhost:3000`). Many services listen on loopback only on purpose; `*:*` does not open them.
 - `etd status` shows the rules. A connection with no traffic for 10 minutes closes.

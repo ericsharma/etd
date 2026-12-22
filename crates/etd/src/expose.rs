@@ -202,7 +202,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs U1 (Board #72): udp/ rules and port ranges in forward::parse"]
     fn sunshine_expands() {
         let rules = expand(&["sunshine"]).unwrap();
         assert_eq!(rules.len(), 7);

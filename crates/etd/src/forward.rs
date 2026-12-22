@@ -1,16 +1,19 @@
 //! `Request::Connect`: a member of the network opens a TCP connection to a
 //! LAN target through this machine, for LAN web pages in the app (et-ios
 //! docs/PLAN-lan.md). Off unless `ETD_FORWARD` lists what may be reached.
+//! The same rules say what UDP may reach (udp.rs).
 //!
-//! `ETD_FORWARD`: rules `host:port`, separated by commas or spaces.
+//! `ETD_FORWARD`: rules `host:port`, separated by commas or spaces. A rule is
+//! for TCP; `udp/host:port` is for UDP. Neither opens the other.
 //! - host: a name, with `*` for any run of characters (`*.local`, `*`), or
 //!   an address or a network (`192.168.0.0/24`, `fd00::/8`);
-//! - port: a number or `*`.
+//! - port: a number, a range (`47998-48000`) or `*`.
 //!
 //! Loopback and link-local addresses are refused unless a rule names them
 //! exactly (`127.0.0.1:5435`, `localhost:3000`). Services bind to loopback on
 //! purpose; a wildcard such as `*:*` or `*.local:*` must not open them.
 use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,11 +39,17 @@ enum Host {
     Net(IpAddr, u8),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
+    proto: Proto,
     host: Host,
-    /// None: any port.
-    port: Option<u16>,
+    ports: RangeInclusive<u16>,
     text: String,
 }
 
@@ -51,8 +60,8 @@ impl std::fmt::Display for Rule {
 }
 
 impl Rule {
-    fn port_ok(&self, port: u16) -> bool {
-        self.port.is_none_or(|p| p == port)
+    fn covers(&self, proto: Proto, port: u16) -> bool {
+        self.proto == proto && self.ports.contains(&port)
     }
 
     /// Names one host exactly: no `*`, or a network of one address.
@@ -68,14 +77,23 @@ impl Rule {
 pub fn parse(text: &str) -> anyhow::Result<Vec<Rule>> {
     let mut rules = Vec::new();
     for word in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
-        let (host, port) = word.rsplit_once(':').with_context(|| format!("{word}: expected host:port"))?;
+        let (proto, rest) = match word.strip_prefix("udp/") {
+            Some(rest) => (Proto::Udp, rest),
+            None => (Proto::Tcp, word),
+        };
+        let (host, port) = rest.rsplit_once(':').with_context(|| format!("{word}: expected host:port"))?;
         // `[fd00::]/8` and `[::1]`: the brackets only fence an IPv6 address.
         let host = host.replace(['[', ']'], "");
         let host = host.as_str();
-        let port = match port {
-            "*" => None,
-            p => Some(p.parse::<u16>().with_context(|| format!("{word}: bad port"))?),
+        let number = |p: &str| p.parse::<u16>().with_context(|| format!("{word}: bad port"));
+        let ports = match port.split_once('-') {
+            _ if port == "*" => 0..=u16::MAX,
+            Some((first, last)) => number(first)?..=number(last)?,
+            None => number(port)?..=number(port)?,
         };
+        if ports.is_empty() {
+            bail!("{word}: the port range is backwards");
+        }
         let host = match host.split_once('/') {
             Some((ip, prefix)) => {
                 let ip: IpAddr = ip.parse().with_context(|| format!("{word}: bad address"))?;
@@ -91,7 +109,7 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Rule>> {
                 Err(_) => bail!("{word}: empty host"),
             },
         };
-        rules.push(Rule { host, port, text: word.to_string() });
+        rules.push(Rule { proto, host, ports, text: word.to_string() });
     }
     Ok(rules)
 }
@@ -181,8 +199,8 @@ fn guarded(ip: &IpAddr) -> bool {
 }
 
 /// May `host:port` be reached at `addr`? `host` is what the member asked for.
-fn allowed(rules: &[Rule], host: &str, port: u16, addr: &IpAddr) -> bool {
-    rules.iter().filter(|r| r.port_ok(port)).any(|r| {
+fn allowed(rules: &[Rule], proto: Proto, host: &str, port: u16, addr: &IpAddr) -> bool {
+    rules.iter().filter(|r| r.covers(proto, port)).any(|r| {
         let matches = match &r.host {
             Host::Name(pattern) => glob(pattern, host),
             Host::Net(net, prefix) => in_net(addr, net, *prefix),
@@ -192,7 +210,7 @@ fn allowed(rules: &[Rule], host: &str, port: u16, addr: &IpAddr) -> bool {
 }
 
 /// The addresses of `host:port` this machine may connect to, best first.
-pub async fn targets(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
+pub async fn targets(rules: &[Rule], proto: Proto, host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
     if rules.is_empty() {
         bail!("LAN forwarding is off on this machine (set ETD_FORWARD, or run `etd expose` there)");
     }
@@ -205,17 +223,18 @@ pub async fn targets(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<Ve
             .with_context(|| format!("look up {host}"))?
             .collect(),
     };
-    let ok: Vec<SocketAddr> = addrs.iter().filter(|a| allowed(rules, host, port, &a.ip())).copied().collect();
+    let ok: Vec<SocketAddr> = addrs.iter().filter(|a| allowed(rules, proto, host, port, &a.ip())).copied().collect();
     if ok.is_empty() {
         let found: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
-        bail!("{host}:{port} ({}) is not allowed by this machine's ETD_FORWARD or `etd expose`", found.join(", "));
+        let udp = if proto == Proto::Udp { "udp/" } else { "" };
+        bail!("{udp}{host}:{port} ({}) is not allowed by this machine's ETD_FORWARD or `etd expose`", found.join(", "));
     }
     Ok(ok)
 }
 
 async fn open(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<TcpStream> {
     let mut last = None;
-    for addr in targets(rules, host, port).await? {
+    for addr in targets(rules, Proto::Tcp, host, port).await? {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(tcp)) => return Ok(tcp),
             Ok(Err(e)) => last = Some(format!("{addr}: {e}")),
@@ -310,15 +329,42 @@ mod tests {
         let rules = parse("*.local:*, 192.168.0.0/24:*  127.0.0.1:5435,[fd00::]/8:443").unwrap();
         assert_eq!(rules.len(), 4);
         assert_eq!(rules[0].host, Host::Name("*.local".into()));
-        assert_eq!(rules[0].port, None);
+        assert_eq!(rules[0].ports, 0..=u16::MAX);
+        assert!(rules.iter().all(|r| r.proto == Proto::Tcp));
         assert_eq!(rules[1].host, Host::Net(ip("192.168.0.0"), 24));
         assert_eq!(rules[2].host, Host::Net(ip("127.0.0.1"), 32));
-        assert_eq!(rules[2].port, Some(5435));
+        assert_eq!(rules[2].ports, 5435..=5435);
         assert_eq!(rules[3].host, Host::Net(ip("fd00::"), 8));
         assert!(parse("").unwrap().is_empty());
-        for bad in ["nohost", "a.local:http", "10.0.0.0/33:*", ":80"] {
+        for bad in
+            ["nohost", "a.local:http", "10.0.0.0/33:*", ":80", "a:2-1", "a:1-", "a:-1", "a:1-2-3", "a:1-70000", "udp/:80", "udp/nohost"]
+        {
             assert!(parse(bad).is_err(), "{bad} must not parse");
         }
+    }
+
+    #[test]
+    fn udp_rules_and_port_ranges() {
+        let rules = parse("127.0.0.1:47984,udp/127.0.0.1:47998-48000,udp/*.local:*,udp/[fd00::]/8:53").unwrap();
+        assert_eq!(rules[1].proto, Proto::Udp);
+        assert_eq!(rules[1].host, Host::Net(ip("127.0.0.1"), 32));
+        assert_eq!(rules[1].ports, 47998..=48000);
+        assert_eq!(rules[1].to_string(), "udp/127.0.0.1:47998-48000");
+        assert_eq!(rules[3].host, Host::Net(ip("fd00::"), 8));
+        let lo = ip("127.0.0.1");
+        for (proto, port, ok) in [
+            (Proto::Udp, 47997, false),
+            (Proto::Udp, 47998, true),
+            (Proto::Udp, 48000, true),
+            (Proto::Udp, 48001, false),
+            (Proto::Tcp, 47998, false),
+            (Proto::Tcp, 47984, true),
+            (Proto::Udp, 47984, false),
+        ] {
+            assert_eq!(allowed(&rules, proto, "127.0.0.1", port, &lo), ok, "{proto:?} {port}");
+        }
+        assert!(allowed(&rules, Proto::Udp, "tv.local", 9, &ip("192.168.0.9")));
+        assert!(!allowed(&rules, Proto::Udp, "tv.local", 9, &lo), "a wildcard does not open loopback");
     }
 
     #[test]
@@ -336,10 +382,10 @@ mod tests {
     #[test]
     fn lan_by_wildcard_or_network() {
         let rules = parse("*.local:*,192.168.0.0/24:*").unwrap();
-        assert!(allowed(&rules, "seerr.local", 5055, &ip("192.168.0.51")));
-        assert!(allowed(&rules, "192.168.0.202", 3010, &ip("192.168.0.202")));
-        assert!(!allowed(&rules, "example.com", 443, &ip("93.184.215.14")));
-        assert!(!allowed(&rules, "10.0.0.5", 80, &ip("10.0.0.5")));
+        assert!(allowed(&rules, Proto::Tcp, "seerr.local", 5055, &ip("192.168.0.51")));
+        assert!(allowed(&rules, Proto::Tcp, "192.168.0.202", 3010, &ip("192.168.0.202")));
+        assert!(!allowed(&rules, Proto::Tcp, "example.com", 443, &ip("93.184.215.14")));
+        assert!(!allowed(&rules, Proto::Tcp, "10.0.0.5", 80, &ip("10.0.0.5")));
     }
 
     #[test]
@@ -354,12 +400,12 @@ mod tests {
             ("ll4", "169.254.1.1"),
             ("m", "::ffff:127.0.0.1"),
         ] {
-            assert!(!allowed(&wild, host, 80, &ip(addr)), "{host} {addr} must need an exact rule");
+            assert!(!allowed(&wild, Proto::Tcp, host, 80, &ip(addr)), "{host} {addr} must need an exact rule");
         }
         let exact = parse("127.0.0.1:5435,localhost:3000").unwrap();
-        assert!(allowed(&exact, "127.0.0.1", 5435, &ip("127.0.0.1")));
-        assert!(!allowed(&exact, "127.0.0.1", 5436, &ip("127.0.0.1")), "another port");
-        assert!(allowed(&exact, "localhost", 3000, &ip("127.0.0.1")));
+        assert!(allowed(&exact, Proto::Tcp, "127.0.0.1", 5435, &ip("127.0.0.1")));
+        assert!(!allowed(&exact, Proto::Tcp, "127.0.0.1", 5436, &ip("127.0.0.1")), "another port");
+        assert!(allowed(&exact, Proto::Tcp, "localhost", 3000, &ip("127.0.0.1")));
     }
 
     #[test]
@@ -372,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn off_without_rules() {
-        let err = targets(&[], "seerr.local", 80).await.unwrap_err();
+        let err = targets(&[], Proto::Tcp, "seerr.local", 80).await.unwrap_err();
         assert!(format!("{err:#}").contains("off"), "{err:#}");
     }
 }

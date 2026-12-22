@@ -34,7 +34,7 @@ This changes a scope decision: et-ios `docs/PLAN-iroh.md` §2.2 and line 400 say
 ### 4.1 UDP over iroh (`et-udp/1`)
 
 - The client opens a connection with ALPN `et-udp/1` to the host machine. The host accepts members of the network only, as for `et/1` (no join, no pair on this ALPN).
-- **Control stream.** The client opens one bi-stream. Frames, with the et/1 framing: `UdpOpen { flow: u32, host: String, port: u16 }` → `UdpOpened { flow }` or `Error(String)`. `UdpClose { flow }` closes a flow.
+- **Control stream.** The client opens one bi-stream. Frames, with the et/1 framing: `Open { flow: u32, host: String, port: u16 }` → `Opened { flow }` or `Refused { flow, message }` (it names the flow, so a slow name lookup does not hold up the others). `Close { flow }`, from either side, closes a flow.
 - **Flows.** The client makes one flow for each source address that sends to one of its UDP listeners. The host makes one UDP socket for each flow, connected to the target. Replies from the target go back on that flow. The client sends them to the source address of that flow.
 - **Datagrams.** Header: `flow: u32` (big-endian), `seq: u16`, `frag: u8` (high 4 bits: index, low 4 bits: count; count 1 = not split). Then the payload.
 - **Idle.** A flow with no packet in either direction for 120 s closes on both sides. The connection closes when the command stops.
