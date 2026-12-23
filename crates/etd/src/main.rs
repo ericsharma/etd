@@ -454,7 +454,7 @@ async fn main() -> anyhow::Result<()> {
                     _ => bail!("{USAGE}"),
                 }
             }
-            let status = config::running_status(&paths)?.context("etd is not running; start it first (run `etd`)")?;
+            let status = pair::status_with_addr(&paths, pair::ADDR_WAIT).await?;
             pair::print(&paths, &status.addr, &status.host_name, kind, url_only)
         }
         ["install"] => service::install(&paths, true),

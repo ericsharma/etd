@@ -85,7 +85,7 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 
 | Field | Meaning |
 |---|---|
-| `addr` | The inviting etd's `EndpointAddr`: id and relay URLs only (direct addresses make the QR code too large). With own relays: all of them |
+| `addr` | The inviting etd's `EndpointAddr`: id and relay URLs only (direct addresses make the QR code too large). With own relays: all of them. With no relay (none reached in 10 s): the direct addresses |
 | `secret` | 32 random bytes; the inviting machine stores only its SHA-256 and the kind it admits (machine or device); it works one time |
 | `expires` | Unix seconds; 10 minutes after the invite |
 | `host_name` | For the app's confirm sheet |

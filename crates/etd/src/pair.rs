@@ -4,7 +4,7 @@
 use std::fs;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use et_proto::network::Kind;
 use et_proto::Ticket;
 use iroh::{EndpointAddr, TransportAddr};
@@ -12,7 +12,7 @@ use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 use sha2::{Digest, Sha256};
 
-use crate::config::{now_secs, Paths};
+use crate::config::{self, now_secs, Paths, Status};
 
 pub const TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -72,11 +72,53 @@ fn remove_expired(paths: &Paths) {
     }
 }
 
+/// How long `etd invite` waits for the running etd to have a relay.
+pub const ADDR_WAIT: Duration = Duration::from_secs(10);
+
+/// The running etd's status, once it has a relay. Just after a start it has
+/// none for a second or two, and a link made then reaches nothing outside the
+/// LAN. After `wait` a direct address is enough; with none it is an error.
+pub async fn status_with_addr(paths: &Paths, wait: Duration) -> anyhow::Result<Status> {
+    let start = tokio::time::Instant::now();
+    let mut told = false;
+    loop {
+        let status = config::running_status(paths)?.context("etd is not running; start it first (run `etd`)")?;
+        if status.addr.relay_urls().next().is_some() {
+            return Ok(status);
+        }
+        if start.elapsed() >= wait {
+            if status.addr.is_empty() {
+                bail!(
+                    "etd has no relay and no direct address after {} s, so nothing could reach this machine with an invite. \
+                     Check its internet connection (`etd status` shows the relay), then run `etd invite` again",
+                    wait.as_secs()
+                );
+            }
+            eprintln!("note: etd has no relay; this invite works only where this machine is reached directly (the same LAN or VPN)");
+            return Ok(status);
+        }
+        // To stderr: stdout is the link (`--url`).
+        if !told {
+            eprintln!("waiting for etd to reach a relay (up to {} s)", wait.as_secs());
+            told = true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// The invite link for `addr`. Only the relay goes in: direct addresses
 /// (bridges, VPNs) make the QR code too big, and hole punching finds the
-/// direct path after the first connect.
+/// direct path after the first connect. Without a relay the direct addresses
+/// are the only way in, so they go in; with neither there is no link.
 pub fn invite_url(paths: &Paths, addr: &EndpointAddr, host_name: &str, kind: Kind) -> anyhow::Result<String> {
-    let addr = EndpointAddr::new(addr.id).with_addrs(addr.relay_urls().cloned().map(TransportAddr::Relay));
+    if addr.is_empty() {
+        bail!("this machine has no relay and no direct address yet; try again in a few seconds");
+    }
+    let addr = if addr.relay_urls().next().is_some() {
+        EndpointAddr::new(addr.id).with_addrs(addr.relay_urls().cloned().map(TransportAddr::Relay))
+    } else {
+        addr.clone()
+    };
     create(paths, addr, host_name.to_string(), kind)?.to_url()
 }
 
