@@ -197,7 +197,7 @@ etd repos fix et-ios mac-mini               a Claude Code agent there brings its
 - A push on one machine is on the others some 10 seconds later. Each etd also fetches every 5 minutes and after a sleep, for the pushes of others.
 - A checkout moves only when nothing in it can be lost: it is on a branch that origin has, it has no commits and no changed files of its own, and no Claude Code agent is at work in it, or was in the last 10 minutes. It moves with `git merge --ff-only`, and `git submodule update` for the submodules that are set up there. etd never merges, rebases, stashes or pushes, and never overwrites a file that is not in git. `git reflog` shows each move as `etd repos sync`.
 - Every other checkout stays as it is, and `etd repos` and E.T. show why and since when. With `fix`, or **Fix with an agent** in E.T., an agent looks at what is there, commits it or parks it on a `wip/` branch, rebases, tests and pushes.
-- Worktrees are left alone. So is a checkout with `git config etd.sync false`, and with `--global` every one of that machine.
+- Worktrees are left alone, and hidden folders (`~/.nvm`, `~/.oh-my-zsh`): a tool manages those. So is a checkout with `git config etd.sync false`, and with `--global` every one of that machine.
 - It needs the Board: a machine that keeps the Logbook.
 
 ## Security

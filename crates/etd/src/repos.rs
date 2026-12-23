@@ -48,14 +48,16 @@ const AT_ONCE: usize = 4;
 const GUARDED: [&str; 7] = ["Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures"];
 
 /// The git repositories in `home`, by name: `~/<name>` with a `.git` folder.
-/// A worktree has a file there: it is an agent's, and stays as it is.
+/// A worktree has a file there: it is an agent's, and stays as it is. A hidden
+/// folder (~/.nvm, ~/.oh-my-zsh) is a tool's: its maker's next push must not
+/// run in every shell here some seconds later.
 fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
     let Ok(entries) = std::fs::read_dir(home) else { return BTreeMap::new() };
     entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .filter(|(name, _)| !(cfg!(target_os = "macos") && GUARDED.contains(&name.as_str())))
+        .filter(|(name, _)| !name.starts_with('.') && !(cfg!(target_os = "macos") && GUARDED.contains(&name.as_str())))
         .filter(|(_, dir)| dir.join(".git").is_dir())
         .collect()
 }
@@ -704,6 +706,8 @@ mod tests {
         assert_eq!(origin(&s.env, &app).await, None, "a folder of this machine only");
         s.sh("app", "git worktree add -q --detach ../app-topic");
         assert!(!folders(s.dir.path()).contains_key("app-topic"), "a worktree is an agent's");
+        s.sh(".", "git clone -q app.git .app");
+        assert!(!folders(s.dir.path()).contains_key(".app"), "a hidden folder is a tool's");
     }
 
     #[test]
