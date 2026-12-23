@@ -23,6 +23,9 @@ const ETD_UNIT: &str = "etd.service";
 const MM_UNIT: &str = "manymux.service";
 const ETD_LABEL: &str = "xyz.ericsharma.etd";
 const MM_LABEL: &str = "xyz.ericsharma.etd.manymux";
+/// E.T. for macOS runs etd as its login item, under one of these labels (the
+/// second when macOS lost the app of the first).
+const APP_LABELS: [&str; 2] = ["xyz.ericsharma.et.etd", "xyz.ericsharma.et.etd.path"];
 /// In every file etd writes, so `uninstall` removes only its own.
 const MARK: &str = "Installed by etd install";
 /// The manymux release etd is built and tested with.
@@ -261,7 +264,11 @@ pub fn manager(exe: &Path) -> &'static str {
 
 /// `with_service: false` (`etd install --no-service`): everything but etd's
 /// own service, for E.T. for macOS, which runs etd as its own login item.
+/// On a Mac where that login item is loaded, `etd install` does the same: a
+/// second etd cannot start next to it and would be restarted for ever.
 pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
+    let app = if cfg!(target_os = "macos") && with_service { app_service(launchd_loaded) } else { None };
+    let with_service = with_service && app.is_none();
     let exe = std::env::current_exe()?.canonicalize()?;
     if exe.starts_with("/nix/store") {
         eprintln!("note: {} is in the Nix store; a garbage collection can remove it.", exe.display());
@@ -373,7 +380,14 @@ pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
         None => println!("note: set MM_SSH={} in your shell's startup file", etd_ssh.display()),
     }
 
-    if !with_service {
+    if let Some(label) = app {
+        remove_second_service()?;
+        println!("E.T. for Mac already runs etd here ({label}), so no second etd service is installed.");
+        let unused = unused_settings(&etd.env);
+        if !unused.is_empty() {
+            println!("note: E.T.'s etd does not use these settings: {}", unused.join(", "));
+        }
+    } else if !with_service {
         println!("manymux is set up; etd's own service is not (--no-service).");
         return Ok(());
     }
@@ -384,7 +398,41 @@ pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    if app.is_some() {
+        bail!("E.T.'s etd does not answer. Restart this Mac, then open E.T.; see {}", etd.log.display());
+    }
     bail!("etd did not start in 20 s; see {}", etd.log.display())
+}
+
+/// The label under which E.T. for macOS runs etd, if it does.
+fn app_service(loaded: impl Fn(&str) -> bool) -> Option<&'static str> {
+    APP_LABELS.into_iter().find(|label| loaded(label))
+}
+
+/// The settings of an `etd install` service that E.T.'s etd does not have
+/// (its plist is fixed, and sets ETD_MANYMUX_HOSTS itself).
+fn unused_settings(env: &[(String, String)]) -> Vec<&str> {
+    env.iter().map(|(name, _)| name.as_str()).filter(|name| *name != "ETD_MANYMUX_HOSTS").collect()
+}
+
+/// Stops and removes the etd service that an older `etd install` put next to
+/// E.T.'s. A plist that etd did not write stays.
+fn remove_second_service() -> anyhow::Result<()> {
+    let path = plist_path(ETD_LABEL)?;
+    if !written_by_etd(&path) {
+        return Ok(());
+    }
+    if launchd_loaded(ETD_LABEL) {
+        run("launchctl", &["bootout", &format!("gui/{}/{ETD_LABEL}", uid())])?;
+    }
+    std::fs::remove_file(&path)?;
+    println!("removed the second etd service: {}", path.display());
+    Ok(())
+}
+
+fn launchd_loaded(label: &str) -> bool {
+    let target = format!("gui/{}/{label}", uid());
+    Command::new("launchctl").args(["print", &target]).output().is_ok_and(|o| o.status.success())
 }
 
 /// Writes the unit. etd restarts; the manymux node only starts if it is
@@ -416,7 +464,7 @@ fn install_launchd(label: &str, service: &Service, restart: bool) -> anyhow::Res
     let domain = format!("gui/{}", uid());
     let target = format!("{domain}/{label}");
     let plist = path.display().to_string();
-    let loaded = || Command::new("launchctl").args(["print", &target]).output().is_ok_and(|o| o.status.success());
+    let loaded = || launchd_loaded(label);
     if loaded() && !restart {
         println!("note: {label} is loaded; it uses the new settings from its next start (a restart ends its sessions)");
         println!("installed {}", path.display());
@@ -502,6 +550,23 @@ mod tests {
             always: false,
             log: "/tmp/x.log".into(),
         }
+    }
+
+    #[test]
+    fn no_second_etd_next_to_the_apps() {
+        assert_eq!(app_service(|_| false), None);
+        // An `etd install` service or its node is not the app's.
+        assert_eq!(app_service(|l| l == ETD_LABEL || l == MM_LABEL), None);
+        for label in APP_LABELS {
+            assert_eq!(app_service(|l| l == label || l == ETD_LABEL), Some(label));
+        }
+    }
+
+    #[test]
+    fn names_the_settings_the_apps_etd_does_not_use() {
+        let env = [("ETD_MANYMUX_HOSTS", "1"), ("ETD_PROXY", "127.0.0.1:8080")].map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(unused_settings(&env), ["ETD_PROXY"]);
+        assert!(unused_settings(&env[..1]).is_empty());
     }
 
     #[test]

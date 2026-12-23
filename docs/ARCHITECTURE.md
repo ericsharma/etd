@@ -17,7 +17,7 @@ mm (any machine) ──MM_SSH=etd-ssh──▶ local etd ──iroh──▶ ano
 - Adds two user services (systemd or launchd): etd, and the manymux node.
 - Adds one marked `MM_SSH` line to your shell's startup file (`~/.zshenv` or `~/.bashrc`).
 
-It never restarts a running manymux node, and `etd uninstall` never stops one. A manymux node that etd did not start stays as it is. `etd install --no-service` installs only manymux: E.T. for Mac runs etd itself.
+It never restarts a running manymux node, and `etd uninstall` never stops one. A manymux node that etd did not start stays as it is. `etd install --no-service` installs only manymux: E.T. for Mac runs etd itself. On a Mac where E.T. does, a plain `etd install` (and `install.sh`) also sets up only manymux, and removes an etd service that an older version put next to E.T.'s.
 
 Keep `etd` and `etd-ssh` in the same directory.
 
