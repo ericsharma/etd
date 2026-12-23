@@ -1,4 +1,5 @@
-//! Shared by the unit tests.
+//! Shared by the unit tests, and by the tests in `tests/` here and in et-link
+//! (they include this file with `#[path]`).
 use std::path::Path;
 use std::process::Command;
 

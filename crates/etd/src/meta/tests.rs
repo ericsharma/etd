@@ -134,22 +134,17 @@ fn decisions_are_checked_and_kept() {
 
 /// A stand-in for `claude -p`: one finding about the interrupt it sees.
 fn fake_claude(dir: &Path) -> String {
-    let script = dir.join("claude");
-    std::fs::write(
-        &script,
-        r#"#!/bin/sh
-prompt=$(cat)
+    crate::testing::script(
+        dir,
+        "claude",
+        r#"prompt=$(cat)
 printf '%s' "$prompt" > "$(dirname "$0")/prompt"
 key=$(printf '%s\n' "$prompt" | sed -n 's/^- key \([^ ]*\) turn \([^ ]*\) .*/\1/p' | head -1)
 turn=$(printf '%s\n' "$prompt" | sed -n 's/^- key \([^ ]*\) turn \([^ ]*\) .*/\2/p' | head -1)
 json=$(printf '{"findings":[{"id":"stop-deleting","title":"Deletes without asking","kind":"interrupt","why":"w","evidence":[{"key":"%s","turn":"%s"}],"proposals":[{"route":"change","file":"~/.claude/CLAUDE.md","machines":["all"],"find":"","replace":"- Ask before rm -rf.","why":"w","expect":"interrupt drops"}]}]}' "$key" "$turn" | sed 's/"/\\"/g')
-printf '{"type":"result","is_error":false,"result":"%s"}' "$json"
-"#,
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    script.display().to_string()
+printf '{"type":"result","is_error":false,"result":"%s"}' "$json""#,
+    );
+    dir.join("claude").display().to_string()
 }
 
 #[tokio::test]

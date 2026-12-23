@@ -6,7 +6,6 @@
 //! is never reached. No paste:
 //! manymux writes pasted files under `/tmp/manymux-<uid>` whatever the socket.
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -20,14 +19,12 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 
+#[path = "../../etd/src/testing.rs"]
+mod testing;
+
 fn real_mm() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
-}
-
-fn script(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A manymux node on its own socket, stopped on drop (its sessions with it).
@@ -42,7 +39,7 @@ impl Node {
         let socket = dir.path().join("mm.sock");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        script(&bin.join("mm"), &format!("#!/bin/sh\nexec '{}' --socket '{}' \"$@\"\n", real.display(), socket.display()));
+        testing::script(&bin, "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
         let child = Command::new(bin.join("mm"))
             .args(["daemon", "--no-notify"])
             .envs(Self::env_of(dir.path()))

@@ -17,6 +17,9 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 fn local_addr(endpoint: &Endpoint) -> EndpointAddr {
     let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
     EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
@@ -269,11 +272,8 @@ async fn agents_and_the_owner_share_one_board() {
 
 /// A stand-in program on a machine's PATH: logs its arguments, fails on `fail`.
 fn fake(bin: &std::path::Path, name: &str, log: &std::path::Path, fail: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let file = bin.join(name);
-    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *{fail}*) echo boom; exit 1;; esac\n", log.display());
-    std::fs::write(&file, script).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!("echo \"$*\" >> '{}'\ncase \"$*\" in *{fail}*) echo boom; exit 1;; esac", log.display());
+    testing::script(bin, name, &script);
 }
 
 #[tokio::test(flavor = "multi_thread")]

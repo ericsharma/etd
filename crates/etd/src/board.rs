@@ -1672,8 +1672,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let sessions = home.join("sessions");
         std::fs::write(&sessions, "TARGET TITLE\n").unwrap();
-        std::fs::write(bin.join("mm"), format!("#!/bin/sh\ncat {}\n", sessions.display())).unwrap();
-        std::fs::set_permissions(bin.join("mm"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::testing::script(&bin, "mm", &format!("cat {}", sessions.display()));
         let mut env: crate::tmux::Env = std::env::vars().collect();
         env.insert("HOME".into(), home.to_str().unwrap().into());
         env.insert("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));

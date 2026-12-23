@@ -1,8 +1,6 @@
 //! `Agents` over et/1 (et-ios docs/PLAN-multi-agent.md §4.1): a member asks
 //! a machine which agent CLIs it has.
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 
 use et_proto::agents::AgentsInfo;
 use et_proto::network::Kind;
@@ -13,15 +11,13 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
 
+#[path = "../src/testing.rs"]
+mod testing;
+use testing::script;
+
 fn local_addr(endpoint: &Endpoint) -> EndpointAddr {
     let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
     EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
-}
-
-fn script(dir: &Path, name: &str, body: &str) {
-    let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

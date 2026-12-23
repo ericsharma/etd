@@ -14,6 +14,9 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 const ETD: &str = env!("CARGO_BIN_EXE_etd");
 
 fn local_addr(endpoint: &Endpoint) -> EndpointAddr {
@@ -121,13 +124,11 @@ struct Node {
 
 impl Node {
     fn start(real: &Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("mm.sock");
         std::fs::create_dir(dir.path().join("bin")).unwrap();
         let wrapper = dir.path().join("bin/mm");
-        std::fs::write(&wrapper, format!("#!/bin/sh\nexec '{}' --socket '{}' \"$@\"\n", real.display(), socket.display())).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        testing::script(&dir.path().join("bin"), "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
         let child = Command::new(&wrapper)
             .args(["daemon", "--no-notify"])
             .envs(Self::env_of(dir.path()))

@@ -22,6 +22,9 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 fn local_addr(endpoint: &Endpoint) -> EndpointAddr {
     let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
     EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
@@ -373,16 +376,13 @@ async fn the_apps_read_the_archive() {
 /// A stand-in for `claude -p` (the archive's `ETD_WATCHER_COMMAND`): a
 /// digest, or a report with one project that holds `key`.
 fn fake_claude(dir: &Path, key: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let report = format!(
         r#"{{\"projects\":[{{\"id\":\"ci\",\"name\":\"CI\",\"goal\":\"green CI\",\"status\":\"active\",\"sessions\":[{{\"key\":\"{key}\",\"role\":\"works\"}}],\"progress\":\"ok\",\"next\":[]}}]}}"#
     );
     let script = format!(
-        "#!/bin/sh\ncase \"$(cat)\" in\n  *\"progress report of the owner\"*) printf '%s' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"{report}\"}}' ;;\n  *) printf '%s' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"Goal: green CI\"}}' ;;\nesac\n"
+        "case \"$(cat)\" in\n  *\"progress report of the owner\"*) printf '%s' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"{report}\"}}' ;;\n  *) printf '%s' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"Goal: green CI\"}}' ;;\nesac"
     );
-    let path = dir.join("claude");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    testing::script(dir, "claude", &script);
 }
 
 /// `claude --resume <id>` writes a new transcript without the old one: the

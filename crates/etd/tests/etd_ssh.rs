@@ -5,7 +5,6 @@
 //! Isolation: every manymux node here has its own socket (`--socket`),
 //! config and log directories; `ETD_SOCKET` is set only for child processes.
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -18,16 +17,14 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 const ETD_SSH: &str = env!("CARGO_BIN_EXE_etd-ssh");
 
 fn real_mm() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
-}
-
-fn script(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A manymux node on its own socket, with `bin/mm` always passing it.
@@ -41,7 +38,7 @@ impl Node {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("mm.sock");
         std::fs::create_dir(dir.path().join("bin")).unwrap();
-        script(&dir.path().join("bin/mm"), &format!("#!/bin/sh\nexec '{}' --socket '{}' \"$@\"\n", real.display(), socket.display()));
+        testing::script(&dir.path().join("bin"), "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
         let child = Command::new(dir.path().join("bin/mm"))
             .args(["daemon", "--no-notify"])
             .envs(Self::env_of(dir.path()))

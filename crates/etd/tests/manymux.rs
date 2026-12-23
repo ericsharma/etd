@@ -5,7 +5,6 @@
 //! `false`. The real node (`/tmp/manymux-<uid>`) and the real machines are
 //! never reached. "fakehost" is a second etd in the network, on the same node.
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -18,14 +17,12 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 fn real_mm() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
-}
-
-fn script(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A manymux node on its own socket, stopped on drop.
@@ -48,7 +45,7 @@ impl Node {
         let socket = dir.path().join("mm.sock");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        script(&bin.join("mm"), &format!("#!/bin/sh\nexec '{}' --socket '{}' \"$@\"\n", real.display(), socket.display()));
+        testing::script(&bin, "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
         let child = Command::new(bin.join("mm"))
             .args(["daemon", "--no-notify"])
             .env("MM_CONFIG_DIR", dir.path().join("config"))
@@ -254,7 +251,7 @@ async fn the_follower_starts_no_node() {
     let socket = dir.path().join("mm.sock");
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    script(&bin.join("mm"), &format!("#!/bin/sh\nexec '{}' --socket '{}' \"$@\"\n", real.display(), socket.display()));
+    testing::script(&bin, "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
     let mut env: etd::tmux::Env = std::env::vars().filter(|(k, _)| k != "TMUX" && k != "TMUX_PANE").collect();
     env.insert("PATH".into(), format!("{}:{}", bin.display(), env["PATH"]));
     env.insert("MM_CONFIG_DIR".into(), dir.path().join("config").display().to_string());

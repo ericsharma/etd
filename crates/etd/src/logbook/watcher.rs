@@ -1095,11 +1095,10 @@ mod tests {
     /// A stand-in for `claude -p`: a digest, or a report naming each key
     /// it was given; it counts its calls in `calls`.
     fn fake_claude(dir: &Path) -> String {
-        let script = dir.join("claude");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-prompt=$(cat)
+        crate::testing::script(
+            dir,
+            "claude",
+            r#"prompt=$(cat)
 echo x >> "$(dirname "$0")/calls"
 case "$prompt" in
   *"progress report of the owner"*)
@@ -1107,13 +1106,9 @@ case "$prompt" in
     printf '{"type":"result","is_error":false,"result":"%s"}' \
       "$(printf '{"projects":[{"id":"ci","name":"CI","goal":"green CI","status":"active","sessions":[%s],"progress":"ok","next":["merge"]}],"proposals":[{"kind":"rename","detail":"CI to Build","why":"clearer"}]}' "$keys" | sed 's/"/\\"/g')" ;;
   *) printf '{"type":"result","is_error":false,"result":"Goal: green CI\\nDone: x\\nOpen: y\\nBlocked: nothing"}' ;;
-esac
-"#,
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script.display().to_string()
+esac"#,
+        );
+        dir.join("claude").display().to_string()
     }
 
     fn calls(dir: &Path) -> usize {

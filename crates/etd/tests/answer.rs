@@ -5,7 +5,6 @@
 //! "agent" is a `cat` in one of its sessions, with a Claude pid file and a
 //! transcript in a temporary home.
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -19,6 +18,9 @@ use etd::{events, mm, network, pair, server};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr};
+
+#[path = "../src/testing.rs"]
+mod testing;
 
 /// A manymux node on its own socket, with `bin/mm` always passing it.
 struct Node {
@@ -34,8 +36,7 @@ impl Node {
         let socket = dir.path().join("mm.sock");
         std::fs::create_dir(dir.path().join("bin")).unwrap();
         let mm = dir.path().join("bin/mm");
-        std::fs::write(&mm, format!("#!/bin/sh\nexec '{}' --socket '{}' \"$@\"\n", real.display(), socket.display())).unwrap();
-        std::fs::set_permissions(&mm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        testing::script(&dir.path().join("bin"), "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
         let mut node = Command::new(&mm);
         node.args(["daemon", "--no-notify"]).envs(Self::env(dir.path())).env_remove("TMUX").stdout(Stdio::null()).stderr(Stdio::null());
         let node = Self { child: node.spawn().unwrap(), dir };
