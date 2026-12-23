@@ -101,15 +101,24 @@ async fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Result<St
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string());
     }
-    let said = String::from_utf8_lossy(&out.stderr);
-    let mut lines = said.lines().map(str::trim);
-    let reason = lines.find(|l| l.starts_with("error:") || l.starts_with("fatal:")).or(said.lines().next());
-    let mut reason = reason.unwrap_or_default().trim_start_matches("error:").trim_start_matches("fatal:").trim().to_string();
-    // "… files would be overwritten by merge:", and the files below it.
-    if let (true, Some(file)) = (reason.ends_with(':'), lines.next()) {
-        reason += &format!(" {file}");
+    let reason = reason(&String::from_utf8_lossy(&out.stderr));
+    Err(if reason.is_empty() { format!("git {} failed", args[0]) } else { reason })
+}
+
+/// The one line of what git printed that says why it failed.
+fn reason(said: &str) -> String {
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let at = lines.iter().position(|l| l.starts_with("error:") || l.starts_with("fatal:")).unwrap_or(0);
+    let line = |n: usize| lines.get(n).copied().unwrap_or_default();
+    let mut reason = line(at).trim_start_matches("error:").trim_start_matches("fatal:").trim().to_string();
+    if reason.ends_with(':') {
+        // "… files would be overwritten by merge:", and the files below it.
+        reason += &format!(" {}", line(at + 1));
+    } else if at > 0 && reason.starts_with("Could not read from remote repository") {
+        // ssh, or the server, said why just before.
+        reason = line(at - 1).trim_start_matches("ERROR:").trim().to_string();
     }
-    Err(if reason.is_empty() { format!("git {} failed", args[0]) } else { reason.chars().take(200).collect() })
+    reason.chars().take(200).collect()
 }
 
 /// The origin of the checkout `dir`. None: it has none that another machine
@@ -613,6 +622,18 @@ mod tests {
         assert_eq!(s.sync().await.0.text(), "branch side is not on origin");
         s.sh("app", "git checkout -q --detach");
         assert_eq!(s.sync().await.0.text(), "on no branch");
+    }
+
+    #[test]
+    fn the_reason_is_the_line_that_says_why() {
+        let ssh = "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n";
+        assert_eq!(reason(ssh), "git@github.com: Permission denied (publickey).");
+        assert_eq!(reason("ERROR: Repository not found.\nfatal: Could not read from remote repository.\n"), "Repository not found.");
+        let https = "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n";
+        assert_eq!(reason(https), "could not read Username for 'https://github.com': terminal prompts disabled");
+        let merge = "error: The following untracked working tree files would be overwritten by merge:\n\tnotes.txt\nPlease move or remove them before you merge.\nAborting\n";
+        assert_eq!(reason(merge), "The following untracked working tree files would be overwritten by merge: notes.txt");
+        assert_eq!((reason("hint: x"), reason("")), ("hint: x".to_string(), String::new()));
     }
 
     #[tokio::test]
