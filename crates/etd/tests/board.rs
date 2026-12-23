@@ -101,6 +101,7 @@ async fn agents_and_the_owner_share_one_board() {
         for_: Some(Who::You),
         after: vec![],
         refs: vec![],
+        needs: vec![],
     };
     let added = board::ask_as(&laptop_paths, agent("work"), Op::Add { task }).await.unwrap();
     assert_eq!(added, Reply::Added { id: 1 });
@@ -414,7 +415,15 @@ async fn start_and_wake_run_on_the_agents_machine() {
 
     let owner = || Caller::You { project: String::new() };
     let new = |title: &str| Op::Add {
-        task: NewTask { title: title.into(), body: String::new(), project: None, for_: Some(Who::Anyone), after: vec![], refs: vec![] },
+        task: NewTask {
+            title: title.into(),
+            body: String::new(),
+            project: None,
+            for_: Some(Who::Anyone),
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+        },
     };
     board::ask_as(&hub_paths, owner(), new("Board tab")).await.unwrap();
     board::ask_as(&hub_paths, owner(), new("Widget")).await.unwrap();
@@ -535,6 +544,7 @@ async fn autopilot_starts_delivers_and_merges() {
             for_: Some(Who::Anyone),
             after: vec![],
             refs: vec![],
+            needs: vec![],
         },
     };
     board::ask_as(&hub_paths, owner(), new("Add b.txt")).await.unwrap();
@@ -547,6 +557,7 @@ async fn autopilot_starts_delivers_and_merges() {
         error: String::new(),
         limited_until: 0,
         projects: vec!["proj".into()],
+        abilities: None,
     };
     board::ask_as(&laptop_paths, owner(), usage(20.0)).await.unwrap();
     let Reply::Autopilot { on, machines, next, .. } = board::ask_as(&hub_paths, owner(), Op::Autopilot).await.unwrap() else { panic!() };
@@ -665,7 +676,8 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     let laptop_connections = socket(&laptop, &laptop_paths).await;
 
     let owner = || Caller::You { project: String::new() };
-    let task = NewTask { title: "Ship it".into(), body: String::new(), project: None, for_: None, after: vec![], refs: vec![] };
+    let task =
+        NewTask { title: "Ship it".into(), body: String::new(), project: None, for_: None, after: vec![], refs: vec![], needs: vec![] };
     board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
     let auto = || async {
         let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
@@ -763,4 +775,87 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     assert!(!out.status.success() && stderr.contains("(mark #1 Ship it done without your review"), "{stderr}");
     let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "review");
+}
+
+/// Board #118: `etd machines` lists one line per machine (including one without
+/// a Claude login), `etd task add --needs` records required abilities, and
+/// `etd autopilot` prints "no machine has xcode" when no machine fits.
+#[tokio::test(flavor = "multi_thread")]
+async fn machines_and_task_needs_end_to_end() {
+    use et_proto::abilities::Abilities;
+    use et_proto::autopilot::{Window, NO_LOGIN};
+
+    let files = tempfile::tempdir().unwrap();
+    let paths = Paths::at(files.path().into());
+    let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+    etd::network::ensure(&paths, hub.id(), "hub").unwrap();
+    archive_is_hub(&paths);
+    let connections = socket(&hub, &paths).await;
+
+    let owner = || Caller::You { project: String::new() };
+    let now = etd::config::now_secs();
+    let linux = Abilities {
+        os: "linux".into(),
+        cpu: "x86_64".into(),
+        cores: 16,
+        memory_mb: 32768,
+        podman: true,
+        nix: true,
+        checked: now,
+        ..Default::default()
+    };
+    let op = Op::Capacity {
+        five_hour: Some(Window { used: 15.0, resets: Some(now + 3600) }),
+        weekly: Some(Window { used: 10.0, resets: None }),
+        error: String::new(),
+        limited_until: 0,
+        projects: vec!["et-ios".into()],
+        abilities: Some(linux),
+    };
+    board::ask_as(&paths, owner(), op).await.unwrap();
+
+    // A second machine with no Claude login still reports its abilities.
+    let vps =
+        Abilities { os: "linux".into(), cpu: "x86_64".into(), cores: 2, memory_mb: 2048, nix: true, checked: now, ..Default::default() };
+    let vps_op =
+        Op::Capacity { five_hour: None, weekly: None, error: NO_LOGIN.into(), limited_until: 0, projects: vec![], abilities: Some(vps) };
+    let from = Source::Peer { name: "vps", kind: Kind::Machine };
+    let req = serde_json::to_string(&Ask { by: owner(), op: vps_op }).unwrap();
+    let Response::Board { json } = board::handle(&hub, &paths, &connections, from, &req).await else { panic!() };
+    assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), Reply::Ok);
+
+    let cli = |args: &[&str]| {
+        let home = files.path().to_path_buf();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        async move {
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
+                .args(&args)
+                .env("ETD_HOME", home)
+                .env_remove("CLAUDECODE")
+                .env_remove("ETD_SOCKET")
+                .env_remove("ETD_BOARD")
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        }
+    };
+
+    // `etd machines`: one line per machine.
+    let machines = cli(&["machines"]).await;
+    let lines: Vec<&str> = machines.lines().collect();
+    assert_eq!(lines.len(), 2, "{machines}");
+    assert!(lines[0].contains("hub") && lines[0].contains("linux x86_64 · 16 cores · 32 GB · podman · nix"), "{}", lines[0]);
+    assert!(lines[1].contains("vps") && lines[1].contains("linux x86_64 · 2 cores · 2 GB · nix"), "{}", lines[1]);
+
+    // `etd task add --needs xcode` + auto -> `etd autopilot` explains why it waits.
+    let added = cli(&["task", "add", "Build E.T.", "--for", "anyone", "--project", "et-ios", "--needs", "xcode"]).await;
+    assert_eq!(added.trim(), "#1");
+    app(&hub, &paths, &connections, Op::Change { id: 1, change: Change::Auto { on: true } }).await.unwrap();
+    let show = cli(&["task", "show", "1"]).await;
+    assert!(show.contains("needs    xcode"), "{show}");
+    let ap = cli(&["autopilot"]).await;
+    assert!(ap.contains("Next: #1 (no machine has xcode)"), "{ap}");
+    assert!(ap.contains("vps") && ap.contains("0/0 · no Claude login"), "{ap}");
 }

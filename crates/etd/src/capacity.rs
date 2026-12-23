@@ -1,20 +1,23 @@
 //! What Autopilot needs from each machine (et-ios docs/PLAN-autopilot.md
-//! §3.1): the usage of its Claude login, the 5-hour and weekly windows that
-//! Claude's `/usage` shows. Every 5 minutes etd reads them (the usage API,
-//! with the login's token; PLAN-agents §2) and sends them to the Board's
-//! machine as `Op::Capacity`. The token never leaves the machine, and never
-//! goes on a command line: curl reads it from its standard input.
+//! §3.1, Board #118): the usage of its Claude login (the 5-hour and weekly
+//! windows that Claude's `/usage` shows), its git repositories, and its
+//! abilities (OS, CPU, cores, memory, Xcode, iOS simulator, GPU, Docker/Podman,
+//! Nix). Every 5 minutes etd sends them to the Board's machine as
+//! `Op::Capacity` (abilities are probed once an hour). The token never leaves
+//! the machine, and never goes on a command line: curl reads it from stdin.
 //!
-//! A machine with no Claude login sends nothing, so Autopilot never starts
+//! A machine with no Claude login still sends its abilities and repositories
+//! (with `NO_LOGIN`), so `etd machines` lists it while Autopilot never starts
 //! an agent there. A login that is there but does not work (Claude Code blanks
 //! the token when it cannot refresh it, the keychain refuses, the usage API
 //! says no) is sent as the report's `error`, which the Board shows.
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use et_proto::autopilot::{parse_time, Window};
+use et_proto::abilities::Abilities;
+use et_proto::autopilot::{parse_time, Window, NO_LOGIN};
 use et_proto::board::{Ask, Caller, Op, Reply};
 use et_proto::Response;
 use tokio::io::AsyncWriteExt;
@@ -25,6 +28,9 @@ use crate::server::State;
 use crate::tmux::Env;
 
 const EVERY: Duration = Duration::from_secs(5 * 60);
+/// Abilities (OS, hardware, Xcode, GPU, Docker/Podman, Nix) change seldom:
+/// probe again once an hour (Board #118).
+const ABILITIES_EVERY: Duration = Duration::from_secs(60 * 60);
 /// After the usage API said "rate limited".
 const BACK_OFF: Duration = Duration::from_secs(15 * 60);
 /// `security` may wait for an answer to a keychain dialog nobody sees.
@@ -190,37 +196,48 @@ pub fn projects() -> Vec<String> {
     names
 }
 
-/// Every 5 minutes: this machine's usage to the Board's machine. The log
-/// says each change once: that reports go out, why there is no usage, why
-/// the Board did not take one.
+/// Every 5 minutes: this machine's usage (when it has a Claude login) and
+/// abilities (probed once an hour) to the Board's machine. The log says each
+/// change once: that reports go out, why there is no usage, why the Board did
+/// not take one.
 pub async fn run(state: Arc<State>) {
     let mut said = None;
-    let mut reported = false;
+    let mut reported_login = false;
+    let mut last_abilities: Option<(Instant, Abilities)> = None;
     loop {
-        let usage = match read(state.env()).await {
-            // It had a login since etd started: the Board shows that machine.
-            None if reported => Some(Usage::failed(LOGGED_OUT.into())),
-            usage => usage,
-        };
-        let mut wait = EVERY;
-        let now = match usage {
-            None => "autopilot: no Claude login here, so no usage goes to the Board".to_string(),
-            Some(usage) => {
-                reported = true;
-                if usage.rate_limited {
-                    wait = BACK_OFF;
-                }
-                let error = usage.error.clone();
-                let refused = send(&state, usage).await;
-                match (refused, error.is_empty()) {
-                    (Some(e), _) => format!("autopilot: the Board did not take this machine's Claude usage: {e}"),
-                    (None, false) => format!("autopilot: no Claude usage: {error}"),
-                    (None, true) => "autopilot: this machine's Claude usage goes to the Board every 5 min".to_string(),
-                }
+        let abilities = match &last_abilities {
+            Some((at, a)) if at.elapsed() < ABILITIES_EVERY => a.clone(),
+            _ => {
+                let fresh = crate::abilities::probe(state.env()).await;
+                last_abilities = Some((Instant::now(), fresh.clone()));
+                fresh
             }
         };
+        let (usage, has_login) = match read(state.env()).await {
+            Some(usage) => {
+                reported_login = true;
+                (usage, true)
+            }
+            // It had a login since etd started: the Board shows that it logged out.
+            None if reported_login => (Usage::failed(LOGGED_OUT.into()), true),
+            // No Claude login: still send abilities and repositories (Board #118).
+            None => (Usage::failed(NO_LOGIN.into()), false),
+        };
+        let mut wait = EVERY;
+        if usage.rate_limited {
+            wait = BACK_OFF;
+        }
+        let error = usage.error.clone();
+        let refused = send(&state, usage, abilities).await;
+        let now = match (refused, has_login, error.is_empty()) {
+            (Some(e), true, _) => format!("autopilot: the Board did not take this machine's Claude usage: {e}"),
+            (Some(e), false, _) => format!("autopilot: the Board did not take this machine's abilities: {e}"),
+            (None, false, _) => "autopilot: no Claude login here; abilities go to the Board every 5 min".to_string(),
+            (None, true, false) => format!("autopilot: no Claude usage: {error}"),
+            (None, true, true) => "autopilot: this machine's Claude usage goes to the Board every 5 min".to_string(),
+        };
         if said.as_ref() != Some(&now) {
-            if now.contains("goes to the Board every") || !reported {
+            if now.contains("goes to the Board every") || now.contains("go to the Board every") {
                 info!("{now}");
             } else {
                 warn!("{now}");
@@ -232,8 +249,15 @@ pub async fn run(state: Arc<State>) {
 }
 
 /// Sends one report; the Board's error, if it gave one.
-async fn send(state: &State, usage: Usage) -> Option<String> {
-    let op = Op::Capacity { five_hour: usage.five_hour, weekly: usage.weekly, error: usage.error, limited_until: 0, projects: projects() };
+async fn send(state: &State, usage: Usage, abilities: Abilities) -> Option<String> {
+    let op = Op::Capacity {
+        five_hour: usage.five_hour,
+        weekly: usage.weekly,
+        error: usage.error,
+        limited_until: 0,
+        projects: projects(),
+        abilities: Some(abilities),
+    };
     let ask = Ask { by: Caller::You { project: String::new() }, op };
     let json = serde_json::to_string(&ask).unwrap_or_default();
     let reply = crate::board::handle(state.endpoint(), state.paths(), state.connections(), crate::board::Source::Socket, &json).await;

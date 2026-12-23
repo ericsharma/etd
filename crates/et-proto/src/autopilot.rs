@@ -8,7 +8,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::abilities::Abilities;
 use crate::board::{session_ok, Action, Board, Note, Status, Task, Who, GONE};
+
+/// Error string sent by a machine that has no Claude login (it still sends its
+/// abilities and repositories, and takes no Autopilot tasks; Board #118).
+pub const NO_LOGIN: &str = "no Claude login";
 
 /// D4: start nothing at or above this much of the 5-hour window, in percent.
 pub const FIVE_HOUR_CEILING: f64 = 80.0;
@@ -64,6 +69,9 @@ pub struct Capacity {
     /// The git repositories in its home folder (`~/<name>/.git`), by folder name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// What this machine can do (Board #118).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<Abilities>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -178,6 +186,12 @@ pub struct MachineView {
     /// or empty: a free slot or all slots in use.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
+    /// What this machine can do (Board #118).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<Abilities>,
+    /// One-line summary of `abilities` (same words as `etd machines`), for the app.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub abilities_text: String,
 }
 
 /// A standing approval in `Reply::Autopilot`.
@@ -328,6 +342,68 @@ impl Board {
             || self.agents.values().any(|a| a.machine == machine && a.project == project)
     }
 
+    /// `machine` has every ability `needs` asks for. Empty `needs`: any machine
+    /// (including older etds that have not sent abilities).
+    fn has_needs(&self, machine: &str, needs: &[String]) -> bool {
+        needs.is_empty() || self.autopilot.machines.get(machine).and_then(|c| c.abilities.as_ref()).is_some_and(|a| a.has_all(needs))
+    }
+
+    /// Why no machine can run `task` (its `needs` are not met), or None if at
+    /// least one allowed machine with a Claude login has all of them.
+    pub fn unfit_reason(&self, task: &Task, now: u64) -> Option<String> {
+        if task.needs.is_empty() {
+            return None;
+        }
+        let approval = self.allowed(task, now).flatten();
+        let only = self.machines_for(task, approval, now);
+        let has_login = |c: &Capacity| !(c.error == NO_LOGIN && c.five_hour.is_none() && c.weekly.is_none());
+        let fits_autopilot = self
+            .autopilot
+            .machines
+            .iter()
+            .any(|(m, c)| has_login(c) && only.as_ref().is_none_or(|on| on.contains(m)) && self.has_needs(m, &task.needs));
+        if fits_autopilot {
+            return None;
+        }
+        let missing: Vec<&str> = task
+            .needs
+            .iter()
+            .filter(|need| !self.autopilot.machines.values().any(|c| c.abilities.as_ref().is_some_and(|a| a.has(need))))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Some(format!("no machine has {}", missing.join(", ")));
+        }
+        let any_has_all = self.autopilot.machines.values().any(|c| c.abilities.as_ref().is_some_and(|a| a.has_all(&task.needs)));
+        if !any_has_all {
+            return Some(format!("no machine has {}", task.needs.join(" and ")));
+        }
+        let allowed_has_all =
+            self.autopilot.machines.keys().any(|m| only.as_ref().is_none_or(|on| on.contains(m)) && self.has_needs(m, &task.needs));
+        if allowed_has_all {
+            Some(format!("no machine with a Claude login has {}", task.needs.join(", ")))
+        } else {
+            Some(format!("no allowed machine has {}", task.needs.join(", ")))
+        }
+    }
+
+    /// The next eligible task, and why a task waits if no machine fits its `needs`.
+    pub fn next_task(&self, now: u64) -> (Option<u32>, String) {
+        let eligible = self.eligible(now);
+        let Some(first) = eligible.first() else {
+            return (None, String::new());
+        };
+        if let Some(runnable) = eligible.iter().find(|t| self.unfit_reason(t, now).is_none()) {
+            let why = if runnable.id != first.id {
+                self.unfit_reason(first, now).map(|w| format!("#{} waits: {w}", first.id)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return (Some(runnable.id), why);
+        }
+        (Some(first.id), self.unfit_reason(first, now).unwrap_or_default())
+    }
+
     /// Another live agent works in `project` on `machine` (D6: then a worktree).
     fn shared_repo(&self, machine: &str, project: &str, now: u64) -> bool {
         !project.is_empty() && self.agents.values().any(|a| a.machine == machine && a.project == project && a.live(now))
@@ -361,10 +437,15 @@ impl Board {
             let Some(approval) = self.allowed(task, now) else { continue };
             let only = self.machines_for(task, approval, now);
             let headroom = |m: &str| self.autopilot.machines.get(m).and_then(|c| c.five_hour.as_ref()).map_or(100.0, |w| w.used);
-            // Best machine: allowed, has the repository, then the most headroom.
+            // Best machine: allowed, has the repository and required abilities, then the most headroom.
             let Some(machine) = free
                 .iter()
-                .filter(|(m, n)| **n > 0 && only.as_ref().is_none_or(|on| on.contains(m)) && self.has_project(m, &task.project))
+                .filter(|(m, n)| {
+                    **n > 0
+                        && only.as_ref().is_none_or(|on| on.contains(m))
+                        && self.has_project(m, &task.project)
+                        && self.has_needs(m, &task.needs)
+                })
                 .min_by(|(a, _), (b, _)| headroom(a).total_cmp(&headroom(b)))
                 .map(|(m, _)| m.clone())
             else {
@@ -449,14 +530,18 @@ impl Board {
                     Room::No(why) => (None, why),
                     Room::Free(_) | Room::Full => (None, String::new()),
                 };
+                let no_login = cap.error == NO_LOGIN && cap.five_hour.is_none() && cap.weekly.is_none();
+                let abilities_text = cap.abilities.as_ref().map(Abilities::line).unwrap_or_default();
                 MachineView {
                     machine: machine.clone(),
-                    slots: self.slots(machine),
+                    slots: if no_login { 0 } else { self.slots(machine) },
                     running: self.running_on(machine),
                     five_hour: cap.five_hour.clone(),
                     weekly: cap.weekly.clone(),
                     paused_until,
                     why,
+                    abilities: cap.abilities.clone(),
+                    abilities_text,
                 }
             })
             .collect()
@@ -561,6 +646,10 @@ mod tests {
     }
 
     fn add(board: &mut Board, title: &str, project: &str) -> u32 {
+        add_needs(board, title, project, &[])
+    }
+
+    fn add_needs(board: &mut Board, title: &str, project: &str, needs: &[&str]) -> u32 {
         let task = NewTask {
             title: title.into(),
             body: String::new(),
@@ -568,6 +657,7 @@ mod tests {
             for_: Some(Who::Anyone),
             after: vec![],
             refs: vec![],
+            needs: needs.iter().map(|s| s.to_string()).collect(),
         };
         let Reply::Added { id } = ask(board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         id
@@ -580,6 +670,7 @@ mod tests {
             error: String::new(),
             limited_until: 0,
             projects: vec![],
+            abilities: None,
         };
         assert_eq!(ask(board, you(), machine, op, now).reply, Reply::Ok);
     }
@@ -664,7 +755,7 @@ mod tests {
         let (starts, _) = board.dispatch(NOW);
         let ids: Vec<u32> = starts.iter().map(|s| if let Action::Start { id, .. } = s { *id } else { 0 }).collect();
         assert_eq!(ids, vec![a, b], "2 a day, though 3 machines are free; {other} has no approval");
-        let Reply::Autopilot { approvals, next, machines, on } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW).reply else {
+        let Reply::Autopilot { approvals, next, machines, on, .. } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW).reply else {
             panic!()
         };
         assert!(on);
@@ -679,6 +770,7 @@ mod tests {
                 error: String::new(),
                 limited_until: 0,
                 projects: vec!["et-ios".into()],
+                abilities: None,
             };
             ask(&mut board, you(), m, op, NOW + 86400 + 1);
         }
@@ -715,7 +807,14 @@ mod tests {
         assert_eq!(views[0].paused_until, Some(NOW + 5 * 86400));
         assert_eq!(views[1].why, "5-hour window 85 % used");
         // A login that does not work: the machine takes nothing and says why.
-        let broken = Op::Capacity { five_hour: None, weekly: None, error: "login expired".into(), limited_until: 0, projects: vec![] };
+        let broken = Op::Capacity {
+            five_hour: None,
+            weekly: None,
+            error: "login expired".into(),
+            limited_until: 0,
+            projects: vec![],
+            abilities: None,
+        };
         assert_eq!(ask(&mut board, you(), "gmktec", broken, NOW).reply, Reply::Ok);
         assert_eq!(board.dispatch(NOW).0, vec![]);
         assert_eq!(board.machine_views(NOW)[0].why, "login expired");
@@ -752,6 +851,7 @@ mod tests {
             error: String::new(),
             limited_until: 0,
             projects: vec!["et-ios".into(), "etd".into()],
+            abilities: None,
         };
         ask(&mut board, you(), "mac-mini", op, NOW);
         let (starts, _) = board.dispatch(NOW);
@@ -771,6 +871,7 @@ mod tests {
             error: String::new(),
             limited_until: 0,
             projects: vec!["et-ios".into()],
+            abilities: None,
         };
         ask(&mut board, you(), "gmktec", op(5.0), NOW);
         ask(&mut board, you(), "mac-mini", op(60.0), NOW);
@@ -807,6 +908,7 @@ mod tests {
             error: String::new(),
             limited_until: 0,
             projects: vec![],
+            abilities: None,
         };
         ask(&mut board, you(), "trigkey", op, NOW);
         assert_eq!(board.dispatch(NOW).0.len(), 2, "70 % left, resets in 1 h");
@@ -832,6 +934,7 @@ mod tests {
             for_: Some(Who::Anyone),
             after: vec![first],
             refs: vec![],
+            needs: vec![],
         };
         let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
@@ -844,6 +947,7 @@ mod tests {
             for_: Some("trigkey/claude".parse().unwrap()),
             after: vec![],
             refs: vec![],
+            needs: vec![],
         };
         let Reply::Added { id: named } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         change(&mut board, you(), "trigkey", named, Change::Auto { on: true }, NOW);
@@ -977,6 +1081,7 @@ mod tests {
             for_: Some(Who::Anyone),
             after: vec![id],
             refs: vec![],
+            needs: vec![],
         };
         let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
@@ -1092,7 +1197,14 @@ mod tests {
     fn a_hit_limit_pauses_and_agents_report_nothing_else() {
         let mut board = Board::default();
         report(&mut board, "trigkey", 10.0, 10.0, NOW);
-        let op = |limited_until| Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until, projects: vec![] };
+        let op = |limited_until| Op::Capacity {
+            five_hour: None,
+            weekly: None,
+            error: String::new(),
+            limited_until,
+            projects: vec![],
+            abilities: None,
+        };
         let out = ask(&mut board, agent("a", ""), "trigkey", op(0), NOW);
         assert!(matches!(out.reply, Reply::Error { .. }), "an agent does not report usage");
         assert_eq!(ask(&mut board, agent("a", ""), "trigkey", op(NOW + 3600), NOW).reply, Reply::Ok);
@@ -1102,6 +1214,133 @@ mod tests {
         report(&mut board, "trigkey", 10.0, 10.0, NOW + 60);
         assert_eq!(board.machine_views(NOW + 60)[0].paused_until, Some(NOW + 3600), "a new report keeps the limit");
         assert_eq!(board.machine_views(NOW + 3601)[0].paused_until, None);
+    }
+
+    /// Board #118: a task with `needs` does not start on a machine without them,
+    /// starts on one that has all of them, and stays open with a reason when none fits.
+    #[test]
+    fn task_needs_pick_a_fitting_machine_or_say_why() {
+        use crate::abilities::{Abilities, Gpu};
+
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        let linux = Abilities {
+            os: "linux".into(),
+            cpu: "x86_64".into(),
+            cores: 16,
+            memory_mb: 32768,
+            podman: true,
+            nix: true,
+            checked: NOW,
+            ..Default::default()
+        };
+        let mac = Abilities {
+            os: "macos".into(),
+            cpu: "arm64".into(),
+            cores: 8,
+            memory_mb: 16384,
+            xcode: Some("26.6".into()),
+            ios_simulator: true,
+            gpu: vec![Gpu { name: "Apple M1".into(), memory_mb: 0 }],
+            nix: true,
+            checked: NOW,
+            ..Default::default()
+        };
+        let report_with = |board: &mut Board, machine: &str, five: f64, projects: Vec<&str>, abilities: Abilities, now: u64| {
+            let op = Op::Capacity {
+                five_hour: Some(Window { used: five, resets: Some(now + 4 * 3600) }),
+                weekly: Some(Window { used: 10.0, resets: Some(now + 5 * 86400) }),
+                error: String::new(),
+                limited_until: 0,
+                projects: projects.into_iter().map(String::from).collect(),
+                abilities: Some(abilities),
+            };
+            assert_eq!(ask(board, you(), machine, op, now).reply, Reply::Ok);
+        };
+
+        // Only Linux is online: a task needing xcode stays open with a clear reason.
+        report_with(&mut board, "trigkey", 5.0, vec!["et-ios", "etd"], linux.clone(), NOW);
+        let xcode_task = add_needs(&mut board, "Build E.T.", "et-ios", &["xcode"]);
+        change(&mut board, you(), "trigkey", xcode_task, Change::Auto { on: true }, NOW);
+        assert_eq!(board.dispatch(NOW).0, vec![], "does not start on Linux");
+        assert_eq!(board.tasks[0].status, Status::Open);
+        let Reply::Autopilot { next, next_why, machines, .. } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW).reply else {
+            panic!()
+        };
+        assert_eq!(next, Some(xcode_task));
+        assert_eq!(next_why, "no machine has xcode");
+        assert_eq!(machines[0].abilities_text, "linux x86_64 · 16 cores · 32 GB · podman · nix");
+
+        // A Mac joins without a Claude login: it is listed with its abilities and 0 slots,
+        // takes nothing, and Autopilot says why.
+        let no_login = Op::Capacity {
+            five_hour: None,
+            weekly: None,
+            error: NO_LOGIN.into(),
+            limited_until: 0,
+            projects: vec!["et-ios".into()],
+            abilities: Some(mac.clone()),
+        };
+        assert_eq!(ask(&mut board, you(), "mac-mini", no_login, NOW + 60).reply, Reply::Ok);
+        assert_eq!(board.dispatch(NOW + 60).0, vec![], "no Claude login on the Mac");
+        let Reply::Autopilot { next_why, machines, .. } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW + 60).reply else {
+            panic!()
+        };
+        assert_eq!(next_why, "no machine with a Claude login has xcode");
+        let mini = machines.iter().find(|m| m.machine == "mac-mini").unwrap();
+        assert_eq!((mini.slots, mini.why.as_str()), (0, NO_LOGIN));
+        assert!(mini.abilities_text.contains("xcode 26.6"), "{}", mini.abilities_text);
+
+        // Once the Mac has a Claude login (even with less headroom than Linux), it takes the task.
+        report_with(&mut board, "mac-mini", 60.0, vec!["et-ios"], mac.clone(), NOW + 120);
+        let (starts, _) = board.dispatch(NOW + 120);
+        assert_eq!(
+            starts,
+            vec![Action::Start {
+                id: xcode_task,
+                machine: "mac-mini".into(),
+                session: format!("task-{xcode_task}"),
+                resume: String::new()
+            }]
+        );
+
+        // Multiple needs split across machines: none has both xcode and podman.
+        let both = add_needs(&mut board, "Both", "et-ios", &["xcode", "podman"]);
+        change(&mut board, you(), "trigkey", both, Change::Auto { on: true }, NOW + 120);
+        assert_eq!(board.dispatch(NOW + 120).0, vec![]);
+        let Reply::Autopilot { next, next_why, .. } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW + 120).reply else { panic!() };
+        assert_eq!((next, next_why.as_str()), (Some(both), "no machine has xcode and podman"));
+
+        // An eligible task behind an unfit one still runs on Linux.
+        let plain = add(&mut board, "Linux task", "etd");
+        change(&mut board, you(), "trigkey", plain, Change::Auto { on: true }, NOW + 120);
+        let Reply::Autopilot { next, next_why, .. } = ask(&mut board, you(), "trigkey", Op::Autopilot, NOW + 120).reply else { panic!() };
+        assert_eq!(next, Some(plain));
+        assert_eq!(next_why, format!("#{both} waits: no machine has xcode and podman"));
+        let (starts, _) = board.dispatch(NOW + 120);
+        assert_eq!(
+            starts,
+            vec![Action::Start { id: plain, machine: "trigkey".into(), session: format!("task-{plain}"), resume: String::new() }]
+        );
+
+        // A later report without abilities (or a hit-limit report) preserves known abilities.
+        report(&mut board, "mac-mini", 55.0, 10.0, NOW + 180);
+        assert_eq!(board.autopilot.machines["mac-mini"].abilities, Some(mac));
+
+        // Unknown need is refused; aliases normalize and deduplicate.
+        let bad = NewTask {
+            title: "Bad".into(),
+            body: String::new(),
+            project: None,
+            for_: None,
+            after: vec![],
+            refs: vec![],
+            needs: vec!["magic".into()],
+        };
+        assert!(matches!(ask(&mut board, you(), "trigkey", Op::Add { task: bad }, NOW).reply, Reply::Error { .. }));
+        let norm = add_needs(&mut board, "Aliases", "et-ios", &["Darwin", "macos", "aarch64"]);
+        let task = board.tasks.iter().find(|t| t.id == norm).unwrap();
+        assert_eq!(task.needs, vec!["macos", "arm64"]);
     }
 
     #[test]
@@ -1121,6 +1360,8 @@ mod tests {
             weekly: None,
             paused_until: None,
             why: String::new(),
+            abilities: None,
+            abilities_text: String::new(),
         };
         assert_eq!(
             serde_json::to_string(&view).unwrap(),
@@ -1130,6 +1371,6 @@ mod tests {
         let task: Task =
             serde_json::from_str(r#"{"id":1,"title":"t","for":"anyone","status":{"state":"open"},"by":"you","created":1,"updated":1}"#)
                 .unwrap();
-        assert!(!task.auto && task.budget.is_none());
+        assert!(!task.auto && task.budget.is_none() && task.needs.is_empty());
     }
 }

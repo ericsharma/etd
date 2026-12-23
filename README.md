@@ -172,12 +172,13 @@ Unused subscription capacity does Board tasks on its own, inside limits you set 
 ```
 etd autopilot allow et-ios --per-day 6 --until 2027-01-05 --on mac-mini
                                             tasks for anyone in et-ios may run on their own, on the Mac only
+etd task add "Build E.T." --needs xcode     only a machine with Xcode runs it (`etd machines` lists abilities)
 etd task auto 14                            or mark one task (etd task priority 14: first)
 etd autopilot on                            the dispatcher starts work; etd autopilot: machines, usage, next
 etd task accept 14 · etd task revise 14 -m "also the widget"   what agents delivered (etd board: To review)
 ```
 
-- Each machine's etd reads its Claude login's usage (the 5-hour and weekly windows) every 5 minutes and sends it to the Board's machine. A machine with no Claude login takes nothing. One whose login expired takes nothing too, and `etd autopilot` says why on its line.
+- Each machine's etd reads its Claude login's usage (the 5-hour and weekly windows) every 5 minutes and probes its abilities (OS, CPU, cores, memory, Xcode, iOS simulator, GPU, Docker/Podman, Nix) once an hour, sending both to the Board's machine. A machine with no Claude login still reports its abilities (`etd machines`) and takes no Autopilot tasks. One whose login expired takes nothing too, and `etd autopilot` says why on its line.
 - Every 2 minutes, and after each Board change, the Board's machine starts the next approved task (priority first, then oldest; only tasks for anyone, with their `after` tasks done) on a machine with a free slot: 1 per machine, 2 when the 5-hour window resets within 90 minutes with more than 40 % left. It starts nothing at 80 % of the 5-hour window, 70 % of the weekly one, or where you typed a prompt in the last 10 minutes.
 - The agent runs in the manymux session `task-<id>`, in a git worktree `~/<repo>-task-<id>` on the branch `task-<id>` (new from origin's main) when another agent works in that repository there. Its hooks give it the Autopilot rules (only this task; never deploy, delete, publish or pay; end with deliver, a question, or block) and a budget of 150 tool calls and 2 hours, with a cue at half and a handoff at the end.
 - `etd task deliver` puts the task in review and pushes "#N delivered: …" with Accept and Revise. Accept merges its branch into main on origin (a merge commit if main has moved on), reads origin again, and only then makes the task done; the note names the commit. If the branch and main change the same lines, it goes back to the agent to rebase. If the push fails, the task stays in review with git's reason, and a second Accept sees what origin has. The merge uses git's login, else gh's. Revise sends your text to the same agent, in its session again if that ended.

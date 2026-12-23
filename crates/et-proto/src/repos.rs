@@ -396,6 +396,7 @@ impl Board {
             for_: Some(Who::Anyone),
             after: vec![],
             refs: vec![fix_ref(on, name)],
+            needs: vec![],
         };
         let Reply::Added { id } = self.op(me, caller, machine, Op::Add { task }, now)?.reply else {
             return Err("the task was not added".into());

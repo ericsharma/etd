@@ -852,6 +852,7 @@ struct Args {
     project: Option<String>,
     after: Vec<u32>,
     refs: Vec<String>,
+    needs: Vec<String>,
     task: Option<u32>,
     on: Option<String>,
     all: bool,
@@ -878,6 +879,11 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--project" => out.project = Some(value(arg)?),
             "--after" => out.after.push(task_id(&value(arg)?)?),
             "--ref" => out.refs.push(value(arg)?),
+            "--needs" => {
+                for need in value(arg)?.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    out.needs.push(need.to_string());
+                }
+            }
             "--task" => out.task = Some(task_id(&value(arg)?)?),
             "--on" => out.on = Some(value(arg)?),
             "--wake" => out.wake = true,
@@ -898,9 +904,11 @@ pub const USAGE: &str = "\
   etd board [--json]           the Board (et-ios docs/PLAN-board.md): what is for you, which agent
                                does what, open tasks, unread messages
   etd task [list] [--all] [--for you|me|anyone|<agent>] [--project P]
-  etd task add <title> [-m body] [--for you|me|anyone|<agent>] [--project P] [--after N]… [--ref R]…
+  etd task add <title> [-m body] [--for you|me|anyone|<agent>] [--project P] [--after N]… [--ref R]… [--needs A]…
                                for you: numbered steps; each command the owner runs alone in a
-                               ```sh block (E.T. shows a Copy button)
+                               ```sh block (E.T. shows a Copy button); --needs: abilities Autopilot
+                               must match (macos, linux, arm64, x86_64, xcode, ios-simulator, gpu,
+                               docker, podman, nix)
   etd task show|claim|reopen N
   etd task done|drop N [-m note]
   etd task block N -m why
@@ -926,6 +934,8 @@ pub const USAGE: &str = "\
                                (you) Autopilot may start N / starts it first
   etd autopilot [--json]       Autopilot: on or off, each machine's usage and slots, the
                                standing approvals, the next task
+  etd machines [--json]        one line for each machine: OS, CPU, cores, memory, Xcode, GPU,
+                               Docker/Podman, Nix
   etd autopilot on|off         (you)
   etd autopilot allow <project> [--per-day N] [--until YYYY-MM-DD] [--on m1,m2] [--for <agent>]
                                (you) a standing approval: tasks for anyone in <project> may run
@@ -960,10 +970,11 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 for_: args.for_.clone(),
                 after: args.after.clone(),
                 refs: args.refs.clone(),
+                needs: args.needs.clone(),
             },
         },
         ("task", ["show", _]) => Op::Show { id: id(1)? },
-        ("autopilot", []) => Op::Autopilot,
+        ("autopilot" | "machines", []) => Op::Autopilot,
         ("autopilot", ["on"]) => Op::AutopilotSet { on: true },
         ("autopilot", ["off"]) => Op::AutopilotSet { on: false },
         ("autopilot", ["allow", project]) => Op::Allow {
@@ -1013,6 +1024,16 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
     };
     let done = matches!(&op, Op::Change { change: Change::Done { .. }, .. });
     let reply = wait_for_app(paths, ask_as(paths, caller(), op).await?).await?;
+    if command == "machines" {
+        if let Reply::Autopilot { machines, .. } = &reply {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(machines)?);
+            } else {
+                print_machines(machines);
+            }
+            return Ok(());
+        }
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&reply)?);
     } else {
@@ -1091,6 +1112,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
                 for_: Some(if row.owners() { Who::You } else { Who::Anyone }),
                 after: vec![],
                 refs,
+                needs: vec![],
             };
             if let Reply::Added { id } = ask_as(paths, caller(), Op::Add { task }).await? {
                 println!("  #{id} {title}");
@@ -1344,6 +1366,9 @@ fn line(t: &Task) -> String {
     if !t.branch.is_empty() {
         meta.push(format!("branch {}", t.branch));
     }
+    if !t.needs.is_empty() {
+        meta.push(format!("needs {}", t.needs.join(", ")));
+    }
     format!("  #{:<4} {:<8} {}  ({})", t.id, t.status.word(), t.title, meta.join(" · "))
 }
 
@@ -1371,6 +1396,17 @@ fn window(name: &str, w: &Option<et_proto::autopilot::Window>) -> String {
 fn message_lines(m: &Message) -> String {
     let about = m.task.map(|t| format!(" · about #{t}")).unwrap_or_default();
     format!("  {} → {} · {}{about}\n    {}", m.from, m.to, ago(m.at), m.text.replace('\n', "\n    "))
+}
+
+fn print_machines(machines: &[et_proto::autopilot::MachineView]) {
+    if machines.is_empty() {
+        println!("no machines have reported yet");
+        return;
+    }
+    for m in machines {
+        let text = if m.abilities_text.is_empty() { "abilities unknown (older etd)" } else { m.abilities_text.as_str() };
+        println!("{:<14} {text}", m.machine);
+    }
 }
 
 fn print(reply: &Reply, caller: &Caller) {
@@ -1413,22 +1449,23 @@ fn print(reply: &Reply, caller: &Caller) {
                 println!("Autopilot on: {} running, {} free slot(s) (etd autopilot)", autopilot.running, autopilot.free);
             }
         }
-        Reply::Autopilot { on, machines, approvals, next } => {
+        Reply::Autopilot { on, machines, approvals, next, next_why } => {
             println!("Autopilot {}", if *on { "on" } else { "off (etd autopilot on)" });
             println!("\nMachines ({})", machines.len());
             for m in machines {
                 let running: Vec<String> = m.running.iter().map(|id| format!("#{id}")).collect();
                 let running = if running.is_empty() { String::new() } else { format!(" {}", running.join(" ")) };
+                let usage = if m.five_hour.is_some() || m.weekly.is_some() {
+                    format!(" · {} · {}", window("5h", &m.five_hour), window("week", &m.weekly))
+                } else {
+                    String::new()
+                };
                 let why = if m.why.is_empty() { String::new() } else { format!(" · {}", m.why) };
                 let paused = m.paused_until.map(|p| format!(" until {}", until(p))).unwrap_or_default();
-                println!(
-                    "  {:<14} {}/{}{running} · {} · {}{why}{paused}",
-                    m.machine,
-                    m.running.len(),
-                    m.slots,
-                    window("5h", &m.five_hour),
-                    window("week", &m.weekly)
-                );
+                println!("  {:<14} {}/{}{running}{usage}{why}{paused}", m.machine, m.running.len(), m.slots);
+                if !m.abilities_text.is_empty() {
+                    println!("                 {}", m.abilities_text);
+                }
             }
             println!("\nStanding approvals ({})", approvals.len());
             for a in approvals {
@@ -1438,7 +1475,8 @@ fn print(reply: &Reply, caller: &Caller) {
                 println!("  {:<4} {:<16} for {for_} · {} a day ({} today){on}{end}", a.id, a.project, a.per_day, a.used_today);
             }
             match next {
-                Some(id) => println!("\nNext: #{id}"),
+                Some(id) if next_why.is_empty() => println!("\nNext: #{id}"),
+                Some(id) => println!("\nNext: #{id} ({next_why})"),
                 None => println!("\nNext: none (a task runs on its own when marked auto or a standing approval covers it)"),
             }
         }
@@ -1469,6 +1507,9 @@ fn print(reply: &Reply, caller: &Caller) {
             println!("  by       {} · {}", t.by, ago(t.created));
             if !t.project.is_empty() {
                 println!("  project  {}", t.project);
+            }
+            if !t.needs.is_empty() {
+                println!("  needs    {}", t.needs.join(", "));
             }
             if !t.after.is_empty() {
                 let after: Vec<String> = t.after.iter().map(|a| format!("#{a}")).collect();

@@ -15,6 +15,7 @@ use iroh::endpoint::{RecvStream, SendStream};
 use iroh::EndpointAddr;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+pub mod abilities;
 pub mod agents;
 pub mod autopilot;
 pub mod board;

@@ -9,6 +9,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::abilities::{self, Abilities};
 use crate::autopilot::{ApprovalView, Autopilot, Budget, Capacity, MachineView, Summary, Window};
 use crate::confirm::{Confirm, ConfirmView};
 
@@ -205,6 +206,9 @@ pub struct Task {
     /// Set when Autopilot started it (D2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
+    /// Machine abilities required to run it (e.g. `xcode`, `gpu`; Board #118).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 /// A task's git worktree on one machine.
@@ -326,6 +330,9 @@ pub struct NewTask {
     pub after: Vec<u32>,
     #[serde(default)]
     pub refs: Vec<String>,
+    /// Machine abilities required to run it (`--needs xcode`; Board #118).
+    #[serde(default)]
+    pub needs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,8 +462,8 @@ pub enum Op {
     Revoke {
         id: u32,
     },
-    /// A machine's etd: its Claude login's usage (§3.1). `limited_until`: an
-    /// agent there hit a usage limit.
+    /// A machine's etd: its Claude login's usage (§3.1) and abilities (Board #118).
+    /// `limited_until`: an agent there hit a usage limit.
     Capacity {
         #[serde(default)]
         five_hour: Option<Window>,
@@ -469,6 +476,9 @@ pub enum Op {
         /// Its git repositories (`~/<name>/.git`).
         #[serde(default)]
         projects: Vec<String>,
+        /// What this machine can do (Board #118).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        abilities: Option<Abilities>,
     },
     /// An Autopilot agent's hook: tool calls so far (D2).
     Budget {
@@ -549,6 +559,9 @@ pub enum Reply {
         approvals: Vec<ApprovalView>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<u32>,
+        /// Why the next task (or one ahead of it) cannot start on any machine (Board #118).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        next_why: String,
     },
     Tasks {
         tasks: Vec<Task>,
@@ -859,6 +872,13 @@ impl Board {
                 for id in &new.after {
                     self.task(*id)?;
                 }
+                let mut needs = Vec::new();
+                for raw in &new.needs {
+                    let norm = abilities::normalize_need(raw)?;
+                    if !needs.contains(&norm) {
+                        needs.push(norm);
+                    }
+                }
                 self.next_task += 1;
                 let id = self.next_task;
                 let title = new.title.trim().to_string();
@@ -884,6 +904,7 @@ impl Board {
                     branch: String::new(),
                     trees: vec![],
                     budget: None,
+                    needs,
                 });
                 Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
             }
@@ -987,12 +1008,13 @@ impl Board {
             Op::ReposSeen { checkouts } => Ok(self.repos_seen(machine, checkouts, now)),
             Op::ReposFix { repo, machine: on } => self.repos_fix(me, caller, machine, &repo, &on, now),
             Op::Autopilot => {
-                let next = self.eligible(now).first().map(|t| t.id);
+                let (next, next_why) = self.next_task(now);
                 read(Reply::Autopilot {
                     on: self.autopilot.on,
                     machines: self.machine_views(now),
                     approvals: self.approval_views(now),
                     next,
+                    next_why,
                 })
             }
             Op::AutopilotSet { on } => {
@@ -1052,17 +1074,18 @@ impl Board {
                 }
                 Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
             }
-            Op::Capacity { five_hour, weekly, error, limited_until, projects } => {
+            Op::Capacity { five_hour, weekly, error, limited_until, projects, abilities } => {
                 if *me != Who::You && limited_until <= now {
                     return Err("an agent reports only a usage limit it hit; etd reports the usage".into());
                 }
                 let cap = self.autopilot.machines.entry(machine.to_string()).or_default();
                 if limited_until > now {
-                    // From an agent's session: only the limit, the usage stays.
+                    // From an agent's session: only the limit, the usage and abilities stay.
                     cap.limited_until = limited_until;
                 } else {
                     let limited_until = if cap.limited_until > now { cap.limited_until } else { 0 };
-                    *cap = Capacity { five_hour, weekly, error, at: now, limited_until, projects };
+                    let abilities = abilities.or_else(|| cap.abilities.clone());
+                    *cap = Capacity { five_hour, weekly, error, at: now, limited_until, projects, abilities };
                 }
                 Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
             }
@@ -1542,6 +1565,7 @@ mod tests {
             for_: for_.map(|w| w.parse().unwrap()),
             after: vec![],
             refs: vec![],
+            needs: vec![],
         };
         board.apply(Ask { by, op: Op::Add { task } }, machine, 100)
     }
@@ -1659,7 +1683,8 @@ mod tests {
     fn done_of_your_task_pushes_and_after_waits() {
         let mut board = Board::default();
         add(&mut board, you(), "trigkey", "Release", Some("anyone"));
-        let task = NewTask { title: "Deploy".into(), body: String::new(), project: None, for_: None, after: vec![1], refs: vec![] };
+        let task =
+            NewTask { title: "Deploy".into(), body: String::new(), project: None, for_: None, after: vec![1], refs: vec![], needs: vec![] };
         board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 100);
         let Reply::Error { error } = change(&mut board, agent("a", ""), "trigkey", 2, Change::Claim) else { panic!() };
         assert!(error.contains("after #1"), "{error}");
