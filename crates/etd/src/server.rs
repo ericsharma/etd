@@ -19,9 +19,9 @@ use tracing::{debug, info, warn};
 
 use crate::config::{self, Paths, Status};
 use crate::tmux::{self, Env};
-use crate::{events, files, local, logbook, mm, network, ops, pair};
+use crate::{events, files, local, logbook, mm, network, ops, pair, wake};
 
-const KEEP_ALIVE: Duration = Duration::from_secs(5);
+pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_CHUNK: usize = 64 * 1024;
@@ -429,12 +429,21 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
     let failed = Arc::new(AtomicBool::new(false));
     let mut retry_at: Option<u32> = None;
     let mut backoff = RETRY_FIRST;
-    // A machine that was offline catches up at once: ask the others.
-    {
+    // A machine that was offline catches up at once: ask the others. After
+    // a sleep too: that also makes it reachable again, because the relay
+    // dropped it and iroh would notice only at its next ping (up to 15 s).
+    let catch_up = || {
         let (endpoint, paths) = (endpoint.clone(), state.paths.clone());
         tokio::spawn(async move { network::pull(&endpoint, &paths).await });
-    }
+    };
+    catch_up();
+    let mut look = wake::Look::default();
     loop {
+        if look.slept(wake::asleep()) {
+            info!("awake again: new connections to the other machines");
+            state.connections.close_slept().await;
+            catch_up();
+        }
         if failed.swap(false, Ordering::Relaxed) {
             retry_at = Some(ticks.wrapping_add(backoff));
             backoff = (backoff * 2).min(RESEND_EVERY);

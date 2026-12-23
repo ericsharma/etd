@@ -14,8 +14,10 @@ use std::net::IpAddr;
 ///
 /// This function is available when the `gateway` feature is enabled.
 ///
-/// Returns an error when no default route can be determined or when the local IP address
-/// cannot be resolved on the current platform.
+/// Selection can use the source address from [`crate::net::ip::get_local_ipaddr`].
+/// Linux consults the route table to avoid destinations covered by more-specific routes.
+/// With a fixed probe destination, a more-specific route can select a different interface.
+/// Returns an error if the platform data and source address do not identify an interface.
 #[cfg(feature = "gateway")]
 pub fn get_default_interface() -> Result<Interface, String> {
     resolve_default_interface(interfaces())
@@ -58,19 +60,16 @@ pub(crate) fn pick_default_iface_index(ifaces: &[Interface], local_ip: IpAddr) -
 }
 
 #[cfg(feature = "gateway")]
-pub(crate) fn iface_has_ip(iface: &Interface, local_ip: IpAddr) -> bool {
-    match local_ip {
-        IpAddr::V4(ipv4) => iface.ipv4.iter().any(|x| x.addr() == ipv4),
-        IpAddr::V6(ipv6) => iface.ipv6.iter().any(|x| x.addr() == ipv6),
-    }
-}
-
-#[cfg(feature = "gateway")]
 pub(crate) fn resolve_default_interface(mut ifaces: Vec<Interface>) -> Result<Interface, String> {
     use crate::net::ip::get_local_ipaddr;
 
     if let Some(pos) = ifaces.iter().position(|iface| iface.default) {
         return Ok(ifaces.swap_remove(pos));
+    }
+
+    // Linux already performed the source lookup against its route snapshot.
+    if cfg!(target_os = "linux") {
+        return Err(String::from("Local IP address not found"));
     }
 
     let local_ip: IpAddr = match get_local_ipaddr() {
@@ -103,7 +102,7 @@ pub(crate) fn interfaces() -> Vec<Interface> {
     {
         crate::os::macos::interface::interfaces()
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         crate::os::ios::interface::interfaces()
     }
@@ -111,11 +110,14 @@ pub(crate) fn interfaces() -> Vec<Interface> {
     {
         crate::os::bsd::interface::interfaces()
     }
+    #[cfg(target_os = "illumos")]
+    {
+        crate::os::illumos::interface::interfaces()
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gateway"))]
 mod tests {
-    #![cfg(feature = "gateway")]
     use crate::interface::types::InterfaceType;
     use crate::interface::{interface::Interface, pick_default_iface_index};
     use ipnet::{Ipv4Net, Ipv6Net};

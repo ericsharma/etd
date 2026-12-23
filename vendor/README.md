@@ -1,8 +1,8 @@
 # Vendored crates
 
-## netdev 0.46.3 (MIT, https://github.com/shellrow/netdev)
+## netdev 0.48.1 (MIT, https://github.com/shellrow/netdev)
 
-Pulled in by iroh 1.4 (via netwatch and portmapper). Upstream compiles its
+Pulled in by iroh 1.7 (via netwatch and portmapper). Upstream compiles its
 `os/darwin` IPv6 address-flag lookup for every Apple OS, but `libc` declares
 `in6_ifreq` only for macOS, so iroh does not build for iOS (S5 Mac run).
 

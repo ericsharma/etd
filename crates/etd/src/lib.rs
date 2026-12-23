@@ -29,3 +29,4 @@ pub mod service;
 mod testing;
 pub mod tmux;
 pub mod udp;
+pub mod wake;

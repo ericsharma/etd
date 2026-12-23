@@ -1,6 +1,6 @@
 use crate::interface::ipv6_addr_flags::Ipv6AddrFlags;
 use crate::interface::state::OperState;
-use crate::ipnet::{Ipv4Net, Ipv6Net};
+use crate::ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use crate::net::ip::{is_global_ip, is_global_ipv4, is_global_ipv6};
 use crate::stats::counters::InterfaceStats;
 use crate::{interface::types::InterfaceType, net::mac::MacAddr};
@@ -30,7 +30,7 @@ pub struct Interface {
     /// Human-readable interface name, when the platform provides one.
     ///
     /// Examples include `Wi-Fi` or `Ethernet` on Windows and display names on macOS.
-    /// This field is commonly `None` on Linux, Android, iOS, and BSD systems.
+    /// This field is commonly `None` on Linux, Android, iOS, tvOS, and BSD systems.
     pub friendly_name: Option<String>,
     /// Adapter description, when the platform provides one.
     ///
@@ -80,11 +80,12 @@ pub struct Interface {
     pub transmit_speed: Option<u64>,
     /// Reported receive link speed in bits per second.
     ///
-    /// This field follows the same availability rules as `Interface::transmit_speed`.
+    /// Availability is platform- and driver-dependent. On macOS, CoreWLAN supplies
+    /// only transmit speed, so enabling `apple-wifi-extra` does not add receive speed.
     pub receive_speed: Option<u64>,
     /// Whether this interface was configured to auto-negotiate the link speed.
     ///
-    /// It may `None` if reading this information has not been implemented for a specific OS.
+    /// It may be `None` if reading this information has not been implemented for a specific OS.
     pub auto_negotiate: Option<bool>,
     /// Whether this interface is configured to use DHCP for IPv4.
     ///
@@ -113,7 +114,9 @@ pub struct Interface {
     pub gateway: Option<NetworkDevice>,
     /// DNS resolver addresses associated with this interface.
     ///
-    /// This field is available only with the `gateway` feature.
+    /// This field is available only with the `gateway` feature. On platforms without
+    /// per-interface resolver information, system resolvers are attached to the default
+    /// interface and may include local stub resolver addresses.
     #[cfg(feature = "gateway")]
     pub dns_servers: Vec<IpAddr>,
     /// Maximum transmission unit in bytes, when available.
@@ -134,8 +137,6 @@ impl Interface {
         super::resolve_default_interface(super::interfaces())
     }
     /// Returns an empty placeholder interface.
-    ///
-    /// This constructor is mainly useful for tests and internal assembly of interface data.
     pub fn dummy() -> Interface {
         Interface {
             index: 0,
@@ -196,7 +197,7 @@ impl Interface {
     ///
     /// The exact definition depends on the operating system.
     pub fn is_running(&self) -> bool {
-        super::flags::is_running(&self)
+        super::flags::is_running(self)
     }
     /// Returns `true` when the interface appears to be backed by physical hardware.
     pub fn is_physical(&self) -> bool {
@@ -206,7 +207,7 @@ impl Interface {
             return false;
         }
 
-        super::flags::is_physical_interface(&self)
+        super::flags::is_physical_interface(self)
             && !oui::is_virtual_mac(&self.mac_addr.unwrap_or(MacAddr::zero()))
             && !oui::is_known_loopback_mac(&self.mac_addr.unwrap_or(MacAddr::zero()))
     }
@@ -235,11 +236,25 @@ impl Interface {
         self.ipv6.iter().map(|net| net.addr()).collect()
     }
     /// Returns all IPv4 and IPv6 host addresses assigned to this interface.
+    ///
+    /// Use [`Self::ip_addrs_with_prefix`] to include their prefix lengths.
     pub fn ip_addrs(&self) -> Vec<IpAddr> {
-        self.ipv4_addrs()
-            .into_iter()
+        self.ipv4
+            .iter()
+            .map(Ipv4Net::addr)
             .map(IpAddr::V4)
-            .chain(self.ipv6_addrs().into_iter().map(IpAddr::V6))
+            .chain(self.ipv6.iter().map(|net| IpAddr::V6(net.addr())))
+            .collect()
+    }
+    /// Returns all assigned host addresses with their original prefix lengths.
+    ///
+    /// IPv4 entries come first, preserving the stored order within each address family.
+    pub fn ip_addrs_with_prefix(&self) -> Vec<IpNet> {
+        self.ipv4
+            .iter()
+            .copied()
+            .map(IpNet::V4)
+            .chain(self.ipv6.iter().copied().map(IpNet::V6))
             .collect()
     }
     /// Returns `true` when at least one IPv4 address is present.
@@ -252,35 +267,39 @@ impl Interface {
     }
     /// Returns `true` when at least one assigned IPv4 address appears globally routable.
     pub fn has_global_ipv4(&self) -> bool {
-        self.ipv4_addrs().iter().any(|ip| is_global_ipv4(ip))
+        self.ipv4.iter().any(|net| is_global_ipv4(&net.addr()))
     }
     /// Returns `true` when at least one assigned IPv6 address appears globally routable.
     pub fn has_global_ipv6(&self) -> bool {
-        self.ipv6_addrs().iter().any(|ip| is_global_ipv6(ip))
+        self.ipv6.iter().any(|net| is_global_ipv6(&net.addr()))
     }
     /// Returns `true` when at least one assigned IPv4 or IPv6 address appears globally routable.
     pub fn has_global_ip(&self) -> bool {
-        self.ip_addrs().iter().any(|ip| is_global_ip(ip))
+        self.has_global_ipv4() || self.has_global_ipv6()
     }
     /// Returns IPv4 addresses that appear globally routable.
     pub fn global_ipv4_addrs(&self) -> Vec<Ipv4Addr> {
-        self.ipv4_addrs()
-            .into_iter()
-            .filter(|ip| is_global_ipv4(ip))
+        self.ipv4
+            .iter()
+            .map(Ipv4Net::addr)
+            .filter(is_global_ipv4)
             .collect()
     }
     /// Returns IPv6 addresses that appear globally routable.
     pub fn global_ipv6_addrs(&self) -> Vec<Ipv6Addr> {
-        self.ipv6_addrs()
-            .into_iter()
-            .filter(|ip| is_global_ipv6(ip))
+        self.ipv6
+            .iter()
+            .map(Ipv6Net::addr)
+            .filter(is_global_ipv6)
             .collect()
     }
     /// Returns IPv4 and IPv6 addresses that appear globally routable.
     pub fn global_ip_addrs(&self) -> Vec<IpAddr> {
-        self.ip_addrs()
-            .into_iter()
-            .filter(|ip| is_global_ip(ip))
+        self.ipv4
+            .iter()
+            .map(|net| IpAddr::V4(net.addr()))
+            .chain(self.ipv6.iter().map(|net| IpAddr::V6(net.addr())))
+            .filter(is_global_ip)
             .collect()
     }
     /// Refreshes `Interface::stats` for this interface.
@@ -295,6 +314,7 @@ impl Interface {
 #[cfg(test)]
 mod tests {
     use crate::interface::interface::Interface;
+    use crate::prelude::IpNet;
     use ipnet::{Ipv4Net, Ipv6Net};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -302,6 +322,42 @@ mod tests {
     fn dummy_initializes_dhcp_state_as_unknown() {
         assert_eq!(Interface::dummy().dhcp_v4_enabled, None);
         assert_eq!(Interface::dummy().dhcp_v6_enabled, None);
+    }
+
+    #[test]
+    fn ip_addrs_with_prefix_preserves_hosts_prefixes_and_order() {
+        let mut itf = Interface::dummy();
+        let v4_first = "198.51.100.42/25".parse().unwrap();
+        let v4_second = "192.0.2.17/24".parse().unwrap();
+        let v6_first = "2001:db8:2::abcd/64".parse().unwrap();
+        let v6_second = "2001:db8:1::1234/96".parse().unwrap();
+        itf.ipv4 = vec![v4_first, v4_second];
+        itf.ipv6 = vec![v6_first, v6_second];
+
+        assert_eq!(
+            itf.ip_addrs_with_prefix(),
+            [
+                IpNet::V4(v4_first),
+                IpNet::V4(v4_second),
+                IpNet::V6(v6_first),
+                IpNet::V6(v6_second),
+            ]
+        );
+    }
+
+    #[test]
+    fn ip_addrs_with_prefix_handles_empty_address_families() {
+        let mut itf = Interface::dummy();
+        assert!(itf.ip_addrs_with_prefix().is_empty());
+
+        let v4 = "192.0.2.17/24".parse().unwrap();
+        itf.ipv4.push(v4);
+        assert_eq!(itf.ip_addrs_with_prefix(), [IpNet::V4(v4)]);
+
+        itf.ipv4.clear();
+        let v6 = "2001:db8::1234/64".parse().unwrap();
+        itf.ipv6.push(v6);
+        assert_eq!(itf.ip_addrs_with_prefix(), [IpNet::V6(v6)]);
     }
 
     #[test]
@@ -316,7 +372,6 @@ mod tests {
             Ipv6Net::new("2606:4700:4700::1111".parse().unwrap(), 128).unwrap(), // global
         ];
 
-        // Check global_ip_addrs() fillters correctly
         let globals = itf.global_ip_addrs();
         assert!(globals.contains(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(globals.contains(&IpAddr::V6("2606:4700:4700::1111".parse().unwrap())));

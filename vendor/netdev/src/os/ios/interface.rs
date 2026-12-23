@@ -1,7 +1,5 @@
 use crate::interface::types::InterfaceType;
 use crate::os::darwin::types::{get_functional_type, interface_type_by_name};
-#[cfg(feature = "gateway")]
-use crate::os::ios::network::NWPathStatus;
 use crate::{interface::interface::Interface, os::unix::interface::unix_interfaces};
 #[cfg(feature = "gateway")]
 use crate::{net::device::NetworkDevice, net::mac::MacAddr};
@@ -33,8 +31,6 @@ pub fn interfaces() -> Vec<Interface> {
         .as_ref()
         .map(|snapshot| snapshot.interface_map())
         .unwrap_or_default();
-    #[cfg(feature = "apple-system-configuration-extra")]
-    let sc_iface_map = super::sc::get_sc_interface_map();
 
     #[cfg(feature = "gateway")]
     let gateway_map = crate::os::darwin::route::get_gateway_map();
@@ -67,18 +63,6 @@ pub fn interfaces() -> Vec<Interface> {
             }
         }
 
-        #[cfg(feature = "apple-system-configuration-extra")]
-        if let Some(sc_iface) = sc_iface_map.get(&iface.name) {
-            if let Some(sc_type) = sc_iface.if_type() {
-                if iface.if_type.should_replace_with(sc_type) {
-                    iface.if_type = sc_type;
-                }
-            }
-            iface.friendly_name = sc_iface.friendly_name.clone();
-            iface.dhcp_v4_enabled = sc_iface.dhcp_v4_enabled;
-            iface.dhcp_v6_enabled = sc_iface.dhcp_v6_enabled;
-        }
-
         #[cfg(feature = "gateway")]
         {
             if let Some(gateway) = gateway_map.get(&iface.index) {
@@ -88,14 +72,15 @@ pub fn interfaces() -> Vec<Interface> {
             if Some(iface.index) == default_idx {
                 iface.default = true;
 
-                if let Some(snapshot) = nw_path_snapshot.as_ref() {
-                    if snapshot.status == NWPathStatus::Satisfied
-                        && (!snapshot.gateways.ipv4.is_empty()
-                            || !snapshot.gateways.ipv6.is_empty())
-                    {
-                        let gateway = iface.gateway.get_or_insert_with(NetworkDevice::new);
-                        merge_gateway(gateway, &snapshot.gateways);
-                    }
+                if let Some(gateways) = nw_path_snapshot
+                    .as_ref()
+                    .filter(|snapshot| snapshot.satisfied)
+                    .and_then(|snapshot| snapshot.gateways.as_ref())
+                {
+                    merge_gateway(
+                        iface.gateway.get_or_insert_with(NetworkDevice::new),
+                        gateways,
+                    );
                 }
             }
         }
@@ -106,15 +91,7 @@ pub fn interfaces() -> Vec<Interface> {
         if let Some(idx) = default_idx {
             if let Some(iface) = ifaces.iter_mut().find(|it| it.index == idx) {
                 iface.default = true;
-
-                #[cfg(feature = "apple-system-configuration-extra")]
-                {
-                    iface.dns_servers = crate::os::ios::dns::get_system_dns_conf();
-                }
-                #[cfg(not(feature = "apple-system-configuration-extra"))]
-                {
-                    iface.dns_servers = crate::os::unix::dns::get_system_dns_conf();
-                }
+                iface.dns_servers = super::dns::get_system_dns_conf();
             }
         }
     }

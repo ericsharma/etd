@@ -1,6 +1,6 @@
 //! Router port mapping for `ETD_PORT` (UPnP, NAT-PMP, PCP).
 //!
-//! iroh 1.4 carries a portmapper, but nothing in iroh runs its router probe,
+//! iroh 1.7 carries a portmapper, but nothing in iroh runs its router probe,
 //! and without a probe the portmapper only ever tries UPnP: a router that
 //! speaks NAT-PMP or PCP alone (trigkey's) is never asked. So etd leaves
 //! iroh's off (`et_proto::relays::builder`) and runs the portmapper crate

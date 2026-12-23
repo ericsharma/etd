@@ -16,7 +16,7 @@ iroh-blobs.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 # A relay handshake checks that our relays are up (relays::Failover).
-iroh-relay = { version = "1.4", default-features = false, features = ["tls-ring"] }
+iroh-relay = { version = "1.7", default-features = false, features = ["tls-ring"] }
 # hints.json (hints.rs): the daemon's and the app's saved paths.
 serde_json = "1"
 

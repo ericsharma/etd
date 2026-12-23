@@ -8,7 +8,8 @@
 /// Flags are collected from platform-specific sources:
 ///
 /// - **Linux/Android**: netlink `IFA_FLAGS` attribute (`IFA_F_*` from [`<linux/if_addr.h>`])
-/// - **macOS/iOS**: `SIOCGIFAFLAG_IN6` ioctl (`IN6_IFF_*` from [`<netinet6/in6_var.h>`][xnu])
+/// - **macOS** uses the `SIOCGIFAFLAG_IN6` ioctl (`IN6_IFF_*` from [`<netinet6/in6_var.h>`][xnu]).
+/// - **iOS and tvOS** return `false` for all flags.
 /// - **FreeBSD/OpenBSD/NetBSD**: `SIOCGIFAFLAG_IN6` ioctl (`IN6_IFF_*` from [`<netinet6/in6_var.h>`][freebsd])
 /// - **Windows**: [`NL_DAD_STATE`] and [`NL_SUFFIX_ORIGIN`] from `IP_ADAPTER_UNICAST_ADDRESS`
 ///
@@ -48,15 +49,24 @@ pub struct Ipv6AddrFlags {
 
 // Platform dispatch for `get_ipv6_addr_flags`, called from `unix_interfaces()`.
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 pub(crate) use crate::os::darwin::ipv6_addr_flags::*;
 
 #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 pub(crate) use crate::os::bsd::ipv6_addr_flags::*;
 
+#[cfg(target_os = "illumos")]
+pub(crate) use crate::os::illumos::ipv6_addr_flags::*;
+
 // On Linux/Android flags come from netlink; this is only reached via the
-// `unix_interfaces()` fallback when netlink is unavailable.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// `unix_interfaces()` fallback when netlink is unavailable. The iOS and tvOS
+// SDKs have no `SIOCGIFAFLAG_IN6` (`netinet6/in6_var.h` ships for macOS only).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios",
+    target_os = "tvos"
+))]
 pub(crate) fn get_ipv6_addr_flags(_ifname: &str, _addr: &std::net::Ipv6Addr) -> Ipv6AddrFlags {
     Ipv6AddrFlags::default()
 }

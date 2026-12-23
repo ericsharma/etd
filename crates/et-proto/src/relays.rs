@@ -18,7 +18,7 @@ use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, SecretKey};
 use iroh_relay::client::ClientBuilder;
 use iroh_relay::tls::{default_provider, CaTlsConfig};
 
-/// The domain of every n0 service iroh 1.4 knows: the relays
+/// The domain of every n0 service iroh 1.7 knows: the relays
 /// (`*.relay.n0.iroh.link`, `*.staging-relay.n0.iroh.link`) and the DNS and
 /// pkarr server (`dns.iroh.link`, `staging-dns.iroh.link`).
 pub const N0_DOMAIN: &str = "iroh.link";

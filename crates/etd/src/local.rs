@@ -13,11 +13,12 @@ use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 use et_proto::network::Kind;
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, ALPN, MAX_FRAME};
-use iroh::endpoint::Connection;
+use iroh::endpoint::{ConnectOptions, Connection, QuicTransportConfig};
 use iroh::{Endpoint, EndpointId};
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -26,7 +27,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::config::Paths;
-use crate::{files, network};
+use crate::{files, network, wake};
 
 /// `$ETD_SOCKET`, else `etd.sock` in etd's state directory.
 pub fn socket_path(paths: &Paths) -> PathBuf {
@@ -60,7 +61,7 @@ pub async fn receive<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> an
 /// the file store that sends over them.
 #[derive(Debug, Default)]
 pub struct Connections {
-    open: Mutex<HashMap<EndpointId, Connection>>,
+    open: Mutex<Open>,
     pub files: files::Lazy,
     paths: std::sync::OnceLock<Paths>,
     /// Set by the daemon: each connection's working paths are saved here.
@@ -68,7 +69,29 @@ pub struct Connections {
 }
 
 /// A machine that is off must not hold `etd-ssh` up for long.
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Nor one that goes to sleep while a request to it waits: with nothing from
+/// it for this long (it sends a keep-alive every 5 s), the connection is
+/// dead. Phones get longer (`server::IDLE_TIMEOUT`): their network changes.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Default)]
+struct Open {
+    by_id: HashMap<EndpointId, Connection>,
+    look: wake::Look,
+}
+
+impl Open {
+    /// Closes the connections from before a long sleep (`asleep`:
+    /// `wake::asleep()` now).
+    fn close_slept(&mut self, asleep: Duration) {
+        if self.look.slept(asleep) {
+            for (_, conn) in self.by_id.drain() {
+                conn.close(3u32.into(), b"slept");
+            }
+        }
+    }
+}
 
 impl Connections {
     /// Set by `server::State`: where the network document is, for each
@@ -88,19 +111,36 @@ impl Connections {
         }
     }
 
+    /// After a long sleep of this computer: closes what the other machines
+    /// gave up on. What still waits on one (an attached terminal, say) ends
+    /// now and connects again. Before each use, and often (`server::watch`).
+    pub(crate) async fn close_slept(&self) {
+        self.open.lock().await.close_slept(wake::asleep());
+    }
+
     pub(crate) async fn to(&self, endpoint: &Endpoint, id: EndpointId) -> anyhow::Result<Connection> {
-        if let Some(conn) = self.open.lock().await.get(&id).filter(|c| c.close_reason().is_none()) {
-            return Ok(conn.clone());
+        {
+            let mut open = self.open.lock().await;
+            open.close_slept(wake::asleep());
+            if let Some(conn) = open.by_id.get(&id).filter(|c| c.close_reason().is_none()) {
+                return Ok(conn.clone());
+            }
         }
         // Not under the lock: a machine that is off would hold up the others.
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(self.addr_of(id), ALPN))
-            .await
-            .context("reach the machine: timed out")?
-            .context("reach the machine")?;
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(crate::server::KEEP_ALIVE)
+            .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
+            .build();
+        let options = ConnectOptions::new().with_transport_config(transport);
+        let dial = async { anyhow::Ok(endpoint.connect_with_opts(self.addr_of(id), ALPN, options).await?.await?) };
+        let conn =
+            tokio::time::timeout(CONNECT_TIMEOUT, dial).await.context("reach the machine: timed out")?.context("reach the machine")?;
         if let Some(hints) = self.hints.get() {
             hints.watch(conn.clone());
         }
-        self.open.lock().await.insert(id, conn.clone());
+        let mut open = self.open.lock().await;
+        open.close_slept(wake::asleep());
+        open.by_id.insert(id, conn.clone());
         Ok(conn)
     }
 }
@@ -196,7 +236,7 @@ async fn shared_everywhere(endpoint: &Endpoint, paths: &Paths, connections: &Con
             up.finish()?;
             read_frame::<Response>(&mut down).await?.context("no answer")
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(10), asked).await {
+        match tokio::time::timeout(Duration::from_secs(10), asked).await {
             Ok(Ok(Response::SharedList(list))) => all.extend(list),
             other => debug!("no shared list from {}: {other:?}", m.name),
         }
@@ -329,4 +369,42 @@ pub fn spawn(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) ->
 pub fn remove(paths: &Paths) {
     let path: &Path = &socket_path(paths);
     let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::endpoint::presets;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn after_a_long_sleep_a_request_gets_a_new_connection() {
+        let other = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let id = other.id();
+        let port = other.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+        let book = MemoryLookup::new();
+        book.add_endpoint_info(iroh::EndpointAddr::new(id).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(incoming) = other.accept().await {
+                held.push(incoming.await);
+            }
+        });
+        let me = Endpoint::builder(presets::Minimal).address_lookup(book).bind().await.unwrap();
+        let connections = Connections::default();
+        let sleep = |seconds| {
+            let connections = &connections;
+            async move { connections.open.lock().await.close_slept(wake::asleep() + Duration::from_secs(seconds)) }
+        };
+
+        let first = connections.to(&me, id).await.unwrap();
+        sleep(9).await;
+        assert_eq!(connections.to(&me, id).await.unwrap().stable_id(), first.stable_id(), "a nap: the same one");
+        sleep(60).await;
+        assert!(first.close_reason().is_some(), "what waits on it ends");
+        let second = connections.to(&me, id).await.unwrap();
+        assert_ne!(second.stable_id(), first.stable_id());
+        assert_eq!(connections.to(&me, id).await.unwrap().stable_id(), second.stable_id(), "the new one stays");
+    }
 }

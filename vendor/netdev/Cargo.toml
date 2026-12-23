@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "netdev"
-version = "0.46.3"
+version = "0.48.1"
 authors = ["shellrow <shellrow@foctal.com>"]
 build = "build.rs"
 autolib = false
@@ -105,6 +105,12 @@ optional = true
 [dev-dependencies.serde_json]
 version = "1.0"
 
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies.block2]
+version = "0.6"
+
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies.dispatch2]
+version = "0.3"
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.netlink-packet-core]
 version = "0.9"
 
@@ -113,17 +119,6 @@ version = "0.33"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.netlink-sys]
 version = "0.9"
-
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-core-foundation]
-version = "0.3"
-
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-system-configuration]
-version = "0.3"
-features = ["SCNetworkConfiguration"]
-default-features = false
-
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.plist]
-version = "1.10"
 
 [target.'cfg(target_os = "android")'.dependencies.dlopen2]
 version = "0.8.2"
@@ -140,15 +135,12 @@ optional = true
 [target.'cfg(target_os = "android")'.dependencies.once_cell]
 version = "1"
 
-[target.'cfg(target_os = "ios")'.dependencies.block2]
-version = "0.6"
-
-[target.'cfg(target_os = "ios")'.dependencies.dispatch2]
-version = "0.3"
-
 [target.'cfg(target_os = "macos")'.dependencies.objc2]
 version = "0.6"
 optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2-core-wlan]
 version = "0.3"
@@ -157,6 +149,14 @@ optional = true
 [target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
 version = "0.3"
 optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-system-configuration]
+version = "0.3"
+features = ["SCNetworkConfiguration"]
+default-features = false
+
+[target.'cfg(target_os = "macos")'.dependencies.plist]
+version = "1.10"
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2"
