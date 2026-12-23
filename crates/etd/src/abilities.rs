@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_respects_timeouts_and_distinguishes_docker_from_podman() {
+    async fn probe_reads_tools_and_distinguishes_docker_from_podman() {
         let bin = tempfile::tempdir().unwrap();
         script(bin.path(), "xcodebuild", "echo 'Xcode 26.6'; echo 'Build version 17A1'");
         script(bin.path(), "xcrun", r#"echo '{"runtimes":[{"isAvailable":true,"platform":"iOS","name":"iOS 26.2"}]}'"#);
@@ -371,27 +371,35 @@ mod tests {
         // Docker shim backed by podman must not set docker=true.
         script(bin.path(), "docker", "echo 'podman version 6.2.1'");
         script(bin.path(), "podman", "echo 'podman version 6.2.1'");
-        // Hung nix probe must time out cleanly and return false.
-        script(bin.path(), "nix", "exec sleep 20");
+        script(bin.path(), "nix", "exit 1");
 
         let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());
         let env: Env = [("PATH".to_string(), path)].into();
-        let a = probe_with(&env, Duration::from_secs(1)).await;
+        let a = probe_with(&env, PROBE_TIMEOUT).await;
         assert_eq!(a.xcode.as_deref(), Some("26.6"));
         assert!(a.ios_simulator);
         assert_eq!(a.gpu, vec![Gpu { name: "RTX 4090".into(), memory_mb: 24564 }]);
         assert!(!a.docker, "podman shim is not docker");
         assert!(a.podman);
-        assert!(!a.nix, "timed out");
+        assert!(!a.nix);
         assert!(a.cores > 0);
         assert!(a.checked > 0);
 
         // Real docker with responsive daemon sets docker=true.
         script(bin.path(), "docker", "if [ \"$1\" = --version ]; then echo 'Docker version 27.0.0'; else echo '27.0.0'; fi");
         script(bin.path(), "nix", "echo 'nix (Nix) 2.35.6'");
-        let b = probe_with(&env, Duration::from_secs(1)).await;
+        let b = probe_with(&env, PROBE_TIMEOUT).await;
         assert!(b.docker);
         assert!(b.nix);
+    }
+
+    #[tokio::test]
+    async fn a_hung_probe_times_out() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "nix", "exec sleep 20");
+        let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());
+        let env: Env = [("PATH".to_string(), path)].into();
+        assert_eq!(run("nix", &["--version"], &env, Duration::from_millis(250)).await, None);
     }
 
     #[tokio::test]
