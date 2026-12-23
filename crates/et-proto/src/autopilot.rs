@@ -383,6 +383,7 @@ impl Board {
             task.status = Status::Starting { by: agent, since: now };
             task.budget = Some(Budget::new(now));
             task.branch = branch.clone();
+            task.tree_on(&machine);
             let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
             task.notes.push(Note {
                 by: Who::You,
@@ -542,6 +543,7 @@ pub fn end_of_day(date: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::Cleanup;
     use crate::board::{Ask, Caller, Change, NewTask, Op, Outcome, Reply};
 
     const NOW: u64 = 1_800_000_000;
@@ -913,6 +915,53 @@ mod tests {
         let out = change(&mut board, you(), "trigkey", id, Change::Accept, NOW + 2);
         assert_eq!(out.action, Some(Action::Merge { id, machine: "trigkey".into(), project: "etd".into(), branch: "task-1".into() }));
         assert_eq!(board.tasks[0].status.word(), "review", "done after the merge");
+    }
+
+    /// Board #98: a closed task's worktree is tried once, and again when its
+    /// session ended after that.
+    #[test]
+    fn a_closed_task_has_its_worktree_removed() {
+        let mut board = Board::default();
+        let id = add(&mut board, "Branch work", "etd");
+        let note = || String::new();
+        // The branch of an older etd's start: no `trees`, the machine is known from its agent.
+        change(&mut board, agent("task-1", "etd"), "gmktec", id, Change::Claim, NOW);
+        board.tasks[0].branch = "task-1".into();
+        assert_eq!(board.cleanups(NOW), [], "not closed");
+        change(&mut board, you(), "trigkey", id, Change::Drop { note: note() }, NOW + 1);
+        let cleanup = Cleanup { id, machine: "gmktec".into(), project: "etd".into() };
+        assert_eq!(board.cleanups(NOW + 2), vec![cleanup.clone()]);
+        assert_eq!(board.cleanups(NOW + 3), [], "once");
+        seen_in(&mut board, "gmktec", "task-1", "etd", GONE, NOW + 10);
+        assert_eq!(board.cleanups(NOW + 15), vec![cleanup.clone()], "its session ended");
+        assert_eq!(board.cleanups(NOW + 20), []);
+        // Reopened, it is not closed; done, it is tried again.
+        change(&mut board, you(), "trigkey", id, Change::Reopen, NOW + 30);
+        board.cleaned(&cleanup);
+        assert_eq!((board.cleanups(NOW + 31), board.tasks[0].trees.len()), (vec![], 1));
+        change(&mut board, you(), "trigkey", id, Change::Done { note: note() }, NOW + 40);
+        assert_eq!(board.cleanups(NOW + 41), vec![cleanup.clone()]);
+        board.cleaned(&cleanup);
+        assert!(board.tasks[0].trees.is_empty());
+
+        // Started on a machine whose agent is forgotten by now: `trees` has it.
+        let id = add(&mut board, "More", "etd");
+        board.tasks[1].branch = "task-2".into();
+        ask(&mut board, you(), "trigkey", Op::Start { id, on: "mac-mini".into() }, NOW);
+        change(&mut board, you(), "trigkey", id, Change::Block { why: "waits".into() }, NOW + 1);
+        assert!(!board.agents.contains_key("mac-mini/task-2"));
+        change(&mut board, you(), "trigkey", id, Change::Drop { note: note() }, NOW + 2);
+        assert_eq!(board.cleanups(NOW + 3), [Cleanup { id, machine: "mac-mini".into(), project: "etd".into() }]);
+
+        // No machine is known: the note says so. No branch: nothing to do.
+        let (lost, main) = (add(&mut board, "Lost", "etd"), add(&mut board, "On main", "etd"));
+        board.tasks[2].branch = "task-3".into();
+        for id in [lost, main] {
+            change(&mut board, you(), "trigkey", id, Change::Drop { note: note() }, NOW);
+        }
+        assert_eq!(board.cleanups(NOW), []);
+        assert!(board.tasks[2].notes.last().unwrap().text.contains("does not know on which machine"));
+        assert!(board.tasks[3].notes.is_empty());
     }
 
     #[test]

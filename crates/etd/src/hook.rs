@@ -743,6 +743,7 @@ mod tests {
             auto: false,
             priority: false,
             branch: String::new(),
+            trees: vec![],
             budget: None,
         };
         assert_eq!(not_mine(&task, &me, true), None);

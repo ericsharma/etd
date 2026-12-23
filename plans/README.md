@@ -22,10 +22,6 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJE
 ## Found, not planned yet
 
 - CI runs no tests (`.github/workflows/release.yml` only builds, on a tag).
-- A dropped task keeps its worktree and its build; `merge_script` removes one
-  only on Accept (`crates/etd/src/board.rs:434`). A worktree with a submodule
-  stays after Accept too (`~/et-ios-task-82` on mac-mini, 2026-12-22): git
-  refuses to remove it without `--force`, and the script hides the message.
 - `auto` on a task for a named agent does nothing and gives no warning
   (`crates/et-proto/src/autopilot.rs:302`).
 - One machine that is off makes `network::push` send the member list to all

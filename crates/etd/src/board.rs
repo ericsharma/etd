@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::board::{Action, ActivityEvent, Ask, Board, Caller, Change, Message, NewTask, Op, Push, Reply, Status, Task, Who};
+use et_proto::board::{Action, ActivityEvent, Ask, Board, Caller, Change, Cleanup, Message, NewTask, Op, Push, Reply, Status, Task, Who};
 use et_proto::confirm::Routed;
 use et_proto::network::Kind;
 use et_proto::{read_frame, write_frame, Note, Request, Response};
@@ -492,6 +492,96 @@ async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: 
     Reply::Error { error: format!("#{id} stays in review: etd does not see {branch} in origin's main ({why})") }
 }
 
+/// The cleanup script's words before the reason why the worktree stays.
+const KEPT: &str = "etd: kept:";
+
+/// The cleanup script's words before the branch's tip once all is removed.
+const REMOVED: &str = "etd: removed:";
+
+/// Removes the worktree `~/<project>-task-<id>` and the branch `task-<id>` of
+/// a closed task (Board #98), only when nothing is lost: its session ended, no
+/// changes (ignored files such as `target/` do not count), and origin's main
+/// has all its commits. Else it says why and changes nothing. No worktree and
+/// no branch: no words. The branch follows origin's main before `git branch
+/// -d`: git compares with that then, not with this checkout's HEAD.
+fn cleanup_script(id: u32, project: &str) -> String {
+    format!(
+        "kept() {{ echo \"{KEPT} $*\"; exit 0; }}\n\
+         cd ~/{project} 2>/dev/null || exit 0\n\
+         export GIT_TERMINAL_PROMPT=0\n\
+         g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
+         tree=~/{project}-task-{id}\n\
+         tip=$(git rev-parse -q --verify 'refs/heads/task-{id}^{{commit}}')\n\
+         [ -e \"$tree\" ] || [ -n \"$tip\" ] || exit 0\n\
+         i=0\n\
+         while mm ls local 2>/dev/null | awk 'NR > 1 {{ print $1 }}' | grep -qx task-{id}; do\n\
+         i=$((i + 1)); [ $i -ge 10 ] && kept 'its session task-{id} still runs (etd looks again when that ends)'\n\
+         sleep 0.5\n\
+         done\n\
+         why=$(g fetch -q origin 2>&1) || kept \"git fetch origin said: $why\"\n\
+         main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master\n\
+         git rev-parse -q --verify refs/remotes/origin/$main >/dev/null || kept 'origin has no main'\n\
+         head=\n\
+         if [ -e \"$tree\" ]; then\n\
+         head=$(git -C \"$tree\" rev-parse -q --verify HEAD) || kept 'it is not a git worktree'\n\
+         changes=$(git -C \"$tree\" status --porcelain --untracked-files=normal 2>&1) || kept \"git status said: $changes\"\n\
+         [ -z \"$changes\" ] || kept \"it has changes that are not committed: $(echo \"$changes\" | head -n 5 | tr '\\n' ';')\"\n\
+         fi\n\
+         for commit in $tip $head; do\n\
+         git merge-base --is-ancestor $commit refs/remotes/origin/$main || kept \"origin's $main does not have its commit $(git rev-parse --short $commit)\"\n\
+         done\n\
+         if [ -e \"$tree\" ]; then why=$(git worktree remove --force \"$tree\" 2>&1) || kept \"git worktree remove said: $why\"\n\
+         else git worktree prune; fi\n\
+         if [ -n \"$tip\" ]; then\n\
+         git branch -q --set-upstream-to=origin/$main task-{id} >/dev/null 2>&1\n\
+         why=$(git branch -d task-{id} 2>&1) || kept \"the worktree is gone, but git branch -d said: $why\"\n\
+         fi\n\
+         echo \"{REMOVED} $(git rev-parse --short ${{tip:-$head}})\""
+    )
+}
+
+/// The task's note after `cleanup_script`, and whether the worktree is gone.
+/// Nothing there: no note.
+fn cleanup_note(cleanup: &Cleanup, ran: anyhow::Result<(Option<i32>, String)>) -> (Option<String>, bool) {
+    let Cleanup { id, machine, project } = cleanup;
+    let place = format!("worktree ~/{project}-task-{id} on {machine}");
+    let why = match ran {
+        Ok((Some(0), output)) => match (output.split_once(KEPT), output.split_once(REMOVED)) {
+            (Some((_, why)), _) => why.to_string(),
+            (_, Some((_, tip))) => {
+                return (Some(format!("{place} removed: origin's main has task-{id} ({})", tip.trim())), true);
+            }
+            _ => return (None, true),
+        },
+        Ok((code, output)) => format!("{}: {output}", code.map_or("a signal".to_string(), |c| format!("exit {c}"))),
+        Err(e) => format!("{e:#}"),
+    };
+    let why: String = why.trim().chars().take(1000).collect();
+    (Some(format!("{place} stays: {why}")), false)
+}
+
+/// Removes a closed task's worktree if nothing is lost; the note says what happened.
+async fn clean(here: &Here<'_>, store: &Store, cleanup: &Cleanup) {
+    let Cleanup { id, machine, project } = cleanup;
+    let closed = |board: &Board| board.tasks.iter().any(|t| t.id == *id && t.status.closed());
+    if !closed(&*store.board.lock().await) {
+        return; // reopened meanwhile
+    }
+    let ran = exec_on(here, store, machine, &cleanup_script(*id, project), MERGE_TIMEOUT).await;
+    let (note, gone) = cleanup_note(cleanup, ran);
+    if gone {
+        let mut board = store.board.lock().await;
+        board.cleaned(cleanup);
+        if let Err(e) = write_atomic(&store.file, &board) {
+            warn!("board: not saved: {e:#}");
+        }
+    }
+    if let Some(text) = note {
+        tracing::info!("#{id}: {text}");
+        as_owner(here, store, *id, Change::Note { text }).await;
+    }
+}
+
 /// The Autopilot dispatcher (PLAN-autopilot §3.3), on the Board's machine:
 /// every 2 minutes and soon after each Board change.
 pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) {
@@ -509,17 +599,18 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
             continue;
         }
         let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: &own };
-        let starts = {
+        let (starts, cleanups) = {
             let mut board = store.board.lock().await;
             let (starts, changed) = board.dispatch(config::now_secs());
-            if changed {
+            let cleanups = board.cleanups(config::now_secs());
+            if changed || !cleanups.is_empty() {
                 // Not `save`: that would wake this loop again.
                 if let Err(e) = write_atomic(&store.file, &board) {
                     warn!("autopilot: the Board was not saved: {e:#}");
                     continue;
                 }
             }
-            starts
+            (starts, cleanups)
         };
         for action in starts {
             match action {
@@ -533,6 +624,9 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
                 },
                 _ => {}
             }
+        }
+        for cleanup in &cleanups {
+            clean(&here, &store, cleanup).await;
         }
     }
 }
@@ -1554,5 +1648,120 @@ mod tests {
         assert_eq!(code, Some(0), "{output}");
         assert!(merged_note("gmktec", "etd", "task-5", &output).ends_with("pull it there"), "{output}");
         assert!(!has(&origin, &commit(&repo, "main").unwrap()), "local.txt is not pushed");
+    }
+
+    /// The cleanup of a closed task on real repositories (Board #98): the
+    /// worktree and the branch go only when nothing is lost.
+    #[tokio::test]
+    async fn cleanup_removes_only_a_worktree_that_origin_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (origin, repo, other, bin) = (home.join("origin"), home.join("etd"), home.join("other"), home.join("bin"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        let commit_file = |dir: &Path, file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).unwrap();
+            git(dir, &["add", file]);
+            git(dir, &["commit", "-q", "-m", file]);
+        };
+        commit_file(&repo, ".gitignore", "target/\n");
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        // The node's sessions: what `sessions` lists.
+        std::fs::create_dir_all(&bin).unwrap();
+        let sessions = home.join("sessions");
+        std::fs::write(&sessions, "TARGET TITLE\n").unwrap();
+        std::fs::write(bin.join("mm"), format!("#!/bin/sh\ncat {}\n", sessions.display())).unwrap();
+        std::fs::set_permissions(bin.join("mm"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut env: crate::tmux::Env = std::env::vars().collect();
+        env.insert("HOME".into(), home.to_str().unwrap().into());
+        env.insert("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+        // Work on task-<id>, with a build in it.
+        let work = |id: u32| {
+            let tree = home.join(format!("etd-task-{id}"));
+            git(&repo, &["worktree", "add", "-q", "-b", &format!("task-{id}"), tree.to_str().unwrap()]);
+            commit_file(&tree, &format!("{id}.txt"), "x\n");
+            std::fs::create_dir_all(tree.join("target")).unwrap();
+            std::fs::write(tree.join("target/etd"), "build").unwrap();
+            git(&tree, &["push", "-q", "-u", "origin", &format!("task-{id}")]);
+        };
+        // Merged elsewhere: `~/etd` here stays behind.
+        let merge = |id: u32| {
+            git(&other, &["pull", "-q", "--no-rebase", "--no-edit", "origin", "main", &format!("task-{id}")]);
+            git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        };
+        let clean = async |id: u32| {
+            let ran = match crate::ops::exec(&env, &cleanup_script(id, "etd")).await {
+                Response::ExecResult { output, exit_code, .. } => (exit_code, String::from_utf8_lossy(&output).into_owned()),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(ran.0, Some(0), "{}", ran.1);
+            cleanup_note(&Cleanup { id, machine: "gmktec".into(), project: "etd".into() }, Ok(ran))
+        };
+        let there = |id: u32| {
+            let branch = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "-q", "--verify", &format!("refs/heads/task-{id}")])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            (home.join(format!("etd-task-{id}")).exists(), branch)
+        };
+        let stays = |(note, gone): (Option<String>, bool), id: u32, why: &str| {
+            let note = note.unwrap();
+            assert!(!gone && note.starts_with(&format!("worktree ~/etd-task-{id} on gmktec stays: ")), "{note}");
+            assert!(note.contains(why), "{note}");
+            assert_eq!(there(id), (true, true), "the work stays");
+        };
+
+        // Merged, only ignored files besides: both go, though ~/etd is behind.
+        work(1);
+        merge(1);
+        let (note, gone) = clean(1).await;
+        let note = note.unwrap();
+        assert!(gone && note.starts_with("worktree ~/etd-task-1 on gmktec removed: origin's main has task-1 ("), "{note}");
+        assert_eq!(there(1), (false, false));
+        assert_eq!(clean(1).await, (None, true), "nothing there: no note");
+
+        // Not in origin's main, though pushed as a branch.
+        work(2);
+        stays(clean(2).await, 2, "origin's main does not have its commit");
+
+        // Merged, but a new file, then a changed one.
+        merge(2);
+        let tree = home.join("etd-task-2");
+        std::fs::write(tree.join("new.txt"), "new\n").unwrap();
+        stays(clean(2).await, 2, "not committed: ?? new.txt");
+        std::fs::remove_file(tree.join("new.txt")).unwrap();
+        std::fs::write(tree.join("2.txt"), "changed\n").unwrap();
+        stays(clean(2).await, 2, "2.txt");
+        git(&tree, &["checkout", "-q", "2.txt"]);
+
+        // Its own commit on no branch.
+        git(&tree, &["checkout", "-q", "--detach"]);
+        commit_file(&tree, "loose.txt", "loose\n");
+        stays(clean(2).await, 2, "origin's main does not have its commit");
+        git(&tree, &["checkout", "-q", "task-2"]);
+
+        // Its session runs; task-20 is another one.
+        std::fs::write(&sessions, "TARGET TITLE\ntask-2 x\n").unwrap();
+        stays(clean(2).await, 2, "its session task-2 still runs");
+        std::fs::write(&sessions, "TARGET TITLE\ntask-20 x\n").unwrap();
+
+        // origin does not answer: what it has is not known.
+        git(&repo, &["remote", "set-url", "origin", home.join("nowhere").to_str().unwrap()]);
+        stays(clean(2).await, 2, "git fetch origin said");
+        git(&repo, &["remote", "set-url", "origin", origin.to_str().unwrap()]);
+
+        assert!(clean(2).await.1);
+        assert_eq!(there(2), (false, false));
+
+        // The machine does not answer.
+        let cleanup = Cleanup { id: 3, machine: "gmktec".into(), project: "etd".into() };
+        let (note, gone) = cleanup_note(&cleanup, Err(anyhow::anyhow!("gmktec did not answer in 90 s")));
+        assert_eq!((note.as_deref(), gone), (Some("worktree ~/etd-task-3 on gmktec stays: gmktec did not answer in 90 s"), false));
     }
 }

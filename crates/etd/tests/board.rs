@@ -515,6 +515,25 @@ async fn autopilot_starts_delivers_and_merges() {
     assert!(repo.join("b.txt").exists() && repo.join("c.txt").exists());
     assert!(!worktree.exists(), "the worktree is removed");
     assert!(!git(&repo, &["branch"]).contains("task-1"), "the branch is deleted");
+
+    // Dropped, with its worktree merged (Board #98): the dispatcher removes
+    // it, with Autopilot off too.
+    app(&hub, &hub_paths, &hub_connections, Op::AutopilotSet { on: false }).await.unwrap();
+    let change = |change| Op::Change { id: 1, change };
+    app(&hub, &hub_paths, &hub_connections, change(et_proto::board::Change::Reopen)).await.unwrap();
+    git(&repo, &["worktree", "add", "-q", "-b", "task-1", worktree.to_str().unwrap()]);
+    app(&hub, &hub_paths, &hub_connections, change(et_proto::board::Change::Drop { note: String::new() })).await.unwrap();
+    let mut last = String::new();
+    for _ in 0..200 {
+        let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
+        last = task.notes.last().unwrap().text.clone();
+        if last.starts_with("worktree ") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(last.starts_with("worktree ~/proj-task-1 on laptop removed: origin's main has task-1 ("), "{last}");
+    assert!(!worktree.exists() && !git(&repo, &["branch"]).contains("task-1"));
 }
 
 /// Board #41: a shell is the owner when CLAUDECODE is not set, and an agent

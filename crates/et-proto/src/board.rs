@@ -198,9 +198,39 @@ pub struct Task {
     /// The git worktree branch Autopilot gave it (D6); empty: main.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
+    /// The machines with a worktree of it (`~/<project>-task-<id>`), until
+    /// etd removes that after the task is closed (Board #98).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trees: Vec<Tree>,
     /// Set when Autopilot started it (D2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
+}
+
+/// A task's git worktree on one machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tree {
+    pub machine: String,
+    /// When etd last tried to remove it, since the task was closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tried: Option<u64>,
+}
+
+impl Task {
+    /// An agent of this task starts on `machine`: with a branch, in a worktree.
+    pub(crate) fn tree_on(&mut self, machine: &str) {
+        if !self.branch.is_empty() && !self.trees.iter().any(|t| t.machine == machine) {
+            self.trees.push(Tree { machine: machine.to_string(), tried: None });
+        }
+    }
+}
+
+/// A closed task's worktree and branch (`task-<id>`) to remove on `machine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleanup {
+    pub id: u32,
+    pub machine: String,
+    pub project: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -818,6 +848,7 @@ impl Board {
                     auto: false,
                     priority: false,
                     branch: String::new(),
+                    trees: vec![],
                     budget: None,
                 });
                 Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
@@ -876,6 +907,7 @@ impl Board {
                 let mut out = claimed;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
                     task.status = Status::Starting { by: agent, since: now };
+                    task.tree_on(&machine);
                     task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session})") });
                 }
                 out.pushes.clear();
@@ -1069,7 +1101,21 @@ impl Board {
         let held = self.task(id)?.status.holder().filter(|by| *by != me && !lapsed && *me != Who::You).cloned();
         let refuse =
             |verb: &str, by: &Who| Err(format!("#{id} is being done by {by}: only it or the owner can {verb} it (`etd tell {by} \"…\"`)"));
+        // Where a task started before `trees` was kept has its worktree.
+        let session = format!("task-{id}");
+        let by = match &self.task(id)?.status {
+            Status::Review { by, .. } => Some(by),
+            status => status.holder(),
+        };
+        let started_on: Vec<String> = self
+            .agents
+            .keys()
+            .cloned()
+            .chain(by.map(Who::to_string))
+            .filter_map(|name| name.split_once('/').filter(|(_, s)| *s == session).map(|(m, _)| m.to_string()))
+            .collect();
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked");
+        let was_closed = task.status.closed();
         let mut pushes = vec![];
         let mut action = None;
         let mut message = None;
@@ -1237,6 +1283,16 @@ impl Board {
             Change::Auto { on } => task.auto = on,
             Change::Priority { on } => task.priority = on,
         }
+        if task.status.closed() && !was_closed {
+            if task.trees.is_empty() {
+                started_on.iter().for_each(|machine| task.tree_on(machine));
+            }
+            task.trees.iter_mut().for_each(|t| t.tried = None);
+            if task.trees.is_empty() && !task.branch.is_empty() {
+                let text = format!("a worktree of {} may be left: etd does not know on which machine", task.branch);
+                task.notes.push(Note { by: Who::You, at: now, text });
+            }
+        }
         task.updated = now;
         let task = task.clone();
         if let Some((to, text)) = message {
@@ -1264,6 +1320,31 @@ impl Board {
             .filter_map(|a| a.name.split_once('/').filter(|(_, s)| *s == session))
             .map(|(m, s)| (m.to_string(), s.to_string()))
             .collect()
+    }
+
+    /// The worktrees of closed tasks to remove now: once after the task is
+    /// closed, and again when its agent's session ended after that (a running
+    /// one keeps its worktree). Marks them as tried.
+    pub fn cleanups(&mut self, now: u64) -> Vec<Cleanup> {
+        let mut out = vec![];
+        for task in self.tasks.iter_mut().filter(|t| t.status.closed()) {
+            for tree in &mut task.trees {
+                let agent = self.agents.get(&format!("{}/task-{}", tree.machine, task.id));
+                let due = tree.tried.is_none_or(|at| agent.is_some_and(|a| a.state == GONE && a.seen >= at));
+                if due && session_ok(&tree.machine) && session_ok(&task.project) {
+                    tree.tried = Some(now);
+                    out.push(Cleanup { id: task.id, machine: tree.machine.clone(), project: task.project.clone() });
+                }
+            }
+        }
+        out
+    }
+
+    /// etd removed the worktree of `cleanup`, or there was none.
+    pub fn cleaned(&mut self, cleanup: &Cleanup) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == cleanup.id && t.status.closed()) {
+            task.trees.retain(|t| t.machine != cleanup.machine);
+        }
     }
 
     /// etd ended `<machine>/<session>`: its agent is gone. True if the Board changed.
