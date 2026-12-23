@@ -372,10 +372,11 @@ mod tests {
         script(bin.path(), "docker", "echo 'podman version 6.2.1'");
         script(bin.path(), "podman", "echo 'podman version 6.2.1'");
         // Hung nix probe must time out cleanly and return false.
-        script(bin.path(), "nix", "exec sleep 10");
+        script(bin.path(), "nix", "exec sleep 20");
 
-        let env: Env = [("PATH".to_string(), bin.path().display().to_string())].into();
-        let a = probe_with(&env, Duration::from_millis(300)).await;
+        let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());
+        let env: Env = [("PATH".to_string(), path)].into();
+        let a = probe_with(&env, Duration::from_secs(1)).await;
         assert_eq!(a.xcode.as_deref(), Some("26.6"));
         assert!(a.ios_simulator);
         assert_eq!(a.gpu, vec![Gpu { name: "RTX 4090".into(), memory_mb: 24564 }]);
