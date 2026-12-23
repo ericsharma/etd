@@ -45,7 +45,13 @@ pub async fn machines(env: &Env) -> anyhow::Result<Vec<String>> {
     if !output.status.success() {
         bail!("mm hosts: {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    Ok(host_names(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The names `mm hosts` printed, one on a line. With no machine it prints a
+/// sentence there, and the app showed that as a machine.
+fn host_names(printed: &str) -> Vec<String> {
+    printed.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("no machines added")).map(String::from).collect()
 }
 
 /// Where this machine's node listens: manymux's own path, the same from every
@@ -267,6 +273,13 @@ mod tests {
         std::fs::write(&local, "").unwrap();
         assert!(available(&env));
         assert_eq!(mm_path(&env), Some(local));
+    }
+
+    #[test]
+    fn no_machines_added_is_not_a_machine() {
+        assert_eq!(host_names("no machines added; `mm add <ssh-host>`\n"), Vec::<String>::new());
+        assert_eq!(host_names("gmktec\nmac-mini\n"), ["gmktec", "mac-mini"]);
+        assert_eq!(host_names(""), Vec::<String>::new());
     }
 
     #[test]
