@@ -1220,8 +1220,11 @@ pub(crate) async fn update(repo: &Path) -> String {
     }
 }
 
-/// The worktree `<repo>-<branch>` next to `repo`, on `branch` (made from
-/// the main checkout's HEAD if new).
+/// The worktree `<repo>-<branch>` next to `repo`, on `branch`. A new branch
+/// starts from origin's main, not from the checkout's HEAD: a worktree is for
+/// a checkout where another agent works (D6), and that agent's commits that
+/// are not pushed yet would go into this branch, then into main at Accept.
+/// Without an origin it starts from HEAD.
 fn worktree(repo: &Path, branch: &str) -> anyhow::Result<PathBuf> {
     let name = repo.file_name().context("a repository folder")?.to_string_lossy().into_owned();
     let dir = repo.with_file_name(format!("{name}-{branch}"));
@@ -1233,13 +1236,21 @@ fn worktree(repo: &Path, branch: &str) -> anyhow::Result<PathBuf> {
         git.arg("-C").arg(repo);
         git
     };
-    let known = git().args(["rev-parse", "--verify", "--quiet"]).arg(format!("refs/heads/{branch}")).output()?.status.success();
+    let has =
+        |name: &str| -> anyhow::Result<bool> { Ok(git().args(["rev-parse", "--verify", "--quiet", name]).output()?.status.success()) };
     let mut add = git();
     add.args(["worktree", "add"]);
-    if known {
+    if has(&format!("refs/heads/{branch}"))? {
         add.arg(&dir).arg(branch);
     } else {
-        add.arg("-b").arg(branch).arg(&dir);
+        // No upstream: a plain `git push` there must not aim at main.
+        add.args(["--no-track", "-b", branch]).arg(&dir);
+        for start in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+            if has(start)? {
+                add.arg(start);
+                break;
+            }
+        }
     }
     let out = add.output()?;
     if !out.status.success() {
@@ -1530,6 +1541,43 @@ mod tests {
         std::fs::create_dir_all(&lone).unwrap();
         git(&lone, &["init", "-q"]);
         assert!(update(&lone).await.contains("not updated"));
+    }
+
+    /// D6: a new worktree has origin's main, and nothing that another agent
+    /// committed in the checkout and did not push.
+    #[tokio::test]
+    async fn a_new_worktree_starts_from_origins_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, clone, other) = (dir.path().join("origin"), dir.path().join("clone"), dir.path().join("other"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        let commit = |repo: &Path, file: &str| {
+            std::fs::write(repo.join(file), "x\n").unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", file]);
+        };
+        commit(&clone, "a.txt");
+        // No origin's main yet: from HEAD.
+        assert!(worktree(&clone, "task-1").unwrap().join("a.txt").exists());
+        git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        git(&clone, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        // Origin moves on; the agent in the checkout has a commit it did not push.
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        commit(&other, "landed.txt");
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        commit(&clone, "not-pushed.txt");
+        let said = update(&clone).await;
+        assert!(said.contains("not updated"), "{said}");
+        let tree = worktree(&clone, "task-2").unwrap();
+        assert!(tree.join("landed.txt").exists(), "it has origin's main");
+        assert!(!tree.join("not-pushed.txt").exists(), "not the other agent's commit");
+        let upstream = std::process::Command::new("git").arg("-C").arg(&tree).args(["rev-parse", "--abbrev-ref", "@{u}"]).output().unwrap();
+        assert!(!upstream.status.success(), "a plain push must not aim at main");
+        // Asked for again (a revision): the same worktree, with its work.
+        commit(&tree, "work.txt");
+        assert_eq!(worktree(&clone, "task-2").unwrap(), tree);
+        assert!(tree.join("work.txt").exists());
     }
 
     /// Accept's script on real repositories: done only when origin's main
