@@ -540,6 +540,32 @@ mod tests {
         assert!(board.repo_views(600 + FORGET).is_empty() && board.repos.len() == 1);
     }
 
+    /// E.T. sends and reads this (et-ios `App/Shared/BoardTypes.swift`).
+    #[test]
+    fn the_app_gets_plain_json() {
+        let mut board = Board::default();
+        for _ in 0..2 {
+            report(&mut board, "trigkey", vec![checkout("app", "a2")], 100);
+            report(&mut board, "mac", vec![Checkout { ahead: 1, behind: 2, ..checkout("app", "a2") }], 100);
+        }
+        let mut ask = |op: &str| {
+            let ask = serde_json::from_str(&format!(r#"{{"by":{{"kind":"you"}},"op":{op}}}"#)).unwrap();
+            serde_json::to_string(&board.apply(ask, "trigkey", 200).reply).unwrap()
+        };
+        assert_eq!(
+            ask(r#"{"op":"repos"}"#),
+            concat!(
+                r#"{"reply":"repos","repos":[{"name":"app","origin":"github.com/o/app","checkouts":["#,
+                r#"{"machine":"mac","name":"app","branch":"main","state":"split","text":"split: 1 commit here, 2 on origin","seen":100,"since":100,"fix":true},"#,
+                r#"{"machine":"trigkey","name":"app","branch":"main","state":"level","text":"level with origin","seen":100,"since":0,"fix":false}]}]}"#
+            )
+        );
+        assert_eq!(
+            ask(r#"{"op":"repos_fix","repo":"app","machine":"mac"}"#),
+            r#"{"reply":"started","id":1,"machine":"mac","session":"task-1"}"#
+        );
+    }
+
     #[test]
     fn fix_starts_one_agent_on_that_machine() {
         let mut board = Board::default();

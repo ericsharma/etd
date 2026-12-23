@@ -116,10 +116,12 @@ async fn a_push_on_one_machine_is_on_the_other_a_moment_later() {
     hub.sh("echo 1 > a; git add a; git commit -qm one; git push -q origin main").await;
     laptop.sh("git clone -q https://example.test/app.git").await;
 
-    // The laptop reports what it has; then the hub's etd runs. It fetches
-    // only at its start here: all that follows comes from the pushes.
-    assert!(laptop.sh("etd repos sync app").await.contains("no other machine has this repository"));
+    // The hub's etd runs, before another machine has said what it has. It
+    // fetches only at its start here: all that follows comes from the pushes.
     tokio::spawn(repos::run(hub.paths.clone(), hub.env.clone(), hub.home.clone(), Duration::from_millis(100), Duration::from_secs(3600)));
+    eventually("the hub's first round", async || hub.sh("etd repos sync app").await.contains("no other machine has this repository")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    laptop.sh("etd repos sync app").await;
     eventually("both are level", async || laptop.sh("etd repos").await == "app  level: hub, laptop").await;
 
     let head = "git rev-parse HEAD";
@@ -161,7 +163,7 @@ async fn a_push_on_one_machine_is_on_the_other_a_moment_later() {
     hub.sh("echo 5 > b; git add b; git commit -qm five; git push -q origin main").await;
     eventually("the Board shows it", async || hub.app("laptop").await.text == "1 commit behind, 1 file changed").await;
     assert!(hub.app("laptop").await.fix);
-    assert!(hub.sh("etd repos").await.contains("laptop: 1 commit behind, 1 file changed, since now"));
+    assert!(hub.sh("etd repos").await.contains("laptop: 1 commit behind, 1 file changed\n"));
     let start = r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s","cwd":"'"$PWD"'"}"#;
     let told = laptop.sh(&format!("echo '{start}' | MM_SESSION=new etd hook claude")).await;
     assert!(told.contains("not level with origin: 1 commit behind, 1 file changed"), "{told}");

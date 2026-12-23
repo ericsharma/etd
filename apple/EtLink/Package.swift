@@ -17,6 +17,8 @@ let package = Package(
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
+                // netdev reads the DNS servers with it on iOS.
+                .linkedLibrary("resolv"),
             ]
         ),
         .testTarget(name: "EtLinkTests", dependencies: ["EtLink"], swiftSettings: [.swiftLanguageMode(.v5)]),

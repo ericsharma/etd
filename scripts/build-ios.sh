@@ -37,4 +37,10 @@ rm -rf "$PKG/EtLinkFFI.xcframework"
 xcodebuild -create-xcframework "${args[@]}" -output "$PKG/EtLinkFFI.xcframework"
 mkdir -p "$PKG/Sources/EtLink"
 cp "$GEN/et_link.swift" "$PKG/Sources/EtLink/et_link.swift"
+
+# A static library does not say which system libraries it needs, so link it
+# once for iOS, as the app does: the package's tests, with the libraries that
+# Package.swift names.
+(cd "$PKG" && xcodebuild build-for-testing -quiet -scheme EtLink -destination 'generic/platform=iOS Simulator' \
+  ARCHS=arm64 -derivedDataPath "$ROOT/target/xcode")
 echo "OK: $PKG/EtLinkFFI.xcframework + Sources/EtLink/et_link.swift"

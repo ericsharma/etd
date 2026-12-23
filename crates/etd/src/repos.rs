@@ -4,9 +4,9 @@
 //!
 //! Every 5 minutes, and after a sleep, each machine looks at the repositories
 //! in its home folder that another machine has too (the Board's machine says
-//! which). Every 10 seconds it looks whether a ref of one of them moved: a
-//! push here goes to the Board's machine at once, which asks the others to
-//! fetch. So a push on one machine is on the others some 10 seconds later.
+//! which). Every 10 seconds it looks whether a ref in one moved: a push here
+//! goes to the Board's machine at once, which asks the others to fetch. So a
+//! push on one machine is on the others some 10 seconds later.
 //!
 //! A checkout moves only when it is on a branch that origin has, has no
 //! commits and no changed files of its own, and no agent is at work in it
@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context};
 use et_proto::board::{Caller, Op, Reply};
-use et_proto::repos::{origin_id, Checkout, RepoView, State};
+use et_proto::repos::{origin_id, Checkout, CheckoutView, RepoView, State};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -44,18 +44,20 @@ const FETCH_LIMIT: Duration = Duration::from_secs(60);
 const MOVE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Checkouts at the same time.
 const AT_ONCE: usize = 4;
+/// macOS asks the user before a program looks into one of these.
+const GUARDED: [&str; 7] = ["Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures"];
 
-/// The git repositories in `home`: `~/<name>` with a `.git` folder. A
-/// worktree has a file there: it is an agent's, and stays as it is.
-fn folders(home: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = std::fs::read_dir(home) else { return vec![] };
-    let mut found: Vec<(String, PathBuf)> = entries
+/// The git repositories in `home`, by name: `~/<name>` with a `.git` folder.
+/// A worktree has a file there: it is an agent's, and stays as it is.
+fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else { return BTreeMap::new() };
+    entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().join(".git").is_dir())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .collect();
-    found.sort();
-    found
+        .filter(|(name, _)| !(cfg!(target_os = "macos") && GUARDED.contains(&name.as_str())))
+        .filter(|(_, dir)| dir.join(".git").is_dir())
+        .collect()
 }
 
 /// Runs git in `dir`: what it printed, or git's reason. It asks nobody for a
@@ -330,17 +332,19 @@ impl Lock {
 }
 
 /// Until the daemon ends: a round with a fetch every `fetch_every` and after
-/// a sleep; in between, one for each checkout whose refs moved (a commit, a
-/// push, another branch).
+/// a sleep; in between, one for the checkouts whose refs moved (a commit, a
+/// push, another branch, a new clone).
 pub async fn run(paths: Paths, env: Env, home: PathBuf, look_every: Duration, fetch_every: Duration) {
+    // All of them, also those that no other machine has: one can have it now.
     let mut known: BTreeMap<String, Stamp> = BTreeMap::new();
     let mut next = Instant::now();
     let mut asleep = wake::Look::default();
     loop {
         tokio::time::sleep(look_every).await;
+        let stamps: BTreeMap<String, Stamp> = folders(&home).into_iter().map(|(name, dir)| (name, stamp(&dir))).collect();
         let ask = asleep.slept(wake::asleep()) || Instant::now() >= next;
-        let moved: Vec<String> =
-            known.iter().filter(|(name, was)| stamp(&home.join(name)) != **was).map(|(name, _)| name.clone()).collect();
+        let moved: Vec<String> = stamps.iter().filter(|(name, now)| known.get(*name) != Some(now)).map(|(name, _)| name.clone()).collect();
+        known = stamps;
         if !ask && moved.is_empty() {
             continue;
         }
@@ -348,16 +352,13 @@ pub async fn run(paths: Paths, env: Env, home: PathBuf, look_every: Duration, fe
             Ok(found) => {
                 if ask {
                     next = Instant::now() + fetch_every;
-                    known.clear();
                 }
-                // One that is not shared any more is not looked at.
-                known.retain(|name, _| !moved.contains(name));
+                // The fetch may have moved a ref after the stamp.
                 known.extend(found.into_iter().map(|(name, one)| (name, one.stamp)));
             }
             // No Board, or an etd there that does not know this yet.
             Err(e) => {
                 debug!("repos: {e:#}");
-                known.clear();
                 next = Instant::now() + RETRY.min(fetch_every);
             }
         }
@@ -455,11 +456,16 @@ pub(crate) fn table(repos: &[RepoView]) -> String {
         return "no repository is in the home folder of two or more machines\n".into();
     }
     let wide = repos.iter().map(|r| r.name.len()).max().unwrap_or(0);
+    // A machine that is off or asleep: its row is that old.
+    let old = |c: &CheckoutView| match crate::config::now_secs().saturating_sub(c.seen) {
+        0..900 => String::new(),
+        _ => format!(" (seen {})", board::ago(c.seen)),
+    };
     let mut out = String::new();
     for repo in repos {
         let name = |first: bool| if first { repo.name.as_str() } else { "" };
         if repo.checkouts.iter().all(|c| c.state == State::Level) {
-            let machines: Vec<&str> = repo.checkouts.iter().map(|c| c.machine.as_str()).collect();
+            let machines: Vec<String> = repo.checkouts.iter().map(|c| format!("{}{}", c.machine, old(c))).collect();
             out += &format!("{:wide$}  level: {}\n", repo.name, machines.join(", "));
             continue;
         }
@@ -472,9 +478,10 @@ pub(crate) fn table(repos: &[RepoView]) -> String {
             if !c.why.is_empty() {
                 line += &format!(" ({})", c.why);
             }
-            if c.since > 0 {
-                line += &format!(", since {}", board::ago(c.since));
+            if let Some(long) = board::ago(c.since).strip_suffix(" ago").filter(|_| c.since > 0) {
+                line += &format!(", for {long}");
             }
+            line += &old(c);
             if !c.agents.is_empty() {
                 line += &format!("; at work there: {}", c.agents.join(", "));
             }
@@ -494,7 +501,6 @@ pub(crate) fn table(repos: &[RepoView]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use et_proto::repos::CheckoutView;
 
     /// A home folder with `app`, a clone of an origin next to it, whose
     /// address looks like one that another machine can have too.
@@ -634,7 +640,7 @@ mod tests {
     async fn a_checkout_can_be_left_out() {
         let s = Setup::new();
         let app = s.dir.path().join("app");
-        assert!(folders(s.dir.path()).iter().any(|(name, _)| name == "app"));
+        assert!(folders(s.dir.path()).contains_key("app"));
         s.sh("app", "git config etd.sync off");
         assert_eq!(origin(&s.env, &app).await, None);
         s.sh("app", "git config etd.sync on");
@@ -642,11 +648,12 @@ mod tests {
         s.sh("app", "git remote set-url origin /srv/git/app.git");
         assert_eq!(origin(&s.env, &app).await, None, "a folder of this machine only");
         s.sh("app", "git worktree add -q --detach ../app-topic");
-        assert!(folders(s.dir.path()).iter().all(|(name, _)| name != "app-topic"), "a worktree is an agent's");
+        assert!(!folders(s.dir.path()).contains_key("app-topic"), "a worktree is an agent's");
     }
 
     #[test]
     fn the_table_is_short_when_all_is_level() {
+        let now = crate::config::now_secs();
         let c = |machine: &str, state, text: &str| CheckoutView {
             machine: machine.into(),
             name: "app".into(),
@@ -654,8 +661,8 @@ mod tests {
             state,
             text: text.into(),
             why: String::new(),
-            seen: 1,
-            since: 0,
+            seen: now,
+            since: if state == State::Level { 0 } else { now - 7300 },
             agents: vec![],
             task: None,
             fix: state != State::Level,
@@ -664,6 +671,11 @@ mod tests {
         let level = || c("mac", State::Level, "level with origin");
         assert_eq!(table(&[repo(vec![level(), c("nuc", State::Level, "")])]), "app  level: mac, nuc\n");
         let text = table(&[repo(vec![level(), c("nuc", State::Split, "split: 1 commit here, 2 on origin")])]);
-        assert!(text.starts_with("app  mac: level with origin\n     nuc: split: 1 commit here, 2 on origin\n`etd repos fix"), "{text}");
+        assert!(
+            text.starts_with("app  mac: level with origin\n     nuc: split: 1 commit here, 2 on origin, for 2 h\n`etd repos fix"),
+            "{text}"
+        );
+        let asleep = CheckoutView { seen: now - 86_400 * 3, ..level() };
+        assert_eq!(table(&[repo(vec![asleep, c("nuc", State::Level, "")])]), "app  level: mac (seen 3 d ago), nuc\n");
     }
 }
