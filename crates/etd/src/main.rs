@@ -460,6 +460,11 @@ async fn main() -> anyhow::Result<()> {
         ["install"] => service::install(&paths, true),
         ["install", "--no-service"] => service::install(&paths, false),
         ["uninstall"] => service::uninstall(),
+        // For manymux.service, not for people: not in the usage text.
+        ["node-ready", pid] => {
+            let pid = pid.parse().context("etd node-ready <pid>")?;
+            std::process::exit(service::node_ready(pid, std::time::Duration::from_secs(10)).await)
+        }
         ["join", url, rest @ ..] => {
             let name = match rest {
                 [] => tmux::host_name(),

@@ -269,6 +269,58 @@ async fn the_follower_starts_no_node() {
     assert!(!started, "the follower started a node");
 }
 
+/// The same for a peer's `Agent` on a machine whose node a service runs: etd
+/// waits for the service's node, and starts none (Board #113).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peers_agent_waits_for_the_services_node() {
+    let Some(real) = real_mm() else {
+        eprintln!("skipped: no `mm` on PATH");
+        return;
+    };
+    // `Node::start` waits for its socket, so the late node is started by hand.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("mm.sock");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    testing::script(&bin, "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
+    let service = if cfg!(target_os = "macos") {
+        dir.path().join("Library/LaunchAgents/org.example.manymux.plist")
+    } else {
+        dir.path().join(".config/systemd/user/manymux.service")
+    };
+    std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+    std::fs::write(&service, "").unwrap();
+    let mut env: etd::tmux::Env = std::env::vars().filter(|(k, _)| k != "TMUX" && k != "TMUX_PANE").collect();
+    env.insert("PATH".into(), format!("{}:{}", bin.display(), env["PATH"]));
+    env.insert("HOME".into(), dir.path().display().to_string());
+    env.remove("XDG_CONFIG_HOME");
+    env.insert("MM_CONFIG_DIR".into(), dir.path().join("config").display().to_string());
+    env.insert("XDG_STATE_HOME".into(), dir.path().join("state").display().to_string());
+    env.insert("ETD_MM_SOCKET".into(), socket.display().to_string());
+
+    let (hub, hub_files, _router) = etd_on(&MemoryLookup::new(), "hub", env.clone()).await;
+    let phone = SecretKey::generate();
+    network::admit(&Paths::at(hub_files.path().into()), hub.id(), phone.public(), "phone", Kind::Device).unwrap();
+    let client = Endpoint::builder(presets::Minimal).secret_key(phone).bind().await.unwrap();
+    let conn = client.connect(local_addr(&hub), ALPN).await.unwrap();
+
+    let peer = tokio::spawn(async move { agent_list(&conn, None).await });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let started = socket.exists();
+    if started {
+        let _ = Command::new(bin.join("mm")).arg("stop").envs(env.iter()).status();
+    }
+    assert!(!started, "a peer's agent started a node");
+    assert!(!peer.is_finished(), "the peer waits for the node");
+
+    let child = Command::new(bin.join("mm")).args(["daemon", "--no-notify"]).env("MM_SSH", "false").envs(env.iter()).spawn().unwrap();
+    let _node = Node { dir, child };
+    match peer.await.unwrap() {
+        Ok(manymux::proto::Response::Sessions(list)) => assert!(list.is_empty(), "{list:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The Logbook lists the sessions every 2 seconds. A node answers one
 /// request per connection, so each list must work, not only the first.
 #[tokio::test(flavor = "multi_thread")]

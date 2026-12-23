@@ -40,15 +40,68 @@ pub struct Service {
     /// Restart on any exit (etd), or only on a failure (the manymux node).
     pub always: bool,
     pub log: PathBuf,
+    /// The manymux node: the path of `etd`, for `etd node-ready`. The service
+    /// then owns the node's socket, see `systemd_unit` and `launchd_plist`.
+    pub node: Option<String>,
+}
+
+/// `etd node-ready`: the socket belongs to another process.
+pub const TAKEN: i32 = 75;
+
+/// Waits until this machine's manymux node listens and is the process `pid`.
+/// `ExecStartPost` of manymux.service runs it, so `systemctl --user restart
+/// manymux && mm checkpoint restore` finds the service's node and does not
+/// start another one. Returns the exit code: `TAKEN` only if another process
+/// holds the socket; any other failure must not stop the node.
+pub async fn node_ready(pid: i32, limit: Duration) -> i32 {
+    let socket = crate::mm::node_socket(&std::env::vars().collect());
+    let end = tokio::time::Instant::now() + limit;
+    let mut other = None;
+    while tokio::time::Instant::now() < end {
+        if let Ok(stream) = tokio::net::UnixStream::connect(&socket).await {
+            other = stream.peer_cred().ok().and_then(|c| c.pid());
+            if other == Some(pid) {
+                return 0;
+            }
+        }
+        // SAFETY: signal 0 only asks if the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    match other {
+        Some(other) => {
+            eprintln!("the manymux node on {} is process {other}, not this service's {pid}", socket.display());
+            TAKEN
+        }
+        None => {
+            eprintln!("no manymux node listens on {}", socket.display());
+            1
+        }
+    }
 }
 
 fn quote_systemd(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The manymux node's unit also has (flake.nix writes the same lines):
+/// - ExecStartPre `mm stop`: ends a node that an `mm` command started while
+///   the service was down. Without `--force` it leaves a node with sessions
+///   alone; the unit then tries again until that node is empty.
+/// - ExecStartPost `etd node-ready`: a start is done when this node listens.
+/// - no start limit: it never gives up on the socket.
 pub fn systemd_unit(s: &Service) -> String {
     let exec: Vec<String> = s.args.iter().map(|a| quote_systemd(a)).collect();
-    let mut text = format!("# {MARK}\n[Unit]\nDescription={}\n\n[Service]\nExecStart={}\n", s.description, exec.join(" "));
+    let (mut limit, mut pre, mut post) = ("", String::new(), String::new());
+    if let Some(etd) = &s.node {
+        limit = "StartLimitIntervalSec=0\n";
+        pre = format!("ExecStartPre=-{} stop\n", exec[0]);
+        post = format!("ExecStartPost=/bin/sh -c '\"$$0\" node-ready \"$$1\"; [ $$? != {TAKEN} ]' {} $MAINPID\n", quote_systemd(etd));
+    }
+    let mut text =
+        format!("# {MARK}\n[Unit]\nDescription={}\n{limit}\n[Service]\n{pre}ExecStart={}\n{post}", s.description, exec.join(" "));
     for (k, v) in &s.env {
         text.push_str(&format!("Environment={}\n", quote_systemd(&format!("{k}={v}"))));
     }
@@ -63,8 +116,15 @@ fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// `mm stop`, then the node in the same process: launchd has no ExecStartPre.
+const TAKE_OVER: &str = r#""$0" stop; exec "$0" "$@""#;
+
+/// The manymux node first ends an empty node that is in its way, as in
+/// `systemd_unit`; launchd starts it again until it owns the socket.
 pub fn launchd_plist(label: &str, s: &Service) -> String {
-    let args: String = s.args.iter().map(|a| format!("<string>{}</string>", xml_escape(a))).collect();
+    let wrap: &[&str] = if s.node.is_some() { &["/bin/sh", "-c", TAKE_OVER] } else { &[] };
+    let args: String =
+        wrap.iter().copied().chain(s.args.iter().map(String::as_str)).map(|a| format!("<string>{}</string>", xml_escape(a))).collect();
     let env: String = s.env.iter().map(|(k, v)| format!("<key>{}</key><string>{}</string>", xml_escape(k), xml_escape(v))).collect();
     let log = xml_escape(&s.log.display().to_string());
     format!(
@@ -327,6 +387,7 @@ pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
         env: etd_env,
         always: true,
         log: logs.join("etd.log"),
+        node: None,
     };
     let node = Service {
         description: "manymux node: persistent terminal sessions (MM_SSH=etd-ssh)".into(),
@@ -334,6 +395,7 @@ pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
         env: vec![("MM_SSH".into(), etd_ssh.display().to_string())],
         always: false,
         log: logs.join("manymux-daemon.log"),
+        node: Some(exe.display().to_string()),
     };
     let ours = if cfg!(target_os = "macos") { plist_path(MM_LABEL)? } else { unit_dir()?.join(MM_UNIT) };
     let start_node = if node_running() && !written_by_etd(&ours) {
@@ -549,6 +611,7 @@ mod tests {
             env: vec![("MM_SSH".into(), "/home/a b/.local/bin/etd-ssh".into())],
             always: false,
             log: "/tmp/x.log".into(),
+            node: None,
         }
     }
 
@@ -588,6 +651,26 @@ mod tests {
         assert!(plist.contains("<key>MM_SSH</key><string>/home/a b/.local/bin/etd-ssh</string>"));
         assert!(plist.contains(MARK));
         assert!(!plist.contains("a&b"));
+    }
+
+    /// The node's service takes its socket back (Board #113); etd's has none of it.
+    #[test]
+    fn the_nodes_service_owns_its_socket() {
+        let mut s = service();
+        assert!(!systemd_unit(&s).contains("ExecStartP") && !systemd_unit(&s).contains("StartLimit"));
+        assert!(!launchd_plist(MM_LABEL, &s).contains("/bin/sh"));
+        s.node = Some("/home/a b/.local/bin/etd".into());
+        let unit = systemd_unit(&s);
+        assert!(unit.contains("ExecStartPre=-\"/home/a b/.local/bin/mm\" stop\nExecStart="));
+        assert!(unit.contains(" node-ready ") && unit.contains(" \"/home/a b/.local/bin/etd\" $MAINPID\n"));
+        assert!(unit.contains("StartLimitIntervalSec=0\n\n[Service]"));
+        assert_eq!(service_env(&unit), s.env);
+        let plist = launchd_plist(MM_LABEL, &s);
+        assert!(plist.contains("<string>/bin/sh</string><string>-c</string>"));
+        assert!(
+            plist.contains("</string><string>/home/a b/.local/bin/mm</string><string>daemon</string><string>--no-notify</string></array>")
+        );
+        assert_eq!(service_env(&plist), s.env);
     }
 
     /// An update reads the settings back from what it wrote before.

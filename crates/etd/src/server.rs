@@ -727,9 +727,12 @@ async fn serve_stream(
         Request::Pair { .. } => Response::Paired { host_name: tmux::host_name() },
         Request::Exec { script } => ops::exec(&state.env, &script).await,
         Request::Upload { path, len } => ops::upload(&state.env, &path, len, &mut recv).await,
-        Request::Agent { host: None } => {
-            return pipe(state, mm::agent_local(&state.env), Response::AgentStarted, "mm agent on this machine", send, recv).await
-        }
+        Request::Agent { host: None } => match mm::wait_for_service(&state.env).await {
+            Ok(()) => {
+                return pipe(state, mm::agent_local(&state.env), Response::AgentStarted, "mm agent on this machine", send, recv).await
+            }
+            Err(e) => Response::Error(format!("{e:#}")),
+        },
         // Another machine of the network: sent on over iroh.
         request @ (Request::Agent { host: Some(_) } | Request::ExecOn { .. }) => {
             return local::forward(request, recv, send, state.endpoint(), &state.paths, &state.connections).await

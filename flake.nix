@@ -281,12 +281,22 @@
                       Unit = {
                         Description = "manymux node: persistent terminal sessions";
                         # A restart ends every session on this machine. Never on a
-                        # deploy; pick up a new mm by hand (`mm update --keep-sessions`).
+                        # deploy; pick up a new mm with `systemctl --user restart manymux`.
                         X-RestartIfChanged = false;
+                        # Never give up on the socket (see ExecStartPre).
+                        StartLimitIntervalSec = 0;
                       };
                       Service = {
+                        # Any `mm` command starts a node when none listens. One
+                        # that did so while this unit was down holds the socket:
+                        # end it if it has no sessions, else fail and try again.
+                        ExecStartPre = "-${mm} stop";
                         # --no-notify: etd sends bells on (ETD_NOTIFY_COMMAND).
                         ExecStart = "${mm} daemon --no-notify";
+                        # Started = this node listens, so that `systemctl --user
+                        # restart manymux && mm checkpoint restore` is safe. 75:
+                        # another process has the socket (service.rs, the same).
+                        ExecStartPost = "${pkgs.runtimeShell} -c '\"$$0\" node-ready \"$$1\"; [ $$? != 75 ]' ${lib.getExe cfg.package} $MAINPID";
                         Environment = [ "MM_SSH=${etdSsh}" ];
                         Restart = "on-failure";
                         RestartSec = 2;
@@ -298,7 +308,11 @@
                     launchd.agents.manymux = {
                       enable = true;
                       config = {
+                        # launchd has no ExecStartPre: see the systemd unit.
                         ProgramArguments = [
+                          "/bin/sh"
+                          "-c"
+                          "\"$0\" stop; exec \"$0\" \"$@\""
                           mm
                           "daemon"
                           "--no-notify"

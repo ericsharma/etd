@@ -65,6 +65,42 @@ pub async fn node_running(env: &Env) -> bool {
     tokio::net::UnixStream::connect(node_socket(env)).await.is_ok()
 }
 
+/// How long a node's service may take to start again: a node that stops gives
+/// its sessions a few seconds to end.
+const SERVICE_START: Duration = Duration::from_secs(10);
+
+/// A service runs this machine's node: manymux.service (Nix, `etd install`,
+/// `mm service install`), or a launchd agent with manymux in its name.
+fn has_service(env: &Env) -> bool {
+    let Some(home) = env.get("HOME").map(PathBuf::from) else { return false };
+    if cfg!(target_os = "macos") {
+        let Ok(agents) = std::fs::read_dir(home.join("Library/LaunchAgents")) else { return false };
+        return agents.flatten().any(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            name.contains("manymux") && name.ends_with(".plist")
+        });
+    }
+    let config = env.get("XDG_CONFIG_HOME").filter(|d| !d.is_empty()).map_or_else(|| home.join(".config"), PathBuf::from);
+    [config, "/etc".into()].iter().any(|dir| dir.join("systemd/user/manymux.service").exists())
+}
+
+/// Before `mm agent`, which starts a node when none answers. Where a service
+/// runs the node, that second node would take the socket and live in etd's
+/// service (Board #113), so wait for the service's node instead.
+pub async fn wait_for_service(env: &Env) -> anyhow::Result<()> {
+    let end = tokio::time::Instant::now() + SERVICE_START;
+    while !node_running(env).await {
+        if !has_service(env) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= end {
+            bail!("the manymux service on this machine does not run (its node does not answer)");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 /// `mm` is installed (`mm_path`).
 pub fn available(env: &Env) -> bool {
     mm_path(env).is_some()
@@ -81,6 +117,7 @@ pub fn agent_local(env: &Env) -> Command {
 /// clients' sizes, so attaching at the size it has already changes nothing:
 /// list it for its size, attach at that size, type, detach.
 pub async fn type_into(env: &Env, name: &str, text: &str) -> anyhow::Result<()> {
+    wait_for_service(env).await?;
     let (_list, mut stdin, mut reader) = agent(env)?;
     mp::write_msg(&mut stdin, tag::REQUEST, &mp::Request::List).await?;
     let size = match answer(&mut reader).await? {
