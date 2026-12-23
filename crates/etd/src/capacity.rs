@@ -291,11 +291,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_keychain_answers_or_says_why() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let security = dir.path().join("security");
-        std::fs::write(&security, "#!/bin/sh\neval \"$ANSWER\"\n").unwrap();
-        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::script(dir.path(), "security", "eval \"$ANSWER\"");
         let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
         let ask = |answer: &str| {
             let env: Env = [("PATH".to_string(), path.clone()), ("ANSWER".to_string(), answer.to_string())].into_iter().collect();

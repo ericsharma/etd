@@ -78,14 +78,8 @@ async fn version(path: &Path, args: &[String], env: &Env) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::script;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn script(dir: &Path, name: &str, body: &str) {
-        let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
 
     #[tokio::test]
     async fn finds_agents_on_the_path_with_their_versions() {

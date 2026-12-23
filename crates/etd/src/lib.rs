@@ -25,5 +25,7 @@ pub mod portmap;
 pub mod proxy;
 pub mod server;
 pub mod service;
+#[cfg(test)]
+mod testing;
 pub mod tmux;
 pub mod udp;

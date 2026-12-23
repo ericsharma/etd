@@ -473,6 +473,9 @@ mod tests {
         let incoming = accepting.await.unwrap();
 
         let outgoing = sender.import(std::slice::from_ref(&original)).await.unwrap();
+        // The receiver keeps its copy until this tag goes: a collection may
+        // run at any moment, also between a delivery and the look at the store.
+        receiver.store().tags().set("test", HashAndFormat::hash_seq(outgoing.hash())).await.unwrap();
         sender.serve_on(&conn);
         let downloads = dir.path().join("etd-downloads");
         let paths = deliver(&receiver, &incoming, outgoing.hash(), &downloads, &mut tokio::io::sink()).await.unwrap();
@@ -491,21 +494,23 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         assert!(deliver(&receiver, &incoming, hash, other.path(), &mut tokio::io::sink()).await.is_err());
 
-        let big_in_store = |store: &str| {
-            et_proto::files::walk(&dir.path().join(store))
-                .unwrap()
-                .iter()
-                .filter(|p| std::fs::metadata(p).unwrap().len() >= 3_000_000)
-                .count()
+        // An error: a file went away during the look.
+        let big_in_store = |store: &str| -> anyhow::Result<usize> {
+            let mut big = 0;
+            for path in et_proto::files::walk(&dir.path().join(store))? {
+                big += usize::from(std::fs::metadata(path)?.len() >= 3_000_000);
+            }
+            Ok(big)
         };
-        assert_eq!(big_in_store("b"), 1, "the receiver's store holds its copy");
+        assert_eq!(big_in_store("b").unwrap(), 1, "the receiver's store holds its copy");
+        receiver.store().tags().delete("test").await.unwrap();
         // Look until a collection ran: a busy machine (the whole suite at
         // once) can take much longer than a few intervals.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while big_in_store("b") > 0 && tokio::time::Instant::now() < deadline {
+        while !matches!(big_in_store("b"), Ok(0)) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(gc).await;
         }
-        assert_eq!(big_in_store("b"), 0, "garbage collection did not run in 30 s");
+        assert_eq!(big_in_store("b").unwrap(), 0, "garbage collection did not run in 30 s");
         assert_eq!(std::fs::read(&original).unwrap(), data, "the sender's original changed");
         assert_eq!(std::fs::read(downloads.join("report.bin")).unwrap(), data, "the delivered copy changed");
     }
