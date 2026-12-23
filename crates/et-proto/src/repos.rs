@@ -19,6 +19,10 @@ const FORGET: u64 = 14 * 86_400;
 /// An agent that ended its turn may have a build that still runs, or get its
 /// next prompt: it counts as at work for this long.
 const QUIET: u64 = 10 * 60;
+/// A machine tells the Board every 5 minutes how its checkouts stand. One
+/// that was silent for this long is off or asleep: its rows are old, and no
+/// agent can start there.
+pub const AWAY: u64 = 15 * 60;
 
 /// How a repository's folder `~/<name>` stands to its origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,7 +333,7 @@ impl Board {
             why: c.why.clone(),
             seen: m.seen,
             since: kept.since,
-            fix: stuck && agents.is_empty() && task.is_none() && session_ok(&c.name),
+            fix: stuck && agents.is_empty() && task.is_none() && session_ok(&c.name) && now.saturating_sub(m.seen) < AWAY,
             agents,
             task,
         })
@@ -359,6 +363,9 @@ impl Board {
         let (view, checkout) = found.ok_or_else(|| format!("{on} has no checkout {name} (`etd repos`)"))?;
         if view.state == State::Level {
             return Err(format!("{name} on {on} is level with origin"));
+        }
+        if now.saturating_sub(view.seen) >= AWAY {
+            return Err(format!("{on} is off or asleep: no agent can start there now"));
         }
         if let Some(agent) = view.agents.first() {
             return Err(format!("{agent} is at work in ~/{name} on {on}: tell it (`etd tell {agent} \"…\"`)"));
@@ -585,6 +592,9 @@ mod tests {
         assert!(error(fix(&mut board, agent, "mac")).contains("only the owner"));
         assert!(error(fix(&mut board, you(), "trigkey")).contains("is level"));
         assert!(error(fix(&mut board, you(), "nowhere")).contains("no checkout"));
+        let late = crate::board::Ask { by: you(), op: Op::ReposFix { repo: "app".into(), machine: "mac".into() } };
+        assert!(error(board.apply(late, "trigkey", 100 + AWAY)).contains("off or asleep"));
+        assert!(!board.repo_views(100 + AWAY)[0].checkouts[0].fix && board.repo_views(99 + AWAY)[0].checkouts[0].fix);
         assert!(board.tasks.is_empty());
 
         let out = fix(&mut board, you(), "mac");

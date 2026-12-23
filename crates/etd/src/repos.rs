@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context};
 use et_proto::board::{Caller, Op, Reply};
-use et_proto::repos::{origin_id, Checkout, CheckoutView, RepoView, State};
+use et_proto::repos::{origin_id, Checkout, CheckoutView, RepoView, State, AWAY};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -456,9 +456,8 @@ pub(crate) fn table(repos: &[RepoView]) -> String {
         return "no repository is in the home folder of two or more machines\n".into();
     }
     let wide = repos.iter().map(|r| r.name.len()).max().unwrap_or(0);
-    // A machine that is off or asleep: its row is that old.
     let old = |c: &CheckoutView| match crate::config::now_secs().saturating_sub(c.seen) {
-        0..900 => String::new(),
+        0..AWAY => String::new(),
         _ => format!(" (seen {})", board::ago(c.seen)),
     };
     let mut out = String::new();
