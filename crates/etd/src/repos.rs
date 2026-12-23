@@ -102,8 +102,13 @@ async fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Result<St
         return Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string());
     }
     let said = String::from_utf8_lossy(&out.stderr);
-    let reason = said.lines().map(str::trim).find(|l| l.starts_with("error:") || l.starts_with("fatal:")).or(said.lines().next());
-    let reason = reason.unwrap_or_default().trim_start_matches("error:").trim_start_matches("fatal:").trim();
+    let mut lines = said.lines().map(str::trim);
+    let reason = lines.find(|l| l.starts_with("error:") || l.starts_with("fatal:")).or(said.lines().next());
+    let mut reason = reason.unwrap_or_default().trim_start_matches("error:").trim_start_matches("fatal:").trim().to_string();
+    // "… files would be overwritten by merge:", and the files below it.
+    if let (true, Some(file)) = (reason.ends_with(':'), lines.next()) {
+        reason += &format!(" {file}");
+    }
     Err(if reason.is_empty() { format!("git {} failed", args[0]) } else { reason.chars().take(200).collect() })
 }
 
@@ -167,7 +172,7 @@ async fn look(env: &Env, name: &str, dir: &Path) -> Local {
     let status = match git(env, dir, &args, LOOK_LIMIT).await {
         Ok(status) => status,
         Err(why) => {
-            found.checkout.why = why;
+            (found.checkout.blind, found.checkout.why) = (true, why);
             return found;
         }
     };
@@ -206,15 +211,29 @@ async fn fetch(env: &Env, dir: &Path) -> Result<String, String> {
     git(env, dir, &["fetch", "--quiet", "--no-write-fetch-head", "--no-auto-maintenance", "origin"], FETCH_LIMIT).await
 }
 
+/// `look`, with `ask` after a fetch. A checkout that cannot ask origin is blind.
+async fn see(env: &Env, name: &str, dir: &Path, ask: bool) -> Local {
+    let fetched = if ask { fetch(env, dir).await } else { Ok(String::new()) };
+    let mut found = look(env, name, dir).await;
+    let c = &mut found.checkout;
+    if let (Err(why), false) = (fetched, c.branch.is_empty()) {
+        c.blind = true;
+        if c.why.is_empty() {
+            c.why = why;
+        }
+    }
+    found
+}
+
 /// Moves `dir` forward to origin's commit, and its submodules to the commits
 /// it then names, if nothing in it can be lost (`Checkout::may_move`). `found`
 /// is the look at it. How it stands after.
 async fn forward(env: &Env, dir: &Path, found: Local) -> Local {
     let before = &found.checkout;
-    if !before.may_move() && !(before.state() == State::Level && found.old_submodule) {
+    if !before.may_move() && !(matches!(before.state(), State::Level | State::Blind) && found.old_submodule) {
         return found;
     }
-    let mut why = String::new();
+    let mut why = before.why.clone();
     if before.behind > 0 {
         // git too refuses when it would overwrite a file, also an ignored one.
         let merge = ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--quiet", &before.tip];
@@ -231,6 +250,7 @@ async fn forward(env: &Env, dir: &Path, found: Local) -> Local {
     }
     let mut after = look(env, &before.name, dir).await;
     after.moved = before.behind;
+    after.checkout.blind |= before.blind;
     if after.checkout.why.is_empty() {
         after.checkout.why = why;
     }
@@ -266,11 +286,7 @@ async fn round(
         let (env, dir, turns) = (env.clone(), home.join(&name), turns.clone());
         set.spawn(async move {
             let _turn = turns.acquire().await;
-            let fetched = if ask { fetch(&env, &dir).await } else { Ok(String::new()) };
-            let mut found = look(&env, &name, &dir).await;
-            if let (Err(why), true) = (fetched, found.checkout.why.is_empty()) {
-                found.checkout.why = format!("fetch: {why}");
-            }
+            let found = see(&env, &name, &dir, ask).await;
             (name, found)
         });
     }
@@ -378,7 +394,7 @@ pub async fn not_level(cwd: &str) -> Option<String> {
     let env: Env = std::env::vars().collect();
     origin(&env, dir).await?;
     let c = look(&env, &dir.file_name()?.to_string_lossy(), dir).await.checkout;
-    (c.state() != State::Level).then(|| c.text())
+    (c.state() != State::Level && !c.blind).then(|| c.text())
 }
 
 pub const USAGE: &str = "\
@@ -546,8 +562,7 @@ mod tests {
         async fn sync(&self) -> (Checkout, u32) {
             let dir = self.dir.path().join("app");
             assert_eq!(origin(&self.env, &dir).await.unwrap(), "example.test/app");
-            fetch(&self.env, &dir).await.unwrap();
-            let after = forward(&self.env, &dir, look(&self.env, "app", &dir).await).await;
+            let after = forward(&self.env, &dir, see(&self.env, "app", &dir, true).await).await;
             (after.checkout, after.moved)
         }
 
@@ -570,7 +585,7 @@ mod tests {
         s.sh("app", "echo mine > c");
         s.push("c");
         let (c, _) = s.sync().await;
-        assert!(c.state() == State::Behind && c.why.contains("untracked working tree files would be overwritten"), "{c:?}");
+        assert!(c.state() == State::Behind && c.why.ends_with("untracked working tree files would be overwritten by merge: c"), "{c:?}");
         assert_eq!(s.sh("app", "cat c"), "mine");
         // An ignored one too: git alone would overwrite it without a word.
         s.sh("app", "echo c > .git/info/exclude");
@@ -598,6 +613,26 @@ mod tests {
         assert_eq!(s.sync().await.0.text(), "branch side is not on origin");
         s.sh("app", "git checkout -q --detach");
         assert_eq!(s.sync().await.0.text(), "on no branch");
+    }
+
+    #[tokio::test]
+    async fn a_checkout_that_cannot_ask_origin_is_not_level() {
+        let s = Setup::new();
+        s.push("a");
+        s.sh("app", "git fetch -q");
+        s.push("a");
+        s.sh(".", "mv app.git away.git");
+        // It moves to what it knows, and says that this can be old.
+        let (c, moved) = s.sync().await;
+        assert_eq!((c.state(), c.text().as_str(), moved), (State::Blind, "cannot fetch from origin", 1));
+        assert!(c.why.contains("does not appear to be a git repository"), "{c:?}");
+        s.sh(".", "mv away.git app.git");
+        let (c, moved) = s.sync().await;
+        assert_eq!((c.state(), c.why.as_str(), moved), (State::Level, "", 1));
+
+        s.sh("app", "echo broken > .git/index");
+        let c = look(&s.env, "app", &s.dir.path().join("app")).await.checkout;
+        assert_eq!((c.state(), c.text().as_str(), c.why.is_empty()), (State::Blind, "git cannot read it", false));
     }
 
     #[tokio::test]

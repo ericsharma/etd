@@ -43,7 +43,11 @@ pub struct Checkout {
     /// Tracked files with changes.
     #[serde(default)]
     pub changed: u32,
-    /// Why git did not move it forward, or empty.
+    /// The machine could not ask origin (no login there, for example), so the
+    /// rest is what it last knew. Without a branch: git failed in the folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blind: bool,
+    /// Why git did not move it forward, or why it is blind; or empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
 }
@@ -60,6 +64,8 @@ pub enum State {
     Changed,
     /// It is on no branch, or on one that origin does not have.
     OffOrigin,
+    /// Level with what the machine last knew of origin, which it cannot ask.
+    Blind,
     Behind,
     Level,
 }
@@ -74,8 +80,10 @@ impl Checkout {
             (true, true) => State::Split,
             (true, false) => State::Unpushed,
             _ if self.changed > 0 => State::Changed,
+            _ if self.blind && self.branch.is_empty() => State::Blind,
             _ if self.tip.is_empty() => State::OffOrigin,
             (false, true) => State::Behind,
+            (false, false) if self.blind => State::Blind,
             (false, false) => State::Level,
         }
     }
@@ -84,6 +92,7 @@ impl Checkout {
     pub fn text(&self) -> String {
         let mut parts = vec![];
         match (self.ahead, self.behind) {
+            _ if self.blind && self.branch.is_empty() => parts.push("git cannot read it".to_string()),
             _ if self.branch.is_empty() => parts.push("on no branch".to_string()),
             _ if self.tip.is_empty() => parts.push(format!("branch {} is not on origin", self.branch)),
             (0, 0) => {}
@@ -93,6 +102,9 @@ impl Checkout {
         }
         if self.changed > 0 {
             parts.push(format!("{} changed", count(self.changed, "file")));
+        }
+        if self.blind && !self.branch.is_empty() {
+            parts.push("cannot fetch from origin".into());
         }
         if parts.is_empty() {
             return "level with origin".into();
@@ -319,7 +331,7 @@ impl Board {
         let task = self.tasks.iter().find(|t| !t.status.closed() && t.refs.contains(&reference)).map(|t| t.id);
         let state = c.state();
         let stuck = match state {
-            State::Level => false,
+            State::Level | State::Blind => false,
             // It moves at the machine's next look, unless git refused.
             State::Behind => !c.why.is_empty(),
             _ => true,
@@ -333,7 +345,8 @@ impl Board {
             why: c.why.clone(),
             seen: m.seen,
             since: kept.since,
-            fix: stuck && agents.is_empty() && task.is_none() && session_ok(&c.name) && now.saturating_sub(m.seen) < AWAY,
+            // Without origin the agent could not push either.
+            fix: stuck && !c.blind && agents.is_empty() && task.is_none() && session_ok(&c.name) && now.saturating_sub(m.seen) < AWAY,
             agents,
             task,
         })
@@ -366,6 +379,9 @@ impl Board {
         }
         if now.saturating_sub(view.seen) >= AWAY {
             return Err(format!("{on} is off or asleep: no agent can start there now"));
+        }
+        if checkout.blind {
+            return Err(format!("{name} on {on}: {} ({}); an agent could not push", checkout.text(), checkout.why));
         }
         if let Some(agent) = view.agents.first() {
             return Err(format!("{agent} is at work in ~/{name} on {on}: tell it (`etd tell {agent} \"…\"`)"));
@@ -468,6 +484,11 @@ mod tests {
         assert_eq!(said(c(1, 2, 3)), (State::Split, "split: 1 commit here, 2 on origin, 3 files changed".into(), false));
         assert_eq!(said(Checkout { tip: String::new(), ..c(0, 0, 0) }).1, "branch main is not on origin");
         assert_eq!(said(Checkout { tip: String::new(), branch: String::new(), ..c(0, 0, 0) }).1, "on no branch");
+        // A machine that cannot ask origin is not level with it.
+        let blind = |c: Checkout| said(Checkout { blind: true, ..c });
+        assert_eq!(blind(c(0, 0, 0)), (State::Blind, "cannot fetch from origin".into(), false));
+        assert_eq!(blind(c(1, 0, 0)), (State::Unpushed, "1 commit not pushed, cannot fetch from origin".into(), false));
+        assert_eq!(blind(Checkout::default()), (State::Blind, "git cannot read it".into(), false));
     }
 
     #[test]
@@ -595,6 +616,10 @@ mod tests {
         let late = crate::board::Ask { by: you(), op: Op::ReposFix { repo: "app".into(), machine: "mac".into() } };
         assert!(error(board.apply(late, "trigkey", 100 + AWAY)).contains("off or asleep"));
         assert!(!board.repo_views(100 + AWAY)[0].checkouts[0].fix && board.repo_views(99 + AWAY)[0].checkouts[0].fix);
+        report(&mut board, "mac", vec![Checkout { blind: true, why: "no login".into(), ..changed.clone() }], 100);
+        assert!(error(fix(&mut board, you(), "mac")).contains("cannot fetch from origin (no login)"));
+        assert!(!board.repo_views(100)[0].checkouts[0].fix);
+        report(&mut board, "mac", vec![changed.clone()], 100);
         assert!(board.tasks.is_empty());
 
         let out = fix(&mut board, you(), "mac");
