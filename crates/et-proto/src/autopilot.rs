@@ -448,7 +448,7 @@ impl Board {
             return Err(format!("{machine} is off or asleep: no report in the last 20 min"));
         }
         if !cap.error.is_empty() {
-            return Err(format!("{machine} starts no agent: {}", cap.error));
+            return Err(format!("{machine} starts no agent now: etd cannot read its Claude usage ({})", cap.error));
         }
         if let Room::Paused { why, .. } = self.room(machine, now) {
             return Err(format!("{machine} starts no agent now: {why}"));

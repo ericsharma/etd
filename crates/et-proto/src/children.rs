@@ -481,6 +481,8 @@ mod tests {
         assert!(refused(&mut board, "etd", "gmktec", NOW + 3600).contains("off or asleep"));
         report(&mut board, "gmktec", 95.0, NOW);
         assert!(refused(&mut board, "etd", "gmktec", NOW).contains("5-hour window 95 % used"));
+        board.autopilot.machines.get_mut("gmktec").unwrap().error = "Rate limited".into();
+        assert!(refused(&mut board, "etd", "gmktec", NOW).contains("cannot read its Claude usage (Rate limited)"));
         board.autopilot.machines.get_mut("trigkey").unwrap().projects.clear();
         assert!(refused(&mut board, "etd", "", NOW).contains("no repository ~/etd on trigkey"), "default: the parent's machine");
         report(&mut board, "gmktec", 10.0, NOW);
