@@ -531,15 +531,18 @@ mod tests {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
     }
 
-    /// A port that refuses while the socket is kept: bound, but it never
-    /// listens. A dropped listener is not enough: a program that another test
-    /// starts at that moment has a copy of it until its exec, and the port
-    /// still answers.
-    fn refusing() -> (tokio::net::TcpSocket, u16) {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        (socket, port)
+    /// A port that refuses while the sockets are kept: that of the client end
+    /// of a connection. It never listens, and no other socket gets it.
+    /// A dropped listener is not enough: a program that another test starts
+    /// at that moment has a copy of it until its exec, and the port still
+    /// answers. A bound socket that never listens is not either: macOS drops
+    /// the SYN, so the connect waits and counts as a miss.
+    fn refusing() -> ((std::net::TcpStream, std::net::TcpStream), u16) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let port = client.local_addr().unwrap().port();
+        ((client, server), port)
     }
 
     #[tokio::test]
