@@ -30,6 +30,7 @@ n0-future = "0.3"
 
 [dev-dependencies]
 etd = { path = "../etd" }
+libc = "0.2"
 tempfile = "3"
 n0-future = "0.3"
 # A relay in the tests (tests/support/relay.rs).

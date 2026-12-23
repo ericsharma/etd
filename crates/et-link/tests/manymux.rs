@@ -6,6 +6,7 @@
 //! is never reached. No paste:
 //! manymux writes pasted files under `/tmp/manymux-<uid>` whatever the socket.
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -40,7 +41,17 @@ impl Node {
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         testing::script(&bin, "mm", &format!("exec '{}' --socket '{}' \"$@\"", real.display(), socket.display()));
-        let child = Command::new(bin.join("mm"))
+        let mut node = Command::new(bin.join("mm"));
+        // A test run started with SIGHUP ignored (nohup) hands that on to the
+        // node and its sessions, and `mm_kill` (a SIGHUP) could not end them.
+        // SAFETY: signal is async-signal-safe.
+        unsafe {
+            node.pre_exec(|| match libc::signal(libc::SIGHUP, libc::SIG_DFL) {
+                libc::SIG_ERR => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let child = node
             .args(["daemon", "--no-notify"])
             .envs(Self::env_of(dir.path()))
             // The node never reaches the machine it watches (fakehost).

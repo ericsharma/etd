@@ -1010,6 +1010,7 @@ dependencies = [
  "iroh",
  "iroh-blobs",
  "iroh-relay",
+ "libc",
  "manymux",
  "n0-future",
  "serde",
