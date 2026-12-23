@@ -327,7 +327,7 @@ pub fn manager(exe: &Path) -> &'static str {
 /// On a Mac where that login item is loaded, `etd install` does the same: a
 /// second etd cannot start next to it and would be restarted for ever.
 pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
-    let app = if cfg!(target_os = "macos") && with_service { app_service(launchd_loaded) } else { None };
+    let app = if cfg!(target_os = "macos") && with_service { app_service(launchd_works) } else { None };
     let with_service = with_service && app.is_none();
     let exe = std::env::current_exe()?.canonicalize()?;
     if exe.starts_with("/nix/store") {
@@ -467,8 +467,8 @@ pub fn install(paths: &Paths, with_service: bool) -> anyhow::Result<()> {
 }
 
 /// The label under which E.T. for macOS runs etd, if it does.
-fn app_service(loaded: impl Fn(&str) -> bool) -> Option<&'static str> {
-    APP_LABELS.into_iter().find(|label| loaded(label))
+fn app_service(works: impl Fn(&str) -> bool) -> Option<&'static str> {
+    APP_LABELS.into_iter().find(|label| works(label))
 }
 
 /// The settings of an `etd install` service that E.T.'s etd does not have
@@ -493,8 +493,24 @@ fn remove_second_service() -> anyhow::Result<()> {
 }
 
 fn launchd_loaded(label: &str) -> bool {
-    let target = format!("gui/{}/{label}", uid());
-    Command::new("launchctl").args(["print", &target]).output().is_ok_and(|o| o.status.success())
+    launchd_print(label).is_some()
+}
+
+/// Loaded, and launchd can start its program. E.T.'s login item stays loaded
+/// when macOS lost the app behind it (Board #104): no etd of E.T.'s runs then,
+/// and removing the one of `etd install` would leave the Mac without any.
+fn launchd_works(label: &str) -> bool {
+    launchd_print(label).is_some_and(|job| can_start(&job))
+}
+
+/// `launchctl print` of a label, if it is loaded.
+fn launchd_print(label: &str) -> Option<String> {
+    let out = Command::new("launchctl").args(["print", &format!("gui/{}/{label}", uid())]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn can_start(job: &str) -> bool {
+    !job.lines().any(|line| line.trim() == "job state = spawn failed")
 }
 
 /// Writes the unit. etd restarts; the manymux node only starts if it is
@@ -623,6 +639,16 @@ mod tests {
         for label in APP_LABELS {
             assert_eq!(app_service(|l| l == label || l == ETD_LABEL), Some(label));
         }
+    }
+
+    #[test]
+    fn an_app_login_item_that_cannot_start_is_not_an_etd() {
+        // `launchctl print` on a Mac whose E.T. login item lost its app.
+        let broken = "gui/501/xyz.ericsharma.et.etd = {\n\tstate = spawn scheduled\n\truns = 13068\n\tlast exit code = 78: EX_CONFIG\n\tjob state = spawn failed\n}\n";
+        assert!(!can_start(broken));
+        assert!(can_start("gui/501/xyz.ericsharma.et.etd = {\n\tstate = running\n\tpid = 812\n\tjob state = running\n}\n"));
+        // It waits for its turn next to the etd of `etd install`: it can start.
+        assert!(can_start("gui/501/xyz.ericsharma.et.etd = {\n\tstate = spawn scheduled\n\tlast exit code = 1\n\tjob state = exited\n}\n"));
     }
 
     #[test]
