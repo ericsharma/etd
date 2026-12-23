@@ -56,6 +56,8 @@ usage:
                                the Board: tasks and messages for you and the AI agents of the
                                network (et-ios docs/PLAN-board.md), and Autopilot: idle machines
                                take approved tasks (PLAN-autopilot.md); `etd task help` for more
+  etd repos [sync|fix]         keeps each repository level on all your machines: how far each
+                               checkout is from origin; `etd repos help` for more
   etd hook install|uninstall   Claude Code hooks that show the Board to each agent and report its
                                state (in ~/.claude/settings.json; other hooks stay)
   etd status [--json]         show the daemon's id, addresses, and connected members
@@ -521,6 +523,7 @@ async fn main() -> anyhow::Result<()> {
         }
         ["manage", rest @ ..] => manage(&paths, rest).await,
         [cmd @ ("board" | "task" | "tell" | "inbox" | "autopilot"), rest @ ..] => etd::board::cli(&paths, cmd, rest).await,
+        ["repos", rest @ ..] => etd::repos::cli(&paths, rest).await,
         // Run by Claude Code: never an error, whatever happens.
         ["hook", "claude"] => {
             etd::hook::claude(&paths).await;

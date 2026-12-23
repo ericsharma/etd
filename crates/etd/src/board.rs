@@ -85,6 +85,8 @@ struct Store {
     env: OnceLock<crate::tmux::Env>,
     /// A Board change: the Autopilot dispatcher looks again (PLAN-autopilot §3.3).
     changed: tokio::sync::Notify,
+    /// `Action::Sync`: `(machine, checkout)` that must fetch (`syncs`).
+    syncs: OnceLock<mpsc::UnboundedSender<(String, String)>>,
 }
 
 fn store(paths: &Paths) -> Arc<Store> {
@@ -102,6 +104,7 @@ fn store(paths: &Paths) -> Arc<Store> {
                 activities: OnceLock::new(),
                 env: OnceLock::new(),
                 changed: tokio::sync::Notify::new(),
+                syncs: OnceLock::new(),
             })
         })
         .clone()
@@ -273,6 +276,13 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str) -> Reply {
     match out.action {
         None => out.reply,
         Some(Action::Merge { id, machine, project, branch }) => merge(here, &store, id, &machine, &project, &branch).await,
+        // Not now: the machine that reported a push does not wait for it.
+        Some(Action::Sync { asks }) => {
+            if let Some(tx) = store.syncs.get() {
+                asks.into_iter().for_each(|ask| drop(tx.send(ask)));
+            }
+            out.reply
+        }
         Some(action) => act(here, &store, action, out.reply).await,
     }
 }
@@ -321,7 +331,33 @@ async fn act(here: &Here<'_>, store: &Store, action: Action, reply: Reply) -> Re
             }
             reply
         }
-        Action::Merge { .. } => reply,
+        Action::Merge { .. } | Action::Sync { .. } => reply,
+    }
+}
+
+/// How long a machine may take to fetch one repository.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// On the Board's machine: a machine saw origin move (someone pushed), so the
+/// others with that repository fetch it now (`etd repos sync`). Each on its
+/// own: a machine that is off holds up no other, and catches up when it is back.
+pub async fn syncs(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) {
+    let store = store(&paths);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if store.syncs.set(tx).is_err() {
+        return;
+    }
+    while let Some((machine, name)) = rx.recv().await {
+        if !et_proto::board::session_ok(&machine) || !et_proto::board::session_ok(&name) {
+            continue;
+        }
+        let (endpoint, paths, connections, store) = (endpoint.clone(), paths.clone(), connections.clone(), store.clone());
+        tokio::spawn(async move {
+            let Ok(own) = own_name(&paths, endpoint.id()) else { return };
+            let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: &own };
+            let said = exec_on(&here, &store, &machine, &format!("etd repos sync {name}"), SYNC_TIMEOUT).await;
+            tracing::debug!("repos: asked {machine} to fetch {name}: {said:?}");
+        });
     }
 }
 
@@ -994,7 +1030,7 @@ const CONFIRM_POLL: Duration = Duration::from_secs(60);
 /// An owner-only change from a shell waits for the app (Board #41): says
 /// so, then asks again every second for up to 60 s. The answer: the
 /// change's reply; Deny or no answer: an error, and nothing changed.
-async fn wait_for_app(paths: &Paths, reply: Reply) -> anyhow::Result<Reply> {
+pub(crate) async fn wait_for_app(paths: &Paths, reply: Reply) -> anyhow::Result<Reply> {
     let Reply::Pending { id, what } = reply else { return Ok(reply) };
     eprintln!("pending: confirm it on your phone ({what})");
     let wait = std::env::var("ETD_CONFIRM_POLL_SECS").ok().and_then(|s| s.parse().ok()).map_or(CONFIRM_POLL, Duration::from_secs);
@@ -1276,7 +1312,7 @@ fn worktree(repo: &Path, branch: &str) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-fn ago(at: u64) -> String {
+pub(crate) fn ago(at: u64) -> String {
     let secs = config::now_secs().saturating_sub(at);
     match secs {
         0..60 => "now".into(),
@@ -1483,6 +1519,8 @@ fn print(reply: &Reply, caller: &Caller) {
         }
         Reply::Ok => println!("ok"),
         Reply::Pending { what, .. } => println!("pending: confirm it on your phone ({what})"),
+        Reply::Repos { repos } => print!("{}", crate::repos::table(repos)),
+        Reply::ReposSeen { .. } => {}
         Reply::Error { error } => println!("error: {error}"),
     }
 }

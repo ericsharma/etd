@@ -43,6 +43,7 @@ On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do 
 | `etd revoke <name>` | Remove a member from all machines. |
 | `etd manage <name>…` | Make members managed (a relative's Mac and its app): you reach them, they reach none of your machines. See [docs/SECURITY.md](docs/SECURITY.md). |
 | `etd send <path>… <machine>[:<session>]` | Send files to another machine. With a session, etd types the file paths into it. |
+| `etd repos` | Show how the checkouts of one repository on your machines stand to origin. See [below](#one-repository-on-many-machines-etd-repos). |
 | `etd status` | Show this machine's id, addresses, and connections. |
 | `etd uninstall` | Stop and remove the services. |
 
@@ -162,7 +163,7 @@ Plans: `etd task import` (in a repository) puts each `todo` row of a Markdown ta
 
 Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. An owner-only change from a shell (accept, revise, auto, priority, start, `tell --wake`, `autopilot on/off/allow/revoke`, and `done`, `drop`, `block`, `reopen` and `give` on a task in review) waits for Confirm on your phone, since an agent can unset `CLAUDECODE`: etd prints `pending: confirm it on your phone` and waits up to 60 s; Deny, or no answer in 10 minutes, changes nothing. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval.
 
-`etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. Every failure of a hook is a silent exit 0.
+`etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. An agent in a folder where another one is at work is told to make its own worktree from origin's main, and how to land its commits; an agent that starts in a checkout with old or unfinished work is told that too. Every failure of a hook is a silent exit 0.
 
 ### Autopilot: idle machines take approved tasks
 
@@ -182,6 +183,22 @@ etd task accept 14 · etd task revise 14 -m "also the widget"   what agents deli
 - `etd task deliver` puts the task in review and pushes "#N delivered: …" with Accept and Revise. Accept merges its branch into main on origin (a merge commit if main has moved on), reads origin again, and only then makes the task done; the note names the commit. If the branch and main change the same lines, it goes back to the agent to rebase. If the push fails, the task stays in review with git's reason, and a second Accept sees what origin has. The merge uses git's login, else gh's. Revise sends your text to the same agent, in its session again if that ended.
 - When a task is done or dropped, etd removes its worktree and its local branch, if the session has ended, nothing is uncommitted (ignored files such as `target/` do not count), and origin's main has all its commits. Otherwise both stay, and a note on the task says why.
 - Standing approvals, Accept, Revise, auto and priority are yours only: an agent asking for them gets an error.
+
+## One repository on many machines: etd repos
+
+Each etd looks at the git repositories in your home folder (`~/<name>`) that another machine has too, and keeps them level with origin:
+
+```
+etd repos                                   how each checkout on each machine stands to origin
+etd repos sync [et-ios]                     fetch, and move the checkouts here forward now
+etd repos fix et-ios mac-mini               a Claude Code agent there brings its checkout level (yours only)
+```
+
+- A push on one machine is on the others some 10 seconds later. Each etd also fetches every 5 minutes and after a sleep, for the pushes of others.
+- A checkout moves only when nothing in it can be lost: it is on a branch that origin has, it has no commits and no changed files of its own, and no Claude Code agent is at work in it, or was in the last 10 minutes. It moves with `git merge --ff-only`, and `git submodule update` for the submodules that are set up there. etd never merges, rebases, stashes or pushes, and never overwrites a file that is not in git. `git reflog` shows each move as `etd repos sync`.
+- Every other checkout stays as it is, and `etd repos` and E.T. show why and since when. With `fix`, or **Fix with an agent** in E.T., an agent looks at what is there, commits it or parks it on a `wip/` branch, rebases, tests and pushes.
+- Worktrees are left alone. So is a checkout with `git config etd.sync false`, and with `--global` every one of that machine.
+- It needs the Board: a machine that keeps the Logbook.
 
 ## Security
 

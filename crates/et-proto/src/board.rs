@@ -474,6 +474,25 @@ pub enum Op {
     Budget {
         calls: u32,
     },
+    /// The repositories that two or more machines have, and how far each
+    /// checkout is from origin (`repos.rs`).
+    Repos,
+    /// A machine's etd: the repositories in its home folder, all of them:
+    /// folder name to `origin_id`.
+    ReposHere {
+        home: String,
+        names: BTreeMap<String, String>,
+    },
+    /// Then: how those that another machine has too stand to origin.
+    ReposSeen {
+        checkouts: Vec<crate::repos::Checkout>,
+    },
+    /// The owner only: a new agent on `machine` brings its checkout `repo`
+    /// level with origin.
+    ReposFix {
+        repo: String,
+        machine: String,
+    },
     /// The app only: the answer to a shell's owner-only change (Board #41,
     /// `confirm.rs`). Confirm makes it; its answer is the change's.
     Confirm {
@@ -559,6 +578,15 @@ pub enum Reply {
     Inbox {
         messages: Vec<Message>,
     },
+    Repos {
+        repos: Vec<crate::repos::RepoView>,
+    },
+    /// To a machine's report: the origins that another machine has too, and
+    /// the agents at work in its checkouts, by folder name.
+    ReposSeen {
+        shared: Vec<String>,
+        busy: BTreeMap<String, Vec<String>>,
+    },
     /// An owner-only change from a shell: kept until the app confirms it
     /// (`Op::Pending` asks again).
     Pending {
@@ -608,6 +636,9 @@ pub enum Action {
     /// End the manymux `session` on `machine`: an Autopilot start that never
     /// reported (it must not wake up later beside the task's next agent).
     End { machine: String, session: String },
+    /// Origin moved: each `(machine, checkout)` fetches, and moves forward if
+    /// it can.
+    Sync { asks: Vec<(String, String)> },
 }
 
 /// What a request did.
@@ -695,6 +726,9 @@ pub struct Board {
     pub confirms: Vec<Confirm>,
     #[serde(default, skip_serializing_if = "crate::confirm::none_yet")]
     pub next_confirm: u32,
+    /// Each machine's checkouts (`repos.rs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repos: BTreeMap<String, crate::repos::Machine>,
 }
 
 fn err(error: impl Into<String>) -> Outcome {
@@ -763,7 +797,7 @@ impl Board {
         out
     }
 
-    fn op(&mut self, me: &Who, caller: &Caller, machine: &str, op: Op, now: u64) -> Result<Outcome, String> {
+    pub(crate) fn op(&mut self, me: &Who, caller: &Caller, machine: &str, op: Op, now: u64) -> Result<Outcome, String> {
         let read = |reply| Ok(Outcome { reply, pushes: vec![], changed: false, action: None });
         match op {
             Op::Overview => {
@@ -948,6 +982,10 @@ impl Board {
                 out.changed = true;
                 Ok(out)
             }
+            Op::Repos => read(Reply::Repos { repos: self.repo_views(now) }),
+            Op::ReposHere { home, names } => Ok(self.repos_here(machine, home, names, now)),
+            Op::ReposSeen { checkouts } => Ok(self.repos_seen(machine, checkouts, now)),
+            Op::ReposFix { repo, machine: on } => self.repos_fix(me, caller, machine, &repo, &on, now),
             Op::Autopilot => {
                 let next = self.eligible(now).first().map(|t| t.id);
                 read(Reply::Autopilot {

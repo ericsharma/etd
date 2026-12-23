@@ -73,7 +73,7 @@ impl Op {
     /// Changes only the owner makes; from a shell they wait for the app.
     pub fn owner_only(&self) -> bool {
         match self {
-            Op::AutopilotSet { .. } | Op::Allow { .. } | Op::Revoke { .. } | Op::Start { .. } => true,
+            Op::AutopilotSet { .. } | Op::Allow { .. } | Op::Revoke { .. } | Op::Start { .. } | Op::ReposFix { .. } => true,
             Op::Tell { wake, .. } => *wake,
             Op::Change { change, .. } => {
                 matches!(change, Change::Accept | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. })
@@ -143,6 +143,7 @@ impl Board {
                 let on = if on.trim().is_empty() { machine } else { on.trim() };
                 format!("start an agent on {} on {on}", self.named(*id))
             }
+            Op::ReposFix { repo, machine } => format!("start an agent on {machine} that brings {repo} there level with origin"),
             Op::Tell { to, text, .. } => format!("wake {to} with: {}", short(text, 80)),
             Op::Change { id, change } => match change {
                 Change::Accept => format!("accept {} (merges its branch)", self.named(*id)),

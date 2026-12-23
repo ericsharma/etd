@@ -23,6 +23,7 @@ pub mod pair;
 pub mod plans;
 pub mod portmap;
 pub mod proxy;
+pub mod repos;
 pub mod server;
 pub mod service;
 #[cfg(test)]

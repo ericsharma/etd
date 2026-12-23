@@ -345,6 +345,10 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     // Board; the dispatcher, which acts only on the Board's machine.
     tokio::spawn(crate::capacity::run(state.clone()));
     tokio::spawn(crate::board::autopilot(state.endpoint().clone(), state.paths.clone(), state.connections().clone()));
+    // The checkouts of one repository on several machines stay level
+    // (repos.rs); a push on one asks the others, on the Board's machine only.
+    tokio::spawn(crate::repos::daemon(state.clone()));
+    tokio::spawn(crate::board::syncs(state.endpoint().clone(), state.paths.clone(), state.connections().clone()));
     // Live Activities for working agents (PLAN-board 6.1), set on the
     // Board's machine only: one command at a time, in order.
     if let Some(command) = std::env::var("ETD_ACTIVITY_COMMAND").ok().filter(|c| !c.trim().is_empty()) {

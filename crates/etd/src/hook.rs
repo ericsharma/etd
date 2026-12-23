@@ -152,6 +152,15 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             if Autopilot::from_env().is_none() {
                 let shared = (!others.is_empty()).then(|| Shared::find(&event.cwd, &me, &agents, event.source == "startup")).flatten();
                 note_told(paths, &event.session_id, shared.as_ref().is_some_and(|s| !s.here.is_empty()));
+                if event.source == "startup" && !shared.as_ref().is_some_and(|s| !s.here.is_empty()) {
+                    // A big repository must not cost the agent the rest of this text.
+                    let look = tokio::time::timeout(Duration::from_secs(1), crate::repos::not_level(&event.cwd));
+                    if let Ok(Some(state)) = look.await {
+                        text.push_str(&format!(
+                            "This checkout is not level with origin: {state}. Work in it that you did not make belongs to someone: look at it first, and never discard it.\n"
+                        ));
+                    }
+                }
                 text.push_str(&shared.map(|s| s.rules()).unwrap_or_default());
             }
             let line = |t: &et_proto::board::Task| {

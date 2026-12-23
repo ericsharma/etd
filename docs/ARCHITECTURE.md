@@ -10,6 +10,7 @@ mm (any machine) ──MM_SSH=etd-ssh──▶ local etd ──iroh──▶ ano
 - **tmux.** etd serves tmux on its machine in control mode: one native page per window in the app.
 - **manymux.** Sessions live on their machine and survive a dropped connection. manymux reaches other machines with `ssh <host> mm agent`. etd sets `MM_SSH=etd-ssh`, which does the same through the local etd and iroh. etd keeps manymux's machine list (`hosts.toml`) equal to the network's machines, so there is no `mm add`. `mm ls` and `mm attach` on any machine reach the sessions of every machine.
 - **Pushes.** Each etd follows its own manymux node. A bell, a notification request or a failed exit in a session that nobody is attached to goes to the machines that have `ETD_NOTIFY_COMMAND` set. They run it. Set it on one machine. While the app is open, it tells the machines so, and they send no push.
+- **Repositories.** Each etd tells the Board's machine how the git repositories in its home folder stand to origin. When one machine pushed, the Board's machine asks the others to fetch, and each moves its clean checkouts forward (`git merge --ff-only`). git and origin stay the only place where code is stored. See the [README](../README.md#one-repository-on-many-machines-etd-repos).
 
 ## What `etd install` changes
 
