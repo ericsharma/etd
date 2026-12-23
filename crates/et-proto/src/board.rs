@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::abilities::{self, Abilities};
 use crate::autopilot::{ApprovalView, Autopilot, Budget, Capacity, MachineView, Summary, Window};
+use crate::children::{review_push, ChildView, Parent};
 use crate::confirm::{Confirm, ConfirmView};
 
 pub const MAX_TITLE: usize = 200;
@@ -209,6 +210,9 @@ pub struct Task {
     /// Machine abilities required to run it (e.g. `xcode`, `gpu`; Board #118).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// Set on a child agent's task: the agent that started it (Board #119).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Parent>,
 }
 
 /// A task's git worktree on one machine.
@@ -271,6 +275,10 @@ pub struct Agent {
     /// is at that machine (PLAN-autopilot §3.1).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub prompted: u64,
+    /// Its Claude Code permission mode, as its hooks last reported it; empty:
+    /// unknown. A child agent it starts gets the same (Board #119).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -426,6 +434,20 @@ pub enum Op {
         #[serde(default)]
         on: String,
     },
+    /// An agent only: a new child agent works on `prompt` in `project`
+    /// (None: the caller's) on machine `on` (empty: the caller's), inside the
+    /// limits of `children.rs`. Answer: `Started`.
+    AgentStart {
+        prompt: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        on: String,
+    },
+    /// The parent only: how its child `id` stands. Answer: `Answer`.
+    AgentWait {
+        id: u32,
+    },
     /// Unread messages for the caller; marked read unless `peek`.
     Inbox {
         #[serde(default)]
@@ -438,6 +460,9 @@ pub enum Op {
         state: String,
         #[serde(default)]
         messages: bool,
+        /// Its Claude Code permission mode; empty: this hook does not say.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        mode: String,
     },
     /// Autopilot (PLAN-autopilot §4.1): its state, each machine, the
     /// standing approvals, the next task.
@@ -569,6 +594,20 @@ pub enum Reply {
     Task {
         task: Task,
         messages: Vec<Message>,
+        /// The child agents that this task's agent started (Board #119).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        children: Vec<ChildView>,
+    },
+    /// How a child agent stands: `state` is `working`, `delivered`, `blocked`,
+    /// `dropped` or `open`; `text`: its answer, or why there is none.
+    Answer {
+        id: u32,
+        state: String,
+        #[serde(default)]
+        text: String,
+        by: Who,
+        #[serde(default)]
+        branch: String,
     },
     Added {
         id: u32,
@@ -748,7 +787,7 @@ fn err(error: impl Into<String>) -> Outcome {
     Outcome { reply: Reply::Error { error: error.into() }, pushes: vec![], changed: false, action: None }
 }
 
-fn text_ok(what: &str, text: &str, max: usize) -> Result<(), String> {
+pub(crate) fn text_ok(what: &str, text: &str, max: usize) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err(format!("{what} is empty"));
     }
@@ -773,6 +812,7 @@ impl Board {
             // a state its next hook reports.
             let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE).unwrap_or_default();
             let prompted = self.agents.get(&name).map_or(0, |a| a.prompted);
+            let mode = self.agents.get(&name).map(|a| a.mode.clone()).unwrap_or_default();
             self.agents.insert(
                 name.clone(),
                 Agent {
@@ -784,6 +824,7 @@ impl Board {
                     seen: now,
                     state,
                     prompted,
+                    mode,
                 },
             );
             seen = true;
@@ -832,7 +873,7 @@ impl Board {
                     .collect();
                 let open = self.tasks.iter().filter(|t| !t.status.closed()).count();
                 let unread = self.messages.iter().filter(|m| m.to == *me && m.read.is_none()).count();
-                let review = self.sorted(|t| matches!(t.status, Status::Review { .. }), me);
+                let review = self.sorted(|t| matches!(t.status, Status::Review { .. }) && !t.parent_waits(), me);
                 let autopilot = self.summary(now);
                 let confirms = if *me == Who::You { self.confirm_views() } else { vec![] };
                 read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot, confirms })
@@ -857,7 +898,7 @@ impl Board {
             Op::Show { id } => {
                 let task = self.task(id)?.clone();
                 let messages = self.messages.iter().filter(|m| m.task == Some(id)).cloned().collect();
-                read(Reply::Task { task, messages })
+                read(Reply::Task { task, messages, children: self.child_views(id) })
             }
             Op::Add { task: new } => {
                 text_ok("the title", &new.title, MAX_TITLE)?;
@@ -905,6 +946,7 @@ impl Board {
                     trees: vec![],
                     budget: None,
                     needs,
+                    parent: None,
                 });
                 Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
             }
@@ -924,26 +966,13 @@ impl Board {
                 if let Some(id) = task {
                     self.task(id)?;
                 }
-                self.next_message += 1;
-                let id = self.next_message;
                 let mut pushes = vec![];
                 if to == Who::You {
                     let about = task.map(|t| format!("#{t}: ")).unwrap_or_default();
                     pushes.push(Push::new(me, format!("{about}{}", text.trim()), task));
                 }
-                self.messages.push(Message {
-                    id,
-                    from: me.clone(),
-                    to: to.clone(),
-                    task,
-                    text: text.trim().to_string(),
-                    at: now,
-                    read: None,
-                });
-                if self.messages.len() > MAX_MESSAGES {
-                    let extra = self.messages.len() - MAX_MESSAGES;
-                    self.messages.drain(..extra);
-                }
+                let text = text.trim().to_string();
+                let id = self.message(Message { id: 0, from: me.clone(), to: to.clone(), task, text, at: now, read: None });
                 let (action, wake) = if wake { self.wake_plan(&to) } else { (None, String::new()) };
                 Ok(Outcome { reply: Reply::Told { id, to, wake }, pushes, changed: true, action })
             }
@@ -970,6 +999,8 @@ impl Board {
                 out.action = Some(Action::Start { id, machine, session, resume: String::new() });
                 Ok(out)
             }
+            Op::AgentStart { prompt, project, on } => self.start_child(me, caller, machine, (prompt, project, on), now),
+            Op::AgentWait { id } => self.wait_child(me, id, now),
             Op::Inbox { peek } => {
                 let mut messages = vec![];
                 for m in self.messages.iter_mut().filter(|m| m.to == *me && m.read.is_none()) {
@@ -981,10 +1012,14 @@ impl Board {
                 let changed = !peek && !messages.is_empty();
                 Ok(Outcome { reply: Reply::Inbox { messages }, pushes: vec![], changed, action: None })
             }
-            Op::Seen { state, messages } => {
+            Op::Seen { state, messages, mode } => {
                 let Who::Agent(name) = me else {
                     return Err("only an agent reports its state".into());
                 };
+                if state == GONE {
+                    // At once: a wait it left behind must not take an answer.
+                    self.parent_ended(|by| by == me, now);
+                }
                 if state == GONE && self.tasks.iter().any(|t| matches!(&t.status, Status::Starting { by, .. } if by == me)) {
                     // An earlier session by this name ended; the new one starts.
                     return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
@@ -995,6 +1030,9 @@ impl Board {
                         agent.prompted = now;
                     }
                     agent.state = state;
+                    if !mode.is_empty() {
+                        agent.mode = mode;
+                    }
                 }
                 if !messages {
                     return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
@@ -1105,7 +1143,7 @@ impl Board {
         }
     }
 
-    fn change(&mut self, me: &Who, id: u32, change: Change, now: u64) -> Result<Outcome, String> {
+    pub(crate) fn change(&mut self, me: &Who, id: u32, change: Change, now: u64) -> Result<Outcome, String> {
         // Checks that need the whole Board, before the task is borrowed.
         let unfinished: Vec<u32> = self
             .task(id)?
@@ -1126,9 +1164,25 @@ impl Board {
         }
         // A delivery is the owner's to judge: `done` here would skip the review
         // and the merge, and free the tasks after it.
-        if change.moves() && *me != Who::You && matches!(self.task(id)?.status, Status::Review { .. }) {
-            return Err(format!("#{id} waits for the owner's review (Accept or Revise)"));
+        // A child agent's is its parent's to take.
+        let child = self.task(id)?;
+        let takes = child.child_of(me) && matches!(change, Change::Done { .. } | Change::Drop { .. });
+        if change.moves() && *me != Who::You && matches!(child.status, Status::Review { .. }) && !takes {
+            return Err(match &child.parent {
+                Some(p) if !p.ended => format!("#{id} waits for its parent {}", p.by),
+                _ => format!("#{id} waits for the owner's review (Accept or Revise)"),
+            });
         }
+        // A child agent ends with an answer or a reason, whatever verb it uses:
+        // a closed task would tell nobody.
+        let change = match change {
+            Change::Done { note } if child.parent.is_some() && child.status.holder() == Some(me) => Change::Deliver { note },
+            Change::Drop { note } if child.parent.is_some() && child.status.holder() == Some(me) => Change::Block { why: note },
+            Change::Give { .. } | Change::Reopen if child.parent.is_some() && child.status.holder() == Some(me) => {
+                return Err(format!("you are the child agent of #{id}: end it with `etd task deliver {id} -m \"<your answer>\"` or `etd task block {id} -m \"<why>\"`"));
+            }
+            change => change,
+        };
         // Revise: the agent that delivered, and how to reach it again.
         let kept = self.task(id)?.budget.as_ref().map(|b| b.claude_session.clone()).unwrap_or_default();
         let reviewer = match &self.task(id)?.status {
@@ -1289,18 +1343,17 @@ impl Board {
                 }
                 let text = text.trim().to_string();
                 note(task, &format!("delivered: {text}"));
-                let first = text.lines().next().unwrap_or_default().chars().take(160).collect::<String>();
+                // A child's goes to its parent (`Board::children`), else to the owner.
+                if !task.parent_waits() {
+                    pushes.push(review_push(id, me, &text));
+                    if let Some(parent) = task.parent.as_mut() {
+                        parent.told = true;
+                    }
+                }
                 task.status = Status::Review { by: me.clone(), at: now, delivery: text };
                 if let Some(budget) = task.budget.as_mut().filter(|_| !my_session.is_empty()) {
                     budget.claude_session = my_session;
                 }
-                pushes.push(Push {
-                    from: me.clone(),
-                    body: format!("#{id} delivered: {first}"),
-                    task: Some(id),
-                    category: "review",
-                    confirm: None,
-                });
             }
             Change::Accept => {
                 let Status::Review { by, .. } = &task.status else {
@@ -1354,22 +1407,28 @@ impl Board {
                 task.notes.push(Note { by: Who::You, at: now, text });
             }
         }
+        if task.status.closed() && task.child_of(me) {
+            if let Some(parent) = task.parent.as_mut() {
+                parent.told = true;
+            }
+        }
         task.updated = now;
         let task = task.clone();
         if let Some((to, text)) = message {
-            self.next_message += 1;
-            let id = self.next_message;
-            self.messages.push(Message { id, from: me.clone(), to, task: Some(task.id), text, at: now, read: None });
-            if self.messages.len() > MAX_MESSAGES {
-                let extra = self.messages.len() - MAX_MESSAGES;
-                self.messages.drain(..extra);
-            }
+            self.message(Message { id: 0, from: me.clone(), to, task: Some(task.id), text, at: now, read: None });
         }
         Ok(Outcome { reply: Reply::Changed { task }, pushes, changed: true, action })
     }
 
-    /// Drops old agents from the record, and the Live Activity records of
-    /// agents it no longer has (iOS ends those within 8 h). True if any went.
+    /// Keeps `message` under the next number, and drops the oldest ones.
+    pub(crate) fn message(&mut self, message: Message) -> u32 {
+        self.next_message += 1;
+        self.messages.push(Message { id: self.next_message, ..message });
+        let extra = self.messages.len().saturating_sub(MAX_MESSAGES);
+        self.messages.drain(..extra);
+        self.next_message
+    }
+
     /// Sessions an earlier agent of task `id` may still run in
     /// (`<machine>/task-<id>`, not known to have ended): etd ends them before
     /// the task's next agent starts, so the task never has two.
@@ -1385,10 +1444,11 @@ impl Board {
 
     /// The worktrees of closed tasks to remove now: once after the task is
     /// closed, and again when its agent's session ended after that (a running
-    /// one keeps its worktree). Marks them as tried.
+    /// one keeps its worktree). A child agent's stays until its parent ended:
+    /// the parent merges its branch. Marks them as tried.
     pub fn cleanups(&mut self, now: u64) -> Vec<Cleanup> {
         let mut out = vec![];
-        for task in self.tasks.iter_mut().filter(|t| t.status.closed()) {
+        for task in self.tasks.iter_mut().filter(|t| t.status.closed() && !t.parent_waits()) {
             for tree in &mut task.trees {
                 let agent = self.agents.get(&format!("{}/task-{}", tree.machine, task.id));
                 let due = tree.tried.is_none_or(|at| agent.is_some_and(|a| a.state == GONE && a.seen >= at));
@@ -1413,12 +1473,16 @@ impl Board {
         match self.agents.get_mut(&format!("{machine}/{session}")) {
             Some(a) if a.state != GONE => {
                 a.state = GONE.to_string();
+                let (name, seen) = (Who::Agent(a.name.clone()), a.seen);
+                self.parent_ended(|by| *by == name, seen);
                 true
             }
             _ => false,
         }
     }
 
+    /// Drops old agents from the record, and the Live Activity records of
+    /// agents it no longer has (iOS ends those within 8 h). True if any went.
     fn prune(&mut self, now: u64) -> bool {
         let (agents, live) = (self.agents.len(), self.live.len());
         self.agents.retain(|_, a| {
@@ -1477,7 +1541,7 @@ impl Board {
     }
 
     /// Whether to type the wake line for `to`, and what to tell the owner.
-    fn wake_plan(&self, to: &Who) -> (Option<Action>, String) {
+    pub(crate) fn wake_plan(&self, to: &Who) -> (Option<Action>, String) {
         let Some((machine, session)) = to.agent_parts() else {
             return (None, "only an agent can be woken".into());
         };
@@ -1497,7 +1561,7 @@ impl Board {
         }
     }
 
-    fn task(&self, id: u32) -> Result<&Task, String> {
+    pub(crate) fn task(&self, id: u32) -> Result<&Task, String> {
         self.tasks.iter().find(|t| t.id == id).ok_or_else(|| format!("no task #{id}"))
     }
 
@@ -1531,6 +1595,7 @@ impl Board {
                     && (*me == Who::You
                         || t.for_ == *me
                         || matches!(&t.status, Status::Doing { by, .. } if by == me)
+                        || t.child_of(me)
                         || (t.for_ == Who::Anyone && (t.project.is_empty() || t.project == project)))
             },
             me,
@@ -1645,7 +1710,11 @@ mod tests {
             board.apply(Ask { by: agent(session, "etd"), op: Op::Change { id: 1, change: Change::Claim } }, "trigkey", now).reply
         };
         let report = |board: &mut Board, session: &str, state: &str, now: u64| {
-            board.apply(Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+            board.apply(
+                Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
+                "trigkey",
+                now,
+            );
         };
         add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
         assert!(matches!(claim(&mut board, "a", 100), Reply::Changed { .. }));
@@ -1734,7 +1803,11 @@ mod tests {
             141,
         );
         let Reply::Inbox { messages } = board
-            .apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), messages: true } }, "m1-mini", 142)
+            .apply(
+                Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), messages: true, mode: String::new() } },
+                "m1-mini",
+                142,
+            )
             .reply
         else {
             panic!()
@@ -1820,7 +1893,11 @@ mod tests {
     fn wake_only_an_agent_at_its_prompt() {
         let mut board = Board::default();
         let report = |board: &mut Board, state: &str| {
-            board.apply(Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), messages: false } }, "mac-mini", 100);
+            board.apply(
+                Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
+                "mac-mini",
+                100,
+            );
         };
         let tell = |board: &mut Board, by: Caller| {
             board.apply(
@@ -1851,7 +1928,11 @@ mod tests {
     fn live_activities_follow_the_agents() {
         let mut board = Board::default();
         let report = |board: &mut Board, state: &str, now: u64| {
-            board.apply(Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+            board.apply(
+                Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
+                "trigkey",
+                now,
+            );
         };
         let events = |board: &mut Board, now: u64| {
             board.live_events(now).into_iter().map(|e| (e.event, e.state, e.task, e.since)).collect::<Vec<_>>()
@@ -1896,7 +1977,11 @@ mod tests {
     fn old_and_gone_agents_leave_the_record() {
         let mut board = Board::default();
         let report = |board: &mut Board, session: &str, state: &str, now: u64| {
-            board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+            board.apply(
+                Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
+                "trigkey",
+                now,
+            );
         };
         report(&mut board, "old", "idle", 100);
         report(&mut board, "ended", "working", 100);
@@ -1931,7 +2016,11 @@ mod tests {
             agents.into_iter().map(|a| a.agent.name).collect::<Vec<_>>()
         };
         let report = |board: &mut Board, session: &str, state: &str| {
-            board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100);
+            board.apply(
+                Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
+                "trigkey",
+                100,
+            );
         };
         report(&mut board, "claude-1234abcd", "idle");
         report(&mut board, "task-7", "working");

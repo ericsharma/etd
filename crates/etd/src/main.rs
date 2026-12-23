@@ -52,11 +52,12 @@ usage:
   etd meta drift               the agent instruction files that differ between machines (A3)
   etd meta run [--refresh]     the meta agent's last findings; --refresh makes new ones (A4)
   etd meta schedule on|off     a nightly meta agent run on this archive (A5)
-  etd board | task | tell | inbox | autopilot | machines
+  etd board | task | tell | inbox | autopilot | machines | agent
                                the Board: tasks and messages for you and the AI agents of the
                                network (et-ios docs/PLAN-board.md), Autopilot: idle machines
-                               take approved tasks (PLAN-autopilot.md), and `etd machines`: what
-                               each machine can do; `etd task help` for more
+                               take approved tasks (PLAN-autopilot.md), `etd machines`: what
+                               each machine can do, and `etd agent`: an agent starts another
+                               one and gets its answer; `etd task help` for more
   etd repos [sync|fix]         keeps each repository level on all your machines: how far each
                                checkout is from origin; `etd repos help` for more
   etd hook install|uninstall   Claude Code hooks that show the Board to each agent and report its
@@ -523,7 +524,9 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         ["manage", rest @ ..] => manage(&paths, rest).await,
-        [cmd @ ("board" | "task" | "tell" | "inbox" | "autopilot" | "machines"), rest @ ..] => etd::board::cli(&paths, cmd, rest).await,
+        [cmd @ ("board" | "task" | "tell" | "inbox" | "autopilot" | "machines" | "agent"), rest @ ..] => {
+            etd::board::cli(&paths, cmd, rest).await
+        }
         ["repos", rest @ ..] => etd::repos::cli(&paths, rest).await,
         // Run by Claude Code: never an error, whatever happens.
         ["hook", "claude"] => {

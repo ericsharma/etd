@@ -185,6 +185,25 @@ etd task accept 14 · etd task revise 14 -m "also the widget"   what agents deli
 - When a task is done or dropped, etd removes its worktree and its local branch, if the session has ended, nothing is uncommitted (ignored files such as `target/` do not count), and origin's main has all its commits. Otherwise both stay, and a note on the task says why.
 - Standing approvals, Accept, Revise, auto and priority are yours only: an agent asking for them gets an error.
 
+### Child agents: an agent gives a part of its work to another one
+
+The agent you talk to starts another agent on any machine, waits, and uses its answer:
+
+```
+etd agent start "Run the UI tests on a Mac and say what fails" --project et-ios --on mac-mini
+etd agent wait 21                           prints the answer (in the background when the work is long)
+```
+
+The child is a Board task with a `parent`: it runs like an Autopilot task (session `task-<id>`, always in its own worktree and branch from origin's main, 150 tool calls and 2 hours), but `etd task deliver` hands its answer to the parent and not to your review. E.T. and `etd task show` list a child with its parent. The child pushes its branch; the parent merges it.
+
+It needs no tap from you, so these limits hold:
+
+- Only while Autopilot is on, in a project with a standing approval, on a machine that approval names. Each child counts in its number for the day. A machine over the usage ceilings starts none.
+- At most 2 children at a time for one parent, and a child starts no child.
+- A child gets the permission mode its parent had at its last prompt or stop (`claude --permission-mode`), whatever that machine's default is; a mode that etd does not know counts as `default`, which asks. Its first prompt says that the work comes from an agent and is not your approval.
+- A parent that does not wait gets a message when the child ends, and is woken when it is at its prompt.
+- When the parent's session ends first (also with `/clear`), or nobody has seen it for a day, its children are yours: a delivery comes to your review, and a blocked child becomes a task for you.
+
 ## One repository on many machines: etd repos
 
 Each etd looks at the git repositories in your home folder (`~/<name>`) that another machine has too, and keeps them level with origin:

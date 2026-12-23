@@ -404,6 +404,61 @@ impl Board {
         (Some(first.id), self.unfit_reason(first, now).unwrap_or_default())
     }
 
+    /// One more start for standing approval `id` today.
+    pub(crate) fn count_start(&mut self, id: u32, now: u64) {
+        if let Some(a) = self.autopilot.approvals.iter_mut().find(|a| a.id == id) {
+            a.starts.retain(|t| now.saturating_sub(*t) < DAY);
+            a.starts.push(now);
+        }
+    }
+
+    /// The standing approval that lets an agent start a child in `project` on
+    /// `machine` (Board #119), or why none does. One for a named agent's
+    /// tasks (`for`) does not.
+    pub(crate) fn child_approval(&self, project: &str, machine: &str, now: u64) -> Result<u32, String> {
+        if !self.autopilot.on {
+            return Err("Autopilot is off: no agent starts without the owner. Add the task (`etd task add`); the owner starts it".into());
+        }
+        let of = |a: &&Approval| a.valid(now) && a.project == project && a.for_.is_none();
+        let approvals: Vec<&Approval> = self.autopilot.approvals.iter().filter(of).collect();
+        if approvals.is_empty() {
+            return Err(format!(
+                "no standing approval for {project} (`etd autopilot` lists them; only the owner makes one). Add the task (`etd task add`); the owner starts it"
+            ));
+        }
+        let here: Vec<&&Approval> = approvals.iter().filter(|a| a.on.is_empty() || a.on.iter().any(|m| m == machine)).collect();
+        if here.is_empty() {
+            let on: Vec<&str> = approvals.iter().flat_map(|a| a.on.iter().map(String::as_str)).collect();
+            return Err(format!("the standing approval for {project} is for {}, not {machine}", on.join(", ")));
+        }
+        match here.iter().find(|a| a.used_today(now) < a.per_day) {
+            Some(a) => Ok(a.id),
+            None => Err(format!("the standing approval for {project} is used up: {} in the last 24 h", here[0].used_today(now))),
+        }
+    }
+
+    /// Why a child agent cannot start in `project` on `machine` now. As for
+    /// Autopilot's own starts (D4), except the slots and the owner typing
+    /// there: the parent works there too, for the owner.
+    pub(crate) fn child_machine(&self, project: &str, machine: &str, now: u64) -> Result<(), String> {
+        let Some(cap) = self.autopilot.machines.get(machine) else {
+            return Err(format!("{machine} has not reported to the Board (`etd machines` lists those that have)"));
+        };
+        if now.saturating_sub(cap.at) >= REPORT_FRESH {
+            return Err(format!("{machine} is off or asleep: no report in the last 20 min"));
+        }
+        if !cap.error.is_empty() {
+            return Err(format!("{machine} starts no agent: {}", cap.error));
+        }
+        if let Room::Paused { why, .. } = self.room(machine, now) {
+            return Err(format!("{machine} starts no agent now: {why}"));
+        }
+        if !cap.projects.iter().any(|p| p == project) {
+            return Err(format!("there is no repository ~/{project} on {machine}"));
+        }
+        Ok(())
+    }
+
     /// Another live agent works in `project` on `machine` (D6: then a worktree).
     fn shared_repo(&self, machine: &str, project: &str, now: u64) -> bool {
         !project.is_empty() && self.agents.values().any(|a| a.machine == machine && a.project == project && a.live(now))
@@ -472,9 +527,8 @@ impl Board {
                 text: format!("Autopilot started it on {machine} ({why}; 5h: {} used{place})", pct(used)),
             });
             task.updated = now;
-            if let Some(a) = approval.and_then(|a| self.autopilot.approvals.iter_mut().find(|x| x.id == a)) {
-                a.starts.retain(|t| now.saturating_sub(*t) < DAY);
-                a.starts.push(now);
+            if let Some(a) = approval {
+                self.count_start(a, now);
             }
             *free.get_mut(&machine).expect("free") -= 1;
             starts.push(Action::Start { id, machine, session, resume: String::new() });
@@ -677,7 +731,7 @@ mod tests {
 
     /// An agent seen in `project` on `machine`: the repository is there.
     fn seen_in(board: &mut Board, machine: &str, session: &str, project: &str, state: &str, now: u64) {
-        ask(board, agent(session, project), machine, Op::Seen { state: state.into(), messages: false }, now);
+        ask(board, agent(session, project), machine, Op::Seen { state: state.into(), messages: false, mode: String::new() }, now);
     }
 
     fn change(board: &mut Board, by: Caller, machine: &str, id: u32, change: Change, now: u64) -> Outcome {
