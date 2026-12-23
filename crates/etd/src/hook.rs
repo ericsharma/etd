@@ -1,9 +1,11 @@
 //! `etd hook claude` (et-ios docs/PLAN-board.md T2): Claude Code's hooks show
 //! the Board to the agent and report its state (PLAN-multi-agent M3's words).
 //!
-//! - `SessionStart`: the Board's rules, who else works in this project, the
-//!   tasks for this agent, unread messages: added context.
-//! - `UserPromptSubmit`: unread messages: added context.
+//! - `SessionStart`: the Board's rules, who else works in this project (and
+//!   how to keep out of their way), the tasks for this agent, unread
+//!   messages: added context.
+//! - `UserPromptSubmit`: unread messages, and once per session that another
+//!   agent works in the same folder: added context.
 //! - `Stop`: unread messages block the stop, so the agent reads them first.
 //!   At most `STOP_BLOCKS` times an hour per session: two agents must not
 //!   keep each other going. After that, messages wait for the next prompt.
@@ -147,6 +149,11 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             if !others.is_empty() {
                 text.push_str(&format!("Other agents in {project} now: {}. Do not do the same work.\n", others.join("; ")));
             }
+            if Autopilot::from_env().is_none() {
+                let shared = (!others.is_empty()).then(|| Shared::find(&event.cwd, &me, &agents, event.source == "startup")).flatten();
+                note_told(paths, &event.session_id, shared.as_ref().is_some_and(|s| !s.here.is_empty()));
+                text.push_str(&shared.map(|s| s.rules()).unwrap_or_default());
+            }
             let line = |t: &et_proto::board::Task| {
                 let state = match &t.status {
                     Status::Starting { by, .. } => format!(", starting for {by}"),
@@ -198,7 +205,19 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
                 Spent { started: config::now_secs(), ..Spent::default() }.save(paths, ap.task);
             }
             let messages = seen(paths, &by, "working", true).await?;
-            Ok((!messages.is_empty()).then(|| context("UserPromptSubmit", messages_text(&messages))))
+            let mut text = if messages.is_empty() { String::new() } else { messages_text(&messages) };
+            // Two agents were at their prompts in one folder, and one began to
+            // work: asked after this one's own report, so one of two that
+            // begin at the same time always sees the other.
+            if Autopilot::from_env().is_none() && !by.project().is_empty() && !was_told(paths, &event.session_id) {
+                if let Ok(Reply::Overview { me, agents, .. }) = board::ask_as(paths, by.clone(), Op::Overview).await {
+                    if let Some(shared) = Shared::find(&event.cwd, &me, &agents, false).filter(|s| !s.here.is_empty()) {
+                        note_told(paths, &event.session_id, true);
+                        text.push_str(&shared.rules());
+                    }
+                }
+            }
+            Ok((!text.is_empty()).then(|| context("UserPromptSubmit", text)))
         }
         "PostToolUse" => match Autopilot::from_env() {
             Some(ap) => Ok(budget(paths, &by, &ap).await),
@@ -225,10 +244,106 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             Ok(None)
         }
         "SessionEnd" => {
+            note_told(paths, &event.session_id, false);
             seen(paths, &by, et_proto::board::GONE, false).await?;
             Ok(None)
         }
         _ => Ok(None),
+    }
+}
+
+/// A project that more than one agent works in: how this one keeps out of
+/// the others' way (agents in one repository made merge conflicts). A
+/// worktree with no branch: nothing is left when it is removed, and every
+/// commit goes to origin's main, as the owner wants it.
+struct Shared {
+    /// The agents at work in this same folder.
+    here: Vec<String>,
+    checkout: PathBuf,
+    /// The branch of origin where the work lands.
+    base: String,
+    /// This agent has only begun: it has no changes in the folder.
+    new: bool,
+}
+
+impl Shared {
+    /// None: no git checkout, or one without an origin. Changes in the
+    /// folder of a `new` agent are another's: that one counts as at work,
+    /// also when it is at its prompt.
+    fn find(cwd: &str, me: &Who, agents: &[et_proto::board::AgentView], new: bool) -> Option<Shared> {
+        let checkout = board::checkout_of(Path::new(cwd))?.to_path_buf();
+        let base = board::lands_on(&checkout)?;
+        let me = me.to_string();
+        let machine = me.split('/').next().unwrap_or_default();
+        let here = agents
+            .iter()
+            .map(|a| &a.agent)
+            .filter(|a| a.name != me && a.machine == machine && board::checkout_of(Path::new(&a.cwd)) == Some(checkout.as_path()));
+        let mut here: Vec<_> = here.collect();
+        if !(new && !here.is_empty() && has_changes(&checkout)) {
+            here.retain(|a| matches!(a.state.as_str(), "working" | "needs-you"));
+        }
+        Some(Shared { here: here.into_iter().map(|a| a.name.clone()).collect(), checkout, base, new })
+    }
+
+    fn rules(&self) -> String {
+        let Shared { here, checkout, base, new } = self;
+        let mut text = String::new();
+        if !here.is_empty() {
+            let tree = format!("../{}-<topic>", checkout.file_name().unwrap_or_default().to_string_lossy());
+            let submodules = match checkout.join(".gitmodules").exists() {
+                true => format!(" && git -C {tree} submodule update --init"),
+                false => String::new(),
+            };
+            let yours = match new {
+                true => String::new(),
+                false => format!(
+                    " Changes here that are yours go there too: `git diff HEAD -- <your files> | git -C {tree} apply`, then `git restore -SW <your files>`."
+                ),
+            };
+            text.push_str(&format!(
+                "In this same folder, {}, at work: {}. Change, commit, stash and switch nothing in it. Before your first change make your own worktree, with no branch: \
+                 `git fetch origin && git worktree add --detach {tree} origin/{base}{submodules}`. Go there with the EnterWorktree tool (`path`), and work only there.{yours} \
+                 When all of it is on origin: ExitWorktree (`keep`), then `git worktree remove {tree}`.\n",
+                checkout.display(),
+                here.join(", "),
+            ));
+        }
+        text.push_str(&format!(
+            "To land a commit on {base}: `git fetch origin && git rebase origin/{base} && git push origin HEAD:{base}`; when the push is refused, do it again. \
+             Never force. Land small commits, often: the others start from origin's {base}.\n"
+        ));
+        text
+    }
+}
+
+/// Tracked files with changes in `checkout`.
+fn has_changes(checkout: &Path) -> bool {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output();
+    status.is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+}
+
+/// Per session: it knows that another agent works in its folder.
+fn told_file(paths: &Paths, session_id: &str) -> Option<PathBuf> {
+    et_proto::board::session_ok(session_id).then(|| paths.state.join("told-shared").join(session_id))
+}
+
+fn was_told(paths: &Paths, session_id: &str) -> bool {
+    told_file(paths, session_id).is_some_and(|f| f.exists())
+}
+
+fn note_told(paths: &Paths, session_id: &str, told: bool) {
+    let Some(file) = told_file(paths, session_id) else { return };
+    if told {
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, b"");
+    } else {
+        let _ = std::fs::remove_file(file);
     }
 }
 

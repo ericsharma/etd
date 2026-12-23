@@ -270,6 +270,105 @@ async fn agents_and_the_owner_share_one_board() {
     assert!(md.contains("| X1 | Test on the phone | C | todo |"), "{md}");
 }
 
+/// Two agents in one folder make merge conflicts: the second is told to use
+/// its own worktree, at its start or at its next prompt, once. The commands
+/// it gets work as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_in_a_busy_folder_gets_its_own_worktree() {
+    let files = tempfile::tempdir().unwrap();
+    let paths = Paths::at(files.path().into());
+    let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+    etd::network::ensure(&paths, hub.id(), "hub").unwrap();
+    archive_is_hub(&paths);
+    let _connections = socket(&hub, &paths).await;
+
+    let home = tempfile::tempdir().unwrap();
+    let sh = |dir: std::path::PathBuf, script: String| {
+        let out = std::process::Command::new("sh")
+            .args(["-ec", &script])
+            .current_dir(dir)
+            .env("HOME", home.path())
+            .envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let app = home.path().join("app");
+    sh(
+        home.path().into(),
+        "git init -q --bare -b main origin.git; git clone -q origin.git app 2>&1; cd app; git checkout -q -b main; \
+         echo 1 > a; git add a; git commit -qm one; git push -q origin main"
+            .into(),
+    );
+
+    let hook = |session: &'static str, event: &'static str, source: &'static str, dir: std::path::PathBuf| {
+        let (etd_home, home) = (files.path().to_path_buf(), home.path().to_path_buf());
+        async move {
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
+                .args(["hook", "claude"])
+                .env("ETD_HOME", etd_home)
+                .env("HOME", home)
+                .env("MM_SESSION", session)
+                .env_remove("ETD_SOCKET")
+                .env_remove("ETD_BOARD")
+                .env_remove("ETD_AUTOPILOT")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input =
+                serde_json::json!({ "hook_event_name": event, "source": source, "session_id": format!("id-{session}"), "cwd": dir });
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, input.to_string().as_bytes()).await.unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return String::new() };
+            json["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_string()
+        }
+    };
+    const TREE: &str = "git worktree add --detach ../app-<topic> origin/main";
+    const LAND: &str = "git fetch origin && git rebase origin/main && git push origin HEAD:main";
+
+    // Alone, then two at their prompts: nothing to keep out of.
+    let alone = hook("one", "SessionStart", "startup", app.clone()).await;
+    assert!(alone.contains("You are hub/one") && !alone.contains("git push"), "{alone}");
+    let quiet = hook("two", "SessionStart", "startup", app.clone()).await;
+    assert!(quiet.contains("Other agents in app now: hub/one") && quiet.contains(LAND) && !quiet.contains(TREE), "{quiet}");
+
+    // One begins to work: two hears it at its next prompt, once.
+    assert_eq!(hook("one", "UserPromptSubmit", "", app.clone()).await, "");
+    let told = hook("two", "UserPromptSubmit", "", app.clone()).await;
+    assert!(
+        told.contains("at work: hub/one.") && told.contains(TREE) && told.contains("Changes here that are yours go there too"),
+        "{told}"
+    );
+    assert_eq!(hook("two", "UserPromptSubmit", "", app.clone()).await, "");
+
+    // A third one hears it at its start. In its own worktree it is alone.
+    let third = hook("three", "SessionStart", "startup", app.clone()).await;
+    assert!(third.contains(TREE) && !third.contains("Changes here that are yours"), "{third}");
+    sh(app.clone(), format!("{} 2>&1", TREE.replace("<topic>", "x")));
+    let tree = home.path().join("app-x");
+    let there = hook("three", "SessionStart", "compact", tree.clone()).await;
+    assert!(there.contains("Other agents in app now") && there.contains(LAND) && !there.contains(TREE), "{there}");
+
+    // Both land on main: the first in the folder, then the one in the worktree.
+    sh(app.clone(), format!("echo 2 > b; git add b; git commit -qm two; {LAND} 2>&1"));
+    sh(tree.clone(), format!("echo 3 > c; git add c; git commit -qm three; {LAND} 2>&1"));
+    assert_eq!(sh(app.clone(), "git fetch -q; git log --format=%s origin/main".into()), "three\ntwo\none\n");
+    sh(app.clone(), "git worktree remove ../app-x; test -z \"$(git branch --list | grep -v main)\"".into());
+
+    // Changes that a new agent finds are another's, also when that one is at its prompt.
+    hook("one", "Stop", "", app.clone()).await;
+    hook("two", "Stop", "", app.clone()).await;
+    let clean = hook("four", "SessionStart", "startup", app.clone()).await;
+    assert!(!clean.contains(TREE), "{clean}");
+    std::fs::write(app.join("a"), "changed").unwrap();
+    let changed = hook("five", "SessionStart", "startup", app.clone()).await;
+    assert!(changed.contains(TREE), "{changed}");
+}
+
 /// A stand-in program on a machine's PATH: logs its arguments, fails on `fail`.
 fn fake(bin: &std::path::Path, name: &str, log: &std::path::Path, fail: &str) {
     let script = format!("echo \"$*\" >> '{}'\ncase \"$*\" in *{fail}*) echo boom; exit 1;; esac", log.display());

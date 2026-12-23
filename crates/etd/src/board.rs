@@ -762,7 +762,7 @@ pub fn caller() -> Caller {
 /// The name of the git repository folder that holds `dir`, or empty. In a
 /// git worktree (`~/etd-task-27`, PLAN-autopilot D6) the main checkout's.
 pub(crate) fn project_of(dir: &Path) -> String {
-    let Some(root) = dir.ancestors().find(|d| d.join(".git").exists()) else { return String::new() };
+    let Some(root) = checkout_of(dir) else { return String::new() };
     let name = |d: &Path| d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // A worktree's `.git` is a file: `gitdir: <main>/.git/worktrees/<name>`.
     let main = std::fs::read_to_string(root.join(".git")).ok().and_then(|text| {
@@ -772,6 +772,23 @@ pub(crate) fn project_of(dir: &Path) -> String {
         (worktrees.file_name()? == "worktrees" && dot_git.file_name()? == ".git").then(|| dot_git.parent().map(name))?
     });
     main.unwrap_or_else(|| name(root))
+}
+
+/// The git checkout (or worktree) that holds `dir`.
+pub(crate) fn checkout_of(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|d| d.join(".git").exists())
+}
+
+/// The branch of origin where the work in `checkout` lands: the checkout's
+/// own if origin has it, else main or master. None: no origin.
+pub(crate) fn lands_on(checkout: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(checkout).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let own = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let candidates = own.into_iter().chain(["main".to_string(), "master".to_string()]);
+    candidates.into_iter().find(|b| git(&["rev-parse", "--quiet", "--verify", &format!("refs/remotes/origin/{b}")]).is_some())
 }
 
 /// One request through this machine's etd, as `by`.
