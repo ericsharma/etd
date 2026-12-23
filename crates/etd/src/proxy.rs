@@ -531,6 +531,17 @@ mod tests {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
     }
 
+    /// A port that refuses while the socket is kept: bound, but it never
+    /// listens. A dropped listener is not enough: a program that another test
+    /// starts at that moment has a copy of it until its exec, and the port
+    /// still answers.
+    fn refusing() -> (tokio::net::TcpSocket, u16) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        (socket, port)
+    }
+
     #[tokio::test]
     async fn opens_only_local_names_directly() {
         let listener = listener().await;
@@ -539,8 +550,8 @@ mod tests {
         assert!(p.direct("localhost", port).await.is_some(), "resolves and answers here");
         assert!(p.direct("127.0.0.1", port).await.is_none(), "an address is not a LAN name");
         assert!(proxy("").direct("localhost", port).await.is_none(), "not .local");
-        drop(listener);
-        assert!(p.direct("LocalHost.", port).await.is_none(), "nothing listens now");
+        let (_closed, closed_port) = refusing();
+        assert!(p.direct("LocalHost.", closed_port).await.is_none(), "nothing listens there");
         assert!(!p.misses.lock().unwrap().contains_key("localhost"), "refused, but the name did resolve");
     }
 
@@ -574,8 +585,8 @@ mod tests {
         // While the miss is kept: at once (no lookup), and on any port.
         let start = Instant::now();
         assert!(p.direct("Seerr.local.", other_port).await.is_some());
-        drop(other);
-        assert!(p.direct("seerr.local", other_port).await.is_none(), "refused");
+        let (_closed, closed_port) = refusing();
+        assert!(p.direct("seerr.local", closed_port).await.is_none(), "refused");
         assert!(p.direct("seerr.local", port).await.is_some(), "another port still opens");
         assert!(start.elapsed() < LOOKUP, "{:?}", start.elapsed());
     }
