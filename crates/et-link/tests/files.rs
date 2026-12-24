@@ -95,6 +95,34 @@ async fn send_files_to_a_machine() {
     let local = host.fetch_file(clip.path.clone(), cache.path().display().to_string(), seen.clone()).await.unwrap();
     assert_eq!(std::fs::read(&local).unwrap(), big);
     assert_eq!(seen.done.load(Ordering::Relaxed), big.len() as u64);
+
+    // Stopped while it is written out (iOS ends the app, a full disk): the
+    // next fetch must not take the cut-off file for the whole one. Where the
+    // disk clones files (APFS, btrfs) the write cannot be caught half way.
+    let cut = tempfile::tempdir().unwrap();
+    let cut_dir = cut.path().display().to_string();
+    let mut first = Box::pin(host.fetch_file(clip.path.clone(), cut_dir.clone(), Arc::new(Seen::default())));
+    loop {
+        tokio::select! {
+            result = &mut first => { result.unwrap(); break; }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {
+                if files_under(cut.path()).iter().any(|(_, len)| *len > 0) { break; }
+            }
+        }
+    }
+    drop(first);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let local = host.fetch_file(clip.path.clone(), cut_dir.clone(), Arc::new(Seen::default())).await.unwrap();
+    assert!(std::fs::read(&local).unwrap() == big, "a cut-off file came back as the whole one");
+    // One left cut off by an app from before this check, and a hidden file
+    // left by an app that was ended.
+    std::fs::OpenOptions::new().write(true).open(&local).unwrap().set_len(1_000_000).unwrap();
+    let left = std::path::Path::new(&local).with_file_name(".0-0.et-part");
+    std::fs::write(&left, b"left").unwrap();
+    let local = host.fetch_file(clip.path.clone(), cut_dir, Arc::new(Seen::default())).await.unwrap();
+    assert!(std::fs::read(&local).unwrap() == big, "a cut-off file was not replaced");
+    assert_eq!(files_under(cut.path()), [(local.into(), big.len() as u64)], "a temporary file was left");
+
     let shots = list.iter().find(|f| f.name == "shots").unwrap();
     let local = host.fetch_file(shots.path.clone(), cache.path().display().to_string(), Arc::new(Seen::default())).await.unwrap();
     assert_eq!(std::fs::read(std::path::Path::new(&local).join("a.png")).unwrap(), b"png");
@@ -136,6 +164,19 @@ async fn send_files_to_a_machine() {
     host.unshare_file(shots.path.clone()).await.unwrap();
     assert!(!d.join("shots").exists());
     assert!(host.shared_files().await.unwrap().iter().all(|f| f.name != "shots"));
+}
+
+/// Every file under `dir`, with its length.
+fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.metadata() {
+            Ok(m) if m.is_dir() => found.extend(files_under(&entry.path())),
+            Ok(m) => found.push((entry.path(), m.len())),
+            Err(_) => {}
+        }
+    }
+    found
 }
 
 fn local_addr(endpoint: &Endpoint) -> EndpointAddr {
