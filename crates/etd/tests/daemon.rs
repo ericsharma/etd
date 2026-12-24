@@ -169,7 +169,8 @@ async fn daemon_end_to_end() {
     match call(&conn, Request::Exec { script: "echo out; echo err >&2; pwd; exit 3".into() }).await.unwrap() {
         Response::ExecResult { output, exit_code, truncated } => {
             let text = String::from_utf8(output).unwrap();
-            assert_eq!(text, format!("out\nerr\n{}\n", home.path().display()));
+            // On macOS the temp directory is behind a link (/var → /private/var).
+            assert_eq!(text, format!("out\nerr\n{}\n", home.path().canonicalize().unwrap().display()));
             assert_eq!(exit_code, Some(3));
             assert!(!truncated);
         }
