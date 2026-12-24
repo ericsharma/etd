@@ -420,9 +420,16 @@ impl Board {
         (!cap.projects.iter().any(|p| p == project)).then(|| format!("there is no repository ~/{project} on {machine}"))
     }
 
-    /// Another live agent works in `project` on `machine` (D6: then a worktree).
+    /// Another agent works in `project` on `machine`, or is about to (D6: then
+    /// a worktree). One just started has not reported yet: its task counts.
     fn shared_repo(&self, machine: &str, project: &str, now: u64) -> bool {
-        !project.is_empty() && self.agents.values().any(|a| a.machine == machine && a.project == project && a.live(now))
+        let there = |t: &Task| {
+            let holder = t.status.holder().filter(|_| t.project == project);
+            holder.and_then(Who::agent_parts).is_some_and(|(m, _)| m == machine)
+                && holder.is_some_and(|by| self.agents.get(&by.to_string()).is_none_or(|a| a.live(now)) || t.status.word() == "starting")
+        };
+        !project.is_empty()
+            && (self.agents.values().any(|a| a.machine == machine && a.project == project && a.live(now)) || self.tasks.iter().any(there))
     }
 
     /// The dispatcher (§3.3): tidies up Autopilot tasks whose session is
@@ -743,6 +750,22 @@ mod tests {
         assert_eq!(task.branch, format!("task-{id}"), "D6: the agent x is live in et-ios on trigkey");
         assert!(task.notes[0].text.contains("Autopilot started it on trigkey (marked auto; 5h: 10 % used"), "{}", task.notes[0].text);
         assert_eq!(board.dispatch(NOW + 60).0, vec![], "one slot (D3), in use");
+    }
+
+    #[test]
+    fn two_starts_in_one_round_do_not_share_a_checkout() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        board.autopilot.slots.insert("trigkey".into(), 2);
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        seen_in(&mut board, "trigkey", "old", "et-ios", GONE, NOW - 7200);
+        let ids = [add(&mut board, "One", "et-ios"), add(&mut board, "Two", "et-ios")];
+        for id in ids {
+            change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        }
+        assert_eq!(board.dispatch(NOW).0.len(), 2);
+        assert_eq!(board.tasks[0].branch, "", "nobody else is there");
+        assert_eq!(board.tasks[1].branch, format!("task-{}", ids[1]), "the first has not reported, but works there");
     }
 
     #[test]
