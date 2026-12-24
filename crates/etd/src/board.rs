@@ -2069,6 +2069,8 @@ mod tests {
         let body = format!("[ \"$1\" = new ] || exit 1; echo x >> {0}.at; while [ ! -e {0} ]; do sleep 0.05; done; exit 1", go.display());
         crate::testing::script(dir.path(), "mm", &body);
         let mut env: crate::tmux::Env = std::env::vars().collect();
+        // A home that exists: a Nix build has none, and `mm new` would never run.
+        env.insert("HOME".into(), dir.path().to_str().unwrap().into());
         env.insert("PATH".into(), format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap()));
         store.env.set(env).unwrap();
         let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
