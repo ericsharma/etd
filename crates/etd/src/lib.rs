@@ -15,6 +15,7 @@ pub mod hook;
 pub use et_proto::hints;
 pub mod listen;
 pub mod local;
+pub mod lock;
 pub mod logbook;
 pub mod meta;
 pub mod mm;

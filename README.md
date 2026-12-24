@@ -168,6 +168,18 @@ Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/
 
 `etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. An agent in a folder where another one is at work is told to make its own worktree from origin's main, and how to land its commits; an agent that starts in a checkout with old or unfinished work is told that too. Every failure of a hook is a silent exit 0.
 
+### Locks: one agent at a time on a shared resource
+
+Xcode on the Mac, or a deploy to one machine, is for one agent at a time. Instead of passing it around by message, wrap the command:
+
+```
+etd lock run mac-mini/xcode -- xcodebuild -scheme ET archive
+etd lock run trigkey/deploy -- nixos-rebuild switch --flake .#trigkey --target-host trigkey
+etd lock                                    the locks held, and who waits (also in etd board)
+```
+
+`etd lock run` waits in line for the lock on the Board, runs the command, and gives the lock back when it ends, also when it fails or is stopped; it exits with the command's status. One name per resource, any you choose (`<machine>/<thing>` by habit). A lock lapses when its holder's Claude session ends, or 3 minutes after its last renewal (every 30 s while the command runs), so a run that was killed holds nothing for long. The Board keeps locks in its file: a deploy that restarts etd, also on the Board's machine, keeps them, and the command, a child of `etd lock run` and not of etd, runs on. A Board that cannot be reached never stops the command: a warning, and it runs (while waiting in line: after 5 minutes without an answer). A script that runs another with the same lock does not wait for itself (`ETD_LOCKS` names the locks a command holds).
+
 ### Autopilot: idle machines take approved tasks
 
 Unused subscription capacity does Board tasks on its own, inside limits you set once (design: et-ios `docs/PLAN-autopilot.md`):

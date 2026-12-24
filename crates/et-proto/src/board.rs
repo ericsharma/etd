@@ -548,6 +548,23 @@ pub enum Op {
     Pending {
         id: u32,
     },
+    /// `etd lock run` (Board #143, `locks.rs`): the run `token` takes lock
+    /// `name` (without `/`: the machine's own) or gets in line; `keep`: only
+    /// renews it (a beat). Answer: `Lock`.
+    Lock {
+        name: String,
+        token: String,
+        /// The command, for `etd board`.
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        keep: bool,
+    },
+    /// The run `token` gives lock `name` back, or leaves its line.
+    Unlock {
+        name: String,
+        token: String,
+    },
 }
 
 /// One request: `Request::Board { json }` carries it.
@@ -586,6 +603,9 @@ pub enum Reply {
         /// Owner-only changes from a shell, waiting for the app (Board #41).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         confirms: Vec<ConfirmView>,
+        /// Locks held or waited for (Board #143).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locks: Vec<crate::locks::LockView>,
     },
     Autopilot {
         on: bool,
@@ -653,6 +673,11 @@ pub enum Reply {
     Pending {
         id: u32,
         what: String,
+    },
+    /// `held`: the run holds the lock now; else it is in line.
+    Lock {
+        held: bool,
+        lock: crate::locks::LockView,
     },
     Ok,
     Error {
@@ -799,6 +824,9 @@ pub struct Board {
     /// Each machine's checkouts (`repos.rs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repos: BTreeMap<String, crate::repos::Machine>,
+    /// Locks on shared machine resources, by name (`locks.rs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub locks: BTreeMap<String, crate::locks::Lock>,
 }
 
 fn err(error: impl Into<String>) -> Outcome {
@@ -827,8 +855,10 @@ impl Board {
         if let Caller::Agent { claude_session, project, cwd, .. } = &ask.by {
             let name = me.to_string();
             // A request from a gone agent: it is back (a resumed session), in
-            // a state its next hook reports.
-            let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE).unwrap_or_default();
+            // a state its next hook reports. Not a lock's beat: an
+            // `etd lock run` that outlives its session holds nothing (#143).
+            let beat = matches!(&ask.op, Op::Lock { .. } | Op::Unlock { .. });
+            let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE || beat).unwrap_or_default();
             let known = self.agents.get(&name);
             let prompted = known.map_or(0, |a| a.prompted);
             // Asked for it by etd itself (`etd move`), which knows only its
@@ -900,7 +930,8 @@ impl Board {
                 let review = self.sorted(|t| matches!(t.status, Status::Review { .. }) && !t.parent_waits(), me);
                 let autopilot = self.summary(now);
                 let confirms = if *me == Who::You { self.confirm_views() } else { vec![] };
-                read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot, confirms })
+                let locks = self.lock_views(now);
+                read(Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot, confirms, locks })
             }
             Op::List { all, for_, project } => {
                 let tasks = match (for_, project) {
@@ -1086,6 +1117,8 @@ impl Board {
                 out.changed = true;
                 Ok(out)
             }
+            Op::Lock { name, token, label, keep } => self.lock(me, machine, name, token, label, keep, now),
+            Op::Unlock { name, token } => Ok(self.unlock(machine, &name, &token, now)),
             Op::Repos => read(Reply::Repos { repos: self.repo_views(now) }),
             Op::ReposHere { home, names } => Ok(self.repos_here(machine, home, names, now)),
             Op::ReposSeen { checkouts } => Ok(self.repos_seen(machine, checkouts, now)),

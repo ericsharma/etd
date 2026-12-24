@@ -156,15 +156,19 @@ impl Store {
 }
 
 /// The saved Board; empty when there is no file. A file that does not parse
-/// is moved aside, not lost at the next save.
+/// is moved aside, not lost at the next save. Each held lock gets a new
+/// expiry: its holder could not renew it while this etd was away (#143).
 fn load(file: &Path) -> anyhow::Result<Board> {
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Board::default()),
         Err(e) => return Err(e).with_context(|| format!("the Board cannot be read ({})", file.display())),
     };
-    Ok(match serde_json::from_slice(&bytes) {
-        Ok(board) => board,
+    Ok(match serde_json::from_slice::<Board>(&bytes) {
+        Ok(mut board) => {
+            board.restarted(config::now_secs());
+            board
+        }
         Err(e) => {
             let aside = file.with_extension(format!("json.bad-{}", config::now_secs()));
             warn!("board: {} does not parse ({e}); moved to {}", file.display(), aside.display());
@@ -1805,7 +1809,7 @@ fn print_machines(machines: &[et_proto::autopilot::MachineView]) {
 fn print(reply: &Reply, caller: &Caller) {
     let agent = matches!(caller, Caller::Agent { .. });
     match reply {
-        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot, confirms } => {
+        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot, confirms, locks } => {
             if !confirms.is_empty() {
                 println!("Waiting for your phone ({}): Confirm or Deny there", confirms.len());
                 for c in confirms {
@@ -1836,6 +1840,12 @@ fn print(reply: &Reply, caller: &Caller) {
                 let doing = if doing.is_empty() { "no task".to_string() } else { format!("doing {}", doing.join(", ")) };
                 let state = if a.agent.state.is_empty() { String::new() } else { format!("{} · ", a.agent.state) };
                 println!("  {:<24} {:<14} {state}{doing} · {}", a.agent.name, a.agent.project, ago(a.agent.seen));
+            }
+            if !locks.is_empty() {
+                println!("\nLocks ({}): etd lock run <name> -- <command>", locks.len());
+                for line in crate::lock::lines(locks) {
+                    println!("{line}");
+                }
             }
             println!("\n{open} open tasks (etd task) · {unread} unread messages for {me} (etd inbox)");
             if autopilot.on {
@@ -1972,6 +1982,11 @@ fn print(reply: &Reply, caller: &Caller) {
             }
         }
         Reply::Ok => println!("ok"),
+        Reply::Lock { lock, .. } => {
+            for line in crate::lock::lines(std::slice::from_ref(lock)) {
+                println!("{line}");
+            }
+        }
         Reply::Pending { what, .. } => println!("pending: confirm it on your phone ({what})"),
         Reply::Repos { repos } => print!("{}", crate::repos::table(repos)),
         Reply::ReposSeen { .. } => {}
@@ -1999,6 +2014,27 @@ mod tests {
         let file = paths.board();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         (paths, file)
+    }
+
+    /// Board #143: a lock outlasts a restart of the Board's etd, however
+    /// long it was away; its holder has a new expiry to renew it in.
+    #[test]
+    fn a_held_lock_outlasts_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, file) = board_file(dir.path());
+        let mut board = Board::default();
+        let hold = et_proto::locks::Hold {
+            by: Who::Agent("gmktec/a".into()),
+            machine: "gmktec".into(),
+            token: "1".into(),
+            since: 1,
+            expiry: 2,
+            label: String::new(),
+        };
+        board.locks.insert("trigkey/deploy".into(), et_proto::locks::Lock { held: Some(hold), waiting: vec![] });
+        write_atomic(&file, &board).unwrap();
+        let expiry = load(&file).unwrap().locks["trigkey/deploy"].held.as_ref().unwrap().expiry;
+        assert!(expiry >= config::now_secs() + et_proto::locks::LOCK_TTL - 5, "{expiry}");
     }
 
     /// Board #149: a file that is there and cannot be read stays as it is.

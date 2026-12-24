@@ -58,6 +58,10 @@ usage:
                                take approved tasks (PLAN-autopilot.md), `etd machines`: what
                                each machine can do, and `etd agent`: an agent starts another
                                one and gets its answer; `etd task help` for more
+  etd lock run <name> -- <command>
+                               one agent at a time on a shared resource (mac-mini/xcode,
+                               trigkey/deploy): waits for the lock on the Board, runs the
+                               command, gives the lock back; `etd lock help` for more
   etd repos [sync|fix]         keeps each repository level on all your machines: how far each
                                checkout is from origin; `etd repos help` for more
   etd move [<machine>/]<session> <machine>
@@ -531,6 +535,7 @@ async fn main() -> anyhow::Result<()> {
         [cmd @ ("board" | "task" | "tell" | "inbox" | "autopilot" | "machines" | "agent"), rest @ ..] => {
             etd::board::cli(&paths, cmd, rest).await
         }
+        ["lock", rest @ ..] => etd::lock::cli(&paths, rest).await,
         ["move", rest @ ..] => etd::moves::cli(&paths, rest).await,
         // Run by `etd move`, not by people: not in the usage text.
         ["move-in", rest @ ..] => etd::moves::cli_in(&paths, rest).await,
