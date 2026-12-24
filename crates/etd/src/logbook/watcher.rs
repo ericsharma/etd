@@ -367,11 +367,17 @@ impl Model {
             .kill_on_drop(true);
         let mut child = cmd.spawn().with_context(|| format!("start {}", self.program))?;
         let mut stdin = child.stdin.take().expect("piped");
-        stdin.write_all(prompt.as_bytes()).await?;
-        drop(stdin);
-        let out = tokio::time::timeout(limit, child.wait_with_output())
+        // Together, under the one limit: a claude that does not read must not
+        // hold this for good, and one that ends early says why (Board #161).
+        let write = async {
+            let written = stdin.write_all(prompt.as_bytes()).await;
+            drop(stdin);
+            written
+        };
+        let (written, out) = tokio::time::timeout(limit, async { tokio::join!(write, child.wait_with_output()) })
             .await
-            .with_context(|| format!("{} took over {limit:?}", self.program))??;
+            .with_context(|| format!("{} took over {limit:?}", self.program))?;
+        let out = out?;
         let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
         let result = answer.get("result").and_then(Value::as_str);
         if !out.status.success() || answer.get("is_error").and_then(Value::as_bool) == Some(true) || result.is_none() {
@@ -379,6 +385,10 @@ impl Model {
                 let text = String::from_utf8_lossy(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }).trim().to_string();
                 text.chars().take(300).collect()
             });
+            let why = match &written {
+                Err(e) if why.is_empty() => format!("it did not read its prompt: {e}"),
+                _ => why,
+            };
             bail!("{} failed ({}): {why}", self.program, out.status);
         }
         Ok(result.unwrap_or_default().trim().to_string())
@@ -1113,6 +1123,22 @@ esac"#,
 
     fn calls(dir: &Path) -> usize {
         std::fs::read_to_string(dir.join("calls")).map(|s| s.lines().count()).unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn a_claude_that_does_not_read_its_prompt_ends_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model = |name: &str, body: &str| {
+            crate::testing::script(tmp.path(), name, body);
+            let env = [("PATH".into(), std::env::var("PATH").unwrap())].into();
+            Model { program: tmp.path().join(name).display().to_string(), env, dir: tmp.path().into() }
+        };
+        // Larger than any pipe buffer.
+        let prompt = "x".repeat(4 << 20);
+        let e = model("hangs", "exec sleep 60").ask(&prompt, Duration::from_millis(300)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("took over"), "{e:#}");
+        let e = model("ends", "echo 'unknown option' >&2; exit 1").ask(&prompt, Duration::from_secs(20)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("unknown option"), "{e:#}");
     }
 
     #[tokio::test]
