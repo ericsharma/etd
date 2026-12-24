@@ -311,6 +311,14 @@ impl Capture {
             tracked.meta.status = agent.status;
             tracked.meta.cwd = agent.cwd;
             tracked.gone_since = None;
+            if tracked.meta.mm_session != mm_session {
+                info!("logbook: {} in {mm_session}, not in {} any more", agent.session_id, tracked.meta.mm_session);
+                let old = std::mem::replace(&mut tracked.meta.mm_session, mm_session.clone());
+                if self.last.get(&old) == Some(&agent.session_id) {
+                    self.last.remove(&old);
+                }
+                self.last.insert(mm_session, agent.session_id);
+            }
             return;
         }
         let (repo, branch) = match self.git.get(&agent.cwd) {

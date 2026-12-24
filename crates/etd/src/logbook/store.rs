@@ -154,9 +154,14 @@ impl Store {
             changed: now,
             title: None,
         });
+        // Not recorded, and it has another name now: still not recorded.
+        let session = format!("{machine}/{}", meta.mm_session);
+        if self.index.paused.contains(&format!("{machine}/{}", entry.meta.mm_session)) {
+            self.index.paused.insert(session.clone());
+        }
         // A session paused here: its source learns it within a minute
         // (`LogInfo`); until then the archive drops the lines itself.
-        let paused = self.index.paused.contains(&format!("{machine}/{}", meta.mm_session));
+        let paused = self.index.paused.contains(&session);
         // A link once known stays: a back-filled transcript (capture.rs)
         // comes with none.
         let mut meta = meta;
@@ -349,6 +354,18 @@ mod tests {
         assert_eq!(store.append("gmktec", ID, meta("busy"), 11, b"two\n", 5).unwrap(), 15);
         let text = fs::read_to_string(store.path("gmktec", ID)).unwrap();
         assert_eq!(text, "one\n{\"type\":\"etd-gap\",\"skipped\":7}\ntwo\n");
+    }
+
+    #[test]
+    fn a_paused_session_with_a_new_name_stays_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.append("gmktec", ID, meta("busy"), 0, b"one\n", 1).unwrap();
+        store.set_paused("gmktec", "claude", true, 2).unwrap();
+        let renamed = LogMeta { mm_session: "guide".into(), ..meta("busy") };
+        assert_eq!(store.append("gmktec", ID, renamed, 4, b"secret\n", 3).unwrap(), 11);
+        assert!(!fs::read_to_string(store.path("gmktec", ID)).unwrap().contains("secret"));
+        assert_eq!(Store::open(dir.path()).unwrap().paused_for("gmktec"), ["claude", "guide"]);
     }
 
     #[test]

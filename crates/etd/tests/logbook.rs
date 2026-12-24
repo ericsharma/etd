@@ -141,6 +141,13 @@ async fn transcripts_go_to_the_archive() {
     capture.tick(&sessions, &archives, &net, &none_paused).await;
     assert_eq!(archived(&trigkey, id), std::fs::read_to_string(&transcript).unwrap());
 
+    // The session gets another name, and the archive knows it by that.
+    let named = || Store::read_entries(&trigkey.paths.logbook()).unwrap()[0].meta.mm_session.clone();
+    capture.tick(&[("guide".to_string(), leader_pid)], &archives, &net, &none_paused).await;
+    assert_eq!(named(), "guide");
+    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    assert_eq!(named(), "claude");
+
     // etd restarts on gmktec: it asks where the archive is, sends nothing twice.
     let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env.clone());
     append(&transcript, "{\"n\":4}\n");
