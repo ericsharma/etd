@@ -350,6 +350,9 @@ pub struct NewTask {
     /// Machine abilities required to run it (`--needs xcode`; Board #118).
     #[serde(default)]
     pub needs: Vec<String>,
+    /// Add it even if tasks look the same (`--new`; `alike.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anyway: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -919,6 +922,12 @@ impl Board {
                 };
                 for id in &new.after {
                     self.task(*id)?;
+                }
+                if *me != Who::You && !new.anyway {
+                    let alike = self.alike(&new.title, &new.body, now);
+                    if !alike.is_empty() {
+                        return Err(crate::alike::refusal(&alike));
+                    }
                 }
                 let mut needs = Vec::new();
                 for raw in &new.needs {
@@ -1648,6 +1657,7 @@ mod tests {
             after: vec![],
             refs: vec![],
             needs: vec![],
+            anyway: false,
         };
         board.apply(Ask { by, op: Op::Add { task } }, machine, 100)
     }
@@ -1765,8 +1775,16 @@ mod tests {
     fn done_of_your_task_pushes_and_after_waits() {
         let mut board = Board::default();
         add(&mut board, you(), "trigkey", "Release", Some("anyone"));
-        let task =
-            NewTask { title: "Deploy".into(), body: String::new(), project: None, for_: None, after: vec![1], refs: vec![], needs: vec![] };
+        let task = NewTask {
+            title: "Deploy".into(),
+            body: String::new(),
+            project: None,
+            for_: None,
+            after: vec![1],
+            refs: vec![],
+            needs: vec![],
+            anyway: false,
+        };
         board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 100);
         let Reply::Error { error } = change(&mut board, agent("a", ""), "trigkey", 2, Change::Claim) else { panic!() };
         assert!(error.contains("after #1"), "{error}");

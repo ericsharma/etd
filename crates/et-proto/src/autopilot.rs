@@ -674,6 +674,7 @@ mod tests {
             after: vec![],
             refs: vec![],
             needs: needs.iter().map(|s| s.to_string()).collect(),
+            anyway: false,
         };
         let Reply::Added { id } = ask(board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         id
@@ -951,6 +952,7 @@ mod tests {
             after: vec![first],
             refs: vec![],
             needs: vec![],
+            anyway: false,
         };
         let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
@@ -964,6 +966,7 @@ mod tests {
             after: vec![],
             refs: vec![],
             needs: vec![],
+            anyway: false,
         };
         let Reply::Added { id: named } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         change(&mut board, you(), "trigkey", named, Change::Auto { on: true }, NOW);
@@ -1098,6 +1101,7 @@ mod tests {
             after: vec![id],
             refs: vec![],
             needs: vec![],
+            anyway: false,
         };
         let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
         change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
@@ -1352,6 +1356,7 @@ mod tests {
             after: vec![],
             refs: vec![],
             needs: vec!["magic".into()],
+            anyway: false,
         };
         assert!(matches!(ask(&mut board, you(), "trigkey", Op::Add { task: bad }, NOW).reply, Reply::Error { .. }));
         let norm = add_needs(&mut board, "Aliases", "et-ios", &["Darwin", "macos", "aarch64"]);

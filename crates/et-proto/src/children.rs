@@ -139,6 +139,7 @@ impl Board {
             after: vec![],
             refs: vec![],
             needs: vec![],
+            anyway: true,
         };
         let Reply::Added { id } = self.op(me, caller, machine, Op::Add { task: new }, now)?.reply else {
             return Err("the task was not added".into());
@@ -366,8 +367,16 @@ mod tests {
     fn a_child_starts_like_a_task_and_its_answer_is_the_parents() {
         let mut board = board();
         // The parent does a task: the child is below it.
-        let new =
-            NewTask { title: "Big".into(), body: String::new(), project: None, for_: None, after: vec![], refs: vec![], needs: vec![] };
+        let new = NewTask {
+            title: "Big".into(),
+            body: String::new(),
+            project: None,
+            for_: None,
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: false,
+        };
         ask(&mut board, agent("work"), "trigkey", Op::Add { task: new }, NOW);
         ask(&mut board, agent("work"), "trigkey", Op::Change { id: 1, change: Change::Claim }, NOW);
         let op = Op::AgentStart { prompt: "Count the tests\nin crates/etd".into(), project: None, on: "gmktec".into() };

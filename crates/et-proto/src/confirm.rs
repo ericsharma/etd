@@ -246,8 +246,16 @@ mod tests {
 
     fn board_with_task() -> Board {
         let mut board = Board::default();
-        let task =
-            NewTask { title: "Fix it".into(), body: String::new(), project: None, for_: None, after: vec![], refs: vec![], needs: vec![] };
+        let task = NewTask {
+            title: "Fix it".into(),
+            body: String::new(),
+            project: None,
+            for_: None,
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: false,
+        };
         board.apply(Ask { by: owner(), op: Op::Add { task } }, "trigkey", 100);
         board
     }

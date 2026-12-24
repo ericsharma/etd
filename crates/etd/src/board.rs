@@ -1060,6 +1060,7 @@ struct Args {
     task: Option<u32>,
     on: Option<String>,
     all: bool,
+    new: bool,
     peek: bool,
     wake: bool,
     json: bool,
@@ -1095,6 +1096,7 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--until" => out.until = Some(value(arg)?),
             "--resume" => out.resume = Some(value(arg)?),
             "--all" => out.all = true,
+            "--new" => out.new = true,
             "--peek" => out.peek = true,
             "--json" => out.json = true,
             word if word.starts_with("--") => bail!("{word}: no such option"),
@@ -1108,11 +1110,13 @@ pub const USAGE: &str = "\
   etd board [--json]           the Board (et-ios docs/PLAN-board.md): what is for you, which agent
                                does what, open tasks, unread messages
   etd task [list] [--all] [--for you|me|anyone|<agent>] [--project P]
-  etd task add <title> [-m body] [--for you|me|anyone|<agent>] [--project P] [--after N]… [--ref R]… [--needs A]…
+  etd task add <title> [-m body] [--for you|me|anyone|<agent>] [--project P] [--after N]… [--ref R]… [--needs A]… [--new]
                                for you: numbered steps; each command the owner runs alone in a
                                ```sh block (E.T. shows a Copy button); --needs: abilities Autopilot
                                must match (macos, linux, arm64, x86_64, xcode, ios-simulator, gpu,
-                               docker, podman, nix)
+                               docker, podman, nix). An agent's add that looks like a task open in
+                               any project (or done today) adds nothing and lists it: the same
+                               work: etd task note N; other work: the same command with --new
   etd task show|claim|reopen N
   etd task done|drop N [-m note]
   etd task block N -m why
@@ -1185,6 +1189,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 after: args.after.clone(),
                 refs: args.refs.clone(),
                 needs: args.needs.clone(),
+                anyway: args.new,
             },
         },
         ("task", ["show", _]) => Op::Show { id: id(1)? },
@@ -1366,6 +1371,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
                 after: vec![],
                 refs,
                 needs: vec![],
+                anyway: true,
             };
             if let Reply::Added { id } = ask_as(paths, caller(), Op::Add { task }).await? {
                 println!("  #{id} {title}");

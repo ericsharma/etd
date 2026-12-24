@@ -158,6 +158,8 @@ etd task start 5 --on mac-mini              a new Claude Code agent works on #5 
 etd tell mac-mini/task-5 "…" --wake         an agent done or idle at its prompt reads it now
 ```
 
+An agent's `etd task add` that looks like a task open in any project, or one done in the last day, adds nothing and lists them: the same work gets a note (`etd task note N -m …`), other work the same command with `--new`. Your own adds, `etd task import` and `etd agent start` are never stopped.
+
 Plans: `etd task import` (in a repository) puts each `todo` row of a Markdown table with a Status column (in `docs/*.md` and `plans/*.md`) on the Board once: Who `C` is for you, other rows for anyone. `etd task done` on such a task writes `DONE <date> (Board #N)` back into the row, for the agent to commit with its work.
 
 `start` and `--wake` are yours only. `start` claims the task for the new agent before its session opens, so a second start is refused; if the start fails, the task is open again. On a machine that is off or asleep it waits (`waiting`) and starts there once, when that machine is back; `etd task reopen` cancels it, and `etd task start N --on <other>` chooses another machine. After 24 h the task is open again and you get one push. A `--wake` for an agent on such a machine waits the same way. `--wake` types one fixed line into the agent's session (never the message itself), and only when its hooks report it done or idle: an agent at a permission prompt is never typed into.

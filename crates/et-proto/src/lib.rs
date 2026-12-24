@@ -17,6 +17,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod abilities;
 pub mod agents;
+pub mod alike;
 pub mod autopilot;
 pub mod board;
 pub mod children;
