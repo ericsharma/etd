@@ -535,6 +535,30 @@ fn install_systemd(name: &str, service: &Service, restart: bool) -> anyhow::Resu
     Ok(())
 }
 
+/// Loads the launchd agent `label` from `plist`, in place of a loaded one.
+pub(crate) fn launchd_reload(label: &str, plist: &Path) -> anyhow::Result<()> {
+    let domain = format!("gui/{}", uid());
+    if launchd_loaded(label) {
+        let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{label}")]).status();
+        // bootout returns before launchd lets the label go, and a bootstrap
+        // until then fails with "5: Input/output error" (etd stayed stopped).
+        for _ in 0..40 {
+            if !launchd_loaded(label) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match run("launchctl", &["bootstrap", &domain, &plist.display().to_string()]) {
+            Err(_) if tries < 5 => std::thread::sleep(Duration::from_secs(1)),
+            done => return done,
+        }
+    }
+}
+
 fn install_launchd(label: &str, service: &Service, restart: bool) -> anyhow::Result<()> {
     let path = plist_path(label)?;
     std::fs::create_dir_all(path.parent().unwrap())?;
@@ -548,29 +572,7 @@ fn install_launchd(label: &str, service: &Service, restart: bool) -> anyhow::Res
         println!("installed {}", path.display());
         return Ok(());
     }
-    if loaded() {
-        let _ = Command::new("launchctl").args(["bootout", &target]).status();
-        // bootout returns before launchd lets the label go, and a bootstrap
-        // until then fails with "5: Input/output error" (etd stayed stopped).
-        for _ in 0..40 {
-            if !loaded() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    }
-    let mut failed = None;
-    for _ in 0..5 {
-        match run("launchctl", &["bootstrap", &domain, &plist]) {
-            Ok(()) => {
-                failed = None;
-                break;
-            }
-            Err(e) => failed = Some(e),
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    if let Some(e) = failed {
+    if let Err(e) = launchd_reload(label, &path) {
         // Still loaded: start that one again (the same plist path and binary).
         if !(loaded() && run("launchctl", &["kickstart", "-k", &target]).is_ok()) {
             return Err(e.context(format!("launchd did not start {label}. Run: launchctl bootstrap {domain} {plist}")));

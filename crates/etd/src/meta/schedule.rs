@@ -100,18 +100,20 @@ pub async fn cli(paths: &crate::config::Paths, on: bool) -> anyhow::Result<()> {
     let command = command(&exe, std::env::var("ETD_HOME").ok().as_deref());
     if cfg!(target_os = "macos") {
         let path = plist()?;
-        let _ = Command::new("launchctl").args(["bootout", &format!("{}/{LABEL}", domain())]).status();
         if on {
             write(&path, &launchd_plist(&command, &paths.state.join("meta.log")))?;
-            run("launchctl", &["bootstrap", &domain(), &path.display().to_string()])?;
+            crate::service::launchd_reload(LABEL, &path)?;
             println!(
                 "The meta agent runs every night at {HOUR:02}:00 ({}). Its log: {}",
                 path.display(),
                 paths.state.join("meta.log").display()
             );
-        } else if ours(&path) {
-            std::fs::remove_file(&path)?;
-            println!("The nightly meta agent run is off.");
+        } else {
+            let _ = Command::new("launchctl").args(["bootout", &format!("{}/{LABEL}", domain())]).status();
+            if ours(&path) {
+                std::fs::remove_file(&path)?;
+                println!("The nightly meta agent run is off.");
+            }
         }
         return Ok(());
     }
