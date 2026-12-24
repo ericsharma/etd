@@ -18,6 +18,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 iroh-blobs = { version = "0.104.0", default-features = false, features = ["fs-store"] }
 
+# With full debug info each etd test program is about 430 MB, with line tables
+# about 165 MB. There are more than 25, and cargo keeps the old copies after
+# each version bump: target/ reached 111 GB on trigkey, and two agents' builds
+# took 80 GB on gmktec on 2026-12-23. Backtraces keep the file and the line.
+# For a debugger session: CARGO_PROFILE_DEV_DEBUG=full cargo test …
+[profile.dev]
+debug = "line-tables-only"
+
 # iroh 1.7 → netwatch → netdev 0.48 does not build for iOS; see vendor/README.md.
 # Also keep libc at 0.2.189 in Cargo.lock: 0.2.190+ hides the Apple routing
 # names from iOS.
