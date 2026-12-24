@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 
 use crate::server::State;
 use crate::tmux::Env;
-use crate::{mm, network, tmux};
+use crate::{mm, network};
 
 /// Longest question in a push: it goes through Apple's servers.
 const PUSHED: usize = 160;
@@ -247,7 +247,8 @@ async fn follow_once(state: &Arc<State>) -> anyhow::Result<()> {
         frame => bail!("unexpected frame {:#x}", frame.tag),
     }
     info!("following manymux events");
-    let host_name = tmux::host_name();
+    // As the node names it: `mac`, where gethostname can say `mac.local`.
+    let host_name = manymux::hosts::this_machine();
     let me = state.endpoint().id();
     // stdin stays open: closing it would end the feed.
     while let Some(frame) = reader.next().await? {
@@ -257,7 +258,7 @@ async fn follow_once(state: &Arc<State>) -> anyhow::Result<()> {
         let event: mp::HostedEvent = mp::decode(&frame.body)?;
         debug!("event: {} {}: {:?}", event.host, event.event.session, event.event.kind);
         let signed = network::load(state.paths()).ok().flatten();
-        match route(&event, &host_name, signed.as_ref().map(|s| &s.network), me) {
+        match route(&event, host_name, signed.as_ref().map(|s| &s.network), me) {
             Route::Own(note) => {
                 // In the background: a machine that is off must not hold up
                 // the next events.
