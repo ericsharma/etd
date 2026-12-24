@@ -103,8 +103,9 @@ fn in_git(home: &Path, path: &Path) -> bool {
     path.ancestors().skip(1).take_while(|d| d.starts_with(home) && *d != home).any(|d| d.join(".git").exists())
 }
 
-/// The `@path` imports in a `CLAUDE.md`, as files that exist in `home`.
-fn imports(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
+/// Every `@path` target in a `CLAUDE.md` (outside fenced code blocks),
+/// including paths outside `home`, through symlinks, or not on disk yet.
+fn import_targets(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
     let dir = file.parent().unwrap_or(home);
     let mut in_code = false;
     let mut found = Vec::new();
@@ -125,12 +126,33 @@ fn imports(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
                 Some(rest) => home.join(rest),
                 None => dir.join(target),
             };
-            if listable(home, &path) && path.is_file() {
-                found.push(path);
-            }
+            found.push(path);
         }
     }
     found
+}
+
+/// The `@path` imports in a `CLAUDE.md`, as files that exist in `home`.
+fn imports(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
+    import_targets(home, file, text).into_iter().filter(|p| listable(home, p) && p.is_file()).collect()
+}
+
+/// Whether `write_file` may accept an `@` import of `path` (Board #154):
+/// must be `instruction_shaped`, inside `home` with no `..`, and either a
+/// plain path (existing or not) or a link into `/nix/store/` or an
+/// `instruction_shaped` target in `home`.
+fn import_allowed(home: &Path, path: &Path) -> bool {
+    if !instruction_shaped(home, path) {
+        return false;
+    }
+    if safe_in(home, path) {
+        return true;
+    }
+    match listed_link(home, path) {
+        Some(target) if target.starts_with("/nix/store/") => true,
+        Some(target) => home.canonicalize().is_ok_and(|canon| instruction_shaped(&canon, &target)),
+        None => false,
+    }
 }
 
 /// An `@` import that may be listed (and so written): a Markdown file in
@@ -337,8 +359,9 @@ fn write_file(home: &Path, backups: &Path, path: &str, base: &str, content: &str
     }
     let full = writable(home, path)?;
     // An instruction file that would import a file no agent should read
-    // (a key, settings): Claude Code would load it into every session.
-    if let Some(bad) = imports(home, &full, content).into_iter().find(|p| !instruction_shaped(home, p)) {
+    // (a key, settings, anything outside home): Claude Code would load it into
+    // every session. Check every `@` target, even outside home or not on disk yet.
+    if let Some(bad) = import_targets(home, &full, content).into_iter().find(|p| !import_allowed(home, p)) {
         bail!("the new content imports {}, which is not an agent instruction file: not written", tilde(home, &bad));
     }
     // One write at a time: the hash check, the backup and the rename of two
@@ -682,6 +705,42 @@ mod tests {
         let err = write_file(h, &h.join("backups"), "~/.claude/CLAUDE.md", &base, "@~/.ssh/id_ed25519\n", 1).unwrap_err().to_string();
         assert!(err.contains("imports ~/.ssh/id_ed25519"), "{err}");
         write_file(h, &h.join("backups"), "~/.claude/CLAUDE.md", &base, "@adhd-rules.md\nBe brief.\n", 1).unwrap();
+    }
+
+    /// Board #154: `write_file` checks every `@` target, including paths
+    /// outside home, through symlinks, with `..`, or not on disk yet.
+    #[test]
+    fn write_refuses_bad_imports_outside_home_through_links_or_missing() {
+        let home = home_dir();
+        let h = home.path();
+        let b = h.join("backups");
+        let outside = tempfile::tempdir().unwrap();
+        put(&outside.path().join("secret.md"), "top secret");
+        put(&h.join(".ssh/id_ed25519"), "key");
+        std::os::unix::fs::symlink(outside.path().join("secret.md"), h.join(".claude/evil.md")).unwrap();
+        std::os::unix::fs::symlink(h.join(".ssh/id_ed25519"), h.join(".claude/sneaky.md")).unwrap();
+        let base = sha256_hex(&std::fs::read(h.join(".claude/CLAUDE.md")).unwrap());
+
+        for bad in [
+            "@/run/secrets/github-token\n",
+            "@/etc/passwd\n",
+            "@/tmp/outside.md\n",
+            "@../../etc/passwd\n",
+            "@../../tmp/outside.md\n",
+            "@~/.ssh/not-there-yet\n",
+            "@~/.claude/settings.local.json\n",
+            "@~/.claude/evil.md\n",
+            "@~/.claude/sneaky.md\n",
+        ] {
+            let err = write_file(h, &b, "~/.claude/CLAUDE.md", &base, bad, 1).expect_err(&format!("must refuse {bad:?}")).to_string();
+            assert!(err.contains("not an agent instruction file"), "{bad:?}: {err}");
+        }
+
+        // Valid targets stay allowed: a symlink to an instruction file in home,
+        // and an instruction-shaped path that does not exist yet.
+        put(&h.join("store/rules.md"), "Be brief.");
+        std::os::unix::fs::symlink(h.join("store/rules.md"), h.join(".claude/rules.md")).unwrap();
+        write_file(h, &b, "~/.claude/CLAUDE.md", &base, "@rules.md\n@~/notes/future.md\n", 1).unwrap();
     }
 
     #[test]
