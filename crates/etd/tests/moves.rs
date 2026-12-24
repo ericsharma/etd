@@ -325,3 +325,24 @@ async fn when_claude_does_not_start_there_the_source_starts_again() {
     assert!(beta.sessions().await.is_empty());
     assert_eq!(std::fs::read_dir(beta.home.join("etd-downloads")).unwrap().count(), 0);
 }
+
+/// Board #148: claude answers on beta, and the link loses that answer. The
+/// conversation runs on beta only, and the move is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_last_answer_is_lost_the_session_does_not_run_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
+    let bin = Path::new(&beta.env["ETD_HOME"]).with_file_name("bin");
+    let etd = env!("CARGO_BIN_EXE_etd");
+    let body = format!(
+        "[ \"$1 $2\" = 'move-in running' ] || exec '{etd}' \"$@\"\nout=$('{etd}' \"$@\") || exit 1\ncase \"$out\" in *true*) echo 'link lost'; exit 1;; esac\necho \"$out\""
+    );
+    testing::script(&bin, "etd", &body);
+    let out = alpha.run("etd", &["move", "fix", "beta"]).await;
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(alpha.claudes().is_empty() && alpha.sessions().await.is_empty(), "not started again on alpha");
+    assert_eq!((beta.claudes().len(), beta.sessions().await), (1, vec!["fix".to_string()]));
+    let moves = beta.paths.state.join("moves");
+    let left: Vec<_> = std::fs::read_dir(&moves).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(!left.iter().any(|n| n.to_string_lossy().starts_with("in-")), "beta forgot the move: {left:?}");
+}

@@ -15,7 +15,10 @@
 //!    (staged, unstaged), the new files, the transcript.
 //! 3. `take`: a worktree from that folder. `start`: claude in it. `running`:
 //!    true once claude answered there.
-//! 4. On a failure `undo` there, and the source starts its session again.
+//! 4. `done`: the source knows that it runs. On a failure `end` there (which
+//!    says if claude answered after all: then the move is made), then `undo`,
+//!    and the source starts its session again. When `end` gets no answer the
+//!    source starts nothing: the conversation may run there (Board #148).
 //!
 //! The source's files (worktree, branch, transcript) always stay.
 //!
@@ -57,6 +60,8 @@ const FIRST_ANSWER: Duration = Duration::from_secs(180);
 const COPY: Duration = Duration::from_secs(100);
 /// A dialog open this long on the target (looks, one a second) needs a person.
 const DIALOG: u32 = 10;
+/// How long a failed move tries to reach the target again.
+const REACH: Duration = Duration::from_secs(60);
 /// One step on another machine: `Exec` ends it after 120 s.
 const STEP: Duration = Duration::from_secs(130);
 /// Free space the target keeps.
@@ -120,6 +125,9 @@ struct Taken {
     /// Older copies of the transcript, renamed: (now, before).
     renamed: Vec<(PathBuf, PathBuf)>,
     started: bool,
+    /// Claude answered here: the session is this machine's now.
+    #[serde(default)]
+    runs: bool,
     /// For the source's progress.
     notes: Vec<String>,
 }
@@ -536,6 +544,10 @@ struct Worker<'a> {
     paths: &'a Paths,
     env: Env,
     progress: Progress,
+    /// What the target made, once it did.
+    taken: Option<Taken>,
+    /// The target was asked to start claude.
+    asked: bool,
 }
 
 impl Worker<'_> {
@@ -573,8 +585,13 @@ impl Worker<'_> {
         let _ = std::fs::remove_dir_all(self.outbox(id));
         let taken = match moved {
             Ok(taken) => taken,
-            Err(e) => return Err(self.back(&source, id, &to, e).await),
+            Err(e) => match self.back(&source, id, &to, e).await {
+                Some(e) => return Err(e),
+                None => self.taken.take().context("nothing was taken")?,
+            },
         };
+        // It may forget the move now. An older etd has no such step, and did.
+        let _ = etd_on::<Running>(self.paths, &to, &["move-in", "done", id]).await;
         for note in &taken.notes {
             self.say(note.clone());
         }
@@ -631,6 +648,8 @@ impl Worker<'_> {
         let there = send_folder(self.paths, &dir, to).await?;
         self.say(format!("sent to {to}"));
         let taken: Taken = etd_on(self.paths, to, &["move-in", "take", id, &there]).await?;
+        self.taken = Some(taken.clone());
+        self.asked = true;
         let _: Running = etd_on(self.paths, to, &["move-in", "start", id]).await?;
         self.say(format!("started on {to}; waiting for its first answer"));
         let end = tokio::time::Instant::now() + FIRST_ANSWER;
@@ -644,19 +663,47 @@ impl Worker<'_> {
     }
 
     /// After a failure: takes the move back on `to`, and starts the session
-    /// here again. Returns `why` with how that went.
-    async fn back(&mut self, source: &Source, id: &str, to: &str, why: anyhow::Error) -> anyhow::Error {
+    /// here again. Returns `why` with how that went; None when claude runs on
+    /// `to` after all (its answer was lost on the way).
+    async fn back(&mut self, source: &Source, id: &str, to: &str, why: anyhow::Error) -> Option<anyhow::Error> {
+        let command = claude_command(Path::new(&source.live.cwd), &source.live.session_id, &source.flags, None);
+        let (session, from) = (&source.work.session, &source.work.from);
+        if self.asked {
+            match self.end_there(id, to).await {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(e) => {
+                    return Some(why.context(format!(
+                        "{session} may run on {to} now, and {to} did not say ({e:#}): it was not started on {from} again. \
+                         If it does not run on {to}, start it on {from} with: {command}"
+                    )));
+                }
+            }
+        }
         let undone: anyhow::Result<Running> = etd_on(self.paths, to, &["move-in", "undo", id]).await;
         let undone = match undone {
             Ok(_) => String::new(),
             Err(e) => format!("; what was made on {to} may still be there ({e:#})"),
         };
-        let command = claude_command(Path::new(&source.live.cwd), &source.live.session_id, &source.flags, None);
-        let (session, from) = (&source.work.session, &source.work.from);
-        match start_session(&self.env, session, &command) {
+        Some(match start_session(&self.env, session, &command) {
             Ok(()) => why.context(format!("not moved; {session} runs on {from} again{undone}")),
             Err(e) => {
                 why.context(format!("not moved, and {session} did not start on {from} again ({e:#}). Start it with: {command}{undone}"))
+            }
+        })
+    }
+
+    /// Ends the session on `to`, unless claude answered there: then true.
+    /// Asks for a while: often the link is what failed.
+    async fn end_there(&mut self, id: &str, to: &str) -> anyhow::Result<bool> {
+        let end = tokio::time::Instant::now() + REACH;
+        loop {
+            match etd_on::<Running>(self.paths, to, &["move-in", "end", id]).await {
+                Ok(running) => return Ok(running.runs),
+                // An older etd: `undo` does it all, as before.
+                Err(e) if format!("{e:#}").contains("usage:") => return Ok(false),
+                Err(e) if tokio::time::Instant::now() >= end => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
             }
         }
     }
@@ -715,7 +762,7 @@ fn agent(session: &str) -> Caller {
 /// `etd move-out <session> <machine> <id>`: the worker (see the module comment).
 async fn out(paths: &Paths, session: &str, to: &str, id: &str) -> anyhow::Result<()> {
     let progress = Progress { session: session.into(), to: to.into(), state: "running".into(), lines: Vec::new(), pid: std::process::id() };
-    let mut worker = Worker { paths, env: env(), progress };
+    let mut worker = Worker { paths, env: env(), progress, taken: None, asked: false };
     worker.save();
     let done = worker.run(id).await;
     worker.progress.state = if done.is_ok() { "done" } else { "failed" }.into();
@@ -992,7 +1039,10 @@ async fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
 
 /// Step 3c: claude answered in the new session. Waits up to 20 s for it.
 async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
-    let taken = taken(paths, id)?;
+    let mut taken = taken(paths, id)?;
+    if taken.runs {
+        return Ok(true);
+    }
     let marker = format!("(etd move {id})");
     let (mut said, mut dialog) = (None, 0);
     let expected = taken.copy.as_ref().unwrap_or(&taken.work.claude_session);
@@ -1010,7 +1060,9 @@ async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
                     if taken.work.bundle {
                         let _ = git(&taken.repo, &["update-ref", "-d", &format!("refs/etd-move/{id}")]);
                     }
-                    std::fs::remove_file(taken_file(paths, id)?)?;
+                    // Kept until the source knows (`done`).
+                    taken.runs = true;
+                    config::write_json(&taken_file(paths, id)?, &taken)?;
                     return Ok(true);
                 }
                 Some(Err(e)) => said = Some(e),
@@ -1025,6 +1077,26 @@ async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// The source knows that claude runs here: nothing to take back any more.
+fn done(paths: &Paths, id: &str) -> anyhow::Result<()> {
+    if config::read_json::<Taken>(&taken_file(paths, id)?)?.is_some_and(|t| t.runs) {
+        std::fs::remove_file(taken_file(paths, id)?)?;
+    }
+    Ok(())
+}
+
+/// Step 4: ends the session here, unless claude answered in it: then true,
+/// and it goes on.
+fn end(paths: &Paths, id: &str) -> anyhow::Result<bool> {
+    let Some(mut taken) = config::read_json::<Taken>(&taken_file(paths, id)?)? else { return Ok(false) };
+    if taken.started && !taken.runs {
+        end_session(&taken.work.session)?;
+        taken.started = false;
+        config::write_json(&taken_file(paths, id)?, &taken)?;
+    }
+    Ok(taken.runs)
+}
+
 /// Step 4: removes what this move made here, and nothing else. All of it is
 /// still on the source.
 fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
@@ -1036,6 +1108,9 @@ fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
         files::unshare(paths, &downloads, &arrived.display().to_string())?;
     }
     let Some(taken) = config::read_json::<Taken>(&file)? else { return Ok(()) };
+    if taken.runs {
+        return Ok(()); // an older source's: the session is in use
+    }
     if taken.started {
         end_session(&taken.work.session)?;
     }
@@ -1086,6 +1161,11 @@ pub async fn cli_in(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
             runs(false)?
         }
         ["running", id] => runs(running(paths, &env, id).await?)?,
+        ["end", id] => runs(end(paths, id)?)?,
+        ["done", id] => {
+            done(paths, id)?;
+            runs(true)?
+        }
         ["undo", id] => {
             undo(paths, &env, id)?;
             runs(false)?
