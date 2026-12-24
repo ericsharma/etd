@@ -78,9 +78,21 @@ pub async fn claude(paths: &Paths) {
         return;
     }
     let Ok(event) = serde_json::from_str::<Event>(&input) else { return };
-    if let Ok(Ok(Some(out))) = tokio::time::timeout(LIMIT, run(paths, &event)).await {
+    if let Some(out) = answer(paths, &event, LIMIT).await {
         println!("{out}");
     }
+}
+
+/// What the hook prints. The Board counts messages as read once it gave them,
+/// so when the rest fails or takes too long, what came so far is printed all
+/// the same (Board #153).
+async fn answer(paths: &Paths, event: &Event, limit: Duration) -> Option<String> {
+    let so_far = std::sync::Mutex::new(String::new());
+    if let Ok(Ok(out)) = tokio::time::timeout(limit, run(paths, event, &so_far)).await {
+        return out;
+    }
+    let text = so_far.into_inner().unwrap_or_default();
+    (!text.is_empty()).then(|| context(&event.hook_event_name, text))
 }
 
 fn caller(event: &Event) -> Caller {
@@ -116,11 +128,22 @@ fn messages_text(messages: &[Message]) -> String {
     out
 }
 
-async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
+async fn run(paths: &Paths, event: &Event, so_far: &std::sync::Mutex<String>) -> anyhow::Result<Option<String>> {
     let by = caller(event);
+    let keep = |text: String| *so_far.lock().unwrap() = text;
+    let unread = |messages: &[Message]| if messages.is_empty() { String::new() } else { messages_text(messages) };
     match event.hook_event_name.as_str() {
         "SessionStart" => {
-            let messages = seen(paths, &by, "idle", true).await?;
+            // After a compaction it goes on as before, often in the middle of
+            // a turn: its state stays (Board #160).
+            let messages = match event.source.as_str() {
+                "compact" => match board::ask_as(paths, by.clone(), Op::Inbox { peek: false }).await? {
+                    Reply::Inbox { messages } => messages,
+                    _ => vec![],
+                },
+                _ => seen(paths, &by, "idle", true).await?,
+            };
+            keep(unread(&messages));
             let Reply::Overview { me, for_you, mine, agents, .. } = board::ask_as(paths, by.clone(), Op::Overview).await? else {
                 return Ok(None);
             };
@@ -134,6 +157,7 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
                  - Plan tables with a Status column: `etd task import` puts new `todo` rows on the Board; `etd task done` writes DONE back into the row (commit it).\n\
                  - `etd task help` for the rest.\n"
             );
+            keep(text.clone() + &unread(&messages));
             let project = by.project();
             let others: Vec<String> = agents
                 .iter()
@@ -181,9 +205,7 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             if !for_you.is_empty() {
                 text.push_str(&format!("{} task(s) wait on the owner (`etd board`).\n", for_you.len()));
             }
-            if !messages.is_empty() {
-                text.push_str(&messages_text(&messages));
-            }
+            text.push_str(&unread(&messages));
             if let Some(ap) = Autopilot::from_env() {
                 let mut rules = autopilot_rules(ap.task, &ap.branch);
                 // A new claude process for the task: the Board must show the
@@ -218,7 +240,8 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
                 Spent { started: config::now_secs(), ..Spent::default() }.save(paths, ap.task);
             }
             let messages = seen(paths, &by, "working", true).await?;
-            let mut text = if messages.is_empty() { String::new() } else { messages_text(&messages) };
+            let mut text = unread(&messages);
+            keep(text.clone());
             // Two agents were at their prompts in one folder, and one began to
             // work: asked after this one's own report, so one of two that
             // begin at the same time always sees the other.
@@ -244,7 +267,14 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
                 return Ok(Some(serde_json::json!({ "decision": "block", "reason": messages_text(&messages) }).to_string()));
             }
             match Autopilot::from_env() {
-                Some(ap) => autopilot_stop(paths, &by, event, &ap).await,
+                Some(ap) => {
+                    let out = autopilot_stop(paths, &by, event, &ap).await?;
+                    if out.is_some() {
+                        // Blocked: it works on (Board #160).
+                        let _ = seen(paths, &by, "working", false).await;
+                    }
+                    Ok(out)
+                }
                 None => Ok(None),
             }
         }
@@ -563,10 +593,11 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
         Caller::You { .. } => return Ok(None),
     };
     let mine = |who: &Who| who.agent_parts().is_some_and(|(_, s)| s == session);
-    let last = last_words(&event.transcript_path);
+    let (last, error) = last_message(&event.transcript_path);
+    let closed = matches!(&task.status, Status::Review { .. } | Status::Done { .. } | Status::Dropped { .. });
     // A usage limit: it cannot answer a nudge. Nothing starts on this machine
     // for an hour (the reset time is not in a form to read), and the owner sees why.
-    if hit_limit(&last) {
+    if error && hit_limit(&last) {
         let until = config::now_secs() + 3600;
         let op =
             Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until: until, projects: vec![], abilities: None };
@@ -578,11 +609,13 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
                 end_later(&session); // its parent has the reason, and answers no question here
             }
         }
-        return Ok(None);
+        if !closed {
+            return Ok(None);
+        }
     }
     match &task.status {
         // Delivered or closed: the session ends, the slot frees.
-        Status::Review { .. } | Status::Done { .. } | Status::Dropped { .. } => {
+        _ if closed => {
             end_later(&session);
             Ok(None)
         }
@@ -652,13 +685,15 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
 }
 
 /// The text of the session's last assistant message (from the transcript's
-/// last 256 KiB), or empty.
-fn last_words(transcript: &str) -> String {
+/// last 256 KiB), or empty; and whether Claude Code wrote it itself, to say
+/// that a request failed, and not the model.
+fn last_message(transcript: &str) -> (String, bool) {
     use std::io::{Read, Seek, SeekFrom};
+    let none = || (String::new(), false);
     if transcript.is_empty() {
-        return String::new();
+        return none();
     }
-    let Ok(mut file) = std::fs::File::open(Path::new(transcript)) else { return String::new() };
+    let Ok(mut file) = std::fs::File::open(Path::new(transcript)) else { return none() };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = file.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)));
     let mut tail = Vec::new();
@@ -677,13 +712,15 @@ fn last_words(transcript: &str) -> String {
             .filter_map(|c| c["text"].as_str())
             .collect();
         if !text.is_empty() {
-            return text.join("\n");
+            let error = v["isApiErrorMessage"] == true || v["message"]["model"] == "<synthetic>";
+            return (text.join("\n"), error);
         }
     }
-    String::new()
+    none()
 }
 
-/// Claude Code's words when a login's usage limit stops a turn.
+/// Claude Code's words when a login's usage limit stops a turn. Only for its
+/// own messages (`last_message`): an agent can write about limits (Board #158).
 fn hit_limit(last: &str) -> bool {
     let l = last.to_lowercase();
     l.len() < 400 && (l.contains("usage limit") || l.contains("limit reached") || l.contains("hit your limit"))
@@ -870,6 +907,37 @@ mod tests {
         assert_eq!(Spent::load(&paths, 10).calls, 200);
     }
 
+    /// Board #153: the etd here gives the message, then no answer any more.
+    #[tokio::test]
+    async fn messages_are_printed_when_the_rest_takes_too_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let socket = crate::local::socket_path(&paths);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut held = vec![];
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let Ok(Some(et_proto::Request::Board { json })) = crate::local::receive(&mut stream).await else { continue };
+                if json.contains(r#""op":"seen""#) || json.contains(r#""op":"inbox""#) {
+                    let message =
+                        Message { id: 1, from: Who::You, to: Who::Anyone, task: None, text: "rebase first".into(), at: 1, read: None };
+                    let json = serde_json::to_string(&Reply::Inbox { messages: vec![message] }).unwrap();
+                    crate::local::send(&mut stream, &et_proto::Response::Board { json }).await.unwrap();
+                } else {
+                    held.push(stream);
+                }
+            }
+        });
+        for source in ["startup", "compact"] {
+            let event = serde_json::json!({ "hook_event_name": "SessionStart", "session_id": "0123456789", "cwd": "/", "source": source });
+            let event: Event = serde_json::from_value(event).unwrap();
+            let out = answer(&paths, &event, Duration::from_millis(500)).await.expect("the message is printed");
+            assert!(out.contains("rebase first") && out.contains("SessionStart"), "{out}");
+        }
+    }
+
     #[test]
     fn rules_say_where_to_commit() {
         assert!(autopilot_rules(4, "").contains("Commit on main"));
@@ -889,8 +957,13 @@ mod tests {
             r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#,
         ];
         std::fs::write(&file, lines.join("\n")).unwrap();
-        assert_eq!(last_words(&file.display().to_string()), "Half done: the parser.");
-        assert_eq!(last_words(""), "");
+        assert_eq!(last_message(&file.display().to_string()), ("Half done: the parser.".into(), false));
+        assert_eq!(last_message(""), (String::new(), false));
+        let text = r#"[{"type":"text","text":"Claude usage limit reached."}]"#;
+        for (more, error) in [("", false), (r#","isApiErrorMessage":true"#, true)] {
+            std::fs::write(&file, format!(r#"{{"type":"assistant","message":{{"content":{text}}}{more}}}"#)).unwrap();
+            assert_eq!(last_message(&file.display().to_string()), ("Claude usage limit reached.".into(), error));
+        }
         assert!(hit_limit("Claude usage limit reached. Your limit will reset at 5pm."));
         assert!(hit_limit("5-hour limit reached ∙ resets 5pm"));
         assert!(!hit_limit("Fixed the rate limiter."));

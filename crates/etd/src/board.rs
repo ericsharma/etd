@@ -1524,6 +1524,9 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
     let Reply::Task { task, .. } = ask_as(paths, Caller::You { project: String::new() }, Op::Show { id }).await? else {
         bail!("no task #{id}");
     };
+    if !et_proto::board::project_ok(&task.project) {
+        bail!("#{id}: its project {:?} is not the name of a folder in the home directory", task.project);
+    }
     let home = dirs::home_dir().context("no home directory")?;
     let repo = Some(home.join(&task.project)).filter(|d| !task.project.is_empty() && d.is_dir());
     // A machine nobody works on may have an old checkout: the agent, and a

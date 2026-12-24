@@ -764,6 +764,12 @@ pub fn session_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// A task's project is the name of a folder in the home directory: never a
+/// path that leaves it (etd trusts it in Claude Code, Board #165). Or none.
+pub fn project_ok(name: &str) -> bool {
+    !name.contains(['/', '\0']) && !matches!(name, "." | "..")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Board {
     #[serde(default)]
@@ -823,20 +829,28 @@ impl Board {
             // A request from a gone agent: it is back (a resumed session), in
             // a state its next hook reports.
             let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE).unwrap_or_default();
-            let prompted = self.agents.get(&name).map_or(0, |a| a.prompted);
-            self.agents.insert(
-                name.clone(),
-                Agent {
-                    name,
-                    machine: machine.to_string(),
-                    claude_session: claude_session.clone(),
-                    project: project.clone(),
-                    cwd: cwd.clone(),
-                    seen: now,
-                    state,
-                    prompted,
-                },
-            );
+            let known = self.agents.get(&name);
+            let prompted = known.map_or(0, |a| a.prompted);
+            // Asked for it by etd itself (`etd move`), which knows only its
+            // name: what is known stays, and one that is gone stays gone
+            // (Board #159). A hook and a command always know their folder.
+            let for_it = claude_session.is_empty() && project.is_empty() && cwd.is_empty() && !matches!(ask.op, Op::Seen { .. });
+            if !(for_it && known.is_some_and(|a| a.state == GONE)) {
+                let agent = match known.filter(|_| for_it) {
+                    Some(known) => Agent { seen: now, state, ..known.clone() },
+                    None => Agent {
+                        name: name.clone(),
+                        machine: machine.to_string(),
+                        claude_session: claude_session.clone(),
+                        project: project.clone(),
+                        cwd: cwd.clone(),
+                        seen: now,
+                        state,
+                        prompted,
+                    },
+                };
+                self.agents.insert(name, agent);
+            }
             seen = true;
             // Its first request: the agent a task was started for runs. A
             // "gone" report is never that: it comes from an earlier session
@@ -912,6 +926,9 @@ impl Board {
             }
             Op::Add { task: new } => {
                 text_ok("the title", &new.title, MAX_TITLE)?;
+                if let Some(project) = new.project.as_deref().filter(|p| !project_ok(p)) {
+                    return Err(format!("{project}: a project is the name of a folder in the home directory, not a path"));
+                }
                 if new.body.chars().count() > MAX_TEXT {
                     return Err(format!("the body is longer than {MAX_TEXT} characters"));
                 }
@@ -1059,6 +1076,13 @@ impl Board {
                     return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
                 }
                 let mut out = self.op(me, caller, machine, Op::Inbox { peek: false }, now)?;
+                // A stop that gets messages is blocked: the agent works on
+                // (Board #160). Not a typed prompt, so `prompted` stays.
+                if matches!(&out.reply, Reply::Inbox { messages } if !messages.is_empty()) {
+                    if let Some(agent) = self.agents.get_mut(name).filter(|a| a.state == "done") {
+                        agent.state = "working".into();
+                    }
+                }
                 out.changed = true;
                 Ok(out)
             }
@@ -1917,6 +1941,59 @@ mod tests {
     }
 
     #[test]
+    fn a_request_for_an_agent_keeps_what_is_known_of_it() {
+        let mut board = Board::default();
+        let whole = Caller::Agent { session: "fix".into(), claude_session: "u1".into(), project: "etd".into(), cwd: "/home/e/etd".into() };
+        let bare = Caller::Agent { session: "fix".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+        let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+        board.apply(Ask { by: whole.clone(), op: seen("working") }, "trigkey", 100);
+        board.apply(Ask { by: bare.clone(), op: Op::Overview }, "trigkey", 200);
+        let a = board.agents["trigkey/fix"].clone();
+        assert_eq!((a.claude_session.as_str(), a.project.as_str(), a.cwd.as_str()), ("u1", "etd", "/home/e/etd"));
+        assert_eq!((a.state.as_str(), a.seen), ("working", 200));
+        // Gone: it stays gone, until it asks itself.
+        board.apply(Ask { by: whole.clone(), op: seen(GONE) }, "trigkey", 300);
+        board.apply(Ask { by: bare, op: Op::Overview }, "trigkey", 400);
+        assert_eq!((board.agents["trigkey/fix"].state.as_str(), board.agents["trigkey/fix"].seen), (GONE, 300));
+        board.apply(Ask { by: whole, op: Op::Overview }, "trigkey", 500);
+        assert_ne!(board.agents["trigkey/fix"].state, GONE);
+    }
+
+    #[test]
+    fn a_stop_that_gets_messages_leaves_the_agent_working() {
+        let mut board = Board::default();
+        let stop = |board: &mut Board, now| {
+            board.apply(Ask { by: agent("a", "etd"), op: Op::Seen { state: "done".into(), messages: true } }, "trigkey", now);
+            board.agents["trigkey/a"].clone()
+        };
+        assert_eq!(stop(&mut board, 100).state, "done");
+        let tell = Op::Tell { to: "trigkey/a".parse().unwrap(), task: None, text: "one more".into(), wake: false };
+        board.apply(Ask { by: you(), op: tell }, "trigkey", 200);
+        let a = stop(&mut board, 300);
+        assert_eq!((a.state.as_str(), a.prompted), ("working", 0), "blocked, and nobody typed");
+        assert_eq!(stop(&mut board, 400).state, "done");
+    }
+
+    #[test]
+    fn a_project_is_a_folder_name() {
+        assert!(["", "etd", "My Repo", ".dotfiles"].iter().all(|p| project_ok(p)));
+        assert!(!["/tmp/clone", "..", ".", "a/b", "../x"].iter().any(|p| project_ok(p)));
+        let mut board = Board::default();
+        let task = NewTask {
+            title: "x".into(),
+            body: String::new(),
+            project: Some("/tmp/clone".into()),
+            for_: None,
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: false,
+        };
+        assert!(matches!(board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 1).reply, Reply::Error { .. }));
+        assert!(board.tasks.is_empty());
+    }
+
+    #[test]
     fn wake_only_an_agent_at_its_prompt() {
         let mut board = Board::default();
         let report = |board: &mut Board, state: &str| {
@@ -2041,7 +2118,13 @@ mod tests {
         assert_eq!(board.resolve("trigkey".parse().unwrap(), &Who::You, 120), Ok("trigkey/task-7".parse().unwrap()));
         // A resumed session: any request brings it back, its state unknown
         // until its next hook.
-        board.apply(Ask { by: agent("claude-1234abcd", ""), op: Op::Inbox { peek: true } }, "trigkey", 110);
+        let by = Caller::Agent {
+            session: "claude-1234abcd".into(),
+            claude_session: String::new(),
+            project: String::new(),
+            cwd: "/home/e".into(),
+        };
+        board.apply(Ask { by, op: Op::Inbox { peek: true } }, "trigkey", 110);
         assert_eq!(board.agents["trigkey/claude-1234abcd"].state, "");
         assert_eq!(names(&mut board), ["trigkey/claude-1234abcd", "trigkey/task-7"]);
     }
