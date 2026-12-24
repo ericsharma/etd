@@ -34,6 +34,9 @@ use crate::{mm, network, tmux};
 /// Longest question in a push: it goes through Apple's servers.
 const PUSHED: usize = 160;
 
+/// Longest run of a push command.
+const COMMAND_LIMIT: Duration = Duration::from_secs(30);
+
 /// What a notification says, or None when an event is not worth one.
 /// `machine` is the event's host as the node names it.
 pub fn note(event: &mp::HostedEvent) -> Option<Note> {
@@ -99,10 +102,29 @@ pub async fn deliver_ask(state: &State, note: &Note, ask: &Ask) {
     deliver_with(state, note, &[("ETD_ASK", ask.id.clone()), ("ETD_CATEGORY", category.into())]).await
 }
 
+/// `cmd`'s output. After `limit` it is killed with all it started: the pushes
+/// run one after another, and one that hangs must not hold the next (Board #156).
+async fn output(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;
+    let group = child.id();
+    let ended = child.wait_with_output();
+    tokio::pin!(ended);
+    match tokio::time::timeout(limit, &mut ended).await {
+        Ok(out) => out,
+        Err(_) => {
+            if let Some(group) = group {
+                // SAFETY: a plain system call; the child leads this group and is not reaped yet.
+                unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
+            }
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no end in {limit:?}: killed")))
+        }
+    }
+}
+
 /// Runs `command` for one note. Its output goes to the log.
 pub async fn run(env: &Env, command: &str, note: &Note, extra: &[(&str, String)]) {
-    let result = Command::new("/bin/sh")
-        .arg("-c")
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
         .arg(command)
         .env_clear()
         .envs(env)
@@ -112,10 +134,8 @@ pub async fn run(env: &Env, command: &str, note: &Note, extra: &[(&str, String)]
         .env("ETD_SESSION", &note.session)
         .env("ETD_TITLE", &note.title)
         .env("ETD_BODY", &note.body)
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    match result {
+        .stdin(Stdio::null());
+    match output(&mut cmd, COMMAND_LIMIT).await {
         Ok(out) if out.status.success() => {
             info!("notified: {} {}/{}", note.kind, note.machine, note.session)
         }
@@ -131,8 +151,8 @@ pub async fn run(env: &Env, command: &str, note: &Note, extra: &[(&str, String)]
 /// not an interruption.
 pub async fn activity(env: &Env, command: &str, event: &et_proto::board::ActivityEvent) {
     let (machine, session) = event.parts();
-    let result = Command::new("/bin/sh")
-        .arg("-c")
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
         .arg(command)
         .env_clear()
         .envs(env)
@@ -144,10 +164,8 @@ pub async fn activity(env: &Env, command: &str, event: &et_proto::board::Activit
         .env("ETD_STATE", &event.state)
         .env("ETD_TASK", &event.task)
         .env("ETD_SINCE", event.since.to_string())
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    match result {
+        .stdin(Stdio::null());
+    match output(&mut cmd, COMMAND_LIMIT).await {
         Ok(out) if out.status.success() => info!("live activity: {} {} {}", event.event, event.agent, event.state),
         Ok(out) => warn!("activity command: {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()),
         Err(e) => warn!("activity command: {e}"),
@@ -280,6 +298,22 @@ mod tests {
             host: host.into(),
             event: mp::SessionEvent { session: "claude".into(), title: "fix the build".into(), kind, attached, host_attached: 0 },
         }
+    }
+
+    #[tokio::test]
+    async fn a_push_command_that_hangs_is_killed() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(script).stdin(Stdio::null());
+            cmd
+        };
+        let out = output(&mut sh("echo sent; exit 3"), Duration::from_secs(20)).await.unwrap();
+        assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b"sent\n"[..]));
+        // Its own child holds the output open too.
+        let begun = std::time::Instant::now();
+        let e = output(&mut sh("sleep 60 & sleep 60"), Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(begun.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
