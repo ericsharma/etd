@@ -419,8 +419,8 @@ async fn is_child(store: &Store, id: u32) -> bool {
     store.board.lock().await.tasks.iter().any(|t| t.id == id && t.parent.is_some())
 }
 
-/// Before a child agent starts: an etd there that does not know child agents
-/// would give it the machine's own permission mode and not its parent's.
+/// Before a child agent starts: the hooks of an etd that does not know child
+/// agents would leave it waiting at its prompt, with no answer to its parent.
 const CHILD_CHECK: &str = "etd agent help >/dev/null 2>&1 || { echo 'its etd is older than child agents: update it'; exit 1; }\n";
 
 async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str) -> Result<(), String> {
@@ -963,9 +963,7 @@ pub const USAGE: &str = "\
                                (an agent only) a child agent does a part of your work, in its
                                own worktree of P (default: this repository) from origin's main:
                                push what it needs first, and say all it must know. Default: on
-                               this machine. Only while Autopilot is on, in a project with a
-                               standing approval (it counts in its number for the day); at most
-                               2 at a time; a child starts no child, and gets your permission mode
+                               this machine. As many as you want; a child can start its own
   etd agent wait N [--json]    waits until child N ends and prints its answer. Run it in the
                                background when the work is long; when it is cut off, run it again.
                                If your session ends first, the child goes to the owner
@@ -1229,8 +1227,8 @@ fn write_back(task: &Task) {
 /// claude with the task as its first prompt. The Board already shows N as
 /// this agent's. An Autopilot task (it has a budget) gets `ETD_AUTOPILOT`,
 /// so the hooks apply its rules and budget (PLAN-autopilot §3.4, §3.5). A
-/// child agent (Board #119, `etd agent work N`) gets its parent's permission
-/// mode, and is told that its work comes from an agent and not the owner.
+/// child agent (Board #119, `etd agent work N`) is told that its work comes
+/// from an agent and not the owner.
 async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()> {
     let Reply::Task { task, .. } = ask_as(paths, Caller::You { project: String::new() }, Op::Show { id }).await? else {
         bail!("no task #{id}");
@@ -1289,10 +1287,6 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
     if let Some(session) = resume {
         claude.arg("--resume").arg(session);
     }
-    if let Some(parent) = &task.parent {
-        let mode = if parent.mode.is_empty() { "default" } else { &parent.mode };
-        claude.args(["--permission-mode", mode]);
-    }
     claude.arg(&prompt).current_dir(&dir);
     if let Some(budget) = &task.budget {
         claude
@@ -1300,9 +1294,6 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
             .env("ETD_BUDGET_CALLS", budget.limit_calls.to_string())
             .env("ETD_BUDGET_SECS", budget.limit_secs.to_string())
             .env("ETD_BRANCH", &task.branch);
-    }
-    if task.parent.is_some() {
-        claude.env("ETD_CHILD", id.to_string());
     }
     let err = std::os::unix::process::CommandExt::exec(&mut claude);
     bail!("claude: {err}")
@@ -1605,7 +1596,8 @@ fn print(reply: &Reply, caller: &Caller) {
                 println!("  by       {by}\n  delivery {}", delivery.replace('\n', "\n           "));
             }
             if let Some(b) = &t.budget {
-                println!("  budget   {} of {} tool calls, started {}", b.calls, b.limit_calls, ago(b.started));
+                let limit = if b.limit_calls == 0 { String::new() } else { format!(" of {}", b.limit_calls) };
+                println!("  budget   {}{limit} tool calls, started {}", b.calls, ago(b.started));
             }
             if !t.branch.is_empty() {
                 println!("  branch   {}", t.branch);

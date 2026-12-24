@@ -448,13 +448,11 @@ async fn start_and_wake_run_on_the_agents_machine() {
     // Wake: only an agent done at its prompt gets the typed line, on its machine.
     let agent_work = Caller::Agent { session: "work".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
     let tell = || Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "rebase first".into(), wake: true };
-    board::ask_as(&laptop_paths, agent_work.clone(), Op::Seen { state: "working".into(), messages: false, mode: String::new() })
-        .await
-        .unwrap();
+    board::ask_as(&laptop_paths, agent_work.clone(), Op::Seen { state: "working".into(), messages: false }).await.unwrap();
     let Reply::Told { wake, .. } = app(&hub, &hub_paths, &hub_connections, tell()).await.unwrap() else { panic!() };
     assert!(wake.contains("is working"), "{wake}");
     assert!(!etd_log.exists(), "nothing typed into a working agent");
-    board::ask_as(&laptop_paths, agent_work, Op::Seen { state: "done".into(), messages: false, mode: String::new() }).await.unwrap();
+    board::ask_as(&laptop_paths, agent_work, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
     let Reply::Told { wake, .. } = app(&hub, &hub_paths, &hub_connections, tell()).await.unwrap() else { panic!() };
     assert_eq!(wake, "woken: typed a line into laptop/work");
     assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake work");
@@ -535,7 +533,7 @@ async fn autopilot_starts_delivers_and_merges() {
     git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
     git(&repo, &["push", "-q", "origin", "main"]);
     let mine = Caller::Agent { session: "claude-mine".into(), claude_session: String::new(), project: "proj".into(), cwd: String::new() };
-    board::ask_as(&laptop_paths, mine, Op::Seen { state: "done".into(), messages: false, mode: String::new() }).await.unwrap();
+    board::ask_as(&laptop_paths, mine, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
 
     let owner = || Caller::You { project: String::new() };
     let new = |title: &str| Op::Add {
@@ -591,7 +589,7 @@ async fn autopilot_starts_delivers_and_merges() {
     git(&worktree, &["add", "."]);
     git(&worktree, &["commit", "-q", "-m", "b"]);
     let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-123".into(), project: "proj".into(), cwd: String::new() };
-    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "working".into(), messages: false, mode: String::new() }).await.unwrap();
+    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "working".into(), messages: false }).await.unwrap();
     let deliver = |note: &str| Op::Change { id: 1, change: et_proto::board::Change::Deliver { note: note.into() } };
     board::ask_as(&laptop_paths, worker.clone(), deliver("b.txt added in task-1")).await.unwrap();
     let push = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
@@ -607,7 +605,7 @@ async fn autopilot_starts_delivers_and_merges() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "c"]);
     git(&repo, &["push", "-q", "origin", "main"]);
-    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "done".into(), messages: false, mode: String::new() }).await.unwrap();
+    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "done".into(), messages: false }).await.unwrap();
     let accept = || Op::Change { id: 1, change: et_proto::board::Change::Accept };
     let Reply::Changed { task } = app(&hub, &hub_paths, &hub_connections, accept()).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "doing", "{task:?}");
@@ -864,9 +862,10 @@ async fn machines_and_task_needs_end_to_end() {
 
 /// Board #119 end to end, with etd's own commands and hooks and a stand-in for
 /// claude: an agent on the hub starts a child on the laptop, waits, and gets
-/// its answer. The child works in its own worktree, with its parent's
-/// permission mode. A child of a child and a third child are refused; a
-/// parent at its prompt is woken; when it ends first, its child is the owner's.
+/// its answer. The child works in its own worktree and starts a child of its
+/// own. No limits (the owner's decision): Autopilot is off, nothing is
+/// approved, the laptop's usage is over the ceiling, and three run at a time.
+/// A parent at its prompt is woken; when it ends first, its child is the owner's.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_starts_a_child_on_another_machine_and_gets_its_answer() {
     let book = MemoryLookup::new();
@@ -917,8 +916,9 @@ async fn an_agent_starts_a_child_on_another_machine_and_gets_its_answer() {
     git(&repo, &["push", "-q", "origin", "main"]);
 
     // The laptop's programs: etd itself, an mm that runs a new session's
-    // command, and a claude that runs its hooks, tries to start a child of
-    // its own, waits for `go-<task>`, then commits, pushes and delivers.
+    // command, and a claude that runs its hooks, gives a part to a child of
+    // its own when its work says Split, waits for `go-<task>`, then commits,
+    // pushes and delivers.
     real_git(laptop_bin.path());
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_etd"), laptop_bin.path().join("etd")).unwrap();
     let logs = laptop_files.path().display().to_string();
@@ -942,22 +942,22 @@ echo "$*" > '{logs}/claude-'$n
 hook() {{ echo "{{\"session_id\":\"uuid-$MM_SESSION\",\"cwd\":\"$PWD\",\"hook_event_name\":\"$1\",\"permission_mode\":\"$3\",\"source\":\"$2\"}}" | etd hook claude; }}
 hook SessionStart startup "" > '{logs}/start-'$n
 hook UserPromptSubmit "" acceptEdits
-etd agent start "help me" --project proj --on hub > '{logs}/grandchild-'$n 2>&1
+got=
+case "$*" in *Split*)
+etd agent start "What is 6 times 7?" --project proj > '{logs}/grandchild-'$n 2>&1
+got=" $(etd agent wait $((n + 1)) 2>&1 | grep 'The answer')";;
+esac
 hook Stop "" acceptEdits > '{logs}/stop-'$n
 hook UserPromptSubmit "" acceptEdits
 i=0; until [ -e '{logs}/go-'$n ] || [ $i -ge 300 ]; do i=$((i + 1)); sleep 0.1; done
 echo 42 > answer-$n.txt && git add . && git -c user.name=t -c user.email=t@t commit -q -m answer && git push -q -u origin task-$n
-etd task deliver $n -m "The answer is 42 (answer-$n.txt)""#
+etd task deliver $n -m "The answer is 42 (answer-$n.txt)$got""#
         ),
     );
 
-    // The owner approves proj; both machines report.
-    let on = Op::AutopilotSet { on: true };
-    app(&hub, &hub_paths, &hub_connections, on).await.unwrap();
-    let allow = Op::Allow { project: "proj".into(), for_: None, per_day: 6, until: None, on: vec!["laptop".into()] };
-    app(&hub, &hub_paths, &hub_connections, allow).await.unwrap();
+    // The laptop reports: over the ceiling, and no approval anywhere.
     let owner = || Caller::You { project: String::new() };
-    let window = || Some(et_proto::autopilot::Window { used: 20.0, resets: Some(etd::config::now_secs() + 4 * 3600) });
+    let window = || Some(et_proto::autopilot::Window { used: 97.0, resets: Some(etd::config::now_secs() + 4 * 3600) });
     let usage = Op::Capacity {
         five_hour: window(),
         weekly: window(),
@@ -970,8 +970,8 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)""#
 
     // The parent: an agent in the session `work` on the hub.
     let parent = |args: &[&str], stdin: &str| {
-        use std::io::Write;
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_etd"));
+        use tokio::io::AsyncWriteExt;
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"));
         command
             .args(args)
             .current_dir(hub_home.path())
@@ -979,17 +979,18 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)""#
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CODE_SESSION_ID", "uuid-work")
             .env("MM_SESSION", "work")
+            .kill_on_drop(true) // a failed test does not wait for `etd agent wait`
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        for var in ["ETD_SOCKET", "ETD_BOARD", "ETD_AUTOPILOT", "ETD_CHILD"] {
+        for var in ["ETD_SOCKET", "ETD_BOARD", "ETD_AUTOPILOT"] {
             command.env_remove(var);
         }
         let stdin = stdin.to_string();
-        tokio::task::spawn_blocking(move || {
+        tokio::spawn(async move {
             let mut child = command.spawn().unwrap();
-            child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-            let out = child.wait_with_output().unwrap();
+            child.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
+            let out = child.wait_with_output().await.unwrap();
             (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
         })
     };
@@ -997,17 +998,16 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)""#
         let json = format!(r#"{{"session_id":"uuid-work","cwd":"/","hook_event_name":"{event}","permission_mode":"acceptEdits"}}"#);
         parent(&["hook", "claude"], &json)
     };
-    let start = || parent(&["agent", "start", "What is 6 times 7?", "--project", "proj", "--on", "laptop"], "");
+    let start = |prompt: &str| parent(&["agent", "start", prompt, "--project", "proj", "--on", "laptop"], "");
     let go = |n: u32| std::fs::write(laptop_files.path().join(format!("go-{n}")), "").unwrap();
     let read = |name: String| std::fs::read_to_string(laptop_files.path().join(name)).unwrap_or_default();
     let status = |id: u32| {
         let paths = hub_paths.clone();
         async move {
-            let Reply::Task { task, .. } = board::ask_as(&paths, Caller::You { project: String::new() }, Op::Show { id }).await.unwrap()
-            else {
-                panic!()
-            };
-            task.status.word()
+            match board::ask_as(&paths, Caller::You { project: String::new() }, Op::Show { id }).await {
+                Ok(Reply::Task { task, .. }) => task.status.word(),
+                _ => "missing", // the child of a child: not started yet
+            }
         }
     };
     let until = |id: u32, word: &'static str| async move {
@@ -1021,42 +1021,43 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)""#
     };
     hook("UserPromptSubmit").await.unwrap();
 
-    // It starts a child, waits, and has the answer.
-    let (ok, said) = start().await.unwrap();
+    // It starts a child, waits, and has the answer. The child gave a part to
+    // its own child, waited, and used that answer.
+    let (ok, said) = start("Split: what is 6 times 7?").await.unwrap();
     assert!(ok && said.contains("#1: an agent starts on laptop") && said.contains("etd agent wait 1"), "{said}");
     let waiting = parent(&["agent", "wait", "1"], "");
-    until(1, "doing").await;
+    until(2, "doing").await;
+    go(2);
+    until(2, "done").await;
     go(1);
     let (ok, said) = tokio::time::timeout(Duration::from_secs(30), waiting).await.unwrap().unwrap();
-    assert!(ok && said.contains("The answer is 42 (answer-1.txt)") && said.contains("origin/task-1"), "{said}");
+    assert!(ok && said.contains("The answer is 42 (answer-1.txt) The answer is 42 (answer-2.txt)"), "{said}");
     assert_eq!(status(1).await, "done");
+    assert!(read("grandchild-1".into()).contains("#2: an agent starts on laptop"), "{}", read("grandchild-1".into()));
     assert_eq!(git(&origin, &["show", "task-1:answer-1.txt"]), "42\n", "from its own worktree, on its own branch");
     assert!(!repo.join("answer-1.txt").exists());
     let args = read("claude-1".into());
-    assert!(args.starts_with("--permission-mode acceptEdits The agent hub/work gives you a part of its work"), "{args}");
-    assert!(args.contains("What is 6 times 7?") && args.contains("Child agent rules: the agent hub/work started you"), "{args}");
+    assert!(args.starts_with("The agent hub/work gives you a part of its work"), "the machine's own permission mode: {args}");
+    assert!(args.contains("Split: what is 6 times 7?") && args.contains("Child agent rules: the agent hub/work started you"), "{args}");
+    assert!(read("claude-2".into()).contains("Child agent rules: the agent laptop/task-1 started you"));
     let context = read("start-1".into());
     assert!(
-        context.contains("Child agent rules") && !context.contains("Autopilot rules") && !context.contains("etd agent start"),
+        context.contains("Child agent rules") && !context.contains("Autopilot rules") && context.contains("etd agent start"),
         "{context}"
     );
     let nudge = read("stop-1".into());
     assert!(nudge.contains("You are a child agent on #1, and hub/work waits"), "a stop with no answer: {nudge}");
-    // The child of a child was refused.
-    assert!(read("grandchild-1".into()).contains("a child starts no child"), "{}", read("grandchild-1".into()));
 
-    // Two at a time: the third is refused, and nothing is added.
-    for _ in 0..2 {
-        assert!(start().await.unwrap().0);
+    // Three at a time.
+    for id in 3..=5 {
+        let (ok, said) = start("What is 6 times 7?").await.unwrap();
+        assert!(ok && said.contains(&format!("#{id}: an agent starts")), "{said}");
     }
-    let (ok, said) = start().await.unwrap();
-    assert!(!ok && said.contains("2 child agents already (#2, #3)"), "{said}");
-    assert!(board::ask_as(&hub_paths, owner(), Op::Show { id: 4 }).await.is_err());
 
     // The parent is done at its prompt and does not wait: told, and woken.
-    until(2, "doing").await;
+    until(3, "doing").await;
     hook("Stop").await.unwrap();
-    go(2);
+    go(3);
     for _ in 0..200 {
         if wakes.exists() {
             break;
@@ -1065,17 +1066,20 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)""#
     }
     assert_eq!(std::fs::read_to_string(&wakes).unwrap_or_default().trim(), "hook wake work");
     let (_, said) = hook("UserPromptSubmit").await.unwrap();
-    assert!(said.contains("Your child agent #2 delivered"), "{said}");
-    let (ok, said) = parent(&["agent", "wait", "2"], "").await.unwrap();
-    assert!(ok && said.contains("answer-2.txt"), "{said}");
+    assert!(said.contains("Your child agent #3 delivered"), "{said}");
+    let (ok, said) = parent(&["agent", "wait", "3"], "").await.unwrap();
+    assert!(ok && said.contains("answer-3.txt"), "{said}");
     assert!(pushes.try_recv().is_err(), "nothing for the owner so far");
 
     // The parent ends first: its child comes to the owner's review.
-    until(3, "doing").await;
+    until(4, "doing").await;
     hook("SessionEnd").await.unwrap();
-    go(3);
+    go(4);
     let push = tokio::time::timeout(Duration::from_secs(20), pushes.recv()).await.unwrap().unwrap();
-    assert_eq!((push.note.body.as_str(), push.category), ("#3 delivered: The answer is 42 (answer-3.txt)", "review"));
+    assert_eq!((push.note.body.as_str(), push.category), ("#4 delivered: The answer is 42 (answer-4.txt)", "review"));
     let Reply::Overview { review, .. } = board::ask_as(&hub_paths, owner(), Op::Overview).await.unwrap() else { panic!() };
-    assert_eq!(review.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3]);
+    assert_eq!(review.iter().map(|t| t.id).collect::<Vec<_>>(), vec![4]);
+    until(5, "doing").await;
+    go(5);
+    until(5, "review").await;
 }

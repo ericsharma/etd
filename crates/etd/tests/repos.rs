@@ -145,8 +145,7 @@ async fn a_push_on_one_machine_is_on_the_other_a_moment_later() {
         project: "app".into(),
         cwd: laptop.home.join("app").display().to_string(),
     };
-    let state =
-        |state: &str| board::ask_as(&laptop.paths, agent.clone(), Op::Seen { state: state.into(), messages: false, mode: String::new() });
+    let state = |state: &str| board::ask_as(&laptop.paths, agent.clone(), Op::Seen { state: state.into(), messages: false });
     state("working").await.unwrap();
     hub.sh("echo 4 >> a; git commit -qam four; git push -q origin main").await;
     eventually("the laptop fetched it", async || hub.app("laptop").await.state == State::Behind).await;

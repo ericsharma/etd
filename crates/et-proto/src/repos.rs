@@ -545,7 +545,7 @@ mod tests {
             project: "app".into(),
             cwd: cwd.into(),
         };
-        let says = |by, state: &str| crate::board::Ask { by, op: Op::Seen { state: state.into(), messages: false, mode: String::new() } };
+        let says = |by, state: &str| crate::board::Ask { by, op: Op::Seen { state: state.into(), messages: false } };
         board.apply(says(agent("side", "/home/o/app-topic"), "working"), "mac", 510);
         board.apply(says(agent("own", "/home/o/app/.claude/worktrees/topic"), "working"), "mac", 510);
         board.apply(says(agent("other", "/home/o/app"), "working"), "trigkey", 510);

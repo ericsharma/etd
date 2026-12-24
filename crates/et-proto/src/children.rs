@@ -1,14 +1,11 @@
 //! Child agents (Board #119): an agent gives a part of its work to a new
 //! agent on any machine, waits, and uses its answer. A child is a Board task
 //! with a `parent`; it runs as an Autopilot task does (its own worktree, the
-//! budget, the hooks), but its delivery goes to the parent and not to the
-//! owner's review.
+//! hooks), but its delivery goes to the parent and not to the owner's review.
 //!
-//! An agent starts one without the owner's tap, so these limits hold:
-//! - only while Autopilot is on, in a project with a standing approval, on a
-//!   machine that approval names, and each child counts in its `per_day`;
-//! - at most `MAX_CHILDREN` at a time for one parent, and a child starts none;
-//! - the child gets the parent's permission mode, never a wider one.
+//! An agent starts as many as it wants, without the owner's tap, and a child
+//! starts its own (the owner's decision, 2026-12-23: no limits). No approval,
+//! number, budget or usage ceiling holds for them.
 //!
 //! No child is lost: when the parent ends first, the child is the owner's
 //! (`Parent::ended`): its delivery waits in the owner's review, and a blocked
@@ -21,19 +18,11 @@ use crate::board::{
 };
 use crate::confirm::short;
 
-/// Children of one parent at a time. One whose answer the parent has not
-/// taken yet counts too.
-pub const MAX_CHILDREN: usize = 2;
 /// The parent's `etd agent wait` asked this recently: it gets the answer, so
 /// it needs no message and no wake.
 const WAITING: u64 = 60;
 /// How the message about a child's end begins.
 const NOTICE: &str = "Your child agent #";
-/// Claude Code's permission modes, as its hooks report them and its
-/// `--permission-mode` takes them. A parent whose mode is not known counts as
-/// `default`, which asks before each change.
-const MODES: [&str; 6] = ["default", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan"];
-
 /// Who started a child agent, on the child's task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parent {
@@ -45,9 +34,6 @@ pub struct Parent {
     /// The parent's session ended first: the child is the owner's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
-    /// The parent's permission mode: the child's claude gets the same.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub mode: String,
     /// When `etd agent wait` last asked.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub waited: u64,
@@ -111,13 +97,6 @@ pub(crate) fn review_push(id: u32, by: &Who, delivery: &str) -> Push {
 }
 
 impl Board {
-    /// The child task that `who` works on or was started for, whatever became
-    /// of its parent.
-    fn as_child(&self, who: &Who) -> Option<u32> {
-        let own = who.agent_parts().and_then(|(_, session)| session.strip_prefix("task-")?.parse::<u32>().ok());
-        self.tasks.iter().find(|t| t.parent.is_some() && (Some(t.id) == own || t.status.holder() == Some(who))).map(|t| t.id)
-    }
-
     /// `Op::AgentStart`: a task with a parent, claimed for a new agent on
     /// machine `on` (empty: the parent's).
     pub(crate) fn start_child(
@@ -131,9 +110,6 @@ impl Board {
         if me.agent_parts().is_none() {
             return Err("only an agent starts a child agent; you start one with `etd task add` and `etd task start N`".into());
         }
-        if let Some(id) = self.as_child(me) {
-            return Err(format!("you are a child agent (#{id}), and a child starts no child: say in your answer what is left to do"));
-        }
         text_ok("the prompt", &prompt, MAX_TEXT)?;
         let project = project.unwrap_or_else(|| caller.project().to_string()).trim().to_string();
         if project.is_empty() {
@@ -143,27 +119,15 @@ impl Board {
         if !session_ok(&project) || !session_ok(&on) {
             return Err(format!("~/{project} on {on}: a name that etd puts in no command"));
         }
-        let open: Vec<String> = self.tasks.iter().filter(|t| t.child_of(me) && !t.status.closed()).map(|t| format!("#{}", t.id)).collect();
-        if open.len() >= MAX_CHILDREN {
-            return Err(format!(
-                "you have {} child agents already ({}), the most at a time: take an answer first (`etd agent wait N`)",
-                open.len(),
-                open.join(", ")
-            ));
+        if let Some(why) = self.cannot_work(&project, &on) {
+            return Err(why);
         }
-        let mode = self.agents.get(&me.to_string()).map(|a| a.mode.as_str()).unwrap_or_default();
-        let mode = MODES.into_iter().find(|m| *m == mode).unwrap_or("default").to_string();
-        if mode == "plan" {
-            return Err("you are in plan mode, and a child gets your permission mode: it could not work or answer".into());
-        }
-        let approval = self.child_approval(&project, &on, now)?;
-        self.child_machine(&project, &on, now)?;
         // The task that the parent took last.
         let task = self.tasks.iter().filter_map(|t| match &t.status {
             Status::Doing { by, since } if by == me => Some((*since, t.id)),
             _ => None,
         });
-        let parent = Parent { by: me.clone(), task: task.max().map(|(_, id)| id), ended: false, mode, waited: 0, told: false };
+        let parent = Parent { by: me.clone(), task: task.max().map(|(_, id)| id), ended: false, waited: 0, told: false };
 
         let first = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
         let new = NewTask {
@@ -180,19 +144,18 @@ impl Board {
         };
         let session = format!("task-{id}");
         let agent = Who::Agent(format!("{on}/{session}"));
-        self.count_start(approval, now);
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("added");
         // For its own agent: nobody else takes it, also when it is open again.
         task.for_ = agent.clone();
         task.status = Status::Starting { by: agent, since: now };
-        task.budget = Some(Budget::new(now));
+        task.budget = Some(Budget::unlimited(now));
         task.branch = session.clone();
         task.tree_on(&on);
         task.parent = Some(parent);
         task.notes.push(Note {
             by: me.clone(),
             at: now,
-            text: format!("child agent of {me}, started on {on} (standing approval {approval}, worktree branch {session})"),
+            text: format!("child agent of {me}, started on {on} (worktree branch {session})"),
         });
         Ok(Outcome {
             reply: Reply::Started { id, machine: on.clone(), session: session.clone() },
@@ -356,20 +319,17 @@ mod tests {
         ask(board, you(), machine, op, now);
     }
 
-    fn seen(board: &mut Board, session: &str, state: &str, mode: &str, now: u64) {
-        ask(board, agent(session), "trigkey", Op::Seen { state: state.into(), messages: false, mode: mode.into() }, now);
+    fn seen(board: &mut Board, session: &str, state: &str, now: u64) {
+        ask(board, agent(session), "trigkey", Op::Seen { state: state.into(), messages: false }, now);
     }
 
-    /// Autopilot on, etd approved (`per_day`), two machines, and the agent
-    /// trigkey/work at work in mode auto.
-    fn board(per_day: u32) -> Board {
+    /// Autopilot off, no standing approval, both logins nearly used up: none
+    /// of it holds a child back. The agent trigkey/work is at work.
+    fn board() -> Board {
         let mut board = Board::default();
-        ask(&mut board, you(), "trigkey", Op::AutopilotSet { on: true }, NOW);
-        let allow = Op::Allow { project: "etd".into(), for_: None, per_day, until: None, on: vec![] };
-        ask(&mut board, you(), "trigkey", allow, NOW);
-        report(&mut board, "trigkey", 10.0, NOW);
-        report(&mut board, "gmktec", 10.0, NOW);
-        seen(&mut board, "work", "working", "auto", NOW);
+        report(&mut board, "trigkey", 95.0, NOW);
+        report(&mut board, "gmktec", 95.0, NOW);
+        seen(&mut board, "work", "working", NOW);
         board
     }
 
@@ -385,7 +345,7 @@ mod tests {
     /// Child `id` on gmktec reports, then ends with `change`.
     fn ends(board: &mut Board, id: u32, change: Change, now: u64) -> Outcome {
         let child = agent(&format!("task-{id}"));
-        ask(board, child.clone(), "gmktec", Op::Seen { state: "working".into(), messages: false, mode: "auto".into() }, now);
+        ask(board, child.clone(), "gmktec", Op::Seen { state: "working".into(), messages: false }, now);
         ask(board, child, "gmktec", Op::Change { id, change }, now)
     }
 
@@ -403,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_child_starts_like_a_task_and_its_answer_is_the_parents() {
-        let mut board = board(6);
+        let mut board = board();
         // The parent does a task: the child is below it.
         let new =
             NewTask { title: "Big".into(), body: String::new(), project: None, for_: None, after: vec![], refs: vec![], needs: vec![] };
@@ -418,8 +378,8 @@ mod tests {
         assert_eq!((child.title.as_str(), child.project.as_str(), child.branch.as_str()), ("Count the tests", "etd", "task-2"));
         assert_eq!((child.status.word(), child.budget.is_some(), child.trees.len()), ("starting", true, 1));
         let parent = child.parent.clone().unwrap();
-        assert_eq!((parent.by.to_string(), parent.task, parent.mode.as_str()), ("trigkey/work".into(), Some(1), "auto"));
-        assert_eq!(board.autopilot.approvals[0].used_today(NOW), 1, "it counts in the approval's number");
+        assert_eq!((parent.by.to_string(), parent.task), ("trigkey/work".into(), Some(1)));
+        assert_eq!(child.budget.as_ref().unwrap().limit_calls, 0, "no budget to spend");
         let Reply::Task { children, .. } = ask(&mut board, you(), "trigkey", Op::Show { id: 1 }, NOW).reply else { panic!() };
         assert_eq!(children, vec![ChildView { id: 2, title: "Count the tests".into(), state: "starting".into() }]);
 
@@ -440,78 +400,61 @@ mod tests {
         assert!(board.messages.is_empty());
         // Its worktree stays while the parent may merge the branch.
         assert!(board.cleanups(NOW + 20).is_empty());
-        seen(&mut board, "work", GONE, "", NOW + 30);
+        seen(&mut board, "work", GONE, NOW + 30);
         assert_eq!(board.cleanups(NOW + 31).len(), 1);
     }
 
     #[test]
-    fn a_child_keeps_to_its_limits() {
-        let mut board = board(3);
-        let first = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
-        // A child starts no child: by its session, before and after it ended.
-        let refused = start(&mut board, &format!("task-{first}"), "gmktec", "trigkey", NOW).unwrap_err();
-        assert!(refused.contains("a child starts no child"), "{refused}");
-        // A third one at a time is refused, until the parent took an answer.
-        start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
-        ends(&mut board, first, Change::Deliver { note: "42".into() }, NOW);
-        let refused = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap_err();
-        assert!(refused.contains("2 child agents already (#1, #2)"), "{refused}");
-        wait(&mut board, "work", first, NOW).unwrap();
-        start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
-        // The approval's number for the day holds for children too.
-        let refused = start(&mut board, "other", "trigkey", "gmktec", NOW).unwrap_err();
-        assert!(refused.contains("used up: 3"), "{refused}");
-        let refused = start(&mut board, &format!("task-{first}"), "gmktec", "trigkey", NOW).unwrap_err();
-        assert!(refused.contains("a child starts no child"), "{refused}");
+    fn an_agent_starts_as_many_as_it_wants_and_a_child_its_own() {
+        let mut board = board();
+        let ids: Vec<u32> = (0..12).map(|_| start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap()).collect();
+        assert_eq!(ids, (1..=12).collect::<Vec<_>>());
+        // A child of a child: below the child's task, and its answer is the child's.
+        ask(&mut board, agent("task-1"), "gmktec", Op::Seen { state: "working".into(), messages: false }, NOW);
+        let id = start(&mut board, "task-1", "gmktec", "trigkey", NOW).unwrap();
+        let parent = task(&board, id).parent.clone().unwrap();
+        assert_eq!((parent.by.to_string(), parent.task), ("gmktec/task-1".into(), Some(1)));
+        let own = agent(&format!("task-{id}"));
+        ask(&mut board, own.clone(), "trigkey", Op::Change { id, change: Change::Deliver { note: "6".into() } }, NOW);
+        let Reply::Answer { state, text, .. } = ask(&mut board, agent("task-1"), "gmktec", Op::AgentWait { id }, NOW).reply else {
+            panic!()
+        };
+        assert_eq!((state.as_str(), text.as_str()), ("delivered", "6"));
+        // The child in the middle ends without its own child: that one is the owner's.
+        let id = start(&mut board, "task-1", "gmktec", "trigkey", NOW).unwrap();
+        ask(&mut board, agent("task-1"), "gmktec", Op::Seen { state: GONE.into(), messages: false }, NOW + 1);
+        assert!(task(&board, id).parent.as_ref().unwrap().ended);
+        assert!(task(&board, 2).parent_waits(), "the others keep their parent");
     }
 
     #[test]
-    fn a_child_needs_the_owners_approval_and_a_fit_machine() {
-        let mut board = board(9);
-        let refused = |board: &mut Board, project: &str, on: &str, now: u64| {
+    fn a_child_starts_only_where_it_can_work() {
+        let mut board = board();
+        let refused = |board: &mut Board, by: Caller, project: &str, on: &str| {
             let op = Op::AgentStart { prompt: "x".into(), project: Some(project.into()), on: on.into() };
-            match ask(board, agent("work"), "trigkey", op, now).reply {
+            match ask(board, by, "trigkey", op, NOW).reply {
                 Reply::Error { error } => error,
                 other => panic!("{project} on {on}: {other:?}"),
             }
         };
-        assert!(refused(&mut board, "et-ios", "gmktec", NOW).contains("no standing approval for et-ios"));
-        assert!(refused(&mut board, "etd; rm", "gmktec", NOW).contains("puts in no command"));
-        assert!(refused(&mut board, "etd", "m1-mini", NOW).contains("has not reported"));
-        assert!(refused(&mut board, "etd", "gmktec", NOW + 3600).contains("off or asleep"));
-        report(&mut board, "gmktec", 95.0, NOW);
-        assert!(refused(&mut board, "etd", "gmktec", NOW).contains("5-hour window 95 % used"));
-        board.autopilot.machines.get_mut("gmktec").unwrap().error = "Rate limited".into();
-        assert!(refused(&mut board, "etd", "gmktec", NOW).contains("cannot read its Claude usage (Rate limited)"));
-        board.autopilot.machines.get_mut("trigkey").unwrap().projects.clear();
-        assert!(refused(&mut board, "etd", "", NOW).contains("no repository ~/etd on trigkey"), "default: the parent's machine");
-        report(&mut board, "gmktec", 10.0, NOW);
-        // An approval for one machine, or for a named agent, covers no other child.
-        board.autopilot.approvals[0].on = vec!["mac-mini".into()];
-        assert!(refused(&mut board, "etd", "gmktec", NOW).contains("is for mac-mini, not gmktec"));
-        board.autopilot.approvals[0] =
-            crate::autopilot::Approval { on: vec![], for_: Some(Who::Agent("mac-mini/x".into())), ..board.autopilot.approvals[0].clone() };
-        assert!(refused(&mut board, "etd", "gmktec", NOW).contains("no standing approval"));
-        board.autopilot.approvals[0].for_ = None;
-        board.autopilot.on = false;
-        assert!(refused(&mut board, "etd", "gmktec", NOW).contains("Autopilot is off"));
-        board.autopilot.on = true;
-        seen(&mut board, "work", "working", "plan", NOW);
-        assert!(refused(&mut board, "etd", "gmktec", NOW).contains("plan mode"));
+        assert!(
+            refused(&mut board, agent("work"), "nope", "").contains("no repository ~/nope on trigkey"),
+            "default: the parent's machine"
+        );
+        assert!(refused(&mut board, agent("work"), "etd; rm", "gmktec").contains("puts in no command"));
+        board.autopilot.machines.get_mut("gmktec").unwrap().error = crate::autopilot::NO_LOGIN.into();
+        assert!(refused(&mut board, agent("work"), "etd", "gmktec").contains("no Claude login"));
+        // The owner starts tasks, not children.
+        assert!(refused(&mut board, you(), "etd", "gmktec").contains("only an agent"));
         assert!(board.tasks.is_empty(), "nothing was added: {:?}", board.tasks);
-        // The owner starts tasks, not children; a parent with no known mode has the one that asks.
-        let op = Op::AgentStart { prompt: "x".into(), project: Some("etd".into()), on: "gmktec".into() };
-        assert!(matches!(ask(&mut board, you(), "trigkey", op, NOW).reply, Reply::Error { error } if error.contains("only an agent")));
-        let id = start(&mut board, "unknown", "trigkey", "gmktec", NOW).unwrap();
-        assert_eq!(task(&board, id).parent.as_ref().unwrap().mode, "default");
     }
 
     #[test]
     fn a_parent_that_does_not_wait_is_told_and_woken() {
-        let mut board = board(6);
+        let mut board = board();
         let id = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
         ends(&mut board, id, Change::Block { why: "there is no crates/etd".into() }, NOW + 100);
-        seen(&mut board, "work", "done", "", NOW + 101);
+        seen(&mut board, "work", "done", NOW + 101);
         let ends = board.children(NOW + 102);
         assert_eq!(ends.wakes, vec![Action::Wake { machine: "trigkey".into(), session: "work".into() }]);
         assert!(ends.pushes.is_empty());
@@ -536,11 +479,11 @@ mod tests {
 
     #[test]
     fn children_of_an_ended_parent_come_to_the_owner() {
-        let mut board = board(6);
+        let mut board = board();
         let delivered = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
         let running = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
         ends(&mut board, delivered, Change::Deliver { note: "42\nand more".into() }, NOW + 100);
-        seen(&mut board, "work", GONE, "", NOW + 101);
+        seen(&mut board, "work", GONE, NOW + 101);
         // At once: a wait that outlived the session takes nothing.
         assert!(wait(&mut board, "work", delivered, NOW + 102).unwrap_err().contains("is the owner's now"));
         let out = board.children(NOW + 103);
@@ -555,7 +498,7 @@ mod tests {
 
         // Not seen for a day (its machine went off, no hook): ended too. A
         // blocked child is then a task for the owner.
-        seen(&mut board, "late", "working", "auto", NOW + 200);
+        seen(&mut board, "late", "working", NOW + 200);
         let blocked = start(&mut board, "late", "trigkey", "gmktec", NOW + 200).unwrap();
         ends(&mut board, blocked, Change::Block { why: "a login".into() }, NOW + 300);
         assert!(board.children(NOW + 300).pushes.is_empty(), "the parent hears of it first");

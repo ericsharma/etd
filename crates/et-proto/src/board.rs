@@ -275,10 +275,6 @@ pub struct Agent {
     /// is at that machine (PLAN-autopilot §3.1).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub prompted: u64,
-    /// Its Claude Code permission mode, as its hooks last reported it; empty:
-    /// unknown. A child agent it starts gets the same (Board #119).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub mode: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -435,8 +431,8 @@ pub enum Op {
         on: String,
     },
     /// An agent only: a new child agent works on `prompt` in `project`
-    /// (None: the caller's) on machine `on` (empty: the caller's), inside the
-    /// limits of `children.rs`. Answer: `Started`.
+    /// (None: the caller's) on machine `on` (empty: the caller's; Board #119,
+    /// `children.rs`). Answer: `Started`.
     AgentStart {
         prompt: String,
         #[serde(default)]
@@ -460,9 +456,6 @@ pub enum Op {
         state: String,
         #[serde(default)]
         messages: bool,
-        /// Its Claude Code permission mode; empty: this hook does not say.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        mode: String,
     },
     /// Autopilot (PLAN-autopilot §4.1): its state, each machine, the
     /// standing approvals, the next task.
@@ -812,7 +805,6 @@ impl Board {
             // a state its next hook reports.
             let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE).unwrap_or_default();
             let prompted = self.agents.get(&name).map_or(0, |a| a.prompted);
-            let mode = self.agents.get(&name).map(|a| a.mode.clone()).unwrap_or_default();
             self.agents.insert(
                 name.clone(),
                 Agent {
@@ -824,7 +816,6 @@ impl Board {
                     seen: now,
                     state,
                     prompted,
-                    mode,
                 },
             );
             seen = true;
@@ -1012,7 +1003,7 @@ impl Board {
                 let changed = !peek && !messages.is_empty();
                 Ok(Outcome { reply: Reply::Inbox { messages }, pushes: vec![], changed, action: None })
             }
-            Op::Seen { state, messages, mode } => {
+            Op::Seen { state, messages } => {
                 let Who::Agent(name) = me else {
                     return Err("only an agent reports its state".into());
                 };
@@ -1030,9 +1021,6 @@ impl Board {
                         agent.prompted = now;
                     }
                     agent.state = state;
-                    if !mode.is_empty() {
-                        agent.mode = mode;
-                    }
                 }
                 if !messages {
                     return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
@@ -1710,11 +1698,7 @@ mod tests {
             board.apply(Ask { by: agent(session, "etd"), op: Op::Change { id: 1, change: Change::Claim } }, "trigkey", now).reply
         };
         let report = |board: &mut Board, session: &str, state: &str, now: u64| {
-            board.apply(
-                Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
-                "trigkey",
-                now,
-            );
+            board.apply(Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
         };
         add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
         assert!(matches!(claim(&mut board, "a", 100), Reply::Changed { .. }));
@@ -1803,11 +1787,7 @@ mod tests {
             141,
         );
         let Reply::Inbox { messages } = board
-            .apply(
-                Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), messages: true, mode: String::new() } },
-                "m1-mini",
-                142,
-            )
+            .apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), messages: true } }, "m1-mini", 142)
             .reply
         else {
             panic!()
@@ -1893,11 +1873,7 @@ mod tests {
     fn wake_only_an_agent_at_its_prompt() {
         let mut board = Board::default();
         let report = |board: &mut Board, state: &str| {
-            board.apply(
-                Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
-                "mac-mini",
-                100,
-            );
+            board.apply(Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), messages: false } }, "mac-mini", 100);
         };
         let tell = |board: &mut Board, by: Caller| {
             board.apply(
@@ -1928,11 +1904,7 @@ mod tests {
     fn live_activities_follow_the_agents() {
         let mut board = Board::default();
         let report = |board: &mut Board, state: &str, now: u64| {
-            board.apply(
-                Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
-                "trigkey",
-                now,
-            );
+            board.apply(Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
         };
         let events = |board: &mut Board, now: u64| {
             board.live_events(now).into_iter().map(|e| (e.event, e.state, e.task, e.since)).collect::<Vec<_>>()
@@ -1977,11 +1949,7 @@ mod tests {
     fn old_and_gone_agents_leave_the_record() {
         let mut board = Board::default();
         let report = |board: &mut Board, session: &str, state: &str, now: u64| {
-            board.apply(
-                Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
-                "trigkey",
-                now,
-            );
+            board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
         };
         report(&mut board, "old", "idle", 100);
         report(&mut board, "ended", "working", 100);
@@ -2016,11 +1984,7 @@ mod tests {
             agents.into_iter().map(|a| a.agent.name).collect::<Vec<_>>()
         };
         let report = |board: &mut Board, session: &str, state: &str| {
-            board.apply(
-                Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false, mode: String::new() } },
-                "trigkey",
-                100,
-            );
+            board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100);
         };
         report(&mut board, "claude-1234abcd", "idle");
         report(&mut board, "task-7", "working");

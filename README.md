@@ -194,13 +194,11 @@ etd agent start "Run the UI tests on a Mac and say what fails" --project et-ios 
 etd agent wait 21                           prints the answer (in the background when the work is long)
 ```
 
-The child is a Board task with a `parent`: it runs like an Autopilot task (session `task-<id>`, always in its own worktree and branch from origin's main, 150 tool calls and 2 hours), but `etd task deliver` hands its answer to the parent and not to your review. E.T. and `etd task show` list a child with its parent. The child pushes its branch; the parent merges it.
+The child is a Board task with a `parent`: it runs in the session `task-<id>`, always in its own worktree and branch from origin's main, but `etd task deliver` hands its answer to the parent and not to your review. E.T. and `etd task show` list a child with its parent. The child pushes its branch; the parent merges it.
 
-It needs no tap from you, so these limits hold:
-
-- Only while Autopilot is on, in a project with a standing approval, on a machine that approval names. Each child counts in its number for the day. A machine over the usage ceilings starts none.
-- At most 2 children at a time for one parent, and a child starts no child.
-- A child gets the permission mode its parent had at its last prompt or stop (`claude --permission-mode`), whatever that machine's default is; a mode that etd does not know counts as `default`, which asks. Its first prompt says that the work comes from an agent and is not your approval.
+- There are no limits: an agent starts as many children as it wants, on any machine, with no tap from you, no standing approval, no budget and no usage ceiling, also while Autopilot is off. A child can start its own. They spend your Claude usage until its own limits stop them. `etd board` shows who runs; `mm kill <machine>/task-<id>` ends one.
+- A child starts in its machine's own permission mode, as `etd task start` does. Its first prompt says that the work comes from an agent and is not your approval to delete, deploy, publish or pay.
+- It is refused only where it cannot work: a machine with no Claude login, without the repository, or with an etd older than child agents.
 - A parent that does not wait gets a message when the child ends, and is woken when it is at its prompt.
 - When the parent's session ends first (also with `/clear`), or nobody has seen it for a day, its children are yours: a delivery comes to your review, and a blocked child becomes a task for you.
 
