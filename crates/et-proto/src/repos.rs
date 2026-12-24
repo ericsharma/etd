@@ -405,7 +405,7 @@ impl Board {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
             task.for_ = Who::Agent(format!("{on}/task-{id}"));
         }
-        self.op(me, caller, machine, Op::Start { id, on: on.to_string() }, now)
+        self.op(me, caller, machine, Op::Start { id, on: on.to_string(), with: vec![] }, now)
     }
 }
 
@@ -625,7 +625,7 @@ mod tests {
         assert!(board.tasks.is_empty());
 
         let out = fix(&mut board, you(), "mac");
-        assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac".into(), session: "task-1".into() });
+        assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac".into(), session: "task-1".into(), with: vec![] });
         assert!(matches!(&out.action, Some(Action::Start { machine, .. }) if machine == "mac"), "{:?}", out.action);
         let task = &board.tasks[0];
         assert!(task.body.contains("23 commits behind, 1 file changed") && task.body.contains("wip/mac-<topic>"), "{}", task.body);

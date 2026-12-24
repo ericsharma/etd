@@ -160,7 +160,7 @@ impl Board {
             text: format!("child agent of {me}, started on {on} (worktree branch {session})"),
         });
         Ok(Outcome {
-            reply: Reply::Started { id, machine: on.clone(), session: session.clone() },
+            reply: Reply::Started { id, machine: on.clone(), session: session.clone(), with: vec![] },
             pushes: vec![],
             changed: true,
             action: Some(Action::Start { id, machine: on, session, resume: String::new() }),
@@ -382,7 +382,7 @@ mod tests {
         let op = Op::AgentStart { prompt: "Count the tests\nin crates/etd".into(), project: None, on: "gmktec".into() };
         let out = ask(&mut board, agent("work"), "trigkey", op, NOW);
         let session = "task-2".to_string();
-        assert_eq!(out.reply, Reply::Started { id: 2, machine: "gmktec".into(), session: session.clone() });
+        assert_eq!(out.reply, Reply::Started { id: 2, machine: "gmktec".into(), session: session.clone(), with: vec![] });
         assert_eq!(out.action, Some(Action::Start { id: 2, machine: "gmktec".into(), session, resume: String::new() }));
         let child = task(&board, 2);
         assert_eq!((child.title.as_str(), child.project.as_str(), child.branch.as_str()), ("Count the tests", "etd", "task-2"));

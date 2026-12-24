@@ -517,8 +517,13 @@ impl Board {
         for t in &self.tasks {
             let why = match &t.status {
                 Status::Starting { by, since } if now.saturating_sub(*since) >= START_GRACE => {
-                    if let Some((machine, session)) = by.agent_parts().filter(|(m, s)| session_ok(m) && session_ok(s)) {
-                        ends.push(Action::End { machine: machine.to_string(), session: session.to_string() });
+                    let end = by
+                        .agent_parts()
+                        .filter(|(m, s)| session_ok(m) && session_ok(s))
+                        .map(|(m, s)| Action::End { machine: m.to_string(), session: s.to_string() });
+                    // Once for the tasks of one start (`Start`'s `with`).
+                    if let Some(end) = end.filter(|e| !ends.contains(e)) {
+                        ends.push(end);
                     }
                     "the session did not start (no hook reported it in 10 min); etd ended it"
                 }
@@ -1093,7 +1098,7 @@ mod tests {
         // Started on a machine whose agent is forgotten by now: `trees` has it.
         let id = add(&mut board, "More", "etd");
         board.tasks[1].branch = "task-2".into();
-        ask(&mut board, you(), "trigkey", Op::Start { id, on: "mac-mini".into() }, NOW);
+        ask(&mut board, you(), "trigkey", Op::Start { id, on: "mac-mini".into(), with: vec![] }, NOW);
         change(&mut board, you(), "trigkey", id, Change::Block { why: "waits".into() }, NOW + 1);
         assert!(!board.agents.contains_key("mac-mini/task-2"));
         change(&mut board, you(), "trigkey", id, Change::Drop { note: note() }, NOW + 2);

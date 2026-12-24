@@ -153,7 +153,7 @@ mod tests {
     }
 
     fn start(board: &mut Board, on: &str, now: u64) -> Option<Action> {
-        ask(board, you(), "trigkey", Op::Start { id: 1, on: on.into() }, now).action
+        ask(board, you(), "trigkey", Op::Start { id: 1, on: on.into(), with: vec![] }, now).action
     }
 
     /// Task #1, started on the laptop at `NOW`, which is off.

@@ -451,7 +451,7 @@ pub async fn cli(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
         ["fix", name, machine] => {
             let op = Op::ReposFix { repo: name.to_string(), machine: machine.to_string() };
             match board::wait_for_app(paths, board::ask_as(paths, board::caller(), op).await?).await? {
-                Reply::Started { id, machine, session } => {
+                Reply::Started { id, machine, session, .. } => {
                     println!("#{id}: an agent works on it in {machine}/{session} (`etd task show {id}`)");
                     Ok(())
                 }

@@ -140,9 +140,10 @@ impl Board {
                 Some(a) => format!("end standing approval {id} ({})", a.project),
                 None => format!("end standing approval {id}"),
             },
-            Op::Start { id, on } => {
+            Op::Start { id, on, with } => {
                 let on = if on.trim().is_empty() { machine } else { on.trim() };
-                format!("start an agent on {} on {on}", self.named(*id))
+                let then = if with.is_empty() { String::new() } else { format!(", then {}", crate::board::ids_text(with)) };
+                format!("start an agent on {}{then} on {on}", self.named(*id))
             }
             Op::ReposFix { repo, machine } => format!("start an agent on {machine} that brings {repo} there level with origin"),
             Op::Tell { to, text, .. } => format!("wake {to} with: {}", short(text, 80)),

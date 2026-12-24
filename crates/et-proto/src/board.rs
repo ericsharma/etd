@@ -16,6 +16,8 @@ use crate::confirm::{Confirm, ConfirmView};
 
 pub const MAX_TITLE: usize = 200;
 pub const MAX_TEXT: usize = 8000;
+/// `Start`'s `with`: the most tasks one agent takes after its first.
+pub const MAX_WITH: usize = 9;
 /// Messages kept; the oldest go first.
 const MAX_MESSAGES: usize = 2000;
 /// An agent not seen for this long leaves the overview and cannot be named
@@ -445,6 +447,10 @@ pub enum Op {
         id: u32,
         #[serde(default)]
         on: String,
+        /// More tasks for the same agent, after `id`: one session does them
+        /// all (Board #220). Each is claimed for it now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<u32>,
     },
     /// An agent only: a new child agent works on `prompt` in `project`
     /// (None: the caller's) on machine `on` (empty: the caller's; Board #119,
@@ -655,6 +661,10 @@ pub enum Reply {
         id: u32,
         machine: String,
         session: String,
+        /// `Start`'s `with`: the tasks the same agent does after `id`. An
+        /// etd older than Board #220 leaves it out and starts only `id`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<u32>,
     },
     Inbox {
         messages: Vec<Message>,
@@ -787,6 +797,15 @@ pub const WAKE_LINE: &str =
 /// A safe manymux session name: it goes into a shell script.
 pub fn session_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// "#3, #4 and #5".
+pub fn ids_text(ids: &[u32]) -> String {
+    let ids: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+    match ids.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => ids.join(""),
+    }
 }
 
 /// A task's project is the name of a folder in the home directory: never a
@@ -1040,7 +1059,7 @@ impl Board {
                 let (action, wake) = if wake { self.wake_plan(&to) } else { (None, String::new()) };
                 Ok(Outcome { reply: Reply::Told { id, to, wake }, pushes, changed: true, action })
             }
-            Op::Start { id, on } => {
+            Op::Start { id, on, with } => {
                 if *me != Who::You {
                     return Err("only the owner starts an agent".into());
                 }
@@ -1050,6 +1069,15 @@ impl Board {
                 }
                 let session = format!("task-{id}");
                 let agent = Who::Agent(format!("{machine}/{session}"));
+                if with.len() > MAX_WITH {
+                    return Err(format!("one agent takes at most {} tasks", MAX_WITH + 1));
+                }
+                if let Some(w) = with.iter().enumerate().find(|(i, w)| **w == id || with[..*i].contains(w)).map(|(_, w)| w) {
+                    return Err(format!("#{w} is twice in the list"));
+                }
+                // All or none: a task of `with` that cannot be claimed puts
+                // every task back as it was.
+                let before = (!with.is_empty()).then(|| self.tasks.clone());
                 // The new agent's claim, made now: a second start is refused.
                 // One that waits for a machine starts here instead.
                 let waited = match self.tasks.iter_mut().find(|t| t.id == id) {
@@ -1061,13 +1089,25 @@ impl Board {
                     t.status = status;
                 }
                 let mut out = claimed?;
+                for w in &with {
+                    if let Err(e) = self.change(&agent, *w, Change::Claim, now) {
+                        self.tasks = before.expect("kept for a list");
+                        return Err(e);
+                    }
+                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == *w) {
+                        // Its first request makes them all `doing`.
+                        task.status = Status::Starting { by: agent.clone(), since: now };
+                        task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session}), after #{id}") });
+                    }
+                }
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
                     task.status = Status::Starting { by: agent, since: now };
                     task.tree_on(&machine);
-                    task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session})") });
+                    let also = if with.is_empty() { String::new() } else { format!(", then {}", ids_text(&with)) };
+                    task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session}){also}") });
                 }
                 out.pushes.clear();
-                out.reply = Reply::Started { id, machine: machine.clone(), session: session.clone() };
+                out.reply = Reply::Started { id, machine: machine.clone(), session: session.clone(), with };
                 out.action = Some(Action::Start { id, machine, session, resume: String::new() });
                 Ok(out)
             }
@@ -1810,7 +1850,7 @@ mod tests {
         assert!(matches!(claim(&mut board, "c", 400 + AGENT_FRESH), Reply::Changed { .. }));
         // An agent Start made is unknown at first: its claim holds for a day.
         add(&mut board, you(), "trigkey", "Second", Some("anyone"));
-        board.apply(Ask { by: you(), op: Op::Start { id: 2, on: "gmktec".into() } }, "trigkey", 1000);
+        board.apply(Ask { by: you(), op: Op::Start { id: 2, on: "gmktec".into(), with: vec![] } }, "trigkey", 1000);
         let take = |board: &mut Board, now: u64| {
             board.apply(Ask { by: agent("d", "etd"), op: Op::Change { id: 2, change: Change::Claim } }, "trigkey", now).reply
         };
@@ -1946,31 +1986,72 @@ mod tests {
         let mut board = Board::default();
         add(&mut board, you(), "trigkey", "Board tab", Some("anyone"));
         let Reply::Error { error } =
-            board.apply(Ask { by: agent("a", ""), op: Op::Start { id: 1, on: "mac-mini".into() } }, "trigkey", 100).reply
+            board.apply(Ask { by: agent("a", ""), op: Op::Start { id: 1, on: "mac-mini".into(), with: vec![] } }, "trigkey", 100).reply
         else {
             panic!()
         };
         assert!(error.contains("only the owner"), "{error}");
-        let out = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "mac-mini".into() } }, "trigkey", 100);
-        assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into() });
+        let out = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "mac-mini".into(), with: vec![] } }, "trigkey", 100);
+        assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into(), with: vec![] });
         assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
         assert_eq!(board.tasks[0].status, Status::Starting { by: Who::Agent("mac-mini/task-1".into()), since: 100 });
-        let Reply::Error { error } = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "gmktec".into() } }, "trigkey", 110).reply
+        let Reply::Error { error } =
+            board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "gmktec".into(), with: vec![] } }, "trigkey", 110).reply
         else {
             panic!()
         };
         assert!(error.contains("starting for mac-mini/task-1"), "{error}");
         // No `on`: the asker's machine. A bad name never reaches a script.
         add(&mut board, you(), "trigkey", "Other", Some("anyone"));
-        let out = board.apply(Ask { by: you(), op: Op::Start { id: 2, on: String::new() } }, "gmktec", 120);
-        assert_eq!(out.reply, Reply::Started { id: 2, machine: "gmktec".into(), session: "task-2".into() });
+        let out = board.apply(Ask { by: you(), op: Op::Start { id: 2, on: String::new(), with: vec![] } }, "gmktec", 120);
+        assert_eq!(out.reply, Reply::Started { id: 2, machine: "gmktec".into(), session: "task-2".into(), with: vec![] });
         add(&mut board, you(), "trigkey", "Third", Some("anyone"));
         let Reply::Error { error } =
-            board.apply(Ask { by: you(), op: Op::Start { id: 3, on: "x; rm -rf ~".into() } }, "trigkey", 130).reply
+            board.apply(Ask { by: you(), op: Op::Start { id: 3, on: "x; rm -rf ~".into(), with: vec![] } }, "trigkey", 130).reply
         else {
             panic!()
         };
         assert!(error.contains("not a machine name"), "{error}");
+    }
+
+    #[test]
+    fn a_start_with_more_tasks_claims_them_all_for_one_agent_or_none() {
+        let mut board = Board::default();
+        for title in ["Lead", "Second", "Third", "Taken"] {
+            add(&mut board, you(), "trigkey", title, Some("anyone"));
+        }
+        let start = |with: Vec<u32>| Op::Start { id: 1, on: "mac-mini".into(), with };
+        let a = Who::Agent("mac-mini/task-1".into());
+        // #4 is another agent's: nothing changes, #1 included.
+        board.apply(Ask { by: agent("b", ""), op: Op::Change { id: 4, change: Change::Claim } }, "trigkey", 90);
+        let Reply::Error { error } = board.apply(Ask { by: you(), op: start(vec![2, 4]) }, "trigkey", 100).reply else { panic!() };
+        assert!(error.contains("#4 is being done by trigkey/b"), "{error}");
+        assert!(board.tasks[..3].iter().all(|t| t.status == Status::Open), "{:?}", board.tasks);
+        for twice in [vec![2, 2], vec![1, 3]] {
+            let Reply::Error { error } = board.apply(Ask { by: you(), op: start(twice) }, "trigkey", 100).reply else { panic!() };
+            assert!(error.contains("twice"), "{error}");
+        }
+        let Reply::Error { error } = board.apply(Ask { by: you(), op: start((2..12).collect()) }, "trigkey", 100).reply else { panic!() };
+        assert!(error.contains("at most 10"), "{error}");
+
+        let out = board.apply(Ask { by: you(), op: start(vec![3, 2]) }, "trigkey", 100);
+        assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into(), with: vec![3, 2] });
+        assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
+        assert!(board.tasks[..3].iter().all(|t| t.status == Status::Starting { by: a.clone(), since: 100 }));
+        assert_eq!(board.tasks[0].notes.last().unwrap().text, "started on mac-mini (task-1), then #3 and #2");
+        assert_eq!(board.tasks[1].notes.last().unwrap().text, "started on mac-mini (task-1), after #1");
+        // Its first request makes them all its own.
+        let caller = Caller::Agent { session: "task-1".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+        board.apply(Ask { by: caller, op: Op::Overview }, "mac-mini", 110);
+        assert!(board.tasks[..3].iter().all(|t| t.status == Status::Doing { by: a.clone(), since: 100 }));
+    }
+
+    #[test]
+    fn ids_read_as_a_list() {
+        assert_eq!(ids_text(&[]), "");
+        assert_eq!(ids_text(&[3]), "#3");
+        assert_eq!(ids_text(&[3, 4]), "#3 and #4");
+        assert_eq!(ids_text(&[3, 4, 5]), "#3, #4 and #5");
     }
 
     #[test]

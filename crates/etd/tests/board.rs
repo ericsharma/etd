@@ -431,8 +431,8 @@ async fn start_and_wake_run_on_the_agents_machine() {
     board::ask_as(&hub_paths, owner(), new("Widget")).await.unwrap();
 
     // Start #1 on the laptop: mm there makes the session; the task is the new agent's.
-    let started = app(&hub, &hub_paths, &hub_connections, Op::Start { id: 1, on: "laptop".into() }).await.unwrap();
-    assert_eq!(started, Reply::Started { id: 1, machine: "laptop".into(), session: "task-1".into() });
+    let started = app(&hub, &hub_paths, &hub_connections, Op::Start { id: 1, on: "laptop".into(), with: vec![] }).await.unwrap();
+    assert_eq!(started, Reply::Started { id: 1, machine: "laptop".into(), session: "task-1".into(), with: vec![] });
     let log = std::fs::read_to_string(&mm_log).unwrap();
     assert!(
         log.starts_with("kill task-1\nls local\nnew -d -n task-1 local /bin/sh -lc etd task work 1"),
@@ -442,7 +442,8 @@ async fn start_and_wake_run_on_the_agents_machine() {
     assert_eq!(task.status.word(), "starting", "until the new agent reports");
 
     // A start that fails there reopens the task and says why.
-    let err = app(&hub, &hub_paths, &hub_connections, Op::Start { id: 2, on: "laptop".into() }).await.unwrap_err().to_string();
+    let err =
+        app(&hub, &hub_paths, &hub_connections, Op::Start { id: 2, on: "laptop".into(), with: vec![] }).await.unwrap_err().to_string();
     assert!(err.contains("start on laptop failed") && err.contains("boom") && err.contains("#2 is open again"), "{err}");
     let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 2 }).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "open");
@@ -1156,7 +1157,7 @@ async fn a_start_waits_for_a_machine_that_is_off() {
     laptop.close().await;
     let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "rebase first".into(), wake: true };
     let (started, told) = tokio::join!(
-        app(&hub, &hub_paths, &hub_connections, Op::Start { id: 1, on: "laptop".into() }),
+        app(&hub, &hub_paths, &hub_connections, Op::Start { id: 1, on: "laptop".into(), with: vec![] }),
         app(&hub, &hub_paths, &hub_connections, tell),
     );
     let Reply::Changed { task } = started.unwrap() else { panic!("not waiting") };
