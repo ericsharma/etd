@@ -349,13 +349,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::testing::script(dir.path(), "security", "eval \"$ANSWER\"");
         let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
-        let ask = |answer: &str| {
+        // A busy machine (an Xcode build beside it) can take over a second
+        // to start the script: only the dialog nobody answers gets 1 s.
+        let ask = |answer: &str, limit: u64| {
             let env: Env = [("PATH".to_string(), path.clone()), ("ANSWER".to_string(), answer.to_string())].into_iter().collect();
-            async move { keychain(&env, Duration::from_secs(1)).await }
+            async move { keychain(&env, Duration::from_secs(limit)).await }
         };
-        assert_eq!(ask("echo item").await, Ok(Some("item\n".into())));
-        assert_eq!(ask("exit 44").await, Ok(None));
-        assert!(ask("exit 36").await.unwrap_err().contains("36"));
-        assert!(ask("exec sleep 20").await.unwrap_err().contains("in 1 s"), "a dialog nobody answers");
+        assert_eq!(ask("echo item", 10).await, Ok(Some("item\n".into())));
+        assert_eq!(ask("exit 44", 10).await, Ok(None));
+        assert!(ask("exit 36", 10).await.unwrap_err().contains("36"));
+        assert!(ask("exec sleep 20", 1).await.unwrap_err().contains("in 1 s"), "a dialog nobody answers");
     }
 }
