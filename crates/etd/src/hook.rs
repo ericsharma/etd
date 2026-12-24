@@ -167,6 +167,7 @@ async fn run(paths: &Paths, event: &Event) -> anyhow::Result<Option<String>> {
             let line = |t: &et_proto::board::Task| {
                 let state = match &t.status {
                     Status::Starting { by, .. } => format!(", starting for {by}"),
+                    Status::Waiting { machine, .. } => format!(", starts when {machine} is back: not for you to take"),
                     Status::Doing { by, .. } => format!(", doing by {by}"),
                     Status::Blocked { why } => format!(", blocked: {why}"),
                     _ => String::new(),

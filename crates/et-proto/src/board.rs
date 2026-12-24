@@ -100,6 +100,18 @@ pub enum Status {
         by: Who,
         since: u64,
     },
+    /// The owner started it on a machine that is off: its agent starts there
+    /// when that machine is back (`waiting.rs`, Board #122). Nobody else
+    /// takes it meanwhile; the owner cancels it (reopen) or starts it on
+    /// another machine.
+    Waiting {
+        machine: String,
+        session: String,
+        since: u64,
+        /// The Claude session to continue (a revision), or empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        resume: String,
+    },
     Doing {
         by: Who,
         since: u64,
@@ -127,6 +139,7 @@ impl Status {
         match self {
             Status::Open => "open",
             Status::Starting { .. } => "starting",
+            Status::Waiting { .. } => "waiting",
             Status::Doing { .. } => "doing",
             Status::Review { .. } => "review",
             Status::Blocked { .. } => "blocked",
@@ -152,7 +165,7 @@ impl Status {
     fn rank(&self) -> u8 {
         match self {
             Status::Review { .. } => 0,
-            Status::Starting { .. } | Status::Doing { .. } => 1,
+            Status::Starting { .. } | Status::Waiting { .. } | Status::Doing { .. } => 1,
             Status::Open => 2,
             Status::Blocked { .. } => 3,
             Status::Done { .. } => 4,
@@ -771,6 +784,9 @@ pub struct Board {
     pub confirms: Vec<Confirm>,
     #[serde(default, skip_serializing_if = "crate::confirm::none_yet")]
     pub next_confirm: u32,
+    /// Wakes for agents on machines that are off (`waiting.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<crate::waiting::WaitingWake>,
     /// Each machine's checkouts (`repos.rs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repos: BTreeMap<String, crate::repos::Machine>,
@@ -978,8 +994,16 @@ impl Board {
                 let session = format!("task-{id}");
                 let agent = Who::Agent(format!("{machine}/{session}"));
                 // The new agent's claim, made now: a second start is refused.
-                let claimed = self.change(&agent, id, Change::Claim, now)?;
-                let mut out = claimed;
+                // One that waits for a machine starts here instead.
+                let waited = match self.tasks.iter_mut().find(|t| t.id == id) {
+                    Some(t) if matches!(t.status, Status::Waiting { .. }) => Some(std::mem::replace(&mut t.status, Status::Open)),
+                    _ => None,
+                };
+                let claimed = self.change(&agent, id, Change::Claim, now);
+                if let (Err(_), Some(status), Some(t)) = (&claimed, waited, self.tasks.iter_mut().find(|t| t.id == id)) {
+                    t.status = status;
+                }
+                let mut out = claimed?;
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
                     task.status = Status::Starting { by: agent, since: now };
                     task.tree_on(&machine);
@@ -1161,6 +1185,11 @@ impl Board {
                 _ => format!("#{id} waits for the owner's review (Accept or Revise)"),
             });
         }
+        if let (Status::Waiting { machine, .. }, true) = (&self.task(id)?.status, change.moves() || change == Change::Claim) {
+            if *me != Who::You {
+                return Err(format!("#{id} starts when {machine} is back: only the owner can cancel that or choose another machine"));
+            }
+        }
         // A child agent ends with an answer or a reason, whatever verb it uses:
         // a closed task would tell nobody.
         let change = match change {
@@ -1307,7 +1336,7 @@ impl Board {
                 }
                 let to = to.expect("resolved above");
                 note(task, &format!("given to {to}"));
-                if task.status.holder().is_some() {
+                if task.status.holder().is_some() || matches!(task.status, Status::Waiting { .. }) {
                     task.status = Status::Open;
                 }
                 if to == Who::You && *me != Who::You {

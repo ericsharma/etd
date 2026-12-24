@@ -80,7 +80,8 @@ impl Task {
         let last = || self.notes.last().map(|n| n.text.clone()).unwrap_or_default();
         let noted = |prefix: &str| self.notes.iter().rev().find_map(|n| n.text.strip_prefix(prefix)).map(String::from);
         match &self.status {
-            Status::Starting { .. } | Status::Doing { .. } => ("working", String::new()),
+            // A child never waits for its machine (`waiting.rs`): its start fails at once.
+            Status::Starting { .. } | Status::Waiting { .. } | Status::Doing { .. } => ("working", String::new()),
             Status::Review { delivery, .. } => ("delivered", delivery.clone()),
             Status::Done { .. } => ("delivered", noted("delivered: ").unwrap_or_else(last)),
             Status::Blocked { why } => ("blocked", why.clone()),
@@ -272,7 +273,7 @@ impl Board {
                     Some(format!("{NOTICE}{id} was closed by the owner. `etd agent wait {id}` says what there is."))
                 }
                 Status::Open => Some(format!("{NOTICE}{id} is open again: the owner took it back, and no agent works on it now.")),
-                Status::Starting { .. } | Status::Doing { .. } => continue,
+                Status::Starting { .. } | Status::Waiting { .. } | Status::Doing { .. } => continue,
             };
             parent.told = true;
             task.updated = now;

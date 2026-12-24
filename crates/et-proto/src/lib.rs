@@ -30,6 +30,7 @@ pub mod relays;
 pub mod repos;
 /// et-udp/1: UDP port forwards, on their own connection.
 pub mod udp;
+pub mod waiting;
 
 pub const ALPN: &[u8] = b"et/1";
 

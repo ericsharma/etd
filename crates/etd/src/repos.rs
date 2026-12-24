@@ -455,6 +455,10 @@ pub async fn cli(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
                     println!("#{id}: an agent works on it in {machine}/{session} (`etd task show {id}`)");
                     Ok(())
                 }
+                Reply::Changed { task } => {
+                    println!("#{}: {machine} is off or asleep; an agent starts on it when {machine} is back", task.id);
+                    Ok(())
+                }
                 other => bail!("unexpected answer {other:?}"),
             }
         }

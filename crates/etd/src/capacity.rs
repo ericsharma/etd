@@ -244,7 +244,21 @@ pub async fn run(state: Arc<State>) {
             }
             said = Some(now);
         }
-        tokio::time::sleep(wait).await;
+        sleep_or_wake(wait).await;
+    }
+}
+
+/// Waits for `wait`, or less when this computer slept meanwhile: the Board
+/// hears soon that it is back, and starts what waits for it (Board #122).
+async fn sleep_or_wake(wait: Duration) {
+    let mut look = crate::wake::Look::default();
+    let until = Instant::now() + wait;
+    while !look.slept(crate::wake::asleep()) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left.min(Duration::from_secs(10))).await;
     }
 }
 

@@ -7,7 +7,7 @@
 //! (`CLAUDECODE`) is the agent `<machine>/<MM_SESSION>`, any other shell the
 //! owner, but its owner-only changes wait for the app's Confirm (`gate`,
 //! Board #41). The Board's machine takes an agent's machine from the connection.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use anyhow::{bail, Context};
 use et_proto::board::{Action, ActivityEvent, Ask, Board, Caller, Change, Cleanup, Message, NewTask, Op, Push, Reply, Status, Task, Who};
 use et_proto::confirm::Routed;
 use et_proto::network::Kind;
+use et_proto::waiting::Waited;
 use et_proto::{read_frame, write_frame, Note, Request, Response};
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::{mpsc, Mutex};
@@ -87,6 +88,9 @@ struct Store {
     changed: tokio::sync::Notify,
     /// `Action::Sync`: `(machine, checkout)` that must fetch (`syncs`).
     syncs: OnceLock<mpsc::UnboundedSender<(String, String)>>,
+    /// Machines that sent a request while something waits for them (Board
+    /// #122): the dispatcher starts it.
+    back: StdMutex<BTreeSet<String>>,
 }
 
 fn store(paths: &Paths) -> Arc<Store> {
@@ -105,6 +109,7 @@ fn store(paths: &Paths) -> Arc<Store> {
                 env: OnceLock::new(),
                 changed: tokio::sync::Notify::new(),
                 syncs: OnceLock::new(),
+                back: StdMutex::default(),
             })
         })
         .clone()
@@ -312,17 +317,16 @@ async fn as_owner(here: &Here<'_>, store: &Store, id: u32, change: Change) -> et
 async fn act(here: &Here<'_>, store: &Store, action: Action, reply: Reply) -> Reply {
     match action {
         Action::Wake { machine, session } => {
-            let wake = match run_on(here, store, &machine, &format!("etd hook wake {session}")).await {
-                Ok(()) => format!("woken: typed a line into {machine}/{session}"),
-                Err(e) => format!("not woken: {e:#}"),
-            };
+            let (wake, _) = wake(here, store, &machine, &session, config::now_secs()).await;
             match reply {
                 Reply::Told { id, to, .. } => Reply::Told { id, to, wake },
                 other => other,
             }
         }
-        Action::Start { id, machine, session, resume } => match start(here, store, id, &machine, &session, &resume, false).await {
-            Ok(()) => reply,
+        Action::Start { id, machine, session, resume } => match start(here, store, id, &machine, &session, &resume, By::Owner).await {
+            Ok(Begun::Started) => reply,
+            // `changed`, which every app and etd knows: the task says that it waits.
+            Ok(Begun::Waits(task)) => Reply::Changed { task: *task },
             Err(e) => {
                 let now = store.board.lock().await.tasks.iter().find(|t| t.id == id).map_or("gone", |t| t.status.word());
                 let now = if now == "open" { "open again" } else { now };
@@ -392,24 +396,75 @@ async fn end(here: &Here<'_>, store: &Store, machine: &str, session: &str) -> an
     Ok(())
 }
 
+/// Types the wake line into `session` on `machine`; if that machine is off,
+/// the wake waits until it is back, from `since`. What it did, in words, and
+/// whether it waits.
+async fn wake(here: &Here<'_>, store: &Store, machine: &str, session: &str, since: u64) -> (String, bool) {
+    match run_on(here, store, machine, &format!("etd hook wake {session}")).await {
+        Ok(()) => (format!("woken: typed a line into {machine}/{session}"), false),
+        Err(e) if is_off(&e) => {
+            let mut board = store.board.lock().await;
+            board.wait_wake(machine, session, since);
+            save_quietly(store, &board);
+            (format!("{machine} is off or asleep: {machine}/{session} is woken when it is back (for 24 h)"), true)
+        }
+        Err(e) => (format!("not woken: {e:#}"), false),
+    }
+}
+
+/// Who asked for a start: what happens when it fails.
+#[derive(Clone, Copy)]
+enum By {
+    /// The owner, now. Machine off: the start waits.
+    Owner,
+    /// Autopilot chooses its machine itself: it never waits, and a failure
+    /// blocks the task (else the dispatcher would try again and again).
+    Autopilot,
+    /// The owner, `since`: it waited for the machine.
+    Queue { since: u64 },
+}
+
+enum Begun {
+    Started,
+    /// The machine is off: the task waits for it (Board #122).
+    Waits(Box<Task>),
+}
+
 /// Starts the agent of task `id` (claimed for it already) in a new manymux
 /// session on `machine`. One agent at a time: an earlier session of the task
 /// (on any machine, and a leftover `session` there) ends first; one that
-/// cannot be ended stops the start. On failure the task is open again, or
-/// blocked when Autopilot started it (else the dispatcher would try again
-/// and again). A child agent's (Board #119) is dropped: its parent reads why
-/// now; blocked when it starts again for a revision: then its parent is told.
-async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str, autopilot: bool) -> Result<(), String> {
-    let Err(why) = start_once(here, store, id, machine, session, resume).await else { return Ok(()) };
+/// cannot be ended stops the start. If `machine` is off, the start waits for
+/// it. On another failure the task is open again, or blocked (`By`).
+/// A child agent's (Board #119) never waits, because its parent waits for the
+/// answer: it is dropped, and its parent reads why now; blocked when it starts
+/// again for a revision: then its parent is told.
+async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str, by: By) -> Result<Begun, String> {
+    let Err(failed) = start_once(here, store, id, machine, session, resume).await else { return Ok(Begun::Started) };
+    let since = match by {
+        By::Queue { since } => Some(since),
+        _ => None,
+    };
     let child = is_child(store, id).await;
+    if failed.off && !child && !matches!(by, By::Autopilot) {
+        let mut board = store.board.lock().await;
+        if let Some(task) = board.wait_start(id, machine, session, resume, since, config::now_secs()) {
+            write_atomic(&store.file, &board).map_err(|e| format!("the Board was not saved: {e:#}"))?;
+            return Ok(Begun::Waits(Box::new(task)));
+        }
+    }
+    let why = failed.why;
     if child && resume.is_empty() {
         as_owner(here, store, id, Change::Drop { note: why.clone() }).await;
         store.board.lock().await.child_told(id);
-    } else if autopilot || child {
+    } else if child || matches!(by, By::Autopilot) {
         as_owner(here, store, id, Change::Block { why: why.clone() }).await;
     } else {
         as_owner(here, store, id, Change::Note { text: why.clone() }).await;
         as_owner(here, store, id, Change::Reopen).await;
+    }
+    if since.is_some() {
+        // Nobody looks at the answer of a start asked for hours ago.
+        push_all(store, vec![Push::new(&Who::You, format!("#{id} is open again: {why}"), Some(id))]);
     }
     Err(why)
 }
@@ -423,23 +478,103 @@ async fn is_child(store: &Store, id: u32) -> bool {
 /// agents would leave it waiting at its prompt, with no answer to its parent.
 const CHILD_CHECK: &str = "etd agent help >/dev/null 2>&1 || { echo 'its etd is older than child agents: update it'; exit 1; }\n";
 
-async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str) -> Result<(), String> {
+struct NotStarted {
+    why: String,
+    /// `machine` is off or asleep.
+    off: bool,
+}
+
+async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str) -> Result<(), NotStarted> {
     let earlier = store.board.lock().await.earlier_sessions(id);
     for (m, s) in earlier.iter().filter(|(m, _)| m != machine) {
-        end(here, store, m, s).await.map_err(|e| format!("an earlier session of #{id}, {m}/{s}, was not ended: {e:#}"))?;
+        let why = |e| format!("an earlier session of #{id}, {m}/{s}, was not ended: {e:#}");
+        end(here, store, m, s).await.map_err(|e| NotStarted { why: why(e), off: false })?;
     }
     // Gone before the new session can report under the same name.
-    {
+    let agent = format!("{machine}/{session}");
+    let before = {
         let mut board = store.board.lock().await;
+        let before = board.agents.get(&agent).map(|a| a.state.clone());
         if earlier.iter().any(|(m, s)| m == machine && board.ended(m, s)) {
             let _ = write_atomic(&store.file, &board);
         }
-    }
+        before
+    };
     // A login shell finds etd and claude; `local`: this machine's node.
     let resume = if resume.is_empty() { String::new() } else { format!(" --resume {resume}") };
     let (check, command) = if is_child(store, id).await { (CHILD_CHECK, "agent") } else { ("", "task") };
     let script = format!("{check}{}\nmm new -d -n {session} local \"$SHELL\" -lc 'etd {command} work {id}{resume}'", end_script(session));
-    run_on(here, store, machine, &script).await.map_err(|e| format!("start on {machine} failed: {e:#}"))
+    let Err(e) = run_on(here, store, machine, &script).await else { return Ok(()) };
+    let off = is_off(&e);
+    if let (true, Some(state)) = (off, before) {
+        // Nothing ended there: a start on another machine must still see it.
+        if let Some(a) = store.board.lock().await.agents.get_mut(&agent) {
+            a.state = state;
+        }
+    }
+    Err(NotStarted { why: format!("start on {machine} failed: {e:#}"), off })
+}
+
+/// `machine` sent a request, so it is on: the dispatcher looks at what waits
+/// for it (Board #122).
+async fn came_back(store: &Store, machine: &str) {
+    if store.board.lock().await.waits_for(machine) {
+        store.back.lock().unwrap().insert(machine.to_string());
+        store.changed.notify_one();
+    }
+}
+
+/// Starts and wakes what waited for the machines that are back. Returns
+/// those that could not be reached all the same: their work waits on.
+async fn start_waited(here: &Here<'_>, store: &Store, waited: Vec<Waited>) -> BTreeSet<String> {
+    let mut off = BTreeSet::new();
+    for Waited { action, since } in waited {
+        match action {
+            Action::Start { id, machine, session, resume } => {
+                if off.contains(&machine) {
+                    // Not another 15 s for a machine that just did not answer.
+                    let mut board = store.board.lock().await;
+                    board.wait_start(id, &machine, &session, &resume, Some(since), config::now_secs());
+                    save_quietly(store, &board);
+                    continue;
+                }
+                match start(here, store, id, &machine, &session, &resume, By::Queue { since }).await {
+                    Ok(Begun::Started) => {
+                        tracing::info!("board: #{id} started on {machine}, which is back");
+                        let text = format!("{machine} is back: started there ({session})");
+                        as_owner(here, store, id, Change::Note { text }).await;
+                    }
+                    Ok(Begun::Waits(_)) => {
+                        tracing::info!("board: #{id} waits on: {machine} did not answer");
+                        off.insert(machine);
+                    }
+                    Err(e) => warn!("board: #{id}: {e}"),
+                }
+            }
+            Action::Wake { machine, session } => {
+                if off.contains(&machine) {
+                    let mut board = store.board.lock().await;
+                    board.wait_wake(&machine, &session, since);
+                    save_quietly(store, &board);
+                    continue;
+                }
+                let (said, waits) = wake(here, store, &machine, &session, since).await;
+                tracing::info!("board: {said}");
+                if waits {
+                    off.insert(machine);
+                }
+            }
+            _ => {}
+        }
+    }
+    off
+}
+
+/// Saves the Board without waking the dispatcher; a failure goes to the log.
+fn save_quietly(store: &Store, board: &Board) {
+    if let Err(e) = write_atomic(&store.file, board) {
+        warn!("board: not saved: {e:#}");
+    }
 }
 
 /// Exit code of the merge script when the branch and main change the same lines.
@@ -641,6 +776,7 @@ async fn clean(here: &Here<'_>, store: &Store, cleanup: &Cleanup) {
 /// every 2 minutes and soon after each Board change.
 pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) {
     let store = store(&paths);
+    let mut tried = BTreeSet::new();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(120)) => {}
@@ -654,22 +790,37 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
             continue;
         }
         let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: &own };
-        let (starts, cleanups, ends) = {
+        let (waited, starts, cleanups, ends) = {
             let mut board = store.board.lock().await;
-            let (starts, changed) = board.dispatch(config::now_secs());
+            let now = config::now_secs();
+            let (pushes, expired) = board.expire_waits(now);
+            let back = std::mem::take(&mut *store.back.lock().unwrap());
+            let waited: Vec<Waited> = back.iter().flat_map(|machine| board.back(machine, now)).collect();
+            let (starts, changed) = board.dispatch(now);
             // Child agents that ended, or whose parent did (Board #119).
-            let ends = board.children(config::now_secs());
-            let cleanups = board.cleanups(config::now_secs());
-            if changed || ends.changed || !cleanups.is_empty() {
+            let ends = board.children(now);
+            let cleanups = board.cleanups(now);
+            if changed || ends.changed || expired || !back.is_empty() || !cleanups.is_empty() {
                 // Not `save`: that would wake this loop again.
                 if let Err(e) = write_atomic(&store.file, &board) {
                     warn!("autopilot: the Board was not saved: {e:#}");
                     continue;
                 }
             }
-            (starts, cleanups, ends)
+            push_all(&store, pushes);
+            (waited, starts, cleanups, ends)
         };
         push_all(&store, ends.pushes);
+        // One more try soon for a machine that sent a request but did not
+        // answer (a dead connection from before its sleep); then it waits for
+        // the next request.
+        let off = start_waited(&here, &store, waited).await;
+        let again: BTreeSet<String> = off.difference(&tried).cloned().collect();
+        if !again.is_empty() {
+            store.back.lock().unwrap().extend(again.iter().cloned());
+            store.changed.notify_one();
+        }
+        tried = again;
         for action in ends.wakes.into_iter().chain(starts) {
             match action {
                 Action::Wake { machine, session } => match run_on(&here, &store, &machine, &format!("etd hook wake {session}")).await {
@@ -681,10 +832,12 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
                     Ok(()) => tracing::info!("autopilot: ended {machine}/{session} (it never reported)"),
                     Err(e) => warn!("autopilot: {machine}/{session} was not ended: {e:#}"),
                 },
-                Action::Start { id, machine, session, resume } => match start(&here, &store, id, &machine, &session, &resume, true).await {
-                    Ok(()) => tracing::info!("autopilot: #{id} started on {machine} ({session})"),
-                    Err(e) => warn!("autopilot: #{id}: {e}"),
-                },
+                Action::Start { id, machine, session, resume } => {
+                    match start(&here, &store, id, &machine, &session, &resume, By::Autopilot).await {
+                        Ok(_) => tracing::info!("autopilot: #{id} started on {machine} ({session})"),
+                        Err(e) => warn!("autopilot: #{id}: {e}"),
+                    }
+                }
                 _ => {}
             }
         }
@@ -710,6 +863,21 @@ async fn output_on(here: &Here<'_>, store: &Store, machine: &str, script: &str) 
     }
 }
 
+/// In an error: the machine could not be reached (off, asleep, or its etd is
+/// stopped), so the work can wait until it is back.
+#[derive(Debug)]
+struct Off;
+
+impl std::fmt::Display for Off {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("off or asleep")
+    }
+}
+
+fn is_off(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Off>().is_some()
+}
+
 /// `script` on `machine`: its exit code (`None`: a signal) and what it printed.
 /// `wait`: for an answer from another machine.
 async fn exec_on(here: &Here<'_>, store: &Store, machine: &str, script: &str, wait: Duration) -> anyhow::Result<(Option<i32>, String)> {
@@ -722,11 +890,16 @@ async fn exec_on(here: &Here<'_>, store: &Store, machine: &str, script: &str, wa
     } else {
         let id = crate::local::machine(here.paths, here.endpoint.id(), machine)?;
         let asked = async {
-            let conn = here.connections.to(here.endpoint, id).await?;
-            let (mut send, mut recv) = conn.open_bi().await?;
-            write_frame(&mut send, &Request::Exec { script: script.to_string() }).await?;
-            send.finish()?;
-            read_frame::<Response>(&mut recv).await?.context("no answer")
+            let conn = here.connections.to(here.endpoint, id).await.map_err(|e| e.context(Off))?;
+            let answer = async {
+                let (mut send, mut recv) = conn.open_bi().await?;
+                write_frame(&mut send, &Request::Exec { script: script.to_string() }).await?;
+                send.finish()?;
+                read_frame::<Response>(&mut recv).await?.context("no answer")
+            };
+            // An open connection to a machine that fell asleep ends within
+            // 15 s (`local::IDLE_TIMEOUT`).
+            answer.await.map_err(|e| if conn.close_reason().is_some() { e.context(Off) } else { e })
         };
         tokio::time::timeout(wait, asked).await.with_context(|| format!("{machine} did not answer in {} s", wait.as_secs()))??
     };
@@ -777,7 +950,11 @@ async fn route(endpoint: &Endpoint, paths: &Paths, connections: &Connections, fr
     )?;
     if hub == own {
         let here = Here { endpoint, paths, connections, own: &own };
-        return Ok(serde_json::to_string(&gate(&here, ask, &machine, app).await)?);
+        let reply = gate(&here, ask, &machine, app).await;
+        if let Source::Peer { name, kind: Kind::Machine } = from {
+            came_back(&store(paths), name).await;
+        }
+        return Ok(serde_json::to_string(&reply)?);
     }
     // One hop only: a machine sends here what it thinks is the Board's machine.
     if matches!(from, Source::Peer { kind: Kind::Machine, .. }) {
@@ -947,11 +1124,13 @@ pub const USAGE: &str = "\
                                DONE back into the row here
   etd task start N [--on <machine>]
                                a new Claude Code agent works on N in the manymux session
-                               task-N there (default: here); N is claimed for it (you only)
+                               task-N there (default: here); N is claimed for it (you only).
+                               A machine that is off: it starts when that is back, for 24 h
+                               (cancel: reopen N; or start N on another machine)
   etd tell <you|agent> <text> [--task N] [--wake]
                                a message; an agent is <machine>/<session>, or a machine alone.
                                --wake (you only): an agent done or idle at its prompt gets a
-                               typed line, so it reads the message now
+                               typed line, so it reads the message now (machine off: when it is back)
   etd inbox [--peek]           your messages; marked read unless --peek
   etd task deliver N -m \"<what changed, commit, how checked>\"
                                hand in N for the owner's review (PLAN-autopilot)
@@ -1435,6 +1614,7 @@ fn line(t: &Task) -> String {
     match &t.status {
         Status::Doing { by, since } => meta.push(format!("{by} since {}", ago(*since))),
         Status::Starting { by, since } => meta.push(format!("starting for {by} since {}", ago(*since))),
+        Status::Waiting { machine, since, .. } => meta.push(format!("starts when {machine} is back, waiting since {}", ago(*since))),
         Status::Review { by, at, .. } => meta.push(format!("delivered by {by} {}", ago(*at))),
         Status::Blocked { why } => meta.push(format!("blocked: {why}")),
         _ => {}
@@ -1591,6 +1771,10 @@ fn print(reply: &Reply, caller: &Caller) {
             println!("  status   {}", t.status.word());
             if let Status::Blocked { why } = &t.status {
                 println!("  why      {why}");
+            }
+            if let Status::Waiting { machine, since, .. } = &t.status {
+                println!("  starts   when {machine} is back (waiting since {}, for 24 h)", ago(*since));
+                println!("  cancel   etd task reopen {id}; elsewhere: etd task start {id} --on <machine>", id = t.id);
             }
             if let Status::Review { by, delivery, .. } = &t.status {
                 println!("  by       {by}\n  delivery {}", delivery.replace('\n', "\n           "));

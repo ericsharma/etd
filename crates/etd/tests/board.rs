@@ -1083,3 +1083,111 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)$got""#
     go(5);
     until(5, "review").await;
 }
+
+/// The start queue (Board #122): the laptop's etd is stopped; a start and a
+/// wake wait for it, and run once when it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_waits_for_a_machine_that_is_off() {
+    let book = MemoryLookup::new();
+    let machine_env = |home: &std::path::Path, bin: &std::path::Path| -> etd::tmux::Env {
+        [("HOME", home.display().to_string()), ("PATH", bin.display().to_string()), ("SHELL", "/bin/sh".to_string())]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+    };
+    let (hub_home, hub_files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hub_paths = Paths::at(hub_files.path().into());
+    let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&hub));
+    etd::network::ensure(&hub_paths, hub.id(), "hub").unwrap();
+    archive_is_hub(&hub_paths);
+    let _hub_router = server::serve(hub.clone(), server::State::new(hub_paths.clone(), machine_env(hub_home.path(), hub_home.path())));
+    let hub_connections = socket(&hub, &hub_paths).await;
+    tokio::spawn(board::autopilot(hub.clone(), hub_paths.clone(), hub_connections.clone()));
+
+    let (home, files, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop_paths = Paths::at(files.path().into());
+    let (mm_log, etd_log) = (files.path().join("mm.log"), files.path().join("etd.log"));
+    fake(bin.path(), "mm", &mm_log, "never");
+    fake(bin.path(), "etd", &etd_log, "never");
+    let bind = |key: Option<iroh::SecretKey>| {
+        let mut builder = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone());
+        if let Some(key) = key {
+            builder = builder.secret_key(key);
+        }
+        builder.bind()
+    };
+    let laptop = bind(None).await.unwrap();
+    let key = laptop.secret_key().clone();
+    book.add_endpoint_info(local_addr(&laptop));
+    let invite = pair::invite_url(&hub_paths, &local_addr(&hub), "hub", Kind::Machine).unwrap();
+    etd::network::join(&laptop, &laptop_paths, &invite, "laptop").await.unwrap();
+    archive_is_hub(&laptop_paths);
+    let router = server::serve(laptop.clone(), server::State::new(laptop_paths.clone(), machine_env(home.path(), bin.path())));
+    socket(&laptop, &laptop_paths).await;
+
+    let owner = || Caller::You { project: String::new() };
+    let task = NewTask {
+        title: "Board tab".into(),
+        body: String::new(),
+        project: None,
+        for_: Some(Who::Anyone),
+        after: vec![],
+        refs: vec![],
+        needs: vec![],
+    };
+    board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
+    board::ask_as(&laptop_paths, agent("work"), Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+
+    // The laptop's etd stops. The start waits, and so does the wake.
+    router.shutdown().await.unwrap();
+    laptop.close().await;
+    let tell = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "rebase first".into(), wake: true };
+    let (started, told) = tokio::join!(
+        app(&hub, &hub_paths, &hub_connections, Op::Start { id: 1, on: "laptop".into() }),
+        app(&hub, &hub_paths, &hub_connections, tell),
+    );
+    let Reply::Changed { task } = started.unwrap() else { panic!("not waiting") };
+    assert_eq!(task.status.word(), "waiting");
+    let Reply::Told { wake, .. } = told.unwrap() else { panic!() };
+    assert!(wake.contains("is woken when it is back"), "{wake}");
+    assert!(!mm_log.exists() && !etd_log.exists());
+
+    // Two requests from it arrive together, but it does not answer yet (a
+    // connection that is not up again): the queue tries once more soon.
+    let report =
+        || Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until: 0, projects: vec![], abilities: None };
+    let json = serde_json::to_string(&Ask { by: owner(), op: report() }).unwrap();
+    let from = || Source::Peer { name: "laptop", kind: Kind::Machine };
+    tokio::join!(
+        board::handle(&hub, &hub_paths, &hub_connections, from(), &json),
+        board::handle(&hub, &hub_paths, &hub_connections, from(), &json),
+    );
+    tokio::time::sleep(Duration::from_secs(7)).await;
+
+    // It is back.
+    let laptop = bind(Some(key)).await.unwrap();
+    book.set_endpoint_info(local_addr(&laptop));
+    let _router = server::serve(laptop.clone(), server::State::new(laptop_paths.clone(), machine_env(home.path(), bin.path())));
+    std::fs::remove_file(local::socket_path(&laptop_paths)).unwrap(); // the stopped etd's
+    socket(&laptop, &laptop_paths).await;
+    let read = |file: &std::path::Path| std::fs::read_to_string(file).unwrap_or_default();
+    for _ in 0..600 {
+        if read(&mm_log).contains("new ") && read(&etd_log).contains("wake") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Its own reports, two together: nothing starts again.
+    let send = || board::ask_as(&laptop_paths, owner(), report());
+    let (a, b) = tokio::join!(send(), send());
+    a.and(b).unwrap();
+    // Longer than the dispatcher waits after a change (5 s).
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let log = read(&mm_log);
+    assert_eq!(log.matches("new -d -n task-1 local").count(), 1, "started once: {log}");
+    assert_eq!(read(&etd_log).trim(), "hook wake work", "woken once");
+    let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
+    assert_eq!(task.status.word(), "starting", "until the new agent reports");
+    assert!(task.notes.iter().any(|n| n.text.contains("laptop is back: started there")), "{:?}", task.notes);
+}
