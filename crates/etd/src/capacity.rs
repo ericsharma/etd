@@ -83,12 +83,13 @@ enum Login {
     Broken(String),
 }
 
-/// The Claude login's access token: `~/.claude/.credentials.json`, and on
+/// The Claude login's access token: `.credentials.json` in Claude Code's
+/// folder (`claude_dir`), and on
 /// macOS also the keychain item Claude Code keeps.
 /// On macOS Claude Code refreshes the keychain item, so a credentials file
 /// left there goes stale: the login with the later `expiresAt` wins.
 async fn login(env: &Env) -> Login {
-    let file = dirs::home_dir().and_then(|home| std::fs::read_to_string(home.join(".claude/.credentials.json")).ok());
+    let file = crate::logbook::claude::dir(env).and_then(|dir| std::fs::read_to_string(dir.join(".credentials.json")).ok());
     let keychain = if cfg!(target_os = "macos") { keychain(env, KEYCHAIN_TIMEOUT).await } else { Ok(None) };
     best(keychain, file.as_deref())
 }
@@ -286,6 +287,22 @@ async fn send(state: &State, usage: Usage, abilities: Abilities) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Board #162. (macOS asks the keychain too.)
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn the_login_is_in_claudes_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, other) = (dir.path().join("home"), dir.path().join("other"));
+        for (d, token) in [(home.join(".claude"), "home"), (other.clone(), "other")] {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(".credentials.json"), format!(r#"{{"claudeAiOauth":{{"accessToken":"{token}"}}}}"#)).unwrap();
+        }
+        let mut env: Env = [("HOME".to_string(), home.display().to_string())].into_iter().collect();
+        assert_eq!(login(&env).await, Login::Token("home".into()));
+        env.insert("CLAUDE_CONFIG_DIR".into(), other.display().to_string());
+        assert_eq!(login(&env).await, Login::Token("other".into()));
+    }
 
     #[test]
     fn the_usage_answer_reads() {

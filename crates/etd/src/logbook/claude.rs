@@ -49,6 +49,14 @@ struct PidFile {
     status: Option<String>,
 }
 
+/// Claude Code's folder: `$CLAUDE_CONFIG_DIR`, else `~/.claude`, of `env`.
+pub fn dir(env: &Env) -> Option<PathBuf> {
+    match env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => Some(crate::ops::home(env).ok()?.join(".claude")),
+    }
+}
+
 #[derive(Debug)]
 pub struct Claude {
     dir: PathBuf,
@@ -59,11 +67,7 @@ pub struct Claude {
 impl Claude {
     /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`, of the login environment.
     pub fn from_env(env: &Env) -> Option<Self> {
-        let dir = match env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => crate::ops::home(env).ok()?.join(".claude"),
-        };
-        Some(Self::at(dir))
+        dir(env).map(Self::at)
     }
 
     pub fn at(dir: PathBuf) -> Self {
