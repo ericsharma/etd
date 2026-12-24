@@ -20,8 +20,9 @@
 //! The source's files (worktree, branch, transcript) always stay.
 //!
 //! A transcript belongs to a Claude account. Where the target has another
-//! one, claude refuses to go on with it, and runs a copy with a new id
-//! instead (`--fork-session`; the owner's decision on Board #120).
+//! one, claude does not go on with it: in a terminal it asks a person first.
+//! There `start` makes a copy with a new id (`claude -p --fork-session`; the
+//! owner's decision on Board #120), and the session goes on with the copy.
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -52,6 +53,10 @@ usage:
 const TURN: Duration = Duration::from_secs(3600);
 /// How long claude on the target has for its first answer.
 const FIRST_ANSWER: Duration = Duration::from_secs(180);
+/// How long the copy for another account may take: less than an `Exec`.
+const COPY: Duration = Duration::from_secs(100);
+/// A dialog open this long on the target (looks, one a second) needs a person.
+const DIALOG: u32 = 10;
 /// One step on another machine: `Exec` ends it after 120 s.
 const STEP: Duration = Duration::from_secs(130);
 /// Free space the target keeps.
@@ -107,6 +112,9 @@ struct Taken {
     transcript: PathBuf,
     /// Another account: claude runs a copy.
     fork: bool,
+    /// The copy's id, once it is made.
+    #[serde(default)]
+    copy: Option<String>,
     /// The branch `take` made, or moved from this commit.
     branch: Option<(String, Option<String>)>,
     /// Older copies of the transcript, renamed: (now, before).
@@ -279,11 +287,8 @@ fn flags_elsewhere(flags: &[String]) -> Vec<String> {
 }
 
 /// The shell command that goes on with a conversation in `dir`.
-fn claude_command(dir: &Path, id: &str, fork: bool, flags: &[String], prompt: Option<&str>) -> String {
+fn claude_command(dir: &Path, id: &str, flags: &[String], prompt: Option<&str>) -> String {
     let mut line = format!("cd {} && exec claude --resume {id}", quote(&dir.display().to_string()));
-    if fork {
-        line.push_str(" --fork-session");
-    }
     for word in flags.iter().map(String::as_str).chain(prompt) {
         line.push(' ');
         line.push_str(&quote(word));
@@ -646,7 +651,7 @@ impl Worker<'_> {
             Ok(_) => String::new(),
             Err(e) => format!("; what was made on {to} may still be there ({e:#})"),
         };
-        let command = claude_command(Path::new(&source.live.cwd), &source.live.session_id, false, &source.flags, None);
+        let command = claude_command(Path::new(&source.live.cwd), &source.live.session_id, &source.flags, None);
         let (session, from) = (&source.work.session, &source.work.from);
         match start_session(&self.env, session, &command) {
             Ok(()) => why.context(format!("not moved; {session} runs on {from} again{undone}")),
@@ -941,15 +946,44 @@ fn prompt(taken: &Taken, here: &str) -> String {
     )
 }
 
+/// Another account's conversation: a copy of it for the account here, with the
+/// first prompt answered. Returns the copy's id.
+async fn copy_here(work: &Work, cwd: &Path, words: &str) -> anyhow::Result<String> {
+    let mut claude = tokio::process::Command::new("claude");
+    claude.args(["-p", "--resume", &work.claude_session, "--fork-session", "--output-format", "json"]).args(&work.flags).arg(words);
+    // Its hooks tell the Board about the session it will run in.
+    claude.env("MM_SESSION", &work.session).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+    let out =
+        tokio::time::timeout(COPY, claude.output()).await.with_context(|| format!("claude made no copy in {} s", COPY.as_secs()))??;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value = text.lines().rfind(|l| l.starts_with('{')).and_then(|l| serde_json::from_str(l).ok()).unwrap_or_default();
+    let field = |name: &str| json.get(name).and_then(|v| v.as_str()).unwrap_or_default();
+    if !out.status.success() || json.get("is_error").and_then(|v| v.as_bool()) != Some(false) {
+        let said =
+            if field("result").is_empty() { String::from_utf8_lossy(&out.stderr).trim().to_string() } else { field("result").to_string() };
+        bail!("claude made no copy: {said}");
+    }
+    let copy = field("session_id");
+    ensure!(et_proto::logbook::valid_session_id(copy) && copy != work.claude_session, "claude made no copy: {copy:?}");
+    Ok(copy.to_string())
+}
+
 /// Step 3b: claude in the worktree, in a manymux session of the same name.
-fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
+async fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
     let mut taken = taken(paths, id)?;
     let me = config::load_or_create_key(&paths.key())?.public();
     let here = board::own_name(paths, me)?;
-    let work = &taken.work;
-    let command =
-        claude_command(&taken.dir.join(&work.inside), &work.claude_session, taken.fork, &work.flags, Some(&prompt(&taken, &here)));
-    let session = work.session.clone();
+    let words = prompt(&taken, &here);
+    let cwd = taken.dir.join(&taken.work.inside);
+    let command = if taken.fork {
+        let copy = copy_here(&taken.work, &cwd, &words).await?;
+        let command = claude_command(&cwd, &copy, &taken.work.flags, None);
+        taken.copy = Some(copy);
+        command
+    } else {
+        claude_command(&cwd, &taken.work.claude_session, &taken.work.flags, Some(&words))
+    };
+    let session = taken.work.session.clone();
     // Not after `mm new`: a cut there would leave a session `undo` does not end.
     taken.started = true;
     config::write_json(&taken_file(paths, id)?, &taken)?;
@@ -960,12 +994,18 @@ fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
 async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
     let taken = taken(paths, id)?;
     let marker = format!("(etd move {id})");
-    let mut said = None;
+    let (mut said, mut dialog) = (None, 0);
+    let expected = taken.copy.as_ref().unwrap_or(&taken.work.claude_session);
     for _ in 0..20 {
         let live = claude_in(env, &taken.work.session).await.context("claude ended at once there")?;
         if let Some(live) = live {
+            let state = state_of(env, live.pid).unwrap_or_default();
+            dialog = if state == "waiting" { dialog + 1 } else { 0 };
+            ensure!(dialog < DIALOG, "claude there asks something before it goes on");
+            // A copy has its answer already: it runs when it is at its prompt.
+            let ready = live.session_id == *expected && (taken.copy.is_none() || state == "idle");
             match answer_after(&std::fs::read_to_string(&live.transcript)?, &marker) {
-                Some(Ok(())) => {
+                Some(Ok(())) if ready => {
                     // It runs: the move is over here.
                     if taken.work.bundle {
                         let _ = git(&taken.repo, &["update-ref", "-d", &format!("refs/etd-move/{id}")]);
@@ -974,7 +1014,7 @@ async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
                     return Ok(true);
                 }
                 Some(Err(e)) => said = Some(e),
-                None => {}
+                _ => {}
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1018,6 +1058,9 @@ fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
     if !taken.transcript.as_os_str().is_empty() {
         let _ = std::fs::remove_file(&taken.transcript);
         let _ = std::fs::remove_dir_all(taken.transcript.with_extension(""));
+        if let Some(copy) = &taken.copy {
+            let _ = std::fs::remove_file(taken.transcript.with_file_name(format!("{copy}.jsonl")));
+        }
     }
     for (now, before) in &taken.renamed {
         if now.is_file() && !before.exists() {
@@ -1039,7 +1082,7 @@ pub async fn cli_in(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
         ["check", work] => serde_json::to_string(&check(&env, &serde_json::from_str(work)?).await?)?,
         ["take", id, folder] => serde_json::to_string(&take(paths, &env, id, Path::new(folder)).await?)?,
         ["start", id] => {
-            start_here(paths, &env, id)?;
+            start_here(paths, &env, id).await?;
             runs(false)?
         }
         ["running", id] => runs(running(paths, &env, id).await?)?,

@@ -28,11 +28,13 @@ const CLAUDE: &str = r#"
 org=$(cat "$HOME/org")
 if [ "$1" = auth ]; then echo "{\"loggedIn\": true, \"orgId\": \"$org\"}"; exit 0; fi
 [ -e "$HOME/broken" ] && exit 1
-id=; fork=; prompt=
+id=; fork=; prompt=; print=; status=idle
 while [ $# -gt 0 ]; do
   case "$1" in
     --resume|--session-id) id=$2; shift;;
     --fork-session) fork=1;;
+    -p) print=1;;
+    --output-format) shift;;
     --model) shift;;
     *) prompt=$1;;
   esac
@@ -41,6 +43,9 @@ done
 cwd=$(pwd -P)
 folder="$HOME/.claude/projects/$(printf %s "$cwd" | sed 's/[^A-Za-z0-9]/-/g')"
 mkdir -p "$folder" "$HOME/.claude/sessions"
+# As Claude Code: a session of another account asks a person first, in a terminal.
+owner=$(sed -n 's/.*"organizationUuid":"\([^"]*\)".*/\1/p' "$folder/$id.jsonl" 2>/dev/null | tail -1)
+if [ -n "$owner" ] && [ "$owner" != "$org" ] && [ -z "$print" ]; then status=waiting; prompt=; org=$owner; fork=; fi
 if [ -n "$fork" ]; then cp "$folder/$id.jsonl" "$folder/COPY.jsonl" || exit 1; id=COPY; fi
 file="$folder/$id.jsonl"
 echo "{\"type\":\"session-owner\",\"organizationUuid\":\"$org\"}" >> "$file"
@@ -48,9 +53,10 @@ if [ -n "$prompt" ]; then
   echo "{\"type\":\"user\",\"message\":{\"content\":\"$prompt\"},\"cwd\":\"$cwd\"}" >> "$file"
   echo "{\"type\":\"assistant\",\"message\":{},\"cwd\":\"$cwd\"}" >> "$file"
 fi
+if [ -n "$print" ]; then echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"ready\",\"session_id\":\"$id\"}"; exit 0; fi
 me="$HOME/.claude/sessions/$$.json"
 trap 'rm -f "$me"; exit 0' HUP TERM
-echo "{\"pid\":$$,\"sessionId\":\"$id\",\"cwd\":\"$cwd\",\"status\":\"idle\"}" > "$me"
+echo "{\"pid\":$$,\"sessionId\":\"$id\",\"cwd\":\"$cwd\",\"status\":\"$status\"}" > "$me"
 while :; do sleep 0.2; done
 "#;
 
