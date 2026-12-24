@@ -10,6 +10,7 @@
 //! same et/1 frames as over iroh, or from a member over iroh. The socket is
 //! in etd's state directory, mode 0600, so only this user can use it.
 use std::collections::HashMap;
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -70,6 +71,8 @@ pub struct Connections {
 
 /// A machine that is off must not hold `etd-ssh` up for long.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// After a failed accept.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(500);
 /// Nor one that goes to sleep while a request to it waits: with nothing from
 /// it for this long (it sends a keep-alive every 5 s), the connection is
 /// dead. Phones get longer (`server::IDLE_TIMEOUT`): their network changes.
@@ -145,6 +148,21 @@ impl Connections {
     }
 }
 
+/// The next connection. A failed accept (no free file descriptor, say) passes:
+/// it is logged and tried again after a pause, and never ends the listener
+/// (Board #155).
+pub(crate) async fn accepted<T, F: Future<Output = std::io::Result<T>>>(what: &str, mut accept: impl FnMut() -> F) -> T {
+    loop {
+        match accept().await {
+            Ok(got) => return got,
+            Err(e) => {
+                warn!("{what}: accept: {e}; again in {ACCEPT_PAUSE:?}");
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+            }
+        }
+    }
+}
+
 /// Serves the local socket until the task is dropped.
 pub async fn serve(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) -> anyhow::Result<()> {
     let path = socket_path(&paths);
@@ -156,7 +174,7 @@ pub async fn serve(endpoint: Endpoint, paths: Paths, connections: Arc<Connection
     let listener = UnixListener::bind(&path).with_context(|| format!("listen on {}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = accepted("local socket", || listener.accept()).await;
         let (endpoint, paths, connections) = (endpoint.clone(), paths.clone(), connections.clone());
         tokio::spawn(async move {
             if let Err(e) = handle(stream, &endpoint, &paths, &connections).await {
@@ -377,6 +395,19 @@ mod tests {
     use iroh::address_lookup::memory::MemoryLookup;
     use iroh::endpoint::presets;
     use std::net::{Ipv4Addr, SocketAddr};
+
+    /// Board #155.
+    #[tokio::test]
+    async fn a_failed_accept_is_tried_again() {
+        let mut tries = 0;
+        let got = accepted("test", || {
+            tries += 1;
+            let got = if tries < 3 { Err(std::io::Error::from_raw_os_error(libc::EMFILE)) } else { Ok(tries) };
+            std::future::ready(got)
+        })
+        .await;
+        assert_eq!(got, 3);
+    }
 
     #[tokio::test]
     async fn after_a_long_sleep_a_request_gets_a_new_connection() {

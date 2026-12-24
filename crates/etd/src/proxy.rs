@@ -367,7 +367,7 @@ pub async fn run(proxy: Arc<Proxy>, state: Arc<State>) {
 /// Serves the proxy on `listener` (tests bind their own port).
 pub async fn serve(proxy: Arc<Proxy>, state: Arc<State>, listener: TcpListener) {
     loop {
-        let Ok((tcp, _)) = listener.accept().await else { continue };
+        let (tcp, _) = crate::local::accepted("proxy", || listener.accept()).await;
         let (proxy, state) = (proxy.clone(), state.clone());
         tokio::spawn(async move {
             if let Err(e) = client(&proxy, &state, tcp).await {

@@ -202,7 +202,7 @@ async fn accept(
 ) -> anyhow::Result<()> {
     let mut open = JoinSet::new();
     loop {
-        let (tcp, _) = listener.accept().await.with_context(|| format!("tcp port {}", p.local))?;
+        let (tcp, _) = local::accepted("forward", || listener.accept()).await;
         while open.try_join_next().is_some() {}
         let (endpoint, connections, to, log) = (endpoint.clone(), connections.clone(), to.clone(), log.clone());
         open.spawn(async move { carry(tcp, p, &endpoint, &connections, id, &to, &log).await });
