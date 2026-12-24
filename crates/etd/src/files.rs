@@ -372,7 +372,7 @@ fn enough_space(store: &Path, downloads: &Path, total: u64) -> anyhow::Result<()
 
 /// The disk (device id) of `path` (or its nearest parent), and the bytes
 /// free on it for this user.
-fn disk(path: &Path) -> anyhow::Result<(u64, u64)> {
+pub(crate) fn disk(path: &Path) -> anyhow::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let mut p = path;
     while std::fs::symlink_metadata(p).is_err() {

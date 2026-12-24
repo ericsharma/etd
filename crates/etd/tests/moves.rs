@@ -1,0 +1,321 @@
+//! `etd move` between two etds, "alpha" and "beta" (Board #120).
+//!
+//! Isolation: each machine has its own home, etd state, manymux node (on a
+//! socket of its own) and a stand-in for `claude`, a script that keeps the
+//! files Claude Code keeps: `sessions/<pid>.json` and the transcript. The
+//! environment is built from nothing, so no real session is reached.
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::time::Duration;
+
+use et_proto::network::Kind;
+use et_proto::ALPN;
+use etd::config::{self, Paths};
+use etd::{local, network, pair, server};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr};
+
+#[path = "../src/testing.rs"]
+mod testing;
+
+const ID: &str = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
+const COPY: &str = "2e178e16-da5b-45d8-b068-0e8a5df28d68";
+
+/// `$HOME/org`: the account. `$HOME/broken`: claude ends at once.
+const CLAUDE: &str = r#"
+org=$(cat "$HOME/org")
+if [ "$1" = auth ]; then echo "{\"loggedIn\": true, \"orgId\": \"$org\"}"; exit 0; fi
+[ -e "$HOME/broken" ] && exit 1
+id=; fork=; prompt=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --resume|--session-id) id=$2; shift;;
+    --fork-session) fork=1;;
+    --model) shift;;
+    *) prompt=$1;;
+  esac
+  shift
+done
+cwd=$(pwd -P)
+folder="$HOME/.claude/projects/$(printf %s "$cwd" | sed 's/[^A-Za-z0-9]/-/g')"
+mkdir -p "$folder" "$HOME/.claude/sessions"
+if [ -n "$fork" ]; then cp "$folder/$id.jsonl" "$folder/COPY.jsonl" || exit 1; id=COPY; fi
+file="$folder/$id.jsonl"
+echo "{\"type\":\"session-owner\",\"organizationUuid\":\"$org\"}" >> "$file"
+if [ -n "$prompt" ]; then
+  echo "{\"type\":\"user\",\"message\":{\"content\":\"$prompt\"},\"cwd\":\"$cwd\"}" >> "$file"
+  echo "{\"type\":\"assistant\",\"message\":{},\"cwd\":\"$cwd\"}" >> "$file"
+fi
+me="$HOME/.claude/sessions/$$.json"
+trap 'rm -f "$me"; exit 0' HUP TERM
+echo "{\"pid\":$$,\"sessionId\":\"$id\",\"cwd\":\"$cwd\",\"status\":\"idle\"}" > "$me"
+while :; do sleep 0.2; done
+"#;
+
+fn real_mm() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+struct Machine {
+    home: PathBuf,
+    env: etd::tmux::Env,
+    endpoint: Endpoint,
+    paths: Paths,
+    node: Child,
+    _router: iroh::protocol::Router,
+    _socket: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = self.node.kill();
+        let _ = self.node.wait();
+    }
+}
+
+impl Machine {
+    async fn start(mm: &Path, dir: &Path, book: &MemoryLookup, name: &str) -> Self {
+        let dir = dir.canonicalize().unwrap().join(name);
+        let (bin, home, state) = (dir.join("bin"), dir.join("home"), dir.join("etd"));
+        for d in [&bin, &home, &state] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let socket = dir.join("mm.sock");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        testing::script(&bin, "mm", &format!("exec '{}' --socket '{}' \"$@\"", mm.display(), socket.display()));
+        testing::script(&bin, "etd", &format!("exec '{}' \"$@\"", env!("CARGO_BIN_EXE_etd")));
+        testing::script(&bin, "claude", &CLAUDE.replace("COPY", COPY));
+        // The login shell: this environment, whatever /etc/profile says.
+        let exports = format!("export PATH='{path}' HOME='{}'; unset CLAUDE_CONFIG_DIR", home.display());
+        testing::script(&bin, "shell", &format!("{exports}\nexec /bin/sh -c \"$2\""));
+        let env: etd::tmux::Env = [
+            ("PATH", path),
+            ("HOME", home.display().to_string()),
+            ("SHELL", bin.join("shell").display().to_string()),
+            ("ETD_HOME", state.display().to_string()),
+            ("ETD_MM_SOCKET", socket.display().to_string()),
+            ("MM_CONFIG_DIR", dir.join("mm").display().to_string()),
+            ("MM_SSH", "false".into()),
+            ("XDG_STATE_HOME", dir.join("state").display().to_string()),
+            ("XDG_CONFIG_HOME", dir.join("config").display().to_string()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        std::fs::write(home.join("org"), format!("org-{name}")).unwrap();
+        std::fs::write(home.join(".claude.json"), "{}").unwrap();
+        let node = Command::new(bin.join("mm")).args(["daemon", "--no-notify"]).env_clear().envs(&env).spawn().unwrap();
+        until("the test node", || socket.exists()).await;
+
+        let paths = Paths::at(state);
+        let key = config::load_or_create_key(&paths.key()).unwrap();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .alpns(vec![ALPN.to_vec()])
+            .address_lookup(book.clone())
+            .bind()
+            .await
+            .unwrap();
+        book.add_endpoint_info(addr(&endpoint));
+        network::ensure(&paths, endpoint.id(), name).unwrap();
+        let state = server::State::new(paths.clone(), env.clone());
+        let router = server::serve(endpoint.clone(), state.clone());
+        let socket = local::spawn(endpoint.clone(), paths.clone(), state.connections().clone());
+        Self { home, env, endpoint, paths, node, _router: router, _socket: socket }
+    }
+
+    async fn run(&self, program: &str, args: &[&str]) -> Output {
+        let program = Path::new(&self.env["ETD_HOME"]).with_file_name("bin").join(program);
+        let run = tokio::process::Command::new(program).args(args).env_clear().envs(&self.env).current_dir(&self.home).output();
+        tokio::time::timeout(Duration::from_secs(90), run).await.expect("ends in 90 s").unwrap()
+    }
+
+    /// `etd` as the agent in the manymux session `session` runs it.
+    async fn run_as(&self, session: &str, args: &[&str]) -> Output {
+        let name = format!("MM_SESSION={session}");
+        let words = [&["CLAUDECODE=1", &name, "etd"], args].concat();
+        let run = tokio::process::Command::new("env").args(words).env_clear().envs(&self.env).current_dir(&self.home).output();
+        tokio::time::timeout(Duration::from_secs(30), run).await.expect("ends in 30 s").unwrap()
+    }
+
+    /// The (pid, session id) of each live claude here.
+    fn claudes(&self) -> Vec<(u32, String)> {
+        use etd::logbook::claude::{Claude, Reader};
+        Claude::at(self.home.join(".claude")).live().into_iter().map(|l| (l.pid, l.session_id)).collect()
+    }
+
+    async fn sessions(&self) -> Vec<String> {
+        etd::mm::sessions(&self.env).await.unwrap().into_iter().map(|(name, _)| name).collect()
+    }
+}
+
+fn addr(endpoint: &Endpoint) -> EndpointAddr {
+    let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+    EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{what}: not in 10 s");
+}
+
+/// alpha has claude in session `fix`, in ~/proj on branch `feature`: a commit
+/// that origin does not have, a staged and an unstaged change, new files.
+async fn machines(dir: &Path, beta_has_it: bool) -> Option<(Machine, Machine)> {
+    let Some(mm) = real_mm() else {
+        eprintln!("skipped: no `mm` on PATH");
+        return None;
+    };
+    let book = MemoryLookup::new();
+    let alpha = Machine::start(&mm, dir, &book, "alpha").await;
+    let beta = Machine::start(&mm, dir, &book, "beta").await;
+    let url = pair::invite_url(&alpha.paths, &addr(&alpha.endpoint), "alpha", Kind::Machine).unwrap();
+    network::join(&beta.endpoint, &beta.paths, &url, "beta").await.unwrap();
+
+    let (origin, repo) = (dir.join("origin.git"), alpha.home.join("proj"));
+    git(dir, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+    git(dir, &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+    git(&repo, &["checkout", "-q", "-B", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "one\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "secret\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "first"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    if beta_has_it {
+        git(dir, &["clone", "-q", origin.to_str().unwrap(), beta.home.join("proj").to_str().unwrap()]);
+    }
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(repo.join("c.txt"), "committed\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "not pushed"]);
+    std::fs::write(repo.join("a.txt"), "staged\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    std::fs::write(repo.join("b.txt"), "unstaged\n").unwrap();
+    std::fs::create_dir(repo.join("sub")).unwrap();
+    std::fs::write(repo.join("sub/new file.bin"), [0u8, 159, 146, 150]).unwrap();
+    testing::script(&repo, "run.sh", "true");
+    std::fs::write(repo.join("secret"), "stays\n").unwrap();
+
+    let line = format!("cd '{}' && exec claude --session-id {ID} --model opus hello", repo.display());
+    let out = alpha.run("mm", &["new", "-d", "-n", "fix", "local", &alpha.env["SHELL"], "-lc", &line]).await;
+    assert!(out.status.success(), "{out:?}");
+    until("claude on alpha", || alpha.claudes().len() == 1).await;
+    Some((alpha, beta))
+}
+
+fn said(out: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_moves_with_its_branch_its_changes_and_its_new_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
+    let repo = alpha.home.join("proj");
+    let before = git(&repo, &["status", "--porcelain"]);
+
+    // alpha keeps the Board, and fix does task 1.
+    for m in [&alpha, &beta] {
+        std::fs::write(m.paths.logbook_status(), r#"{"archives":["alpha"]}"#).unwrap();
+    }
+    for words in [&["task", "add", "a task", "--for", "anyone"][..], &["task", "claim", "1"]] {
+        let out = alpha.run_as("fix", words).await;
+        assert!(out.status.success(), "{}", said(&out));
+    }
+
+    // Asked on beta: any machine may ask.
+    let out = beta.run("etd", &["move", "alpha/fix", "beta"]).await;
+    assert!(out.status.success(), "{}", said(&out));
+
+    let tree = beta.home.join("proj-fix");
+    assert_eq!(git(&tree, &["symbolic-ref", "--short", "HEAD"]), "feature\n");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), git(&repo, &["rev-parse", "HEAD"]));
+    assert_eq!(git(&tree, &["status", "--porcelain"]), before, "staged, unstaged and new, as on alpha");
+    assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap(), "staged\n");
+    assert_eq!(std::fs::read_to_string(tree.join("b.txt")).unwrap(), "unstaged\n");
+    assert_eq!(std::fs::read(tree.join("sub/new file.bin")).unwrap(), [0u8, 159, 146, 150]);
+    assert!(Command::new(tree.join("run.sh")).status().unwrap().success(), "still executable");
+    assert!(!tree.join("secret").exists(), "git ignores it: it stays");
+
+    // Another account there: a copy of the conversation, which knows alpha's.
+    assert!(said(&out).contains("another Claude account"), "{}", said(&out));
+    let claudes = beta.claudes();
+    assert_eq!(claudes.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), [COPY]);
+    let folder = tree.display().to_string().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let text = std::fs::read_to_string(beta.home.join(format!(".claude/projects/{folder}/{COPY}.jsonl"))).unwrap();
+    assert!(text.contains(r#""content":"hello""#) && !text.contains(&format!(r#""cwd":"{}""#, repo.display())), "{text}");
+    assert_eq!((beta.sessions().await, alpha.sessions().await), (vec!["fix".to_string()], vec![]));
+    assert!(alpha.claudes().is_empty());
+    // Its task follows it.
+    let task = said(&beta.run("etd", &["task", "show", "1", "--json"]).await);
+    assert!(task.contains(r#""by": "beta/fix""#) && task.contains("given to beta/fix"), "{task}\n{}", said(&out));
+    // alpha keeps its files; nothing is left of the transfer.
+    assert_eq!(git(&repo, &["status", "--porcelain"]), before);
+    assert_eq!(std::fs::read_dir(beta.home.join("etd-downloads")).unwrap().count(), 0);
+
+    // Back again, now the same account: the same conversation. alpha has the
+    // branch checked out in ~/proj, so its commits come with no branch.
+    std::fs::write(alpha.home.join("org"), "org-beta").unwrap();
+    let out = alpha.run("etd", &["move", "beta/fix", "alpha"]).await;
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(said(&out).contains("feature is checked out in another folder"), "{}", said(&out));
+    assert_eq!(alpha.claudes().iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), [COPY]);
+    let back = alpha.home.join("proj-fix");
+    assert_eq!(git(&back, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD\n");
+    assert_eq!(git(&back, &["status", "--porcelain"]), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_without_the_repository_refuses_and_the_source_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), false).await else { return };
+    let claudes = alpha.claudes();
+    let out = alpha.run("etd", &["move", "fix", "beta"]).await;
+    assert!(!out.status.success() && said(&out).contains("no repository ~/proj there"), "{}", said(&out));
+    assert_eq!(alpha.claudes(), claudes, "the same process: it never stopped");
+    assert!(beta.claudes().is_empty() && beta.sessions().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_claude_does_not_start_there_the_source_starts_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
+    // Logged in, but it ends at once when it should run.
+    std::fs::write(beta.home.join("broken"), "").unwrap();
+    let first = alpha.claudes();
+    let out = alpha.run("etd", &["move", "fix", "beta"]).await;
+    assert!(!out.status.success() && said(&out).contains("fix runs on alpha again"), "{}", said(&out));
+    until("claude on alpha again", || alpha.claudes().len() == 1).await;
+    let again = alpha.claudes();
+    assert_eq!(again[0].1, ID, "the same conversation");
+    assert_ne!(again[0].0, first[0].0, "a new process");
+    // Nothing of the move is left on beta.
+    let proj = beta.home.join("proj");
+    assert!(!beta.home.join("proj-fix").exists());
+    assert_eq!(git(&proj, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/etd-move"]), "refs/heads/main\n");
+    assert!(beta.sessions().await.is_empty());
+    assert_eq!(std::fs::read_dir(beta.home.join("etd-downloads")).unwrap().count(), 0);
+}

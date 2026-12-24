@@ -18,6 +18,7 @@ pub mod local;
 pub mod logbook;
 pub mod meta;
 pub mod mm;
+pub mod moves;
 pub mod network;
 pub mod ops;
 pub mod pair;

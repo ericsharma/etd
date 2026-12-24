@@ -22,7 +22,7 @@ fn command(env: &Env, program: &str) -> Command {
 /// Homebrew put it. A bash login shell on macOS reads no ~/.bashrc, so its
 /// PATH often lacks ~/.local/bin (seen on a new Mac: E.T. had no sessions
 /// on its own machine).
-fn mm_path(env: &Env) -> Option<PathBuf> {
+pub(crate) fn mm_path(env: &Env) -> Option<PathBuf> {
     let mut places: Vec<PathBuf> = env.get("PATH").map(|p| std::env::split_paths(p).map(|d| d.join("mm")).collect()).unwrap_or_default();
     if let Some(home) = env.get("HOME").map(PathBuf::from).or_else(dirs::home_dir) {
         places.push(home.join(".local/bin/mm"));

@@ -43,6 +43,7 @@ On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do 
 | `etd revoke <name>` | Remove a member from all machines. |
 | `etd manage <name>…` | Make members managed (a relative's Mac and its app): you reach them, they reach none of your machines. See [docs/SECURITY.md](docs/SECURITY.md). |
 | `etd send <path>… <machine>[:<session>]` | Send files to another machine. With a session, etd types the file paths into it. |
+| `etd move [<machine>/]<session> <machine>` | A Claude Code session goes on on another machine after its current turn: same conversation, branch, uncommitted changes and new files, in a new worktree there. The other machine needs the repository as `~/<name>`. With another Claude account there, it goes on as a copy of the conversation. The files on the old machine stay. |
 | `etd repos` | Show how the checkouts of one repository on your machines stand to origin. See [below](#one-repository-on-many-machines-etd-repos). |
 | `etd status` | Show this machine's id, addresses, and connections. |
 | `etd uninstall` | Stop and remove the services. |

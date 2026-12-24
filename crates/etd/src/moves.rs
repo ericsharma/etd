@@ -1,0 +1,1199 @@
+//! `etd move <machine>/<session> <machine>` (Board #120): a Claude Code
+//! session goes on on another machine, with its conversation, its branch and
+//! its uncommitted changes.
+//!
+//! A worker on the source (`etd move-out`) does the work, apart from whoever
+//! asked: the asker may be the session itself, a third machine, or the app.
+//! It writes its progress to `<state>/moves/<session>.json`, which
+//! `etd move --status` prints. The target's side is `etd move-in <step>`, run
+//! there through its etd (`Exec`):
+//!
+//! 1. `check`: the repository, a Claude login, disk, the session's name.
+//!    Until this passes the source is not touched.
+//! 2. The source waits for the end of the turn, ends the session, and sends a
+//!    folder: a bundle of the commits origin does not have, two patches
+//!    (staged, unstaged), the new files, the transcript.
+//! 3. `take`: a worktree from that folder. `start`: claude in it. `running`:
+//!    true once claude answered there.
+//! 4. On a failure `undo` there, and the source starts its session again.
+//!
+//! The source's files (worktree, branch, transcript) always stay.
+//!
+//! A transcript belongs to a Claude account. Where the target has another
+//! one, claude refuses to go on with it, and runs a copy with a new id
+//! instead (`--fork-session`; the owner's decision on Board #120).
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context};
+use et_proto::board::{session_ok, Caller, Change, Op, Reply, Status, Who};
+use et_proto::{Request, Response};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixStream;
+
+use crate::config::{self, Paths};
+use crate::logbook::claude::{Claude, Live, Reader};
+use crate::tmux::Env;
+use crate::{board, files, local, logbook, mm};
+
+pub const USAGE: &str = "\
+usage:
+  etd move [<machine>/]<session> <machine>
+                               a Claude Code session goes on on another machine, in a new
+                               worktree there, after its current turn; the files here stay
+  etd move --start [<machine>/]<session> <machine>
+                               the same, and does not wait for the end (JSON)
+  etd move --status [<machine>/]<session>
+                               how far the last move of that session is (JSON)";
+
+/// How long a move waits for the current turn to end.
+const TURN: Duration = Duration::from_secs(3600);
+/// How long claude on the target has for its first answer.
+const FIRST_ANSWER: Duration = Duration::from_secs(180);
+/// One step on another machine: `Exec` ends it after 120 s.
+const STEP: Duration = Duration::from_secs(130);
+/// Free space the target keeps.
+const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+
+/// How far a move is: `<state>/moves/<session>.json` on the source.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub session: String,
+    pub to: String,
+    /// `running`, `done` or `failed`.
+    pub state: String,
+    /// What happened, oldest first; the last line says how it ended.
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub pid: u32,
+}
+
+/// What the source tells the target.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Work {
+    /// Names this move on both machines.
+    id: String,
+    from: String,
+    session: String,
+    project: String,
+    claude_session: String,
+    /// The Claude organization the transcript belongs to.
+    org: Option<String>,
+    /// The worktree on the source, and claude's folder inside it.
+    root: PathBuf,
+    inside: PathBuf,
+    /// Empty: a detached HEAD.
+    branch: String,
+    tip: String,
+    /// Commits the target must have: what the bundle builds on.
+    base: Vec<String>,
+    /// There are commits that origin does not have.
+    bundle: bool,
+    /// Options of claude that go along.
+    flags: Vec<String>,
+    /// Bytes of the worktree and the transcript.
+    size: u64,
+}
+
+/// What `take` made, kept on the target for the later steps.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Taken {
+    work: Work,
+    repo: PathBuf,
+    dir: PathBuf,
+    /// The transcript copy put there.
+    transcript: PathBuf,
+    /// Another account: claude runs a copy.
+    fork: bool,
+    /// The branch `take` made, or moved from this commit.
+    branch: Option<(String, Option<String>)>,
+    /// Older copies of the transcript, renamed: (now, before).
+    renamed: Vec<(PathBuf, PathBuf)>,
+    started: bool,
+    /// For the source's progress.
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Checked {
+    fork: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Running {
+    runs: bool,
+}
+
+/// `text` as one word for sh.
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn env() -> Env {
+    std::env::vars().collect()
+}
+
+fn progress_file(paths: &Paths, session: &str) -> PathBuf {
+    paths.state.join("moves").join(format!("{session}.json"))
+}
+
+fn alive(pid: u32) -> bool {
+    // SAFETY: kill with signal 0 only checks that the process exists.
+    pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+}
+
+/// The move of `session` as its worker last wrote it.
+fn progress(paths: &Paths, session: &str) -> anyhow::Result<Progress> {
+    let mut p: Progress = config::read_json(&progress_file(paths, session))?.with_context(|| format!("no move of {session} here"))?;
+    if p.state == "running" && !alive(p.pid) {
+        p.state = "failed".into();
+        p.lines.push(format!(
+            "the move stopped half way (was etd restarted?): look for {session} on both machines; its files here are unchanged"
+        ));
+    }
+    Ok(p)
+}
+
+// ---- git ----
+
+fn git(dir: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .stdin(Stdio::null())
+        .output()
+        .context("run git")?;
+    if !out.status.success() {
+        bail!("git {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    Ok(String::from_utf8_lossy(&git(dir, args)?).trim().to_string())
+}
+
+/// New files that git does not ignore, relative to `root`, each ended by NUL.
+fn new_files(root: &Path) -> anyhow::Result<Vec<u8>> {
+    git(root, &["ls-files", "--others", "--exclude-standard", "-z"])
+}
+
+fn sizes(root: &Path, list: &[u8]) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |name: &[u8]| root.join(std::ffi::OsStr::from_bytes(name));
+    list.split(|b| *b == 0).filter(|n| !n.is_empty()).filter_map(|n| std::fs::symlink_metadata(path(n)).ok()).map(|m| m.len()).sum()
+}
+
+/// A merge or a rebase half way cannot be sent as patches.
+fn half_way(root: &Path) -> anyhow::Result<()> {
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        let path = root.join(git_text(root, &["rev-parse", "--git-path", name])?);
+        ensure!(!path.exists(), "{} has a merge or rebase half way ({name}); finish it first", root.display());
+    }
+    ensure!(git(root, &["ls-files", "--unmerged"])?.is_empty(), "{} has merge conflicts; solve them first", root.display());
+    Ok(())
+}
+
+// ---- claude ----
+
+fn claude_dir(env: &Env) -> anyhow::Result<PathBuf> {
+    Ok(match env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::ops::home(env)?.join(".claude"),
+    })
+}
+
+/// The folder of `projects/` for claude started in `cwd`.
+fn project_folder(cwd: &Path) -> String {
+    cwd.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// The claude in this machine's manymux session.
+async fn claude_in(env: &Env, session: &str) -> anyhow::Result<Option<Live>> {
+    let sessions = mm::sessions(env).await?;
+    let Some((_, leader)) = sessions.iter().find(|(name, _)| name == session) else {
+        bail!("no session {session} here");
+    };
+    let leaders = [(*leader, session.to_string())].into_iter().collect();
+    let parents = logbook::capture::parents(env).await?;
+    let mut reader = Claude::from_env(env).context("no home directory")?;
+    Ok(reader.live().into_iter().find(|l| logbook::capture::owner(l.pid, &leaders, &parents).is_some()))
+}
+
+/// claude's own word for its state: `idle` only at its prompt. (`Live` says
+/// idle also for `waiting`, a question that is open: a turn half way.)
+fn state_of(env: &Env, pid: u32) -> Option<String> {
+    let file = claude_dir(env).ok()?.join(format!("sessions/{pid}.json"));
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    Some(json.get("status")?.as_str()?.to_string())
+}
+
+/// The options of a claude command line that go along. `ps` does not say
+/// where a word ends, so this stops at the first word that is not an option
+/// known here: a prompt that talks about options sets none.
+fn flags_of(command_line: &str) -> Vec<String> {
+    let mut words = command_line.split_whitespace().skip(1).peekable();
+    let mut out = Vec::new();
+    while let Some(word) = words.next() {
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (word, None),
+        };
+        let keep = matches!(name, "--model" | "--effort" | "--permission-mode");
+        match name {
+            "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" => out.push(word.to_string()),
+            "--fork-session" => {}
+            "--resume" | "-r" | "--session-id" | "--model" | "--effort" | "--permission-mode" => {
+                let Some(value) = value.or_else(|| words.next().map(String::from)) else { break };
+                let safe = !value.starts_with('-') && value.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]".contains(c));
+                if keep && safe {
+                    out.extend([name.to_string(), value]);
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// `flags` without the ones that turn permissions off: that was allowed for
+/// one machine, not for every machine.
+fn flags_elsewhere(flags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut words = flags.iter();
+    while let Some(word) = words.next() {
+        if word.contains("skip-permissions") {
+            continue;
+        }
+        let Some(value) = words.next() else { break };
+        if value != "bypassPermissions" {
+            out.extend([word.clone(), value.clone()]);
+        }
+    }
+    out
+}
+
+/// The shell command that goes on with a conversation in `dir`.
+fn claude_command(dir: &Path, id: &str, fork: bool, flags: &[String], prompt: Option<&str>) -> String {
+    let mut line = format!("cd {} && exec claude --resume {id}", quote(&dir.display().to_string()));
+    if fork {
+        line.push_str(" --fork-session");
+    }
+    for word in flags.iter().map(String::as_str).chain(prompt) {
+        line.push(' ');
+        line.push_str(&quote(word));
+    }
+    line
+}
+
+/// The organization of the last account that wrote to the transcript.
+fn org_of(transcript: &str) -> Option<String> {
+    let line = transcript.lines().rfind(|l| l.starts_with(r#"{"type":"session-owner""#))?;
+    let json: serde_json::Value = serde_json::from_str(line).ok()?;
+    Some(json.get("organizationUuid")?.as_str()?.to_string())
+}
+
+/// `claude auth status` here: `None` if nobody is logged in, else the
+/// organization, when claude says it.
+fn login() -> anyhow::Result<Option<Option<String>>> {
+    let out =
+        Command::new("claude").args(["auth", "status"]).stdin(Stdio::null()).output().context("run claude (is Claude Code installed?)")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value = text.find('{').and_then(|at| serde_json::from_str(&text[at..]).ok()).unwrap_or_default();
+    if json.get("loggedIn").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(None);
+    }
+    Ok(Some(json.get("orgId").and_then(|v| v.as_str()).map(String::from)))
+}
+
+/// The transcript for its new place: `cwd` in `root` becomes `cwd` in `dir`.
+/// Lines that name a worktree claude switched to go: they would send it to a
+/// folder of the source. The text of the conversation stays as it is.
+fn relocate(transcript: &str, root: &Path, dir: &Path) -> anyhow::Result<String> {
+    #[derive(Deserialize)]
+    struct Line {
+        #[serde(default, rename = "type")]
+        kind: String,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+    }
+    let mut out = String::with_capacity(transcript.len());
+    for line in transcript.lines() {
+        // A line cut by a crash is no JSON: kept.
+        let known = serde_json::from_str::<Line>(line).ok();
+        if known.as_ref().is_some_and(|l| matches!(l.kind.as_str(), "worktree-state" | "relocated")) {
+            continue;
+        }
+        match known.and_then(|l| l.cwd).and_then(|cwd| Some((cwd.strip_prefix(root).ok()?.to_path_buf(), cwd))) {
+            Some((rest, cwd)) => {
+                let new = if rest.as_os_str().is_empty() { dir.to_path_buf() } else { dir.join(rest) };
+                // Inside a JSON string the quotes are escaped, so this finds only the field.
+                let field = |p: &Path| anyhow::Ok(format!(r#""cwd":{}"#, serde_json::to_string(p)?));
+                out.push_str(&line.replace(&field(&cwd)?, &field(&new)?));
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// What the transcript says after the prompt that holds `marker`: `None`: no
+/// answer yet, `Ok`: an answer, `Err`: the API's error.
+fn answer_after(transcript: &str, marker: &str) -> Option<Result<(), String>> {
+    let mut asked = false;
+    let mut said = None;
+    for line in transcript.lines() {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        match json.get("type").and_then(|t| t.as_str()) {
+            Some("user") if !asked => asked = line.contains(marker),
+            Some("assistant") if asked => {
+                if json.get("isApiErrorMessage").and_then(|v| v.as_bool()) != Some(true) {
+                    return Some(Ok(()));
+                }
+                let text = json.pointer("/message/content/0/text").and_then(|t| t.as_str()).unwrap_or("an API error");
+                said = Some(Err(text.to_string()));
+            }
+            _ => {}
+        }
+    }
+    said
+}
+
+// ---- asking the machines ----
+
+async fn ask(paths: &Paths, request: &Request) -> anyhow::Result<UnixStream> {
+    let socket = local::socket_path(paths);
+    let mut stream = UnixStream::connect(&socket).await.with_context(|| format!("etd is not running here ({})", socket.display()))?;
+    local::send(&mut stream, request).await?;
+    Ok(stream)
+}
+
+/// Runs an `etd …` command on the machine `host`; returns the JSON it printed last.
+async fn etd_on<T: DeserializeOwned>(paths: &Paths, host: &str, words: &[&str]) -> anyhow::Result<T> {
+    let script = std::iter::once("etd".to_string()).chain(words.iter().map(|w| quote(w))).collect::<Vec<_>>().join(" ");
+    let asked = async {
+        let mut stream = ask(paths, &Request::ExecOn { host: host.to_string(), script }).await?;
+        local::receive::<_, Response>(&mut stream).await?.context("etd closed the connection")
+    };
+    let reply = tokio::time::timeout(STEP, asked).await.with_context(|| format!("{host} did not answer in {} s", STEP.as_secs()))??;
+    match reply {
+        Response::ExecResult { output, exit_code, .. } => answer_of(host, &String::from_utf8_lossy(&output), exit_code),
+        Response::Error(e) => bail!("{e}"),
+        other => bail!("{host}: unexpected answer {other:?}"),
+    }
+}
+
+fn answer_of<T: DeserializeOwned>(host: &str, output: &str, exit_code: Option<i32>) -> anyhow::Result<T> {
+    if exit_code == Some(0) {
+        let line = output.lines().rfind(|l| l.starts_with('{')).with_context(|| format!("{host}: no answer in {output:?}"))?;
+        return serde_json::from_str(line).with_context(|| format!("{host}: {line}"));
+    }
+    if output.contains("usage:\n  etd  ") {
+        bail!("etd on {host} is too old for `etd move`; update it");
+    }
+    bail!("{host}: {}", output.trim().trim_start_matches("Error: "))
+}
+
+/// Sends the folder `dir` to `to`; returns its path there.
+async fn send_folder(paths: &Paths, dir: &Path, to: &str) -> anyhow::Result<String> {
+    let request = Request::Send { paths: vec![dir.display().to_string()], to: to.to_string(), session: None };
+    let mut stream = ask(paths, &request).await?;
+    loop {
+        match local::receive::<_, Response>(&mut stream).await?.context("etd closed the connection")? {
+            Response::Progress { .. } => {}
+            Response::Delivered { paths, .. } => return paths.into_iter().next().context("nothing was delivered"),
+            Response::Error(e) => bail!("{e}"),
+            other => bail!("unexpected answer {other:?}"),
+        }
+    }
+}
+
+// ---- the source ----
+
+/// What moves, as it is now. Changes nothing.
+struct Source {
+    work: Work,
+    live: Live,
+    flags: Vec<String>,
+}
+
+async fn look(env: &Env, from: &str, session: &str, id: &str) -> anyhow::Result<Source> {
+    let live = claude_in(env, session)
+        .await?
+        .with_context(|| format!("no Claude Code with a conversation runs in {session} (only Claude Code sessions move)"))?;
+    let work = gather(from, session, id, &live)?;
+    let out = Command::new("ps").args(["-o", "args=", "-p", &live.pid.to_string()]).output().context("run ps")?;
+    let flags = flags_of(String::from_utf8_lossy(&out.stdout).trim());
+    Ok(Source { work: Work { flags: flags_elsewhere(&flags), ..work }, live, flags })
+}
+
+fn gather(from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Work> {
+    let cwd = Path::new(&live.cwd);
+    let root = PathBuf::from(
+        git_text(cwd, &["rev-parse", "--show-toplevel"]).with_context(|| format!("{} is not in a git repository", live.cwd))?,
+    );
+    half_way(&root)?;
+    let project = board::project_of(&root);
+    let tip = git_text(&root, &["rev-parse", "--verify", "HEAD"]).context("the repository has no commit yet")?;
+    // `-<commit>`: what origin has and the new commits build on.
+    let list = git_text(&root, &["rev-list", "--boundary", "HEAD", "--not", "--remotes=origin"])?;
+    let mut base: Vec<String> = list.lines().filter_map(|l| l.strip_prefix('-')).map(String::from).collect();
+    let bundle = list.lines().any(|l| !l.starts_with('-'));
+    if !bundle {
+        base = vec![tip.clone()];
+    } else if base.is_empty() {
+        // No origin: the same repository starts with the same commit.
+        base = git_text(&root, &["rev-list", "--max-parents=0", "HEAD"])?.lines().map(String::from).collect();
+    }
+    let transcript = std::fs::read_to_string(&live.transcript).with_context(|| live.transcript.display().to_string())?;
+    let org = org_of(&transcript).or_else(|| login().ok().flatten().flatten());
+    let size = sizes(&root, &git(&root, &["ls-files", "-z"])?) + sizes(&root, &new_files(&root)?) + transcript.len() as u64;
+    Ok(Work {
+        id: id.to_string(),
+        from: from.to_string(),
+        session: session.to_string(),
+        project,
+        claude_session: live.session_id.clone(),
+        org,
+        inside: cwd.strip_prefix(&root).unwrap_or(Path::new("")).to_path_buf(),
+        branch: git_text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default(),
+        root,
+        tip,
+        base,
+        bundle,
+        flags: Vec::new(),
+        size,
+    })
+}
+
+/// Writes what moves into the new folder `dir`.
+fn pack(work: &Work, transcript: &Path, dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let root = &work.root;
+    if work.bundle {
+        let file = dir.join("commits.bundle").display().to_string();
+        git(root, &["bundle", "create", "--quiet", &file, "HEAD", "--not", "--remotes=origin"])?;
+    }
+    // Plain patches, whatever the user's diff settings are.
+    let plain =
+        ["--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
+    let diff = |more: &[&str]| git(root, &[&["diff"], &plain[..], more].concat());
+    std::fs::write(dir.join("staged.patch"), diff(&["--cached", "HEAD"])?)?;
+    std::fs::write(dir.join("unstaged.patch"), diff(&[])?)?;
+    let new = new_files(root)?;
+    if !new.is_empty() {
+        let list = dir.join("new.list");
+        std::fs::write(&list, new)?;
+        tar(root, &["-cf", &dir.join("new.tar").display().to_string(), "--null", "-T", &list.display().to_string()])?;
+        std::fs::remove_file(list)?;
+    }
+    std::fs::copy(transcript, dir.join("transcript.jsonl")).context("copy the transcript")?;
+    // Long tool results and subagents, next to the transcript.
+    if transcript.with_extension("").is_dir() {
+        let parent = transcript.parent().context("no folder")?;
+        tar(parent, &["-cf", &dir.join("beside.tar").display().to_string(), &work.claude_session])?;
+    }
+    config::write_json(&dir.join("work.json"), work)
+}
+
+fn tar(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
+    // COPYFILE_DISABLE: no `._` files from macOS.
+    let out =
+        Command::new("tar").args(args).current_dir(dir).env("COPYFILE_DISABLE", "1").stdin(Stdio::null()).output().context("run tar")?;
+    ensure!(out.status.success(), "tar: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+/// Ends the manymux session `name` here, and waits until it is gone.
+fn end_session(name: &str) -> anyhow::Result<()> {
+    let out = Command::new("/bin/sh").args(["-c", &board::end_script(name)]).stdin(Stdio::null()).output()?;
+    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout).trim());
+    Ok(())
+}
+
+/// Starts `command` in the new manymux session `name` here, in a login shell.
+fn start_session(env: &Env, name: &str, command: &str) -> anyhow::Result<()> {
+    let shell = env.get("SHELL").filter(|s| !s.is_empty()).map_or("/bin/sh", String::as_str);
+    let mm = mm::mm_path(env).context("manymux (mm) is not installed")?;
+    let out =
+        Command::new(mm).args(["new", "-d", "-n", name, "local", shell, "-lc", command]).stdin(Stdio::null()).output().context("run mm")?;
+    ensure!(out.status.success(), "mm new: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+struct Worker<'a> {
+    paths: &'a Paths,
+    env: Env,
+    progress: Progress,
+}
+
+impl Worker<'_> {
+    fn say(&mut self, line: impl Into<String>) {
+        self.progress.lines.push(line.into());
+        self.save();
+    }
+
+    fn save(&self) {
+        let _ = config::write_json(&progress_file(self.paths, &self.progress.session), &self.progress);
+    }
+
+    /// The whole move. An error: the session runs on the source, or the
+    /// error says that it does not.
+    async fn run(&mut self, id: &str) -> anyhow::Result<()> {
+        let me = config::load_or_create_key(&self.paths.key())?.public();
+        let from = board::own_name(self.paths, me)?;
+        let (session, to) = (self.progress.session.clone(), self.progress.to.clone());
+        ensure!(from != to, "{session} is on {to} already");
+        let source = look(&self.env, &from, &session, id).await?;
+        let tasks = self.board_tasks(&session).await?;
+        let checked: Checked = etd_on(self.paths, &to, &["move-in", "check", &serde_json::to_string(&source.work)?]).await?;
+        self.say(format!("{to} can take it: it has {}, a Claude login and enough disk", source.work.project));
+        if checked.fork {
+            self.say(format!("{to} has another Claude account: there it is a copy with a new id"));
+        }
+        if source.flags != source.work.flags {
+            self.say(format!("{to} asks for permissions again: skipping them was allowed for {from}"));
+        }
+        let source = self.wait_for_the_turn(&from, &session, id, source).await?;
+
+        end_session(&session).with_context(|| format!("{session} was not ended; it stays on {from}"))?;
+        self.say(format!("{session} stopped on {from}"));
+        let moved = self.send(&source, id, &to).await;
+        let _ = std::fs::remove_dir_all(self.outbox(id));
+        let taken = match moved {
+            Ok(taken) => taken,
+            Err(e) => return Err(self.back(&source, id, &to, e).await),
+        };
+        for note in &taken.notes {
+            self.say(note.clone());
+        }
+        self.board_follows(&session, &to, &tasks).await;
+        self.say(format!("{session} runs on {to} in {}; the files on {from} stay in {}", taken.dir.display(), source.work.root.display()));
+        Ok(())
+    }
+
+    fn outbox(&self, id: &str) -> PathBuf {
+        self.paths.state.join("moves").join(format!("out-{id}"))
+    }
+
+    /// Returns at claude's prompt, with what moves as it is then.
+    async fn wait_for_the_turn(&mut self, from: &str, session: &str, id: &str, first: Source) -> anyhow::Result<Source> {
+        let end = tokio::time::Instant::now() + TURN;
+        let (mut idle, mut unread, mut told) = (0, 0, String::new());
+        let pid = first.live.pid;
+        while idle < 2 {
+            ensure!(alive(pid), "claude in {session} ended by itself");
+            let Some(state) = state_of(&self.env, pid) else {
+                // Caught while claude writes the file, or a claude without a status.
+                unread += 1;
+                ensure!(unread < 5, "Claude Code does not say whether it works; update it");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            unread = 0;
+            idle = if state == "idle" { idle + 1 } else { 0 };
+            if idle == 0 && state != told {
+                self.say(match state.as_str() {
+                    "waiting" => format!("{session} waits for your answer; it moves after this turn"),
+                    _ => format!("{session} works; it moves after this turn"),
+                });
+                told = state;
+            }
+            ensure!(tokio::time::Instant::now() < end, "the turn did not end in {} min; {session} stays on {from}", TURN.as_secs() / 60);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        look(&self.env, from, session, id).await
+    }
+
+    /// Everything after the session stopped, up to claude's answer on `to`.
+    async fn send(&mut self, source: &Source, id: &str, to: &str) -> anyhow::Result<Taken> {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        while alive(source.live.pid) {
+            ensure!(tokio::time::Instant::now() < end, "claude (pid {}) still runs", source.live.pid);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Now nothing here writes to the worktree or the transcript.
+        let work = Work { flags: source.work.flags.clone(), ..gather(&source.work.from, &source.work.session, id, &source.live)? };
+        let _: Checked = etd_on(self.paths, to, &["move-in", "check", &serde_json::to_string(&work)?]).await?;
+        let dir = self.outbox(id).join(format!("move-{id}"));
+        pack(&work, &source.live.transcript, &dir)?;
+        let there = send_folder(self.paths, &dir, to).await?;
+        self.say(format!("sent to {to}"));
+        let taken: Taken = etd_on(self.paths, to, &["move-in", "take", id, &there]).await?;
+        let _: Running = etd_on(self.paths, to, &["move-in", "start", id]).await?;
+        self.say(format!("started on {to}; waiting for its first answer"));
+        let end = tokio::time::Instant::now() + FIRST_ANSWER;
+        loop {
+            let running: Running = etd_on(self.paths, to, &["move-in", "running", id]).await?;
+            if running.runs {
+                return Ok(taken);
+            }
+            ensure!(tokio::time::Instant::now() < end, "claude on {to} gave no answer in {} s", FIRST_ANSWER.as_secs());
+        }
+    }
+
+    /// After a failure: takes the move back on `to`, and starts the session
+    /// here again. Returns `why` with how that went.
+    async fn back(&mut self, source: &Source, id: &str, to: &str, why: anyhow::Error) -> anyhow::Error {
+        let undone: anyhow::Result<Running> = etd_on(self.paths, to, &["move-in", "undo", id]).await;
+        let undone = match undone {
+            Ok(_) => String::new(),
+            Err(e) => format!("; what was made on {to} may still be there ({e:#})"),
+        };
+        let command = claude_command(Path::new(&source.live.cwd), &source.live.session_id, false, &source.flags, None);
+        let (session, from) = (&source.work.session, &source.work.from);
+        match start_session(&self.env, session, &command) {
+            Ok(()) => why.context(format!("not moved; {session} runs on {from} again{undone}")),
+            Err(e) => {
+                why.context(format!("not moved, and {session} did not start on {from} again ({e:#}). Start it with: {command}{undone}"))
+            }
+        }
+    }
+
+    // The Board: the session's tasks follow it.
+
+    async fn board_tasks(&mut self, session: &str) -> anyhow::Result<Vec<u32>> {
+        if board::hub(self.paths).is_none() {
+            return Ok(Vec::new());
+        }
+        let reply = match board::ask_as(self.paths, agent(session), Op::Overview).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.say(format!("the Board did not answer, so its tasks stay as they are: {e:#}"));
+                return Ok(Vec::new());
+            }
+        };
+        let Reply::Overview { me, mine, .. } = reply else { return Ok(Vec::new()) };
+        let doing: Vec<_> = mine.into_iter().filter(|t| matches!(&t.status, Status::Doing { by, .. } if *by == me)).collect();
+        if let Some(t) = doing.iter().find(|t| t.budget.is_some()) {
+            bail!("{session} is Autopilot's, for #{}: its budget and rules do not move", t.id);
+        }
+        if let Some(t) = doing.iter().find(|t| t.parent.is_some()) {
+            bail!("{session} is a child agent, for #{}: its rules and its parent do not move", t.id);
+        }
+        // The Board gives the children of a session that ends to the owner.
+        if let Ok(Reply::Tasks { tasks }) =
+            board::ask_as(self.paths, agent(session), Op::List { all: false, for_: None, project: None }).await
+        {
+            if let Some(t) = tasks.iter().find(|t| t.parent.as_ref().is_some_and(|p| p.by == me && !p.ended)) {
+                bail!("{session} waits for its child agent #{}; move it after that", t.id);
+            }
+        }
+        Ok(doing.iter().map(|t| t.id).collect())
+    }
+
+    async fn board_follows(&mut self, session: &str, to: &str, tasks: &[u32]) {
+        for &id in tasks {
+            let change = Change::Give { to: Who::Agent(format!("{to}/{session}")) };
+            let given = async {
+                board::ask_as(self.paths, agent(session), Op::Change { id, change }).await?;
+                etd_on::<Running>(self.paths, to, &["move-in", "claim", session, &id.to_string()]).await
+            };
+            match given.await {
+                Ok(_) => self.say(format!("#{id} is {to}/{session}'s now")),
+                Err(e) => self.say(format!("#{id} on the Board did not follow: {e:#}")),
+            }
+        }
+    }
+}
+
+fn agent(session: &str) -> Caller {
+    Caller::Agent { session: session.to_string(), claude_session: String::new(), project: String::new(), cwd: String::new() }
+}
+
+/// `etd move-out <session> <machine> <id>`: the worker (see the module comment).
+async fn out(paths: &Paths, session: &str, to: &str, id: &str) -> anyhow::Result<()> {
+    let progress = Progress { session: session.into(), to: to.into(), state: "running".into(), lines: Vec::new(), pid: std::process::id() };
+    let mut worker = Worker { paths, env: env(), progress };
+    worker.save();
+    let done = worker.run(id).await;
+    worker.progress.state = if done.is_ok() { "done" } else { "failed" }.into();
+    if let Err(e) = done {
+        worker.progress.lines.push(format!("{e:#}"));
+    }
+    worker.save();
+    Ok(())
+}
+
+/// Starts the worker in its own session and environment: ending the manymux
+/// session it was asked from must not end it.
+async fn start(paths: &Paths, session: &str, to: &str) -> anyhow::Result<Progress> {
+    ensure!(session_ok(session), "{session}: not a session name etd can move (letters, digits, - _ .)");
+    let file = progress_file(paths, session);
+    std::fs::create_dir_all(file.parent().context("no folder")?)?;
+    let lock = config::FileLock::take(&file.with_extension("lock"))?;
+    if progress(paths, session).is_ok_and(|p| p.state == "running") {
+        bail!("{session} is moving already");
+    }
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    let id = data_encoding::HEXLOWER.encode(&bytes);
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["move-out", session, to, &id]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        let agents = name.starts_with("CLAUDE") && name != "CLAUDE_CONFIG_DIR";
+        if agents || matches!(name.as_ref(), "AI_AGENT" | "MM_SESSION" | "TMUX" | "TMUX_PANE") || name.starts_with("ETD_BUDGET") {
+            command.env_remove(name.as_ref());
+        }
+    }
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    let mut child = command.spawn().context("start the move")?;
+    let first = Progress { session: session.into(), to: to.into(), state: "running".into(), lines: Vec::new(), pid: child.id() };
+    // The worker writes over this at its start.
+    if !progress(paths, session).is_ok_and(|p| p.pid == child.id()) {
+        config::write_json(&file, &first)?;
+    }
+    drop(lock);
+    // Reaped here while this runs, so `alive` sees its end.
+    std::thread::spawn(move || child.wait());
+    Ok(first)
+}
+
+// ---- the target ----
+
+fn taken_file(paths: &Paths, id: &str) -> anyhow::Result<PathBuf> {
+    ensure!(!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}: not a move");
+    Ok(paths.state.join("moves").join(format!("in-{id}.json")))
+}
+
+fn taken(paths: &Paths, id: &str) -> anyhow::Result<Taken> {
+    config::read_json(&taken_file(paths, id)?)?.with_context(|| format!("no move {id} here"))
+}
+
+/// The repository of `work` here: `~/<project>`.
+fn repo_of(env: &Env, work: &Work) -> anyhow::Result<PathBuf> {
+    let mut parts = Path::new(&work.project).components();
+    ensure!(matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)), "{:?}: not a repository name", work.project);
+    let repo = crate::ops::home(env)?.join(&work.project);
+    ensure!(repo.join(".git").exists(), "no repository ~/{} there", work.project);
+    Ok(repo)
+}
+
+/// Step 1: may the session come here? Fetches from origin if commits are
+/// missing; changes nothing else.
+async fn check(env: &Env, work: &Work) -> anyhow::Result<Checked> {
+    ensure!(session_ok(&work.session), "{}: not a session name", work.session);
+    ensure!(et_proto::logbook::valid_session_id(&work.claude_session), "{}: not a Claude session", work.claude_session);
+    let repo = repo_of(env, work)?;
+    let missing = || work.base.iter().find(|c| git(&repo, &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_err());
+    if missing().is_some() {
+        let fetched = git(&repo, &["fetch", "--quiet", "origin"]);
+        if let Some(commit) = missing() {
+            let why = fetched.err().map(|e| format!(" ({e:#})")).unwrap_or_default();
+            bail!("~/{} there does not have commit {}, also not from origin{why}", work.project, commit.get(..9).unwrap_or(commit));
+        }
+    }
+    let org = login()?.context("Claude Code there is not logged in (`claude auth login`)")?;
+    let (_, free) = files::disk(&repo)?;
+    // Three times: etd's store, the folder that arrives, the worktree.
+    let need = work.size.saturating_mul(3).saturating_add(FREE_MARGIN);
+    ensure!(free >= need, "not enough disk there: {} MB free, {} MB needed", free / 1_000_000, need / 1_000_000);
+    ensure!(mm::available(env), "manymux (mm) is not installed there");
+    mm::wait_for_service(env).await?;
+    let sessions = if mm::node_running(env).await { mm::sessions(env).await? } else { Vec::new() };
+    ensure!(!sessions.iter().any(|(name, _)| *name == work.session), "a session {} runs there already", work.session);
+    let running = Claude::from_env(env).context("no home directory")?.live();
+    ensure!(!running.iter().any(|l| l.session_id == work.claude_session), "this conversation runs there already");
+    // Not known: as another account, which always works.
+    Ok(Checked { fork: org.is_none() || org != work.org })
+}
+
+/// Step 3a: the worktree and the transcript, from the folder that arrived.
+/// What it made is on disk before it makes the next thing, for `undo`.
+async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Result<Taken> {
+    let folder = files::inside(&files::downloads(env)?, &folder.display().to_string())?;
+    let work: Work = config::read_json(&folder.join("work.json"))?.context("no work.json arrived")?;
+    ensure!(work.id == id, "another move arrived");
+    let fork = check(env, &work).await?.fork;
+    let repo = repo_of(env, &work)?;
+    let file = taken_file(paths, id)?;
+    std::fs::create_dir_all(file.parent().context("no folder")?)?;
+
+    if work.bundle {
+        let bundle = folder.join("commits.bundle").display().to_string();
+        git(&repo, &["fetch", "--quiet", "--no-tags", &bundle, &format!("+HEAD:refs/etd-move/{id}")])?;
+    }
+    let name = format!("{}-{}", work.project, work.session);
+    let dir = std::iter::once(name.clone())
+        .chain((2..100).map(|n| format!("{name}-{n}")))
+        .map(|n| repo.with_file_name(n))
+        .find(|d| std::fs::symlink_metadata(d).is_err())
+        .context("no free folder name")?;
+    let mut taken = Taken { work, repo, dir, fork, ..Default::default() };
+    let (branch, note) = plan_branch(&taken.repo, &taken.work)?;
+    taken.notes.extend(note);
+    taken.branch = branch;
+    config::write_json(&file, &taken)?;
+    add_worktree(&taken)?;
+
+    let (work, dir) = (taken.work.clone(), taken.dir.clone());
+    for (patch, more) in [("staged.patch", &["--index"][..]), ("unstaged.patch", &[])] {
+        let patch = folder.join(patch);
+        if std::fs::metadata(&patch)?.len() > 0 {
+            git(&dir, &[&["apply", "--binary", "--whitespace=nowarn"], more, &[&patch.display().to_string()]].concat())?;
+        }
+    }
+    let new = folder.join("new.tar");
+    if new.exists() {
+        tar(&dir, &["-xf", &new.display().to_string()])?;
+    }
+    let cwd = dir.join(&work.inside);
+    std::fs::create_dir_all(&cwd)?;
+
+    // The conversation, for claude started in `cwd`.
+    let projects = claude_dir(env)?.join("projects");
+    let name = format!("{}.jsonl", work.claude_session);
+    taken.transcript = projects.join(project_folder(&cwd.canonicalize()?)).join(&name);
+    // An older copy (it was here before) must not be found instead.
+    for old in std::fs::read_dir(&projects).into_iter().flatten().flatten().map(|d| d.path().join(&name)).filter(|p| p.is_file()) {
+        let now = old.with_extension(format!("jsonl.before-{id}"));
+        taken.renamed.push((now.clone(), old.clone()));
+        config::write_json(&file, &taken)?;
+        std::fs::rename(&old, &now)?;
+    }
+    config::write_json(&file, &taken)?;
+    let beside = taken.transcript.parent().context("no folder")?.to_path_buf();
+    std::fs::create_dir_all(&beside)?;
+    let text = std::fs::read_to_string(folder.join("transcript.jsonl"))?;
+    let text = relocate(&text, &work.root, &dir)?;
+    std::fs::write(&taken.transcript, text)?;
+    // As claude writes them: a conversation can hold secrets.
+    std::fs::set_permissions(&taken.transcript, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let results = folder.join("beside.tar");
+    if results.exists() {
+        tar(&beside, &["-xf", &results.display().to_string()])?;
+    }
+    if let Some(config) = board::claude_config() {
+        board::trust(&config, &cwd.canonicalize()?);
+    }
+    files::unshare(paths, &files::downloads(env)?, &folder.display().to_string())?;
+    Ok(taken)
+}
+
+type Branch = Option<(String, Option<String>)>;
+
+/// How the worktree gets the branch: a new one, or the one there moved
+/// forward. `None` with a note: a detached HEAD, because the branch there is
+/// checked out or has other commits.
+fn plan_branch(repo: &Path, work: &Work) -> anyhow::Result<(Branch, Option<String>)> {
+    let branch = &work.branch;
+    if branch.is_empty() {
+        return Ok((None, None));
+    }
+    let full = format!("refs/heads/{branch}");
+    let Ok(old) = git_text(repo, &["rev-parse", "--verify", "--quiet", &full]) else {
+        return Ok((Some((branch.clone(), None)), None));
+    };
+    let detached = |why: &str| Ok((None, Some(format!("{branch} {why} there, so the worktree has its commits with no branch"))));
+    let used = format!("branch {full}");
+    if git_text(repo, &["worktree", "list", "--porcelain"])?.lines().any(|l| l == used) {
+        return detached("is checked out in another folder");
+    }
+    if git(repo, &["merge-base", "--is-ancestor", &old, &work.tip]).is_err() {
+        return detached("has other commits");
+    }
+    Ok((Some((branch.clone(), Some(old))), None))
+}
+
+fn add_worktree(taken: &Taken) -> anyhow::Result<()> {
+    let (repo, tip) = (&taken.repo, &taken.work.tip);
+    let dir = taken.dir.display().to_string();
+    let Some((branch, old)) = &taken.branch else {
+        return git(repo, &["worktree", "add", "--quiet", "--detach", &dir, tip]).map(drop);
+    };
+    let how = if old.is_some() { "-B" } else { "-b" };
+    git(repo, &["worktree", "add", "--quiet", "--no-track", how, branch, &dir, tip])?;
+    if old.is_none() && git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).is_ok() {
+        git(repo, &["branch", "--quiet", &format!("--set-upstream-to=origin/{branch}"), branch])?;
+    }
+    Ok(())
+}
+
+/// The first prompt on the target. It holds the move's id (`answer_after`).
+fn prompt(taken: &Taken, here: &str) -> String {
+    let work = &taken.work;
+    let place = match &taken.branch {
+        Some((branch, _)) => format!("on branch {branch}"),
+        None => "on a detached HEAD".to_string(),
+    };
+    format!(
+        "etd moved this session from {} to {here} (etd move {}). Your worktree is now {} ({place}), with the same commits, uncommitted \
+         changes and new files; {} was its path on {}. Files that git ignores, running processes and anything outside the worktree did not \
+         come along. Use only the new path. Answer in one line that you are ready, and do nothing else until you are asked.",
+        work.from,
+        work.id,
+        taken.dir.display(),
+        work.root.display(),
+        work.from,
+    )
+}
+
+/// Step 3b: claude in the worktree, in a manymux session of the same name.
+fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
+    let mut taken = taken(paths, id)?;
+    let me = config::load_or_create_key(&paths.key())?.public();
+    let here = board::own_name(paths, me)?;
+    let work = &taken.work;
+    let command =
+        claude_command(&taken.dir.join(&work.inside), &work.claude_session, taken.fork, &work.flags, Some(&prompt(&taken, &here)));
+    let session = work.session.clone();
+    // Not after `mm new`: a cut there would leave a session `undo` does not end.
+    taken.started = true;
+    config::write_json(&taken_file(paths, id)?, &taken)?;
+    start_session(env, &session, &command)
+}
+
+/// Step 3c: claude answered in the new session. Waits up to 20 s for it.
+async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
+    let taken = taken(paths, id)?;
+    let marker = format!("(etd move {id})");
+    let mut said = None;
+    for _ in 0..20 {
+        let live = claude_in(env, &taken.work.session).await.context("claude ended at once there")?;
+        if let Some(live) = live {
+            match answer_after(&std::fs::read_to_string(&live.transcript)?, &marker) {
+                Some(Ok(())) => {
+                    // It runs: the move is over here.
+                    if taken.work.bundle {
+                        let _ = git(&taken.repo, &["update-ref", "-d", &format!("refs/etd-move/{id}")]);
+                    }
+                    std::fs::remove_file(taken_file(paths, id)?)?;
+                    return Ok(true);
+                }
+                Some(Err(e)) => said = Some(e),
+                None => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if let Some(e) = said {
+        bail!("claude there said: {e}");
+    }
+    Ok(false)
+}
+
+/// Step 4: removes what this move made here, and nothing else. All of it is
+/// still on the source.
+fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
+    let file = taken_file(paths, id)?;
+    // The folder that arrived, if `take` did not get to its end.
+    let downloads = files::downloads(env)?;
+    let arrived = downloads.join(format!("move-{id}"));
+    if arrived.is_dir() {
+        files::unshare(paths, &downloads, &arrived.display().to_string())?;
+    }
+    let Some(taken) = config::read_json::<Taken>(&file)? else { return Ok(()) };
+    if taken.started {
+        end_session(&taken.work.session)?;
+    }
+    if taken.dir.join(".git").exists() {
+        git(&taken.repo, &["worktree", "remove", "--force", &taken.dir.display().to_string()])?;
+    }
+    if let Some((branch, old)) = &taken.branch {
+        let full = format!("refs/heads/{branch}");
+        // Only while it is where this move put it.
+        if git_text(&taken.repo, &["rev-parse", "--verify", "--quiet", &full]).is_ok_and(|at| at == taken.work.tip) {
+            match old {
+                Some(old) => git(&taken.repo, &["update-ref", &full, old, &taken.work.tip])?,
+                None => git(&taken.repo, &["branch", "--quiet", "-D", branch])?,
+            };
+        }
+    }
+    if taken.work.bundle {
+        let _ = git(&taken.repo, &["update-ref", "-d", &format!("refs/etd-move/{id}")]);
+    }
+    if !taken.transcript.as_os_str().is_empty() {
+        let _ = std::fs::remove_file(&taken.transcript);
+        let _ = std::fs::remove_dir_all(taken.transcript.with_extension(""));
+    }
+    for (now, before) in &taken.renamed {
+        if now.is_file() && !before.exists() {
+            std::fs::rename(now, before)?;
+        }
+    }
+    std::fs::remove_file(file)?;
+    Ok(())
+}
+
+// ---- the commands ----
+
+/// `etd move-in <step> …`, run by the source (see the module comment).
+/// Prints JSON.
+pub async fn cli_in(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
+    let env = env();
+    let runs = |runs| serde_json::to_string(&Running { runs });
+    let line = match args {
+        ["check", work] => serde_json::to_string(&check(&env, &serde_json::from_str(work)?).await?)?,
+        ["take", id, folder] => serde_json::to_string(&take(paths, &env, id, Path::new(folder)).await?)?,
+        ["start", id] => {
+            start_here(paths, &env, id)?;
+            runs(false)?
+        }
+        ["running", id] => runs(running(paths, &env, id).await?)?,
+        ["undo", id] => {
+            undo(paths, &env, id)?;
+            runs(false)?
+        }
+        ["claim", session, task] => {
+            board::ask_as(paths, agent(session), Op::Change { id: task.parse()?, change: Change::Claim }).await?;
+            runs(true)?
+        }
+        _ => bail!("{USAGE}"),
+    };
+    println!("{line}");
+    Ok(())
+}
+
+/// `etd move-out …`: the worker that `start` runs.
+pub async fn cli_out(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
+    let [session, to, id] = args else { bail!("{USAGE}") };
+    out(paths, session, to, id).await
+}
+
+/// `etd move …`.
+pub async fn cli(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
+    let me = config::load_or_create_key(&paths.key())?.public();
+    let own = board::own_name(paths, me)?;
+    let split = |who: &str| match who.split_once('/') {
+        Some((machine, session)) => (machine.to_string(), session.to_string()),
+        None => (own.clone(), who.to_string()),
+    };
+    match args {
+        ["--status", who] => {
+            let (machine, session) = split(who);
+            println!("{}", serde_json::to_string(&status(paths, &own, &machine, &session).await?)?);
+        }
+        ["--start", who, to] => {
+            let (machine, session) = split(who);
+            println!("{}", serde_json::to_string(&begin(paths, &own, &machine, &session, to).await?)?);
+        }
+        [who, to] if !who.starts_with('-') && !to.starts_with('-') => {
+            let (machine, session) = split(who);
+            begin(paths, &own, &machine, &session, to).await?;
+            let itself = machine == own && std::env::var("MM_SESSION").is_ok_and(|s| s == session);
+            if itself && std::env::var_os("CLAUDECODE").is_some() {
+                println!("{session} moves to {to} when this turn ends. End it now: waiting here would hold the move up.");
+                return Ok(());
+            }
+            follow(paths, &own, &machine, &session).await?;
+        }
+        _ => println!("{USAGE}"),
+    }
+    Ok(())
+}
+
+async fn begin(paths: &Paths, own: &str, machine: &str, session: &str, to: &str) -> anyhow::Result<Progress> {
+    if machine == own {
+        return start(paths, session, to).await;
+    }
+    etd_on(paths, machine, &["move", "--start", session, to]).await
+}
+
+async fn status(paths: &Paths, own: &str, machine: &str, session: &str) -> anyhow::Result<Progress> {
+    if machine == own {
+        return progress(paths, session);
+    }
+    etd_on(paths, machine, &["move", "--status", session]).await
+}
+
+/// Prints the progress until the move ends.
+async fn follow(paths: &Paths, own: &str, machine: &str, session: &str) -> anyhow::Result<()> {
+    let (mut printed, mut failures) = (0, 0);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let p = match status(paths, own, machine, session).await {
+            Ok(p) => p,
+            Err(e) if failures >= 5 => return Err(e.context("the move goes on, but its state cannot be read")),
+            Err(_) => {
+                failures += 1;
+                continue;
+            }
+        };
+        failures = 0;
+        let last = p.lines.len().saturating_sub(usize::from(p.state == "failed"));
+        for line in p.lines.iter().take(last).skip(printed) {
+            println!("{line}");
+        }
+        printed = printed.max(last);
+        match p.state.as_str() {
+            "running" => {}
+            "done" => return Ok(()),
+            _ => bail!("{}", p.lines.last().map_or("the move failed", String::as_str)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_stop_at_the_prompt() {
+        let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(flags_of("claude --model opus -r abc --effort=high fix --model haiku"), words("--model opus --effort high"));
+        assert_eq!(flags_of("claude You work on --dangerously-skip-permissions"), words(""));
+        let all = flags_of("claude --dangerously-skip-permissions --model claude-opus-5-6[1m] --permission-mode bypassPermissions");
+        assert_eq!(all, words("--dangerously-skip-permissions --model claude-opus-5-6[1m] --permission-mode bypassPermissions"));
+        assert_eq!(flags_elsewhere(&all), words("--model claude-opus-5-6[1m]"));
+        assert_eq!(flags_elsewhere(&words("--permission-mode plan")), words("--permission-mode plan"));
+    }
+
+    #[test]
+    fn relocate_changes_the_field_and_not_the_text() {
+        let text = concat!(
+            r#"{"type":"user","message":"see \"cwd\":\"/a/etd\" in /a/etd","cwd":"/a/etd"}"#,
+            "\n",
+            r#"{"type":"assistant","cwd":"/a/etd/crates"}"#,
+            "\n",
+            r#"{"type":"user","cwd":"/a/etd-two"}"#,
+            "\n",
+            r#"{"type":"worktree-state","worktreeSession":{"worktreePath":"/a/etd"}}"#,
+            "\n",
+            r#"{"type":"mode"}"#,
+            "\n",
+        );
+        let want = concat!(
+            r#"{"type":"user","message":"see \"cwd\":\"/a/etd\" in /a/etd","cwd":"/b/x"}"#,
+            "\n",
+            r#"{"type":"assistant","cwd":"/b/x/crates"}"#,
+            "\n",
+            r#"{"type":"user","cwd":"/a/etd-two"}"#,
+            "\n",
+            r#"{"type":"mode"}"#,
+            "\n",
+        );
+        assert_eq!(relocate(text, Path::new("/a/etd"), Path::new("/b/x")).unwrap(), want);
+    }
+
+    #[test]
+    fn an_answer_counts_only_after_the_prompt() {
+        let old = r#"{"type":"assistant","message":{}}"#;
+        let ask = r#"{"type":"user","message":{"content":"moved (etd move 12)"}}"#;
+        let error = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"Usage limit"}]}}"#;
+        let marker = "(etd move 12)";
+        assert_eq!(answer_after(old, marker), None);
+        assert_eq!(answer_after(&[old, ask].join("\n"), marker), None);
+        assert_eq!(answer_after(&[ask, error].join("\n"), marker), Some(Err("Usage limit".into())));
+        assert_eq!(answer_after(&[ask, error, old].join("\n"), marker), Some(Ok(())));
+    }
+
+    #[test]
+    fn the_last_owner_of_a_transcript() {
+        let line = |org: &str| format!(r#"{{"type":"session-owner","accountUuid":"a","organizationUuid":"{org}","via":"login"}}"#);
+        assert_eq!(org_of(&[line("one"), line("two"), "{}".into()].join("\n")).as_deref(), Some("two"));
+        assert_eq!(org_of("{}"), None);
+    }
+}

@@ -42,7 +42,7 @@ pub fn hub(paths: &Paths) -> Option<String> {
     names.into_iter().next()
 }
 
-fn own_name(paths: &Paths, me: EndpointId) -> anyhow::Result<String> {
+pub(crate) fn own_name(paths: &Paths, me: EndpointId) -> anyhow::Result<String> {
     let signed = network::load(paths)?.context("no network yet")?;
     Ok(signed.network.member(&me).context("this machine is not in its network")?.name.to_string())
 }
@@ -367,7 +367,7 @@ pub async fn syncs(endpoint: Endpoint, paths: Paths, connections: Arc<Connection
 
 /// A shell script that ends this machine's manymux `session` (SIGHUP to
 /// its processes) and waits until it is gone. No such session: done.
-fn end_script(session: &str) -> String {
+pub(crate) fn end_script(session: &str) -> String {
     format!(
         "if mm kill {session} >/dev/null 2>&1; then\n\
          i=0\n\
@@ -1301,7 +1301,7 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
 
 /// Claude Code's own config file: `$CLAUDE_CONFIG_DIR/.claude.json`, else
 /// `~/.claude.json`.
-fn claude_config() -> Option<PathBuf> {
+pub(crate) fn claude_config() -> Option<PathBuf> {
     match std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()) {
         Some(dir) => Some(PathBuf::from(dir).join(".claude.json")),
         None => dirs::home_dir().map(|h| h.join(".claude.json")),
@@ -1314,7 +1314,7 @@ fn claude_config() -> Option<PathBuf> {
 /// 2026-12-18). `dir` is the owner's own checkout of the task's repository,
 /// or its worktree, so etd marks it trusted in `config` first. Everything
 /// else in the file stays; a file that is missing or not JSON is left alone.
-fn trust(config: &Path, dir: &Path) -> String {
+pub(crate) fn trust(config: &Path, dir: &Path) -> String {
     let key = dir.display().to_string();
     let Ok(text) = std::fs::read_to_string(config) else {
         return format!("{}: not there; Claude Code may ask to trust {key}", config.display());

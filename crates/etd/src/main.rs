@@ -60,6 +60,10 @@ usage:
                                one and gets its answer; `etd task help` for more
   etd repos [sync|fix]         keeps each repository level on all your machines: how far each
                                checkout is from origin; `etd repos help` for more
+  etd move [<machine>/]<session> <machine>
+                               a Claude Code session goes on on another machine after its current
+                               turn, in a new worktree there, with its commits, uncommitted
+                               changes and new files; the files on the old machine stay
   etd hook install|uninstall   Claude Code hooks that show the Board to each agent and report its
                                state (in ~/.claude/settings.json; other hooks stay)
   etd status [--json]         show the daemon's id, addresses, and connected members
@@ -527,6 +531,10 @@ async fn main() -> anyhow::Result<()> {
         [cmd @ ("board" | "task" | "tell" | "inbox" | "autopilot" | "machines" | "agent"), rest @ ..] => {
             etd::board::cli(&paths, cmd, rest).await
         }
+        ["move", rest @ ..] => etd::moves::cli(&paths, rest).await,
+        // Run by `etd move`, not by people: not in the usage text.
+        ["move-in", rest @ ..] => etd::moves::cli_in(&paths, rest).await,
+        ["move-out", rest @ ..] => etd::moves::cli_out(&paths, rest).await,
         ["repos", rest @ ..] => etd::repos::cli(&paths, rest).await,
         // Run by Claude Code: never an error, whatever happens.
         ["hook", "claude"] => {

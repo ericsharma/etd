@@ -193,7 +193,7 @@ impl State {
         self.endpoint.get().expect("set by serve")
     }
 
-    pub(crate) fn connections(&self) -> &Arc<local::Connections> {
+    pub fn connections(&self) -> &Arc<local::Connections> {
         &self.connections
     }
 
