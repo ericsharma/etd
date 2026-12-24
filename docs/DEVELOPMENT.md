@@ -23,6 +23,13 @@ The relay tests (`crates/etd/tests/relays.rs`, `crates/et-link/tests/relays.rs`)
 
 `cargo run --example agent_ls -- <id> [host]` lists a machine's manymux sessions through etd.
 
+## CI
+
+`.github/workflows/ci.yml` runs `cargo fmt --check`, clippy (warnings are errors) and all tests on Linux and macOS, at each push to main and on pull requests. A newer push stops the older run, so a commit can be without a result: use a later one.
+
+- Before you bump etd in nixos-config, check that CI is green for that commit on both platforms: `gh run list --workflow ci.yml --commit <full hash>`.
+- Bump etd in nixos-config only for a release, a fix needed live now, or a test on real machines; else leave a note on the task: "on main, goes with the next bump".
+
 ## Releases
 
 Push a `v*` tag. CI publishes `etd-<version>-<target>.tar.gz` (with `.sha256`) for aarch64 and x86_64, macOS and Linux. `install.sh` finds the newest release by itself.
