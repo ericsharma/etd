@@ -157,6 +157,7 @@ pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>,
     for m in signed.network.same_side_machines(me) {
         let (id, name, net) = (m.id, m.name.to_string(), net.clone());
         asks.spawn(async move {
+            let at = std::time::Instant::now();
             let asked = async {
                 let conn = net.connections.to(&net.endpoint, id).await?;
                 let (mut send, mut recv) = conn.open_bi().await?;
@@ -166,7 +167,7 @@ pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>,
             };
             match tokio::time::timeout(Duration::from_secs(10), asked).await {
                 Ok(Ok(Response::LogInfo { archive: true, paused })) => {
-                    Ok(Some(Archive::There { id, name, paused: paused.into_iter().collect() }))
+                    Ok(Some(Archive::There { id, name, paused: paused.into_iter().collect(), asked: at }))
                 }
                 // An archive that cannot open its store (`info`).
                 Ok(Ok(Response::Error(e))) => Err((name, e)),

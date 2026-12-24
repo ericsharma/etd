@@ -47,8 +47,8 @@ pub enum Archive {
     /// This machine is an archive. `appended` wakes its `LogRead` followers.
     Here { store: Arc<Mutex<Store>>, appended: Arc<Notify> },
     /// Another machine of the network. `paused`: this machine's manymux
-    /// sessions it does not record.
-    There { id: EndpointId, name: String, paused: HashSet<String> },
+    /// sessions it does not record, as it said when it was asked at `asked`.
+    There { id: EndpointId, name: String, paused: HashSet<String>, asked: Instant },
 }
 
 impl Archive {
@@ -170,6 +170,55 @@ struct Tracked {
     /// By archive name.
     sent: HashMap<String, Sent>,
     gone_since: Option<Instant>,
+    /// The names its manymux session had before a rename, oldest first.
+    before: Vec<String>,
+    /// Per archive on another machine: what it knows of `before`.
+    told: HashMap<String, Told>,
+}
+
+/// An archive learns a new name with the first append under it, and takes
+/// "do not record" along to it; its list says so from the next `LogInfo` on.
+#[derive(Debug, Default)]
+struct Told {
+    /// Its list is newer than the change of this many names.
+    done: usize,
+    /// It was told the name after so many changes, at this time.
+    sent: Option<(usize, Instant)>,
+}
+
+impl Tracked {
+    fn new(path: PathBuf, key: String, meta: LogMeta, gone_since: Option<Instant>) -> Self {
+        Self { path, key, retired: None, meta, sent: HashMap::new(), gone_since, before: Vec::new(), told: HashMap::new() }
+    }
+
+    /// `archive` does not record this session, or did not under a name whose
+    /// change its list does not show yet: until then nothing may leave this
+    /// machine (Board #164).
+    fn paused(&mut self, archive: &Archive, here: &HashSet<String>) -> bool {
+        if archive.paused(&self.meta.mm_session, here) {
+            return true;
+        }
+        let Archive::There { name, paused, asked, .. } = archive else { return false };
+        if self.before.is_empty() {
+            return false;
+        }
+        let told = self.told.entry(name.clone()).or_default();
+        if let Some((names, at)) = told.sent {
+            if *asked > at {
+                *told = Told { done: names, sent: None };
+            }
+        }
+        self.before[told.done..].iter().any(|old| paused.contains(old))
+    }
+
+    /// `archive` has the present name.
+    fn told(&mut self, archive: &str) {
+        let names = self.before.len();
+        let told = self.told.entry(archive.to_string()).or_default();
+        if names > told.done && told.sent.is_none_or(|(n, _)| n < names) {
+            told.sent = Some((names, Instant::now()));
+        }
+    }
 }
 
 /// For `etd logbook` (`logbook-status.json`).
@@ -284,9 +333,9 @@ impl Capture {
             for archive in archives {
                 synced &= self.sync(&id, archive, net, here_paused).await;
             }
-            let tracked = &self.tracked[&id];
+            let tracked = self.tracked.get_mut(&id).expect("a tracked id");
             let size = fs::metadata(&tracked.path).map(|m| m.len()).unwrap_or(0);
-            let paused = archives.iter().any(|a| a.paused(&tracked.meta.mm_session, here_paused));
+            let paused = archives.iter().any(|a| tracked.paused(a, here_paused));
             statuses.push(TranscriptStatus {
                 session_id: id.clone(),
                 mm_session: tracked.meta.mm_session.clone(),
@@ -317,6 +366,7 @@ impl Capture {
                 if self.last.get(&old) == Some(&agent.session_id) {
                     self.last.remove(&old);
                 }
+                tracked.before.push(old);
                 self.last.insert(mm_session, agent.session_id);
             }
             return;
@@ -347,17 +397,13 @@ impl Capture {
                 info!("logbook: {} goes on from {earlier}: sending that too", agent.session_id);
                 let meta = LogMeta { status: "gone".into(), ..meta.clone() };
                 let key = self.key_of(&earlier);
-                self.tracked.insert(
-                    earlier.clone(),
-                    Tracked { path, key, retired: None, meta, sent: HashMap::new(), gone_since: Some(Instant::now()) },
-                );
+                self.tracked.insert(earlier.clone(), Tracked::new(path, key, meta, Some(Instant::now())));
             }
             previous = Some(earlier);
         }
         let meta = LogMeta { previous, ..meta };
         let key = self.key_of(&agent.session_id);
-        self.tracked
-            .insert(agent.session_id, Tracked { path: agent.transcript, key, retired: None, meta, sent: HashMap::new(), gone_since: None });
+        self.tracked.insert(agent.session_id, Tracked::new(agent.transcript, key, meta, None));
     }
 
     /// The transcript `agent` goes on from, from its command line.
@@ -383,8 +429,11 @@ impl Capture {
             return false;
         }
         let tracked = self.tracked.get_mut(id).expect("a tracked id");
-        let paused = archive.paused(&tracked.meta.mm_session, here_paused);
+        let paused = tracked.paused(archive, here_paused);
         let result = sync_one(tracked, &name, archive, net, paused).await;
+        if matches!(result, Ok(Some(_))) {
+            tracked.told(&name);
+        }
         match result {
             Ok(Some(done)) => done,
             Ok(None) => {
@@ -546,6 +595,35 @@ async fn git_facts(env: &Env, cwd: &str) -> (Option<String>, Option<String>) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Board #164.
+    #[test]
+    fn a_renamed_session_stays_paused_until_the_archive_lists_its_new_name() {
+        let meta = LogMeta { mm_session: "claude".into(), ..Default::default() };
+        let mut tracked = Tracked::new("t".into(), "id".into(), meta, None);
+        let start = Instant::now();
+        let list = |names: &[&str], asked: Instant| Archive::There {
+            id: iroh::SecretKey::from_bytes(&[1; 32]).public(),
+            name: "trigkey".into(),
+            paused: names.iter().map(|n| n.to_string()).collect(),
+            asked,
+        };
+        let here = HashSet::new();
+        let old = list(&["claude"], start);
+        assert!(tracked.paused(&old, &here));
+        assert!(!tracked.paused(&list(&[], start), &here));
+        // Renamed: the list that the source has knows only the old name.
+        tracked.before.push(std::mem::replace(&mut tracked.meta.mm_session, "guide".into()));
+        assert!(tracked.paused(&old, &here), "not told yet");
+        tracked.told("trigkey");
+        assert!(tracked.paused(&old, &here), "told, but this list is older");
+        // The next list decides: paused under the new name, or not any more.
+        let later = Instant::now() + Duration::from_secs(60);
+        assert!(tracked.paused(&list(&["claude", "guide"], later), &here));
+        assert!(!tracked.paused(&list(&["claude"], later), &here), "the owner records it again");
+        tracked.told("trigkey");
+        assert!(!tracked.paused(&list(&["claude"], later), &here), "and it stays so");
+    }
 
     #[test]
     fn ps_output_and_owners() {

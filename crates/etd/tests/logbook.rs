@@ -157,7 +157,12 @@ async fn transcripts_go_to_the_archive() {
     // "Do not record" this session: the lines stay on gmktec; a gap line
     // says how much is missing; recording goes on after it.
     let Archive::There { id: trigkey_id, name, .. } = &archives[0] else { panic!("an archive on another machine") };
-    let paused = vec![Archive::There { id: *trigkey_id, name: name.clone(), paused: ["claude".to_string()].into() }];
+    let paused = vec![Archive::There {
+        id: *trigkey_id,
+        name: name.clone(),
+        paused: ["claude".to_string()].into(),
+        asked: std::time::Instant::now(),
+    }];
     append(&transcript, "{\"secret\":\"hunter2\"}\n");
     capture.tick(&sessions, &paused, &net, &none_paused).await;
     let text = archived(&trigkey, id);
