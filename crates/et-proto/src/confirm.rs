@@ -110,11 +110,12 @@ impl Board {
     }
 
     /// Waits for the owner's Confirm when it comes from a shell: an owner-only
-    /// change, or one that takes a delivered task out of review.
+    /// change, or one that takes a delivered task out of review. A claim does
+    /// too: after it, `done` would skip the review (Board #147).
     pub fn needs_confirm(&self, op: &Op) -> bool {
         op.owner_only()
             || matches!(op, Op::Change { id, change }
-                if change.moves() && self.tasks.iter().any(|t| t.id == *id && matches!(t.status, Status::Review { .. })))
+                if (change.moves() || *change == Change::Claim) && self.tasks.iter().any(|t| t.id == *id && matches!(t.status, Status::Review { .. })))
     }
 
     /// What an op that waits for Confirm does, in words.
@@ -155,6 +156,7 @@ impl Board {
                 Change::Block { why } => format!("block {}: {}", self.named(*id), short(why, 80)),
                 Change::Reopen => format!("reopen {} without your review", self.named(*id)),
                 Change::Give { to } => format!("give {} to {to}", self.named(*id)),
+                Change::Claim => format!("claim {} for you without your review", self.named(*id)),
                 other => format!("{other:?} {}", self.named(*id)),
             },
             other => format!("{other:?}"),
@@ -275,11 +277,15 @@ mod tests {
         let mut board = board_with_task();
         let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
         assert!(!board.needs_confirm(&done), "an open task");
+        assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Claim }), "an open task");
         for change in [Change::Claim, Change::Deliver { note: "abc1234".into() }] {
             board.apply(Ask { by: owner(), op: Op::Change { id: 1, change } }, "trigkey", 200);
         }
         assert_eq!(board.tasks[0].status.word(), "review");
         assert!(board.needs_confirm(&done));
+        let claim = Op::Change { id: 1, change: Change::Claim };
+        assert!(board.needs_confirm(&claim), "claim, then done, would skip the review");
+        assert_eq!(board.what(&claim, "gmktec"), "claim #1 Fix it for you without your review");
         assert!(board.needs_confirm(&Op::Change { id: 1, change: Change::Accept }));
         assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Note { text: "x".into() } }));
         assert_eq!(board.what(&done, "gmktec"), "mark #1 Fix it done without your review");
