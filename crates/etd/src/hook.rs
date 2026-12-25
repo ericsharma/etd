@@ -1298,7 +1298,11 @@ mod tests {
     async fn a_slow_git_status_counts_as_changes() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!has_changes(dir.path(), Duration::from_secs(20)).await, "no repository");
-        assert!(has_changes(dir.path(), Duration::ZERO).await, "not known in time");
+        // A `git status` that never ends: it waits for a writer of HEAD.
+        let git = dir.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(git.join("HEAD")).status().unwrap().success());
+        assert!(has_changes(dir.path(), Duration::from_millis(200)).await, "not known in time");
     }
 
     /// Board #236: a text with a `- from you` line of its own is one message.
