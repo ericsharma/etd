@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use et_proto::{read_frame, write_frame, Request, Response};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -326,7 +326,16 @@ pub(crate) async fn handle(state: &State, host: String, port: u16, mut send: Sen
 /// Copies bytes both ways between `tcp` and an etd stream until either side
 /// closes, or neither sends anything for `IDLE`. Used on both ends of a LAN
 /// connection: here (to the LAN target) and by `etd proxy` (to the browser).
-pub(crate) async fn pump(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream, label: &str) {
+pub(crate) async fn pump(tcp: TcpStream, send: SendStream, recv: RecvStream, label: &str) {
+    pump_until_idle(tcp, send, recv, label, IDLE).await
+}
+
+/// `pump` for any stream, with its own idle time (in whole seconds).
+pub(crate) async fn pump_until_idle<W, R>(tcp: TcpStream, mut send: W, mut recv: R, label: &str, idle_time: Duration)
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     // Seconds since `start`: a change of the clock neither closes a connection
     // nor keeps it open.
@@ -336,7 +345,7 @@ pub(crate) async fn pump(tcp: TcpStream, mut send: SendStream, mut recv: RecvStr
         let last = last.clone();
         async move {
             let mut buf = vec![0u8; 16 * 1024];
-            while let Ok(Some(n)) = recv.read(&mut buf).await {
+            while let Ok(n @ 1..) = recv.read(&mut buf).await {
                 last.store(start.elapsed().as_secs(), Ordering::Relaxed);
                 if tcp_write.write_all(&buf[..n]).await.is_err() {
                     return;
@@ -360,13 +369,13 @@ pub(crate) async fn pump(tcp: TcpStream, mut send: SendStream, mut recv: RecvStr
                     }
                 }
             }
-            let _ = send.finish();
+            let _ = send.shutdown().await;
         }
     };
     let idle = async {
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if start.elapsed().as_secs().saturating_sub(last.load(Ordering::Relaxed)) >= IDLE.as_secs() {
+            tokio::time::sleep(idle_time.min(Duration::from_secs(30))).await;
+            if start.elapsed().as_secs().saturating_sub(last.load(Ordering::Relaxed)) >= idle_time.as_secs() {
                 return;
             }
         }

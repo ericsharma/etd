@@ -185,7 +185,7 @@
                 type = lib.types.nullOr lib.types.str;
                 default = null;
                 example = "127.0.0.1:8080";
-                description = "Run `etd proxy` here (ETD_PROXY): this machine's browser reaches the LAN of `via` through it. Null: off.";
+                description = "Run `etd proxy` here (ETD_PROXY): this machine's browser reaches the LAN of `via` through it. A loopback address. Null: off.";
               };
               via = lib.mkOption {
                 type = lib.types.str;

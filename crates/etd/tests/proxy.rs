@@ -93,6 +93,19 @@ async fn a_browser_reaches_a_lan_page_through_the_proxy() {
     let got = ask(at, &format!("GET http://127.0.0.1:{web}/hello?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n")).await;
     assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("/hello?x=1"), "{got}");
 
+    // A query without a path, and the scheme of the password in small letters.
+    let small = auth.replace("Basic", "basic");
+    let got = ask(at, &format!("GET http://127.0.0.1:{web}?x=1 HTTP/1.1\r\nHost: x\r\n{small}\r\n")).await;
+    assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("/?x=1"), "{got}");
+    // A line hidden in the request, and a host behind another's name.
+    for bad in [
+        format!("GET http://127.0.0.1:{web}/a HTTP/1.1\r\nX: 1\nY: 2\r\n{auth}\r\n"),
+        format!("GET http://seerr.local:80@127.0.0.1:{web}/ HTTP/1.1\r\n{auth}\r\n"),
+    ] {
+        let refused = ask(at, &bad).await;
+        assert!(refused.starts_with("HTTP/1.1 400"), "{bad:?}: {refused}");
+    }
+
     // CONNECT (what https uses): a tunnel, then anything through it.
     let mut tcp = TcpStream::connect(at).await.unwrap();
     tcp.write_all(format!("CONNECT 127.0.0.1:{web} HTTP/1.1\r\n{auth}\r\n").as_bytes()).await.unwrap();
