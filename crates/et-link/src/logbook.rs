@@ -4,11 +4,11 @@
 //! an archive (`NetworkInfo.archive`, first name).
 use std::sync::Arc;
 
-use et_proto::{read_frame, write_frame, Request, Response};
-use iroh::endpoint::{RecvStream, SendStream};
+use et_proto::{read_frame, Request, Response};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::sync::{watch, Mutex};
 
-use crate::{closed, no_answer, stream_error, unexpected, Delivered, LinkError, RemoteHost, SendProgress};
+use crate::{eof, stream_error, unexpected, Delivered, LinkError, RemoteHost, SendProgress};
 
 /// A transcript: its machine and the agent's session id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
@@ -107,6 +107,7 @@ fn lines(bytes: &[u8]) -> Vec<String> {
 /// A followed transcript: the stored bytes first, then live.
 #[derive(uniffi::Object)]
 pub struct LogStream {
+    conn: Connection,
     send: std::sync::Mutex<Option<SendStream>>,
     recv: Mutex<RecvStream>,
     /// Set by `close`; it wakes a `next` that waits.
@@ -149,7 +150,7 @@ impl LogStream {
             Some(Response::LogChunk { offset, bytes, live }) => Ok(LogChunk { offset, lines: lines(&bytes), live }),
             Some(Response::Error(message)) => Err(LinkError::Remote { message }),
             Some(other) => Err(unexpected(other)),
-            None => Err(LinkError::Closed { message: "log stream ended".into() }),
+            None => Err(eof(&self.conn, LinkError::Closed { message: "log stream ended".into() })),
         }
     }
 }
@@ -167,10 +168,13 @@ impl RemoteHost {
 
     /// Follows a transcript from byte `from` of the archive's copy.
     pub async fn logbook_follow(&self, key: LogKey, from: u64) -> Result<Arc<LogStream>, LinkError> {
-        let (mut send, recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        let request = Request::LogRead { machine: key.machine, session_id: key.session_id, from };
-        write_frame(&mut send, &request).await.map_err(stream_error)?;
-        Ok(Arc::new(LogStream { send: std::sync::Mutex::new(Some(send)), recv: Mutex::new(recv), closed: watch::Sender::new(false) }))
+        let (send, recv) = self.open(&Request::LogRead { machine: key.machine, session_id: key.session_id, from }).await?;
+        Ok(Arc::new(LogStream {
+            conn: self.conn.clone(),
+            send: std::sync::Mutex::new(Some(send)),
+            recv: Mutex::new(recv),
+            closed: watch::Sender::new(false),
+        }))
     }
 
     /// Records a manymux session of `machine`, or not ("do not record").
@@ -185,16 +189,13 @@ impl RemoteHost {
     /// The §4.4 JSON plus "id" and "taken": the last report, or with
     /// `refresh` a new one ("id": null before the first).
     pub async fn report(&self, refresh: bool, progress: Arc<dyn ReportProgress>) -> Result<String, LinkError> {
-        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut send, &Request::Report { refresh }).await.map_err(stream_error)?;
-        send.finish().map_err(|e| LinkError::Closed { message: e.to_string() })?;
+        let mut recv = self.ask(&Request::Report { refresh }).await?;
         loop {
-            match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
-                Some(Response::ReportProgress { stage, done, total }) => progress.on_progress(stage, done, total),
-                Some(Response::Report { json }) => return Ok(json),
-                Some(Response::Error(message)) => return Err(LinkError::Remote { message }),
-                Some(other) => return Err(unexpected(other)),
-                None => return Err(no_answer()),
+            match self.next_answer(&mut recv).await? {
+                Response::ReportProgress { stage, done, total } => progress.on_progress(stage, done, total),
+                Response::Report { json } => return Ok(json),
+                Response::Error(message) => return Err(LinkError::Remote { message }),
+                other => return Err(unexpected(other)),
             }
         }
     }
@@ -221,16 +222,13 @@ impl RemoteHost {
     /// PLAN-logbook-v2 §4.3: the meta agent's last findings, or with
     /// `refresh` a new run (JSON).
     pub async fn meta(&self, refresh: bool, progress: Arc<dyn ReportProgress>) -> Result<String, LinkError> {
-        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut send, &Request::Meta { refresh }).await.map_err(stream_error)?;
-        send.finish().map_err(|e| LinkError::Closed { message: e.to_string() })?;
+        let mut recv = self.ask(&Request::Meta { refresh }).await?;
         loop {
-            match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
-                Some(Response::ReportProgress { stage, done, total }) => progress.on_progress(stage, done, total),
-                Some(Response::Meta { json }) => return Ok(json),
-                Some(Response::Error(message)) => return Err(LinkError::Remote { message }),
-                Some(other) => return Err(unexpected(other)),
-                None => return Err(no_answer()),
+            match self.next_answer(&mut recv).await? {
+                Response::ReportProgress { stage, done, total } => progress.on_progress(stage, done, total),
+                Response::Meta { json } => return Ok(json),
+                Response::Error(message) => return Err(LinkError::Remote { message }),
+                other => return Err(unexpected(other)),
             }
         }
     }
@@ -271,16 +269,13 @@ impl RemoteHost {
             }
             LogSelection::Finding { run_id, finding_id } => et_proto::logbook::LogSelection::Finding { run_id, finding_id },
         };
-        let (mut up, mut down) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut up, &Request::LogSend { selection, to, session }).await.map_err(stream_error)?;
-        up.finish().map_err(|e| LinkError::Closed { message: e.to_string() })?;
+        let mut down = self.ask(&Request::LogSend { selection, to, session }).await?;
         loop {
-            match read_frame::<Response>(&mut down).await.map_err(stream_error)? {
-                Some(Response::Progress { done, total }) => progress.on_progress(done, total),
-                Some(Response::Delivered { paths, typed }) => return Ok(Delivered { paths, typed }),
-                Some(Response::Error(message)) => return Err(LinkError::Remote { message }),
-                Some(other) => return Err(unexpected(other)),
-                None => return Err(no_answer()),
+            match self.next_answer(&mut down).await? {
+                Response::Progress { done, total } => progress.on_progress(done, total),
+                Response::Delivered { paths, typed } => return Ok(Delivered { paths, typed }),
+                Response::Error(message) => return Err(LinkError::Remote { message }),
+                other => return Err(unexpected(other)),
             }
         }
     }

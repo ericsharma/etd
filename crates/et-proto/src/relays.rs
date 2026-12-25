@@ -34,6 +34,12 @@ pub fn is_n0(url: &RelayUrl) -> bool {
     url.host_str().is_some_and(is_n0_host)
 }
 
+/// True for a relay this program can use as an own one: over HTTP(S) (plain
+/// HTTP for a test relay), and not n0's.
+pub fn is_own(url: &RelayUrl) -> bool {
+    matches!(url.scheme(), "http" | "https") && !is_n0(url)
+}
+
 /// Relay URLs from a setting: separated by commas or white space. Empty:
 /// none (n0's). A URL of n0's own is refused: with it, n0 would be used
 /// without its address lookup, which is neither mode.

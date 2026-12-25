@@ -4,12 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use et_link::Link;
+use et_link::{Link, LinkError};
 use et_proto::network::Kind;
-use et_proto::ALPN;
+use et_proto::{Ticket, ALPN};
 use etd::config::Paths;
 use etd::{network, pair, server};
-use iroh::{Endpoint, RelayUrl, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey};
 
 #[path = "../../etd/tests/support/relay.rs"]
 mod relay;
@@ -83,6 +83,54 @@ async fn first_pairing_moves_the_link_to_the_machines_relay() {
     assert!(!endpoint.address_lookup().unwrap().is_empty(), "n0's lookup stays: members on n0's are still found");
     let host = link.connect(paired.endpoint_id, paired.relay_url).await.unwrap();
     assert!(host.ping().await.unwrap() >= 0.0);
+}
+
+/// A link that is scanned but does not pair changes nothing: the app saves
+/// `relays()`, so a bad one would cut it off from its own network (Board #260).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_pairing_keeps_the_relays() {
+    let (ours, theirs) = (Relay::start().await, Relay::start().await);
+    let dns = Dns::default();
+    let dir = tempfile::tempdir().unwrap();
+    let m = Machine::start("trigkey", &dir, SecretKey::generate(), std::slice::from_ref(&theirs.url), &dns).await;
+    // By its relay alone: one that is not in the link's relay map.
+    let mut good = Ticket::from_url(&m.invite(Kind::Device)).unwrap();
+    good.addr = EndpointAddr::new(m.endpoint.id()).with_relay_url(theirs.url.clone());
+
+    let ours = vec![ours.url.clone()];
+    let endpoint = builder(&ours, &dns).secret_key(SecretKey::generate()).bind().await.unwrap();
+    let link = Link::from_endpoint_with(endpoint, ours.clone());
+    let kept = vec![ours[0].to_string()];
+    let pair = |ticket: &Ticket, limit: u64| {
+        let (link, url) = (link.clone(), ticket.to_url().unwrap());
+        async move { tokio::time::timeout(Duration::from_secs(limit), link.pair(url, "iPhone".into())).await }
+    };
+    // At its relay: until then a dial by relay alone waits.
+    m.endpoint.online().await;
+
+    // Expired: refused here, and the machine hears nothing of it.
+    let expired = pair(&Ticket { expires: now() - 120, ..good.clone() }, 20).await.unwrap();
+    assert!(matches!(&expired, Err(LinkError::PairingRefused { message }) if message.contains("expired")), "{expired:?}");
+    assert_eq!(link.relays().await, kept);
+    // Used, or made up.
+    let refused = pair(&Ticket { secret: [7; 32], ..good.clone() }, 20).await.unwrap();
+    assert!(matches!(refused, Err(LinkError::PairingRefused { .. })), "{refused:?}");
+    assert_eq!(link.relays().await, kept);
+    // A machine that is not there: no answer yet, or `Unreachable`.
+    let nobody = EndpointAddr::new(SecretKey::generate().public()).with_relay_url("http://127.0.0.1:9".parse().unwrap());
+    let unreachable = pair(&Ticket { addr: nobody, ..good.clone() }, 3).await;
+    assert!(!matches!(unreachable, Ok(Ok(_))), "{unreachable:?}");
+    assert_eq!(link.relays().await, kept);
+
+    // The good one still works, and now the link moves.
+    let paired = pair(&good, 20).await.unwrap().unwrap();
+    assert_eq!(link.relays().await, vec![theirs.url.to_string()]);
+    let host = link.connect(paired.endpoint_id, paired.relay_url).await.unwrap();
+    assert!(host.ping().await.unwrap() >= 0.0);
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
 /// The app's later starts (`Link::start` with the saved relays): pair, list

@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use et_proto::{read_frame, write_frame, ControlFrame, Request, Response};
+use et_proto::{read_frame, ControlFrame, Request, Response};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use manymux::proto::{self as mp, tag, FrameReader};
 use serde::Serialize;
@@ -20,7 +20,7 @@ use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::task::AbortHandle;
 
-use crate::{closed, eof, stream_error, unexpected, ExecResult, LinkError, RemoteHost};
+use crate::{closed, stream_error, unexpected, ExecResult, LinkError, RemoteHost};
 
 /// Bytes kept in the pipe between the iroh stream and the frame reader.
 const PIPE: usize = 256 * 1024;
@@ -172,12 +172,10 @@ async fn put(send: &mut SendStream, tag: u8, body: &[u8]) -> Result<(), LinkErro
 
 impl Agent {
     async fn open(host: &RemoteHost, machine: Option<String>) -> Result<Self, LinkError> {
-        let (mut send, mut recv) = host.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut send, &Request::Agent { host: machine }).await.map_err(stream_error)?;
-        match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
-            Some(Response::AgentStarted) => {}
-            Some(other) => return Err(unexpected(other)),
-            None => return Err(eof(&host.conn, LinkError::Protocol { message: "no answer to Agent".into() })),
+        let (send, mut recv) = host.open(&Request::Agent { host: machine }).await?;
+        match host.next_answer(&mut recv).await? {
+            Response::AgentStarted => {}
+            other => return Err(unexpected(other)),
         }
         let (mut pipe, reader) = tokio::io::duplex(PIPE);
         let end = Arc::new(std::sync::Mutex::new(None));

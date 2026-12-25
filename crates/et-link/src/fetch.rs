@@ -14,7 +14,7 @@ use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, ChunkRangesSeq, GetReque
 use iroh_blobs::{Hash, HashAndFormat};
 use n0_future::StreamExt;
 
-use crate::{closed, invalid, stream_error, LinkError, SendProgress};
+use crate::{closed, eof, invalid, stream_error, LinkError, SendProgress};
 
 /// A fetch must leave this much free on the disk. Less than etd's: a phone is
 /// often nearly full, and iOS frees more when it has to.
@@ -97,8 +97,8 @@ async fn get(
         match fetch.next().await {
             Some(GetProgressItem::Progress(done)) => progress(done),
             Some(GetProgressItem::Done(_)) => return Ok(()),
-            Some(GetProgressItem::Error(e)) => return Err(LinkError::Closed { message: format!("fetch: {e}") }),
-            None => return Err(LinkError::Closed { message: "fetch ended".into() }),
+            Some(GetProgressItem::Error(e)) => return Err(eof(conn, LinkError::Closed { message: format!("fetch: {e}") })),
+            None => return Err(eof(conn, LinkError::Closed { message: "fetch ended".into() })),
         }
     }
 }

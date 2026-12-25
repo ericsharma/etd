@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use et_proto::files::{Files, GC_EVERY};
 use et_proto::relays;
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, Ticket, ALPN};
-use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, WriteError};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey};
 use tokio::sync::Mutex;
 
@@ -31,6 +31,9 @@ uniffi::setup_scaffolding!();
 
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Seconds after its end in which an invite is still tried: this device's
+/// clock may be ahead, and the machine decides by its own.
+const CLOCK_SKEW: u64 = 60;
 
 #[derive(Debug, Clone, uniffi::Error)]
 pub enum LinkError {
@@ -89,23 +92,42 @@ fn eof(conn: &Connection, or: LinkError) -> LinkError {
     conn.close_reason().map(|e| closed(&e)).unwrap_or(or)
 }
 
-/// An anyhow error from et-proto framing: a closed connection if it was one.
-fn stream_error(e: anyhow::Error) -> LinkError {
-    for cause in e.chain() {
-        if let Some(c) = cause.downcast_ref::<ConnectionError>() {
-            return closed(c);
-        }
-        if let Some(iroh::endpoint::ReadError::ConnectionLost(c)) = cause.downcast_ref() {
-            return closed(c);
-        }
-        if let Some(iroh::endpoint::WriteError::ConnectionLost(c)) = cause.downcast_ref() {
-            return closed(c);
-        }
-        if let Some(iroh::endpoint::ReadExactError::ReadError(iroh::endpoint::ReadError::ConnectionLost(c))) = cause.downcast_ref() {
-            return closed(c);
-        }
+/// What a stream's own error says, if `e` is one. The connection's end is the
+/// reason etd gave. A stream that broke alone (reset, stopped, or cut off
+/// inside a frame) is `Closed` too: the same request may work again.
+fn stream_end(e: &(dyn std::error::Error + 'static)) -> Option<LinkError> {
+    use iroh::endpoint::{ReadError, ReadExactError, WriteError};
+    if let Some(e) = e.downcast_ref::<ConnectionError>() {
+        return Some(closed(e));
     }
-    LinkError::Protocol { message: format!("{e:#}") }
+    if let Some(e) = e.downcast_ref::<std::io::Error>() {
+        let cut_off = e.kind() == std::io::ErrorKind::UnexpectedEof;
+        // What an `io::Error` holds is not in its chain.
+        let inner = e.get_ref().and_then(|e| stream_end(e));
+        return inner.or(cut_off.then(|| LinkError::Closed { message: "the stream was cut off".into() }));
+    }
+    let read = match e.downcast_ref() {
+        Some(ReadExactError::ReadError(e)) => Some(e),
+        Some(e @ ReadExactError::FinishedEarly(_)) => return Some(LinkError::Closed { message: e.to_string() }),
+        None => e.downcast_ref(),
+    };
+    match (read, e.downcast_ref()) {
+        (Some(ReadError::ConnectionLost(e)), _) | (_, Some(WriteError::ConnectionLost(e))) => Some(closed(e)),
+        (Some(e), _) => Some(LinkError::Closed { message: e.to_string() }),
+        (_, Some(e)) => Some(LinkError::Closed { message: e.to_string() }),
+        (None, None) => None,
+    }
+}
+
+/// An anyhow error from et-proto framing: what the stream said, else a frame
+/// that cannot be read.
+fn stream_error(e: anyhow::Error) -> LinkError {
+    e.chain().find_map(stream_end).unwrap_or_else(|| LinkError::Protocol { message: format!("{e:#}") })
+}
+
+/// Unix seconds.
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// A new 32-byte device key. Keep it in the Keychain (this device only).
@@ -178,7 +200,16 @@ impl Shared {
     /// (a failover puts them back while none of ours answers); n0's address
     /// lookup stays, so members still on n0's are found by id. Back to n0's
     /// takes a new `Link::start` with no relays.
-    async fn adopt(&self, wanted: Vec<RelayUrl>) {
+    ///
+    /// Only relays that `start` takes: the app saves these.
+    async fn adopt(&self, wanted: impl IntoIterator<Item = RelayUrl>) {
+        let mut list = Vec::new();
+        for url in wanted {
+            if relays::is_own(&url) && !list.contains(&url) {
+                list.push(url);
+            }
+        }
+        let wanted = list;
         if wanted.is_empty() {
             return;
         }
@@ -226,11 +257,6 @@ impl Shared {
     }
 }
 
-/// A ticket's own relays: none if they are n0's.
-fn own_relays(addr: &EndpointAddr) -> Vec<RelayUrl> {
-    addr.relay_urls().filter(|u| !relays::is_n0(u)).cloned().collect()
-}
-
 fn parse_relays(relays: Vec<String>) -> Result<Vec<RelayUrl>, LinkError> {
     relays::parse(&relays.join(",")).map_err(invalid)
 }
@@ -272,15 +298,23 @@ impl Link {
     }
 
     /// Pairs with the machine in an `et://pair` link. The returned host can
-    /// be used at once.
+    /// be used at once. A link that does not pair (expired, used, a machine
+    /// that is not there) changes nothing here.
     pub async fn pair(&self, url: String, device_name: String) -> Result<Paired, LinkError> {
         let ticket = Ticket::from_url(&url).map_err(invalid)?;
         let relay_url = ticket.addr.relay_urls().next().map(|u| u.to_string());
-        // A machine on its own relays: use them, and stop using n0's.
-        self.shared.adopt(own_relays(&ticket.addr)).await;
+        if ticket.expires.saturating_add(CLOCK_SKEW) < now() {
+            return Err(LinkError::PairingRefused { message: "this invite has expired; run `etd invite` again".into() });
+        }
+        // The machine's own relay is dialled also while it is not in the
+        // endpoint's relay map.
         let host = self.dial(ticket.addr.clone()).await?;
         match host.call(Request::Pair { secret: ticket.secret, device_name }).await? {
-            Response::Paired { host_name } => Ok(Paired { host_name, endpoint_id: ticket.addr.id.to_string(), relay_url }),
+            Response::Paired { host_name } => {
+                // A machine on its own relays: use them, and stop using n0's.
+                self.shared.adopt(ticket.addr.relay_urls().cloned()).await;
+                Ok(Paired { host_name, endpoint_id: ticket.addr.id.to_string(), relay_url })
+            }
             Response::Rejected(message) => Err(LinkError::PairingRefused { message }),
             other => Err(unexpected(other)),
         }
@@ -477,7 +511,7 @@ async fn files() -> Result<Arc<Files>, LinkError> {
 /// One connection to one machine's etd.
 #[derive(uniffi::Object)]
 pub struct RemoteHost {
-    conn: iroh::endpoint::Connection,
+    conn: Connection,
     shared: Arc<Shared>,
 }
 
@@ -517,14 +551,17 @@ impl RemoteHost {
     /// Writes `data` to `path` (absolute or `~/…`, inside home). Returns the
     /// absolute path written.
     pub async fn upload(&self, path: String, data: Vec<u8>) -> Result<String, LinkError> {
-        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut send, &Request::Upload { path, len: data.len() as u64 }).await.map_err(stream_error)?;
-        send.write_all(&data).await.map_err(|e| stream_error(e.into()))?;
-        send.finish().map_err(|e| LinkError::Closed { message: e.to_string() })?;
-        match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
-            Some(Response::Uploaded { path }) => Ok(path),
-            Some(other) => Err(unexpected(other)),
-            None => Err(no_answer()),
+        let (mut send, mut recv) = self.open(&Request::Upload { path, len: data.len() as u64 }).await?;
+        match send.write_all(&data).await {
+            // Refused before its end (too large, outside home): the answer
+            // says why.
+            Ok(()) | Err(WriteError::Stopped(_)) => {}
+            Err(e) => return Err(stream_error(e.into())),
+        }
+        let _ = send.finish();
+        match self.next_answer(&mut recv).await? {
+            Response::Uploaded { path } => Ok(path),
+            other => Err(unexpected(other)),
         }
     }
 
@@ -534,12 +571,12 @@ impl RemoteHost {
             ControlTarget::Attach { name } => et_proto::Target::Attach(name),
             ControlTarget::AttachOrCreate { name } => et_proto::Target::AttachOrCreate(name),
         };
-        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut send, &Request::Control { target }).await.map_err(stream_error)?;
-        match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
-            Some(Response::ControlStarted) => Ok(Arc::new(ControlStream { send: Mutex::new(Some(send)), recv: Mutex::new(recv) })),
-            Some(other) => Err(unexpected(other)),
-            None => Err(no_answer()),
+        let (send, mut recv) = self.open(&Request::Control { target }).await?;
+        match self.next_answer(&mut recv).await? {
+            Response::ControlStarted => {
+                Ok(Arc::new(ControlStream { conn: self.conn.clone(), send: Mutex::new(Some(send)), recv: Mutex::new(recv) }))
+            }
+            other => Err(unexpected(other)),
         }
     }
 
@@ -548,12 +585,10 @@ impl RemoteHost {
     /// forwarding is off there, or `ETD_FORWARD` does not allow the target,
     /// or the connection failed. An etd older than 0.0.28 drops the stream.
     pub async fn connect_lan(&self, host: String, port: u16) -> Result<Arc<LanStream>, LinkError> {
-        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut send, &Request::Connect { host, port }).await.map_err(stream_error)?;
-        match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
-            Some(Response::Connected) => Ok(Arc::new(LanStream { send: Mutex::new(Some(send)), recv: Mutex::new(recv) })),
-            Some(other) => Err(unexpected(other)),
-            None => Err(no_answer()),
+        let (send, mut recv) = self.open(&Request::Connect { host, port }).await?;
+        match self.next_answer(&mut recv).await? {
+            Response::Connected => Ok(Arc::new(LanStream { send: Mutex::new(Some(send)), recv: Mutex::new(recv) })),
+            other => Err(unexpected(other)),
         }
     }
 
@@ -573,8 +608,7 @@ impl RemoteHost {
     /// Signed with the device key: that machine cannot ask for the owner on
     /// its own word (Board #235).
     pub async fn board(&self, json: String) -> Result<String, LinkError> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let json = et_proto::signed::sign(&json, self.shared.endpoint.secret_key(), &self.conn.remote_id(), now)
+        let json = et_proto::signed::sign(&json, self.shared.endpoint.secret_key(), &self.conn.remote_id(), now())
             .map_err(|e| invalid(format!("{e:#}")))?;
         match self.call(Request::Board { json }).await? {
             Response::Board { json } => Ok(json),
@@ -657,8 +691,7 @@ impl RemoteHost {
     /// sends no pushes until then. Send it every 20 s while open, to every
     /// machine.
     pub async fn foreground(&self, seconds: u32) -> Result<(), LinkError> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        match self.call(Request::Foreground { until: now + u64::from(seconds) }).await? {
+        match self.call(Request::Foreground { until: now() + u64::from(seconds) }).await? {
             Response::Pong => Ok(()),
             other => Err(unexpected(other)),
         }
@@ -678,9 +711,8 @@ impl RemoteHost {
         let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
         let outgoing = files.import(&paths).await.map_err(|e| invalid(format!("{e:#}")))?;
         progress.on_progress(0, outgoing.total);
-        let answer =
-            files.send(&self.conn, &outgoing, session, |done, total| progress.on_progress(done, total)).await.map_err(stream_error)?;
-        match answer {
+        let answer = files.send(&self.conn, &outgoing, session, |done, total| progress.on_progress(done, total)).await;
+        match answer.map_err(|e| eof(&self.conn, stream_error(e)))? {
             Response::Delivered { paths, typed } => Ok(Delivered { paths, typed }),
             other => Err(unexpected(other)),
         }
@@ -711,12 +743,10 @@ impl RemoteHost {
     /// content fetched again is not fetched twice.
     pub async fn fetch_file(&self, path: String, into: String, progress: Arc<dyn SendProgress>) -> Result<String, LinkError> {
         // The machine offers it while this stream stays open.
-        let (mut offer_up, mut offer_down) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut offer_up, &Request::Offer { path }).await.map_err(stream_error)?;
-        let (hash, total) = match read_frame::<Response>(&mut offer_down).await.map_err(stream_error)? {
-            Some(Response::Offered { hash, total }) => (iroh_blobs::Hash::from_bytes(hash), total),
-            Some(other) => return Err(unexpected(other)),
-            None => return Err(no_answer()),
+        let (mut offer_up, mut offer_down) = self.open(&Request::Offer { path }).await?;
+        let (hash, total) = match self.next_answer(&mut offer_down).await? {
+            Response::Offered { hash, total } => (iroh_blobs::Hash::from_bytes(hash), total),
+            other => return Err(unexpected(other)),
         };
         progress.on_progress(0, total);
         let dir = std::path::PathBuf::from(into).join(&hash.to_hex()[..16]);
@@ -735,15 +765,12 @@ impl RemoteHost {
         session: Option<String>,
         progress: Arc<dyn SendProgress>,
     ) -> Result<Delivered, LinkError> {
-        let (mut up, mut down) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut up, &Request::Share { path, to, session }).await.map_err(stream_error)?;
-        up.finish().map_err(|e| LinkError::Closed { message: e.to_string() })?;
+        let mut down = self.ask(&Request::Share { path, to, session }).await?;
         loop {
-            match read_frame::<Response>(&mut down).await.map_err(stream_error)? {
-                Some(Response::Progress { done, total }) => progress.on_progress(done, total),
-                Some(Response::Delivered { paths, typed }) => return Ok(Delivered { paths, typed }),
-                Some(other) => return Err(unexpected(other)),
-                None => return Err(no_answer()),
+            match self.next_answer(&mut down).await? {
+                Response::Progress { done, total } => progress.on_progress(done, total),
+                Response::Delivered { paths, typed } => return Ok(Delivered { paths, typed }),
+                other => return Err(unexpected(other)),
             }
         }
     }
@@ -767,15 +794,28 @@ impl RemoteHost {
 }
 
 impl RemoteHost {
+    /// A new stream with `request` on it.
+    async fn open(&self, request: &Request) -> Result<(SendStream, RecvStream), LinkError> {
+        let (mut send, recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
+        write_frame(&mut send, request).await.map_err(stream_error)?;
+        Ok((send, recv))
+    }
+
+    /// `open`, with nothing more to send.
+    async fn ask(&self, request: &Request) -> Result<RecvStream, LinkError> {
+        let (mut send, recv) = self.open(request).await?;
+        let _ = send.finish();
+        Ok(recv)
+    }
+
+    /// The next answer on a stream. Its end with none says why.
+    async fn next_answer(&self, recv: &mut RecvStream) -> Result<Response, LinkError> {
+        read_frame(recv).await.map_err(stream_error)?.ok_or_else(|| eof(&self.conn, no_answer()))
+    }
+
     async fn call(&self, request: Request) -> Result<Response, LinkError> {
-        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut send, &request).await.map_err(stream_error)?;
-        send.finish().map_err(|e| LinkError::Closed { message: e.to_string() })?;
-        match read_frame::<Response>(&mut recv).await {
-            Ok(Some(response)) => Ok(response),
-            Ok(None) => Err(eof(&self.conn, no_answer())),
-            Err(e) => Err(stream_error(e)),
-        }
+        let mut recv = self.ask(&request).await?;
+        self.next_answer(&mut recv).await
     }
 }
 
@@ -797,6 +837,7 @@ pub enum ControlEvent {
 /// A running `tmux -C`. Read with `next`, write with `write`.
 #[derive(uniffi::Object)]
 pub struct ControlStream {
+    conn: Connection,
     send: Mutex<Option<SendStream>>,
     recv: Mutex<RecvStream>,
 }
@@ -810,7 +851,7 @@ impl ControlStream {
             Some(ControlFrame::Stdout(bytes)) => Ok(ControlEvent::Stdout { bytes }),
             Some(ControlFrame::Stderr(line)) => Ok(ControlEvent::Stderr { line }),
             Some(ControlFrame::Exit(code)) => Ok(ControlEvent::Exit { code }),
-            None => Err(LinkError::Closed { message: "control stream ended".into() }),
+            None => Err(eof(&self.conn, LinkError::Closed { message: "control stream ended".into() })),
         }
     }
 
@@ -900,5 +941,50 @@ mod tests {
     #[test]
     fn device_keys_are_32_bytes() {
         assert_eq!(generate_secret_key().len(), 32);
+    }
+
+    /// What the app sees of a stream that ended: `Closed` (or the reason the
+    /// connection closed), and `Protocol` only for what cannot be read.
+    #[test]
+    fn stream_errors_are_classified() {
+        use iroh::endpoint::{ApplicationClose, ReadError, ReadExactError, WriteError};
+        let gone = |reason: &'static str| {
+            ConnectionError::ApplicationClosed(ApplicationClose { error_code: 2u32.into(), reason: reason.as_bytes().into() })
+        };
+        let io = |e: WriteError| std::io::Error::from(e);
+        let errors: Vec<(&str, anyhow::Error)> = vec![
+            ("Closed", ReadError::Reset(1u32.into()).into()),
+            ("Closed", ReadError::ClosedStream.into()),
+            ("Closed", ReadExactError::FinishedEarly(3).into()),
+            ("Closed", ReadExactError::ReadError(ReadError::Reset(1u32.into())).into()),
+            ("Closed", WriteError::Stopped(1u32.into()).into()),
+            ("Closed", io(WriteError::Stopped(1u32.into())).into()),
+            ("Closed", ConnectionError::TimedOut.into()),
+            ("Closed", ReadError::ConnectionLost(gone("bye")).into()),
+            ("NotPaired", ReadExactError::ReadError(ReadError::ConnectionLost(gone("revoked"))).into()),
+            ("NotPaired", WriteError::ConnectionLost(gone("not paired")).into()),
+            ("NotPaired", io(WriteError::ConnectionLost(gone("revoked"))).into()),
+            ("Protocol", anyhow::anyhow!("frame too large: 99999999 bytes")),
+        ];
+        for (kind, error) in errors {
+            let text = format!("{error:?}");
+            let got = stream_error(error.context("read frame body"));
+            assert!(format!("{got:?}").starts_with(kind), "{text}: {got:?}, not {kind}");
+        }
+    }
+
+    /// `relays()` is saved by the app and given to `Link::start`: only what
+    /// that takes gets in, from a ticket or a network document.
+    #[tokio::test]
+    async fn only_usable_relays_are_adopted() {
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let link = Link::from_endpoint(endpoint);
+        let urls = |list: &[&str]| list.iter().map(|u| u.parse().unwrap()).collect::<Vec<RelayUrl>>();
+        let n0 = relays::n0_relays()[0].to_string();
+        link.shared.adopt(urls(&["ftp://relay.example", "file:///etc", &n0])).await;
+        assert!(link.relays().await.is_empty());
+        link.shared.adopt(urls(&["ftp://relay.example", "https://relay.example", &n0, "https://relay.example"])).await;
+        assert_eq!(link.relays().await, ["https://relay.example/"]);
+        parse_relays(link.relays().await).unwrap();
     }
 }
