@@ -64,7 +64,7 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
 }
 
 /// A first start (no saved relays: n0 mode) pairs with a machine on its
-/// own relay: the link moves to that relay and drops n0's address lookup.
+/// own relay: the link moves to that relay and keeps n0's address lookup.
 #[tokio::test(flavor = "multi_thread")]
 async fn first_pairing_moves_the_link_to_the_machines_relay() {
     let relay = Relay::start().await;

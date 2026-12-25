@@ -21,7 +21,7 @@ Your terminal sessions, on your iPhone, from every machine you own. No VPN, no o
    curl -fsSL https://raw.githubusercontent.com/ericsharma/etd/main/install.sh | sh
    ```
 2. Show a QR code: `etd invite` (the install script prints the full path if `~/.local/bin` is not in your `PATH`)
-3. Install **E.T.** on your iPhone or iPad from [TestFlight](https://testflight.apple.com/join/TODO) <!-- TODO: public TestFlight link -->, then scan the QR code.
+3. Install **E.T.** on your iPhone or iPad, then scan the QR code. There is no public TestFlight link yet: [build it from et-ios](https://github.com/ericsharma/et-ios#build).
 4. Start a session: `mm new -n hello`. It shows in the app.
 
 On a Mac, you can use [E.T. for Mac](https://github.com/ericsharma/et-ios/releases/latest) instead. It runs etd for you.
@@ -37,18 +37,26 @@ On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do 
 
 | Command | What it does |
 |---|---|
-| `etd invite [--machine]` | Invite a phone or tablet (QR code), or a machine. One use, 10 minutes. |
+| `etd invite [--machine] [--url]` | Invite a phone or tablet (QR code), or a machine. One use, 10 minutes. `--url` prints only the link. |
 | `etd join <link>` | Join the network that made the link. |
 | `etd members` | List the machines and devices. |
 | `etd revoke <name>` | Remove a member from all machines. |
 | `etd manage <name>…` | Make members managed (a relative's Mac and its app): you reach them, they reach none of your machines. See [docs/SECURITY.md](docs/SECURITY.md). |
 | `etd send <path>… <machine>[:<session>]` | Send files to another machine. With a session, etd types the file paths into it. |
 | `etd move [<machine>/]<session> <machine>` | A Claude Code session goes on on another machine after its current turn: same conversation, branch, uncommitted changes and new files, in a new worktree there. The other machine needs the repository as `~/<name>`. With another Claude account there, it goes on as a copy of the conversation. Changes inside a submodule do not move: commit them first, else the move stops before the session does. The files on the old machine stay. |
+| `etd files` | List the files that every machine received. |
+| `etd expose`, `etd forward` | Open ports of this machine to the members while you want them; use another machine's ports here. See [expose](#ports-open-while-you-want-them-etd-expose) and [forward](#ports-of-another-machine-here-etd-forward). |
+| `etd board`, `etd task`, `etd tell`, `etd inbox` | The Board: tasks and messages for you and your agents. See [below](#the-board-tasks-and-messages-for-you-and-your-agents). |
+| `etd autopilot`, `etd machines`, `etd agent` | Idle machines take approved tasks, what each machine can do, and an agent that starts another one. See [Autopilot](#autopilot-idle-machines-take-approved-tasks) and [child agents](#child-agents-an-agent-gives-a-part-of-its-work-to-another-one). |
+| `etd lock run <name> -- <command>` | One agent at a time on a shared resource. See [below](#locks-one-agent-at-a-time-on-a-shared-resource). |
+| `etd hook install` | Claude Code hooks that show the Board to each agent. |
+| `etd agents` | List the AI agent CLIs on this machine, and what E.T. can do with each. |
+| `etd logbook`, `etd meta` | An archive of your agents' transcripts, with reports and overviews; and the meta agent, which finds what to improve in their instruction files. |
 | `etd repos` | Show how the checkouts of one repository on your machines stand to origin. See [below](#one-repository-on-many-machines-etd-repos). |
 | `etd status` | Show this machine's id, addresses, and connections. |
-| `etd uninstall` | Stop and remove the services. |
+| `etd install`, `etd uninstall` | Set up the services, or stop and remove them. `etd install` again keeps the settings of the installed service. |
 
-`etd help` shows all commands, including the Logbook (an archive of your AI agent transcripts).
+`etd help` shows all commands with their options. All settings are in one table: [Environment](docs/PROTOCOL.md#environment).
 
 ## Your own relays
 
@@ -97,7 +105,7 @@ A machine can open TCP connections on its LAN for the members of its network, so
 - Names resolve on the machine, with its own resolver: `.local` names work through mDNS there.
 - Loopback, link-local, multicast and broadcast addresses are refused unless a rule names the address itself (`127.0.0.1:5435`), or `localhost` for loopback (`localhost:3000`). Another name that resolves to such an address does not open it. Many services listen on loopback only on purpose; `*:*` does not open them.
 - `etd status` shows the rules. A connection with no traffic for 10 minutes closes.
-- Bookmarks for the app's Browser: `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` (Home Manager: `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`).
+- Bookmarks for the app's Browser: `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` (Home Manager: `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`). A comma or a new line ends an entry, and the first `=` ends its name: so no comma or new line in a name or a URL, and no `=` in a name. An entry that is not `name=http(s)://…` is left out, with a warning in etd's log.
 
 ## Ports open while you want them: etd expose
 
@@ -165,7 +173,7 @@ Plans: `etd task import` (in a repository) puts each `todo` row of a Markdown ta
 
 `start` and `--wake` are yours only. `start` claims the task for the new agent before its session opens, so a second start is refused; if the start fails, the task is open again. On a machine that is off or asleep it waits (`waiting`) and starts there once, when that machine is back; `etd task reopen` cancels it, and `etd task start N --on <other>` chooses another machine. After 24 h the task is open again and you get one push. A `--wake` for an agent on such a machine waits the same way. `--wake` types one fixed line into the agent's session (never the message itself), and only when its hooks report it done or idle: an agent at a permission prompt is never typed into.
 
-Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. An owner-only change from a shell (accept, revise, auto, priority, start, `tell --wake`, `autopilot on/off/allow/revoke`, and `claim`, `done`, `drop`, `block`, `reopen` and `give` on a task in review or that an agent has: starting, doing, or waiting for its machine) waits for Confirm on your phone, since an agent can unset `CLAUDECODE`: etd prints `pending: confirm it on your phone` and waits up to 60 s; Deny, or no answer in 10 minutes, changes nothing. The push shows the start of a long text and `(+N more chars)`; `etd board` shows all of it, to read before you Confirm. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval. A message, a note or a task from a shell is not either: agents see `a shell on <machine>, not confirmed in the app` in place of `you`. To approve something, write in the app, or use `etd tell --wake` and Confirm it on your phone.
+Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. An owner-only change from a shell (accept, revise, auto, priority, start, `repos fix`, `tell --wake`, `autopilot on/off/allow/revoke`, and `claim`, `done`, `drop`, `block`, `reopen` and `give` on a task in review or that an agent has: starting, doing, or waiting for its machine) waits for Confirm on your phone, since an agent can unset `CLAUDECODE`: etd prints `pending: confirm it on your phone` and waits up to 60 s; Deny, or no answer in 10 minutes, changes nothing. The push shows the start of a long text and `(+N more chars)`; `etd board` shows all of it, to read before you Confirm. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval. A message, a note or a task from a shell is not either: agents see `a shell on <machine>, not confirmed in the app` in place of `you`. To approve something, write in the app, or use `etd tell --wake` and Confirm it on your phone.
 
 `etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. An agent in a folder where another one is at work is told to make its own worktree from origin's main, and how to land its commits; an agent that starts in a checkout with old or unfinished work is told that too. Every failure of a hook is a silent exit 0.
 

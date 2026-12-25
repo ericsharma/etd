@@ -21,7 +21,16 @@ nix build --no-link .#checks.x86_64-linux.module
 |---|---|
 | `crates/et-proto` | The wire types, framing and the network document: [PROTOCOL.md](PROTOCOL.md) |
 | `crates/etd` | The daemon and its CLI, `etd-ssh` (manymux's `MM_SSH`), and `etd-probe` (a test client) |
-| `crates/et-link` | The app's side, for Swift through UniFFI. `scripts/build-ios.sh` makes the xcframework, `apple/EtLink` is the Swift package |
+| `crates/et-link` | The app's side, for Swift through UniFFI |
+
+## The app's library
+
+`scripts/build-ios.sh`, on a Mac with Xcode and rustup, builds et-link for the iPhone, the simulator and macOS, writes the Swift API, and puts both into the Swift package `apple/EtLink` (neither is in git). The old library stays until the new one is built. Then it links the package for iOS and runs its tests on the Mac.
+
+- **Rust 1.99.0**, the version in the flake's nixpkgs, in `ci.yml`, `build.yml` and `build-ios.sh`: change them together (`scripts/check-pins.sh` compares the last three). `RUST_TOOLCHAIN` chooses another one for `build-ios.sh`.
+- **libc 0.2.189** in `Cargo.lock`: a later one hides names from iOS that netdev uses. So always build with `--locked`, and do not run a plain `cargo update`.
+- **`vendor/netdev`**: a copy with one change, without which iroh does not build for iOS ([vendor/README.md](../vendor/README.md)).
+- On Linux, `scripts/check-ios.sh` finds a dependency that does not compile for iOS (CI runs it).
 
 ## Test client
 

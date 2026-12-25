@@ -21,7 +21,6 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJE
 
 ## Found, not planned yet
 
-- CI runs no tests (`.github/workflows/release.yml` only builds, on a tag).
 - `auto` on a task for a named agent does nothing and gives no warning
   (`crates/et-proto/src/autopilot.rs:302`).
 

@@ -14,9 +14,9 @@ mm (any machine) ──MM_SSH=etd-ssh──▶ local etd ──iroh──▶ ano
 
 ## What `etd install` changes
 
-- Installs `mm` with manymux's own installer when it is missing (pinned to the version etd is tested with).
+- Installs `mm` with manymux's own installer when it is missing (pinned by its commit and SHA-256, for the version etd is tested with).
 - Adds two user services (systemd or launchd): etd, and the manymux node.
-- Adds one marked `MM_SSH` line to your shell's startup file (`~/.zshenv` or `~/.bashrc`).
+- Adds one marked `MM_SSH` line to your shell's startup file: `~/.zshenv`; `~/.bashrc` and bash's login file; or `~/.config/fish/conf.d/etd.fish`. `etd uninstall` removes it from all of them.
 
 It never restarts a running manymux node, and `etd uninstall` never stops one. A manymux node that etd did not start stays as it is. `etd install --no-service` installs only manymux: E.T. for Mac runs etd itself. On a Mac where E.T. does, a plain `etd install` (and `install.sh`) also sets up only manymux, and removes an etd service that an older version put next to E.T.'s.
 
@@ -26,10 +26,12 @@ Keep `etd` and `etd-ssh` in the same directory.
 
 | What | Where |
 |---|---|
-| Keys and the network | `~/.config/etd` (Linux), `~/Library/Application Support/etd` (macOS), or `$ETD_HOME` |
-| Received files | `~/etd-downloads/` |
-| Logbook archive (`etd logbook archive on`) | `~/.local/share/etd/logbook` (Linux), `~/Library/Application Support/etd/logbook` (macOS), or `$ETD_HOME/logbook` |
-| Log to a file | `ETD_LOG_FILE` (a leading `~/` is the home directory) |
+| Keys and the network: `secret.key`, `network.json`, `network.key`, `rotations.json` (the key changes) | the config directory: `~/.config/etd` |
+| What runs now: `status.json`, `etd.sock`, `etd.lock`, `expose.json`, `hints.json`, `deliveries.jsonl`, `proxy-password`, `moves/` | the state directory: `~/.local/state/etd` |
+| What it keeps for you: `board.json` (the Board, on the machine that keeps it), `config-backups/`, `logbook/` | the data directory: `~/.local/share/etd` |
+| All three | on macOS `~/Library/Application Support/etd`; with `ETD_HOME` that folder; on Linux also as `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_DATA_HOME` say |
+| Received files | `~/etd-downloads/`, or `$ETD_DOWNLOADS` |
+| The log | the journal (`journalctl --user -u etd`), `~/Library/Logs/etd.log` on macOS, or `$ETD_LOG_FILE` |
 | Who manages etd | `etd status --json` → `manager`: `nix`, `cli`, `app` or `manual` |
 
-One etd runs per key. A second etd with the same files stops at start.
+One etd runs per state directory: it holds a lock on `etd.lock` there, and a second etd with the same files stops at start. All variables: [PROTOCOL.md](PROTOCOL.md#environment).

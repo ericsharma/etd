@@ -16,7 +16,7 @@ This changes a scope decision: et-ios `docs/PLAN-iroh.md` §2.2 and line 400 say
 |---|---|---|
 | Sunshine uses TCP 47984, 47989, 47990, 48010 and UDP 47998-48000, 48002, 48010 | nixos-config `docs/services/sunshine.md` line 10 | The `sunshine` preset (§4.3) |
 | etd forwards TCP only: `Request::Connect`, rules in `ETD_FORWARD` | `crates/etd/src/forward.rs` | TCP ports use `Connect`; UDP needs new code |
-| iroh 1.4 connections carry QUIC datagrams: `send_datagram`, `read_datagram`, `max_datagram_size` | iroh 1.4.1 `src/endpoint/connection.rs` | UDP packets go as datagrams, not on streams (no head-of-line wait) |
+| iroh connections carry QUIC datagrams: `send_datagram`, `read_datagram`, `max_datagram_size` | iroh 1.7 `src/endpoint/connection.rs` (the plan was made with 1.4) | UDP packets go as datagrams, not on streams (no head-of-line wait) |
 | `max_datagram_size` can be smaller than a UDP packet. Moonlight can send video packets of about 1400 bytes when it thinks the host is on the LAN (`127.0.0.1` is) | QUIC path MTU; Moonlight's packet size for local hosts | etd splits a large packet into fragments (§4.2) |
 | The E.T. app's etd gets its settings from a fixed plist: no way to set `ETD_FORWARD` there | et-ios `App/Mac/LaunchAgents/xyz.ericsharma.et.etd.plist` | Exposed ports also come from a file that a command writes (§4.3) |
 | Sunshine on macOS is "experimental". Homebrew builds failed on recent macOS. macOS 26 ignored Screen Recording permission for command-line tools | LizardByte docs; LizardByte discussion #777; dev.to write-up (2026) | U0 checks Sunshine on the father's Mac (macOS 27) before the rest matters for him |
