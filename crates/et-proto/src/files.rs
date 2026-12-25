@@ -12,7 +12,7 @@
 //! its files are not copied; the store never deletes a file it references.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -30,12 +30,18 @@ use crate::{read_frame, write_frame, Request, Response};
 
 /// How often blobs that no send or delivery holds are removed.
 pub const GC_EVERY: Duration = Duration::from_secs(10 * 60);
-/// Tags that keep a delivery's blobs while it runs.
-pub const RECV_TAG: &str = "recv/";
+/// Tags that kept a delivery's blobs before etd 0.0.45. One that was cut left
+/// its tag; now a tag ends with its delivery.
+const RECV_TAG: &str = "recv/";
 /// Most files in one send.
 pub const MAX_ITEMS: usize = 100_000;
 /// Progress is reported at most this often.
 pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// A task that panicked with the lock leaves a set or a map that still holds.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A blob store, and the collections offered from it.
 pub struct Files {
@@ -47,11 +53,12 @@ pub struct Files {
     offered: Arc<Mutex<HashMap<Hash, usize>>>,
     /// Connections served on (stable ids).
     serving: Arc<Mutex<HashSet<usize>>>,
+    reserved: Reserved,
 }
 
 impl std::fmt::Debug for Files {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Files").field("dir", &self.dir).field("offered", &self.offered.lock().unwrap().len()).finish()
+        f.debug_struct("Files").field("dir", &self.dir).field("offered", &lock(&self.offered).len()).finish()
     }
 }
 
@@ -71,7 +78,7 @@ impl Outgoing {
 impl Drop for Outgoing {
     fn drop(&mut self) {
         let hash = self.root.hash();
-        let mut offered = self.files.offered.lock().unwrap();
+        let mut offered = lock(&self.files.offered);
         if let Some(n) = offered.get_mut(&hash) {
             *n -= 1;
             if *n == 0 {
@@ -89,7 +96,13 @@ impl Files {
         let store = FsStore::load_with_opts(dir.join("blobs.db"), options).await.context("open the file store")?;
         // Deliveries cut by a restart: the sender sends again.
         store.tags().delete_prefix(RECV_TAG).await?;
-        Ok(Arc::new(Self { store, dir: dir.to_path_buf(), offered: Arc::default(), serving: Arc::default() }))
+        Ok(Arc::new(Self {
+            store,
+            dir: dir.to_path_buf(),
+            offered: Arc::default(),
+            serving: Arc::default(),
+            reserved: Reserved::default(),
+        }))
     }
 
     pub fn store(&self) -> &FsStore {
@@ -100,18 +113,24 @@ impl Files {
         &self.dir
     }
 
+    /// Room for `total` bytes, once in the store and once under `out`, with
+    /// `margin` to stay free. It is this delivery's until the end.
+    pub fn reserve(&self, out: &Path, total: u64, margin: u64) -> anyhow::Result<Reservation> {
+        self.reserved.take((&self.dir, total), (out, total), margin)
+    }
+
     /// Serves the offered collections on `conn`, a connection this side
     /// opened; the other side fetches over it after `Deliver`.
     pub fn serve_on(&self, conn: &Connection) {
         let id = conn.stable_id();
-        if !self.serving.lock().unwrap().insert(id) {
+        if !lock(&self.serving).insert(id) {
             return;
         }
         let (store, conn, events, serving) =
             ((*self.store).clone(), conn.clone(), only_offered(self.offered.clone()), self.serving.clone());
         tokio::spawn(async move {
             iroh_blobs::provider::handle_connection(conn, store, events).await;
-            serving.lock().unwrap().remove(&id);
+            lock(&serving).remove(&id);
         });
     }
 
@@ -147,7 +166,7 @@ impl Files {
         let collection: Collection = items.iter().map(|(name, tag)| (name.clone(), tag.hash())).collect();
         // The collection's tag keeps the items.
         let root = collection.store(&self.store).await?;
-        *self.offered.lock().unwrap().entry(root.hash()).or_insert(0) += 1;
+        *lock(&self.offered).entry(root.hash()).or_insert(0) += 1;
         Ok(Outgoing { files: self.clone(), root, total })
     }
 
@@ -202,7 +221,7 @@ fn only_offered(offered: Arc<Mutex<HashMap<Hash, usize>>>) -> EventSender {
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if let ProviderMessage::GetRequestReceived(msg) = msg {
-                let ok = offered.lock().unwrap().contains_key(&msg.request.hash);
+                let ok = lock(&offered).contains_key(&msg.request.hash);
                 msg.tx.send(if ok { Ok(()) } else { Err(AbortReason::Permission) }).await.ok();
             } else if let ProviderMessage::ObserveRequestReceived(msg) = msg {
                 msg.tx.send(Err(AbortReason::Permission)).await.ok();
@@ -231,10 +250,14 @@ pub fn walk(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 /// A relative path as a collection name: `a/b.txt`. The receiver refuses
-/// control characters in it, so they are refused here, before anything is sent.
+/// control characters and `\` in it (`checked`), so they are refused here,
+/// before anything is sent.
 fn name_of(rel: &Path) -> anyhow::Result<String> {
     if let Some(name) = rel.to_str().filter(|n| n.chars().any(char::is_control)) {
         bail!("{name:?} has control characters in its name: rename it first");
+    }
+    if let Some(name) = rel.to_str().filter(|n| n.contains('\\')) {
+        bail!("{name} has a \\ in its name: rename it first");
     }
     let parts: Vec<String> = rel
         .components()
@@ -285,8 +308,18 @@ fn checked(part: &str) -> anyhow::Result<&str> {
 /// its directory, and the bytes to write there. A disk whose free space
 /// cannot be read counts as full.
 pub fn enough_space(store: (&Path, u64), out: (&Path, u64), margin: u64) -> anyhow::Result<()> {
-    let (store_disk, store_free) = disk(store.0).with_context(|| format!("free space on {}", store.0.display()))?;
-    let (out_disk, out_free) = disk(out.0).with_context(|| format!("free space on {}", out.0.display()))?;
+    room(store, out, margin, &HashMap::new()).map(drop)
+}
+
+/// `enough_space`, where `reserved` (bytes by disk) is not free. The disk of
+/// each side.
+fn room(store: (&Path, u64), out: (&Path, u64), margin: u64, reserved: &HashMap<u64, u64>) -> anyhow::Result<[u64; 2]> {
+    let look = |dir: &Path| -> anyhow::Result<(u64, u64)> {
+        let (disk, free) = disk(dir).with_context(|| format!("free space on {}", dir.display()))?;
+        Ok((disk, free.saturating_sub(reserved.get(&disk).copied().unwrap_or(0))))
+    };
+    let (store_disk, store_free) = look(store.0)?;
+    let (out_disk, out_free) = look(out.0)?;
     let checks: &[(&Path, u64, u64)] = if store_disk == out_disk {
         &[(out.0, out_free, store.1.saturating_add(out.1))]
     } else {
@@ -297,7 +330,64 @@ pub fn enough_space(store: (&Path, u64), out: (&Path, u64), margin: u64) -> anyh
             bail!("not enough space on {}: {} free, {} needed + {} to stay free", dir.display(), mb(free), mb(need), mb(margin));
         }
     }
-    Ok(())
+    Ok([store_disk, out_disk])
+}
+
+/// What the deliveries that run now will still write, by disk. Else each of
+/// two at the same time would find room for itself alone.
+#[derive(Debug, Default, Clone)]
+struct Reserved(Arc<Mutex<HashMap<u64, u64>>>);
+
+impl Reserved {
+    fn take(&self, store: (&Path, u64), out: (&Path, u64), margin: u64) -> anyhow::Result<Reservation> {
+        let mut reserved = lock(&self.0);
+        let [store_disk, out_disk] = room(store, out, margin, &reserved)?;
+        for (disk, bytes) in [(store_disk, store.1), (out_disk, out.1)] {
+            let all = reserved.entry(disk).or_default();
+            *all = all.saturating_add(bytes);
+        }
+        Ok(Reservation { of: self.clone(), store: (store_disk, store.1), out: (out_disk, out.1) })
+    }
+}
+
+/// One delivery's part of `Reserved`, until it is dropped.
+#[derive(Debug)]
+pub struct Reservation {
+    of: Reserved,
+    /// Disk, and the bytes still to be written there.
+    store: (u64, u64),
+    out: (u64, u64),
+}
+
+impl Reservation {
+    /// The store lacks only `bytes` now: the rest is on the disk, so it is
+    /// not free any more.
+    pub fn store_lacks(&mut self, bytes: u64) {
+        self.of.shrink(&mut self.store, bytes);
+    }
+
+    /// Another `bytes` were copied out.
+    pub fn copied(&mut self, bytes: u64) {
+        let left = self.out.1.saturating_sub(bytes);
+        self.of.shrink(&mut self.out, left);
+    }
+}
+
+impl Reserved {
+    fn shrink(&self, part: &mut (u64, u64), left: u64) {
+        let written = part.1.saturating_sub(left);
+        part.1 -= written;
+        let mut reserved = lock(&self.0);
+        let all = reserved.entry(part.0).or_default();
+        *all = all.saturating_sub(written);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.of.shrink(&mut self.store, 0);
+        self.of.shrink(&mut self.out, 0);
+    }
 }
 
 /// The disk (device id) of `path` (or its nearest parent), and the bytes
@@ -340,6 +430,7 @@ mod tests {
         assert_eq!(name_of(Path::new("out/a.txt")).unwrap(), "out/a.txt");
         assert!(name_of(Path::new("out/a\rid\r")).is_err());
         assert!(name_of(Path::new("a\x1b")).is_err());
+        assert!(name_of(Path::new("out/a\\b")).is_err(), "no machine takes it");
     }
 
     #[test]
@@ -363,5 +454,23 @@ mod tests {
             assert!(check((free - MARGIN) * 2 / 3).is_err());
         }
         assert!(check(u64::MAX / 2).is_err());
+    }
+    /// Two deliveries at once: the second has only what the first leaves.
+    #[test]
+    fn a_running_delivery_holds_its_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, free) = disk(dir.path()).unwrap();
+        // Three quarters of the disk for one: far from what others write meanwhile.
+        let (total, reserved) = (free / 8 * 3, Reserved::default());
+        let take = || reserved.take((dir.path(), total), (dir.path(), total), 0);
+        let mut first = take().unwrap();
+        assert!(take().is_err(), "both would not fit");
+        // Its bytes are on the disk (as far as the count goes): only the copy is left.
+        first.store_lacks(0);
+        first.copied(total / 2);
+        assert_eq!(lock(&reserved.0).values().sum::<u64>(), total - total / 2);
+        drop(first);
+        assert_eq!(lock(&reserved.0).values().sum::<u64>(), 0);
+        assert!(take().is_ok());
     }
 }

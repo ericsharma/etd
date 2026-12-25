@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use et_proto::files::{check_names, enough_space, mb, Files, GC_EVERY, MAX_ITEMS, PROGRESS_EVERY, RECV_TAG};
+use et_proto::files::{check_names, mb, Files, Reservation, GC_EVERY, MAX_ITEMS, PROGRESS_EVERY};
 use et_proto::{Response, SharedItem};
 use iroh::endpoint::Connection;
 use iroh_blobs::api::blobs::{ExportMode, ExportOptions};
@@ -28,6 +28,9 @@ use crate::tmux::Env;
 
 /// A delivery must leave this much free on the disk.
 const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+/// A sender from which nothing comes for this long is gone, though its
+/// connection is open.
+const IDLE: Duration = Duration::from_secs(60);
 
 /// The store, opened at first use (most etds never send a file).
 #[derive(Debug, Default)]
@@ -52,54 +55,87 @@ pub async fn deliver<W: AsyncWrite + Unpin>(
     moves: &Path,
     out: &mut W,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let content = HashAndFormat::hash_seq(hash);
-    let (_, sizes) = iroh_blobs::get::request::get_hash_seq_and_sizes(conn, &hash, 32 * (MAX_ITEMS as u64 + 1), None)
-        .await
-        .context("ask the sender for the sizes")?;
-    let total: u64 = sizes.iter().sum();
-    enough_space((files.dir(), total), (downloads, total), FREE_MARGIN)?;
-    let tag = format!("{RECV_TAG}{hash}");
-    files.store().tags().set(&tag, content).await?;
-    let result = fetch_and_export(files, conn, content, total, downloads, moves, out).await;
-    files.store().tags().delete(&tag).await?;
-    result
+    deliver_within(files, conn, hash, downloads, moves, out, IDLE).await
 }
 
-async fn fetch_and_export<W: AsyncWrite + Unpin>(
+async fn deliver_within<W: AsyncWrite + Unpin>(
+    files: &Files,
+    conn: &Connection,
+    hash: Hash,
+    downloads: &Path,
+    moves: &Path,
+    out: &mut W,
+    idle: Duration,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let content = HashAndFormat::hash_seq(hash);
+    let sizes = iroh_blobs::get::request::get_hash_seq_and_sizes(conn, &hash, 32 * (MAX_ITEMS as u64 + 1), None);
+    // They come without a sign of progress, a little of each file, so this
+    // waits longer.
+    let (_, sizes) =
+        tokio::time::timeout(idle * 5, sizes).await.context("the sender did not answer")?.context("ask the sender for the sizes")?;
+    let total = total(&sizes)?;
+    let mut room = files.reserve(downloads, total, FREE_MARGIN)?;
+    // Keeps the blobs from garbage collection. Each delivery has its own, so
+    // the end of one does not take them from another of the same content.
+    let _keep = files.store().tags().temp_tag(content).await?;
+    fetch(files, conn, content, total, &mut room, out, idle).await?;
+    write_out(files, content, downloads, moves, &mut room).await
+}
+
+fn total(sizes: &[u64]) -> anyhow::Result<u64> {
+    sizes.iter().try_fold(0u64, |sum, size| sum.checked_add(*size)).context("the sender's sizes are too large")
+}
+
+/// Gets what the store lacks of `content`. An error if nothing comes for `idle`.
+async fn fetch<W: AsyncWrite + Unpin>(
     files: &Files,
     conn: &Connection,
     content: HashAndFormat,
     total: u64,
-    downloads: &Path,
-    moves: &Path,
+    room: &mut Reservation,
     out: &mut W,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let store = files.store();
+    idle: Duration,
+) -> anyhow::Result<()> {
     let started = Instant::now();
     let mut last = Instant::now() - PROGRESS_EVERY;
-    let mut fetch = store.remote().fetch(conn.clone(), content).stream();
+    let mut fetch = files.store().remote().fetch(conn.clone(), content).stream();
+    let stalled = || format!("nothing came from the sender for {idle:?}");
     let stats = loop {
-        match fetch.next().await.context("the fetch ended")? {
+        match tokio::time::timeout(idle, fetch.next()).await.with_context(stalled)?.context("the fetch ended")? {
             GetProgressItem::Progress(done) => {
+                room.store_lacks(total.saturating_sub(done));
                 if last.elapsed() >= PROGRESS_EVERY {
                     last = Instant::now();
-                    local::send(out, &Response::Progress { done, total }).await?;
+                    tokio::time::timeout(idle, local::send(out, &Response::Progress { done, total })).await.with_context(stalled)??;
                 }
             }
             GetProgressItem::Done(stats) => break stats,
             GetProgressItem::Error(e) => bail!("fetch: {e}"),
         }
     };
+    room.store_lacks(0);
     local::send(out, &Response::Progress { done: total, total }).await?;
     info!("fetched {} of {} in {:?}", mb(stats.payload_bytes_read), mb(total), started.elapsed());
+    Ok(())
+}
 
+/// Copies the collection `content` out of the store. The top-level paths.
+async fn write_out(
+    files: &Files,
+    content: HashAndFormat,
+    downloads: &Path,
+    moves: &Path,
+    room: &mut Reservation,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let store = files.store();
     let collection = Collection::load(content.hash, store.as_ref()).await?;
     let names: Vec<String> = collection.iter().map(|(name, _)| name.clone()).collect();
     let moved = is_move(&names);
     if moved {
         et_proto::private::make_dir(moves)?;
     }
-    let (targets, tops) = plan(&names, if moved { moves } else { downloads })?;
+    let dir = if moved { moves } else { downloads };
+    let (targets, tops) = plan(&names, dir)?;
     let written = async {
         if moved {
             // Before the conversation is in it.
@@ -107,24 +143,32 @@ async fn fetch_and_export<W: AsyncWrite + Unpin>(
                 std::fs::set_permissions(&top.path, std::fs::Permissions::from_mode(0o700))?;
             }
         }
-        for ((_, hash), target) in collection.iter().zip(targets) {
-            std::fs::create_dir_all(target.parent().context("no parent")?)?;
-            // A file left by an earlier try (or a symlink) is not written through.
-            if tops.iter().any(|t| t.part.as_ref() == Some(&target)) {
-                let _ = std::fs::remove_file(&target);
-            }
+        // A file at the top level: under a hidden name first, then renamed
+        // over the empty file that holds its name.
+        let mut parts: Vec<(Part, PathBuf)> = Vec::new();
+        if tops.iter().any(|top| top.is_file) {
+            Part::sweep(dir);
+        }
+        for ((name, hash), Target { path, is_top }) in collection.iter().zip(targets) {
+            let target = if is_top {
+                let part = Part::new(dir)?;
+                let target = part.0.clone();
+                parts.push((part, path));
+                target
+            } else {
+                new_file(&path, name)?;
+                path
+            };
             // Copy, never reference: the user may change or delete the file.
             store
                 .export_with_opts(ExportOptions { hash: *hash, target: target.clone(), mode: ExportMode::Copy })
                 .await
                 .with_context(|| format!("write {}", target.display()))?;
+            room.copied(std::fs::symlink_metadata(&target).map(|m| m.len()).unwrap_or(0));
             debug!("wrote {}", target.display());
         }
-        for top in &tops {
-            if let Some(part) = &top.part {
-                // Over this delivery's own placeholder.
-                std::fs::rename(part, &top.path).with_context(|| format!("write {}", top.path.display()))?;
-            }
+        for (part, path) in parts {
+            std::fs::rename(&part.0, &path).with_context(|| format!("write {}", path.display()))?;
         }
         anyhow::Ok(())
     }
@@ -134,6 +178,67 @@ async fn fetch_and_export<W: AsyncWrite + Unpin>(
         return Err(e);
     }
     Ok(tops.into_iter().map(|t| t.path).collect())
+}
+
+/// Makes the folders of `path`, a file `name` of this delivery in a folder
+/// that is new. If it is there already, the disk takes two names of the
+/// delivery for one (macOS: `Notes.txt` and `notes.txt`), and one of the
+/// files would be lost.
+fn new_file(path: &Path, name: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(path.parent().context("no parent")?).with_context(|| format!("make the folder of {name}"))?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        bail!("{name}: another file of the same folder has this name on this disk (small and capital letters are the same here)");
+    }
+    Ok(())
+}
+
+/// The hidden name of a file that is being written: a write that stops half
+/// way never leaves a cut-off file under the real name. In a folder of its
+/// own, so it is no name that a delivery can have, and short.
+struct Part(PathBuf);
+
+impl Part {
+    const DIR: &str = ".etd-parts";
+
+    fn new(dir: &Path) -> anyhow::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let parts = dir.join(Self::DIR);
+        et_proto::private::make_dir(&parts).with_context(|| format!("make {}", parts.display()))?;
+        let part = Self(parts.join(format!("{}-{n}", std::process::id())));
+        // Of an earlier etd that had this process's number.
+        let _ = std::fs::remove_file(&part.0);
+        Ok(part)
+    }
+
+    /// Removes what an etd that was stopped left in `dir`: its parts, and
+    /// those of an etd before 0.0.45 (`.<name>.etd-part`, beside the empty
+    /// file `<name>`).
+    fn sweep(dir: &Path) {
+        let runs = |pid: &str| pid.parse().is_ok_and(crate::logbook::claude::alive);
+        for entry in std::fs::read_dir(dir.join(Self::DIR)).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().split_once('-').is_some_and(|(pid, _)| runs(pid)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(of) = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".etd-part")) else { continue };
+            let holder = dir.join(of);
+            if std::fs::symlink_metadata(&holder).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                let _ = std::fs::remove_file(entry.path());
+                let _ = std::fs::remove_file(holder);
+            }
+        }
+    }
+}
+
+impl Drop for Part {
+    /// After the rename there is nothing to remove.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// The folder that `etd move` sends (moves.rs): `move-<id>/`, with its
@@ -175,6 +280,8 @@ pub fn log_delivery(paths: &Paths, tops: &[PathBuf], from: &str, session: Option
     }
     let _log = DELIVERIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(paths.deliveries())?;
+    // Made by an older etd, open to others.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     std::io::Write::write_all(&mut file, lines.as_bytes())?;
     Ok(())
 }
@@ -185,7 +292,7 @@ fn logged(paths: &Paths) -> Vec<Logged> {
 }
 
 /// The deliveries still on disk, newest first; a path delivered twice
-/// counts once (the latest).
+/// counts once (the latest). It walks every folder: not on an async thread.
 pub fn shared(paths: &Paths, machine: &str) -> Vec<SharedItem> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -223,10 +330,16 @@ pub fn inside(downloads: &Path, path: &str) -> anyhow::Result<PathBuf> {
     Ok(full)
 }
 
-/// Deletes a shared file or folder, and its log lines.
+/// Deletes a shared file or folder, and its log lines. Only one that is
+/// directly in `downloads`, as a delivery is; of a symlink, only the link.
 pub fn unshare(paths: &Paths, downloads: &Path, path: &str) -> anyhow::Result<()> {
-    let full = inside(downloads, path)?;
-    if full.is_dir() {
+    let base = downloads.canonicalize().with_context(|| downloads.display().to_string())?;
+    let (parent, name) = Path::new(path).parent().zip(Path::new(path).file_name()).with_context(|| format!("{path} is no file"))?;
+    if parent.canonicalize().with_context(|| path.to_string())? != base {
+        bail!("{path} is not in {}", downloads.display());
+    }
+    let full = base.join(name);
+    if std::fs::symlink_metadata(&full).with_context(|| path.to_string())?.is_dir() {
         std::fs::remove_dir_all(&full)?;
     } else {
         std::fs::remove_file(&full)?;
@@ -245,9 +358,9 @@ pub fn unshare(paths: &Paths, downloads: &Path, path: &str) -> anyhow::Result<()
 /// Writes `bytes` as `name` in `downloads`, mode 0600, under the first free
 /// name, as a delivery from another machine would.
 pub fn place(downloads: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    let (targets, tops) = plan(&[name.to_string()], downloads)?;
-    let top = match (&targets[..], &tops[..]) {
-        ([_], [top]) if top.part.is_some() => top,
+    let (_, tops) = plan(&[name.to_string()], downloads)?;
+    let top = match &tops[..] {
+        [top] if top.is_file => top,
         _ => {
             tops.iter().for_each(Top::release);
             bail!("{name:?} is not a file name");
@@ -314,24 +427,24 @@ pub fn printable(text: &str) -> String {
 #[derive(Debug, PartialEq)]
 struct Top {
     path: PathBuf,
-    /// A file: its bytes go to this hidden name first, then are renamed
-    /// over the empty placeholder at `path`. None: a folder.
-    part: Option<PathBuf>,
+    /// An empty file that holds the name, until the real one is renamed over
+    /// it (`Part`). Else a folder.
+    is_file: bool,
 }
 
 impl Top {
     /// Removes what the delivery claimed (after a failure).
     fn release(&self) {
-        match &self.part {
-            Some(part) => {
-                let _ = std::fs::remove_file(part);
-                let _ = std::fs::remove_file(&self.path);
-            }
-            None => {
-                let _ = std::fs::remove_dir_all(&self.path);
-            }
-        }
+        let _ = if self.is_file { std::fs::remove_file(&self.path) } else { std::fs::remove_dir_all(&self.path) };
     }
+}
+
+/// Where one file of a delivery goes.
+#[derive(Debug, PartialEq)]
+struct Target {
+    path: PathBuf,
+    /// It is a `Top` itself, not in a folder.
+    is_top: bool,
 }
 
 /// Where each item is written under `dir`, and the top-level paths. A
@@ -339,7 +452,7 @@ impl Top {
 /// (2)`). Each top-level path is claimed on disk here (a new folder, or an
 /// empty file), so two deliveries at the same time never pick the same one.
 /// Names are checked before anything is created.
-fn plan(names: &[String], dir: &Path) -> anyhow::Result<(Vec<PathBuf>, Vec<Top>)> {
+fn plan(names: &[String], dir: &Path) -> anyhow::Result<(Vec<Target>, Vec<Top>)> {
     let split = check_names(names)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut claimed: BTreeMap<&str, usize> = BTreeMap::new();
@@ -361,13 +474,13 @@ fn plan(names: &[String], dir: &Path) -> anyhow::Result<(Vec<PathBuf>, Vec<Top>)
             },
         };
         let top = &tops[index];
-        targets.push(match &top.part {
-            Some(part) => part.clone(),
-            None => parts[1..].iter().fold(top.path.clone(), |p, part| p.join(part)),
-        });
+        targets.push(Target { path: parts[1..].iter().fold(top.path.clone(), |p, part| p.join(part)), is_top: top.is_file });
     }
     Ok((targets, tops))
 }
+
+/// The longest file name, in bytes (macOS counts 255 UTF-16 units: never less).
+const MAX_FILE_NAME: usize = 255;
 
 /// Claims the first free name of `name`, `name (2)`… in `dir`: creates the
 /// folder or an empty file, which fails if another delivery (or anything
@@ -377,7 +490,14 @@ fn claim(dir: &Path, name: &str, is_file: bool) -> anyhow::Result<Top> {
         Some((stem, ext)) if is_file && !stem.is_empty() => (stem, format!(".{ext}")),
         _ => (name, String::new()),
     };
-    let candidates = std::iter::once(name.to_string()).chain((2..).map(|n| format!("{stem} ({n}){ext}")));
+    // A long name loses the end of its stem to the number.
+    let numbered = |n: u32| {
+        let end = format!(" ({n}){ext}");
+        let room = MAX_FILE_NAME.saturating_sub(end.len());
+        let cut = (0..=stem.len().min(room)).rev().find(|&at| stem.is_char_boundary(at)).unwrap_or(0);
+        format!("{}{end}", &stem[..cut])
+    };
+    let candidates = std::iter::once(name.to_string()).chain((2..).map(numbered));
     for candidate in candidates.take(10_000) {
         let path = dir.join(&candidate);
         let made = if is_file {
@@ -386,10 +506,7 @@ fn claim(dir: &Path, name: &str, is_file: bool) -> anyhow::Result<Top> {
             std::fs::create_dir(&path)
         };
         match made {
-            Ok(()) => {
-                let part = is_file.then(|| dir.join(format!(".{candidate}.etd-part")));
-                return Ok(Top { path, part });
-            }
+            Ok(()) => return Ok(Top { path, is_file }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
         }
@@ -399,8 +516,6 @@ fn claim(dir: &Path, name: &str, is_file: bool) -> anyhow::Result<Top> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -411,7 +526,8 @@ mod tests {
         let names = ["a.txt", "out/x/y.bin", "out/z", "Makefile"].map(String::from);
         let (targets, tops) = plan(&names, dir.path()).unwrap();
         let d = dir.path();
-        assert_eq!(targets, [d.join(".a (2).txt.etd-part"), d.join("out (2)/x/y.bin"), d.join("out (2)/z"), d.join(".Makefile.etd-part")]);
+        let wanted = [("a (2).txt", true), ("out (2)/x/y.bin", false), ("out (2)/z", false), ("Makefile", true)];
+        assert_eq!(targets, wanted.map(|(path, is_top)| Target { path: d.join(path), is_top }));
         let paths: Vec<_> = tops.iter().map(|t| t.path.clone()).collect();
         assert_eq!(paths, [d.join("a (2).txt"), d.join("out (2)"), d.join("Makefile")]);
         // Claimed on disk: a second delivery at the same time picks other names.
@@ -465,6 +581,35 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
+    /// Only what was delivered goes, and never what a link points to.
+    #[test]
+    fn unshare_removes_one_top_level_item_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, d) = (Paths::at(dir.path().join("etd")), dir.path().join("in"));
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::create_dir_all(d.join("out/sub")).unwrap();
+        std::fs::write(d.join("out/sub/a.txt"), "a").unwrap();
+        std::fs::write(dir.path().join("mine.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink(d.join("out"), d.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("mine.txt"), d.join("away")).unwrap();
+        // As an older etd left it.
+        std::fs::write(paths.deliveries(), "").unwrap();
+        std::fs::set_permissions(paths.deliveries(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        log_delivery(&paths, &[d.join("out"), d.join("link")], "trigkey", None).unwrap();
+        assert_eq!(std::fs::metadata(paths.deliveries()).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let gone = |p: &Path| unshare(&paths, &d, &p.display().to_string());
+        for bad in [d.join("out/sub"), d.join("out/sub/a.txt"), d.clone(), d.join(".."), d.join("out/.."), dir.path().join("mine.txt")] {
+            assert!(gone(&bad).is_err(), "{}", bad.display());
+        }
+        gone(&d.join("link")).unwrap();
+        gone(&d.join("away")).unwrap();
+        assert!(d.join("out/sub/a.txt").exists() && dir.path().join("mine.txt").exists(), "a link's target went");
+        assert_eq!(shared(&paths, "gmktec").len(), 1);
+        gone(&d.join("out")).unwrap();
+        assert!(!d.join("out").exists() && shared(&paths, "gmktec").is_empty());
+    }
+
     #[test]
     fn a_move_is_told_from_the_users_files() {
         let is = |names: &[&str]| is_move(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
@@ -481,20 +626,9 @@ mod tests {
         assert_eq!(printable("a\r\n\x1b[2Jb\x03"), "a\\r\\n\\u{1b}[2Jb\\u{3}");
     }
 
-    /// Deliver between two stores, then let both collect garbage: the
-    /// sender's original (imported by reference) and the delivered copy stay.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn garbage_collection_keeps_user_files() {
+    /// Two connected endpoints: `(the sender's, the receiver's)`.
+    async fn connected() -> (Connection, Connection, [iroh::Endpoint; 2]) {
         use iroh::endpoint::presets;
-        let dir = tempfile::tempdir().unwrap();
-        let original = dir.path().join("src/report.bin");
-        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
-        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        std::fs::write(&original, &data).unwrap();
-
-        let gc = Duration::from_millis(300);
-        let sender = Files::open(&dir.path().join("a"), gc).await.unwrap();
-        let receiver = Files::open(&dir.path().join("b"), gc).await.unwrap();
         let a = iroh::Endpoint::builder(presets::Minimal).bind().await.unwrap();
         let b = iroh::Endpoint::builder(presets::Minimal).alpns(vec![b"t".to_vec()]).bind().await.unwrap();
         let port = b.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port();
@@ -504,7 +638,166 @@ mod tests {
             async move { b.accept().await.unwrap().await.unwrap() }
         });
         let conn = a.connect(addr, b"t").await.unwrap();
-        let incoming = accepting.await.unwrap();
+        (conn, accepting.await.unwrap(), [a, b])
+    }
+
+    /// Names as long as a disk takes, also when they are taken, and a file
+    /// that is called as an unfinished one is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn long_and_odd_names_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let long = format!("{}.txt", "x".repeat(251));
+        let names = [long.as_str(), "notes.txt", ".notes.txt.etd-part"];
+        for name in names {
+            std::fs::write(src.join(name), name).unwrap();
+        }
+        let sender = Files::open(&dir.path().join("a"), GC_EVERY).await.unwrap();
+        let receiver = Files::open(&dir.path().join("b"), GC_EVERY).await.unwrap();
+        let (conn, incoming, _ends) = connected().await;
+        let outgoing = sender.import(&names.map(|n| src.join(n))).await.unwrap();
+        sender.serve_on(&conn);
+        let (downloads, moves) = (dir.path().join("in"), dir.path().join("moves"));
+        for nth in 0..2 {
+            let paths = deliver(&receiver, &incoming, outgoing.hash(), &downloads, &moves, &mut tokio::io::sink()).await.unwrap();
+            let mut got: Vec<String> = paths.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+            got.sort();
+            let mut want = names.map(String::from);
+            want.sort();
+            assert_eq!(got, want, "delivery {nth}");
+        }
+        assert_eq!(std::fs::read_dir(downloads.join(Part::DIR)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sizes_that_are_no_real_sizes_are_refused() {
+        assert_eq!(total(&[1, 2, 3]).unwrap(), 6);
+        // The sum would be 1.
+        assert!(total(&[u64::MAX, 2]).is_err());
+    }
+
+    /// The sender keeps its connection open and sends no more: the delivery
+    /// ends, holds nothing, and another one of the same content goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sender_that_stalls_ends_its_delivery_only() {
+        use iroh_blobs::provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let file = dir.path().join("clip.mov");
+        std::fs::write(&file, &data).unwrap();
+        let gc = Duration::from_millis(100);
+        let sender = Files::open(&dir.path().join("a"), GC_EVERY).await.unwrap();
+        let receiver = Files::open(&dir.path().join("b"), gc).await.unwrap();
+        let outgoing = sender.import(&[file]).await.unwrap();
+        // Serves on a connection, up to `limit` bytes.
+        let serve = |conn: Connection, limit: Arc<AtomicU64>| {
+            let (events, mut asked) = EventSender::channel(16, EventMask { throttle: ThrottleMode::Intercept, ..EventMask::DEFAULT });
+            tokio::spawn(iroh_blobs::provider::handle_connection(conn, (**sender.store()).clone(), events));
+            tokio::spawn(async move {
+                let mut sent = 0;
+                while let Some(message) = asked.recv().await {
+                    let ProviderMessage::Throttle(message) = message else { continue };
+                    sent += message.size;
+                    while sent > limit.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    message.tx.send(Ok(())).await.ok();
+                }
+            });
+        };
+        let ((stuck, from_stuck, _e1), (slow, from_slow, _e2)) = (connected().await, connected().await);
+        let raise = Arc::new(AtomicU64::new(1_000_000));
+        serve(stuck, Arc::new(AtomicU64::new(1_000_000)));
+        serve(slow, raise.clone());
+        let (downloads, moves, hash) = (dir.path().join("in"), dir.path().join("moves"), outgoing.hash());
+        let start = |conn: Connection, idle: Duration| {
+            let (receiver, downloads, moves) = (receiver.clone(), downloads.clone(), moves.clone());
+            tokio::spawn(async move { deliver_within(&receiver, &conn, hash, &downloads, &moves, &mut tokio::io::sink(), idle).await })
+        };
+        let (first, second) = (start(from_stuck, Duration::from_secs(2)), start(from_slow, IDLE));
+        let err = tokio::time::timeout(Duration::from_secs(30), first).await.expect("it stalls for ever").unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("nothing came"), "{err:#}");
+        // Some collections run: what the second has so far stays.
+        tokio::time::sleep(gc * 8).await;
+        raise.store(u64::MAX, Ordering::SeqCst);
+        let paths = second.await.unwrap().unwrap();
+        assert!(std::fs::read(&paths[0]).unwrap() == data);
+        assert_eq!(receiver.store().tags().list_temp_tags().await.unwrap().count().await, 0);
+    }
+
+    /// What an etd that was stopped left, and nothing else.
+    #[test]
+    fn sweeps_the_parts_of_an_etd_that_was_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir(d.join(Part::DIR)).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(d.join(name), text).unwrap();
+        write(".etd-parts/2000000000-0", "half");
+        write(&format!(".etd-parts/{}-7", std::process::id()), "being written");
+        // An older etd's: the part, and the empty file that holds the name.
+        write(".report.pdf.etd-part", "half");
+        write("report.pdf", "");
+        // The user's.
+        write(".notes.etd-part", "mine");
+        write("notes", "mine");
+        write(".alone.etd-part", "mine");
+        write("empty", "");
+        Part::sweep(d);
+        let mut left: Vec<String> =
+            et_proto::files::walk(d).unwrap().iter().map(|p| p.strip_prefix(d).unwrap().display().to_string()).collect();
+        left.sort();
+        let running = format!(".etd-parts/{}-7", std::process::id());
+        assert_eq!(left, [".alone.etd-part", &running, ".notes.etd-part", "empty", "notes"]);
+    }
+
+    /// macOS takes `Notes.txt` and `notes.txt` for one file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_names_that_are_one_on_this_disk_lose_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        let folds = dir.path().join("A").exists();
+        let sender = Files::open(&dir.path().join("s"), GC_EVERY).await.unwrap();
+        let receiver = Files::open(&dir.path().join("r"), GC_EVERY).await.unwrap();
+        // As a machine with another kind of disk sends it.
+        let mut items = Vec::new();
+        for name in ["d/Notes.txt", "d/notes.txt", "e.txt", "E.txt"] {
+            items.push((name.to_string(), sender.store().blobs().add_slice(name).await.unwrap().hash));
+        }
+        let nested = items[..2].iter().cloned().collect::<Collection>().store(sender.store()).await.unwrap();
+        let tops = items[2..].iter().cloned().collect::<Collection>().store(sender.store()).await.unwrap();
+        let (conn, incoming, _ends) = connected().await;
+        tokio::spawn(iroh_blobs::provider::handle_connection(conn, (**sender.store()).clone(), Default::default()));
+        let (downloads, moves) = (dir.path().join("in"), dir.path().join("moves"));
+        let got = deliver(&receiver, &incoming, nested.hash(), &downloads, &moves, &mut tokio::io::sink()).await;
+        if folds {
+            assert!(format!("{:#}", got.unwrap_err()).contains("small and capital"));
+            assert!(!downloads.join("d").exists(), "nothing half written stays");
+        } else {
+            assert_eq!(std::fs::read_to_string(got.unwrap()[0].join("Notes.txt")).unwrap(), "d/Notes.txt");
+        }
+        // At the top level, the second gets a number.
+        let got = deliver(&receiver, &incoming, tops.hash(), &downloads, &moves, &mut tokio::io::sink()).await.unwrap();
+        assert_eq!(got.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect::<Vec<_>>(), ["e.txt", "E.txt"]);
+        // The check itself, on every disk.
+        assert!(new_file(&got[0], "e.txt").is_err() && new_file(&downloads.join("n/x"), "n/x").is_ok());
+    }
+
+    /// Deliver between two stores, then let both collect garbage: the
+    /// sender's original (imported by reference) and the delivered copy stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn garbage_collection_keeps_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("src/report.bin");
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        std::fs::write(&original, &data).unwrap();
+
+        let gc = Duration::from_millis(300);
+        let sender = Files::open(&dir.path().join("a"), gc).await.unwrap();
+        let receiver = Files::open(&dir.path().join("b"), gc).await.unwrap();
+        let (conn, incoming, _ends) = connected().await;
 
         let outgoing = sender.import(std::slice::from_ref(&original)).await.unwrap();
         // The receiver keeps its copy until this tag goes: a collection may
