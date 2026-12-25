@@ -514,7 +514,7 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
             updated: config::now_secs(),
             exe: std::env::current_exe().ok().map(|p| p.display().to_string()),
         };
-        if let Err(e) = config::write_json(&state.paths.status(), &status) {
+        if let Err(e) = config::write_status_json(&state.paths.status(), &status) {
             warn!("write status: {e:#}");
         }
         tokio::time::sleep(WATCH_EVERY).await;
@@ -703,21 +703,7 @@ async fn serve_stream(
         send.finish()?;
         return Ok(());
     }
-    // Never a secret in the log: no `Debug` of a request that carries one.
-    match &request {
-        Request::Upload { path, len } => debug!("request: Upload {path} ({len} bytes)"),
-        Request::LogAppend { session_id, offset, bytes, .. } => {
-            debug!("request: LogAppend {session_id} at {offset} ({} bytes)", bytes.len())
-        }
-        Request::Pair { device_name, .. } => debug!("request: Pair from {device_name}"),
-        Request::Join { name, kind, .. } => debug!("request: Join from {name} ({})", kind_word(*kind)),
-        Request::NetworkRotate { chain, .. } => debug!("request: NetworkRotate ({} key change(s))", chain.len()),
-        Request::ConfigWrite { path, content, .. } => debug!("request: ConfigWrite {path} ({} bytes)", content.len()),
-        // Scripts often hold tokens.
-        Request::Exec { script } => debug!("request: Exec ({} bytes)", script.len()),
-        Request::ExecOn { host, script } => debug!("request: ExecOn {host} ({} bytes)", script.len()),
-        other => debug!("request: {other:?}"),
-    }
+    debug!("request: {}", request_summary(&request));
     let reply = match request {
         Request::Hello { .. } => Response::HostInfo(HostInfo {
             host_name: tmux::host_name(),
@@ -993,6 +979,65 @@ async fn share(state: &State, path: &str, to: &str, session: Option<String>, mut
     Ok(())
 }
 
+/// `request` for the log. Never what a person or an agent wrote, and never a
+/// secret: only names, sizes and kinds. Every variant is listed, so a new one
+/// has to be decided here.
+fn request_summary(request: &Request) -> String {
+    match request {
+        Request::Upload { path, len } => format!("Upload {path} ({len} bytes)"),
+        Request::LogAppend { session_id, offset, bytes, .. } => format!("LogAppend {session_id} at {offset} ({} bytes)", bytes.len()),
+        Request::Pair { device_name, .. } => format!("Pair from {device_name}"),
+        Request::Join { name, kind, .. } => format!("Join from {name} ({})", kind_word(*kind)),
+        Request::NetworkUpdate { network } => format!("NetworkUpdate ({} records)", network.network.records.len()),
+        Request::NetworkRotate { chain, .. } => format!("NetworkRotate ({} key change(s))", chain.len()),
+        Request::NetworkMoved { chain } => format!("NetworkMoved ({} key change(s))", chain.len()),
+        Request::ConfigWrite { path, content, .. } => format!("ConfigWrite {path} ({} bytes)", content.len()),
+        // Scripts often hold tokens.
+        Request::Exec { script } => format!("Exec ({} bytes)", script.len()),
+        Request::ExecOn { host, script } => format!("ExecOn {host} ({} bytes)", script.len()),
+        Request::Notify { note } => format!("Notify {} from {}/{}", note.kind, note.machine, note.session),
+        Request::NotifyAsk { note, .. } => format!("NotifyAsk {} from {}/{}", note.kind, note.machine, note.session),
+        Request::Answer { session, ask_id, text } => format!("Answer to {ask_id} in {session} ({} bytes)", text.len()),
+        Request::Board { json } => format!("Board ({} bytes)", json.len()),
+        Request::Grouping { change_json } => format!("Grouping ({} bytes)", change_json.len()),
+        Request::MetaDecision { json } => format!("MetaDecision ({} bytes)", json.len()),
+        // The hash is all it takes to ask for the files.
+        Request::Deliver { session, .. } => format!("Deliver (session {session:?})"),
+        Request::Hello { .. }
+        | Request::ListSessions
+        | Request::Control { .. }
+        | Request::Ping
+        | Request::Agent { .. }
+        | Request::Machines
+        | Request::Network
+        | Request::Invite { .. }
+        | Request::Foreground { .. }
+        | Request::Send { .. }
+        | Request::Shared
+        | Request::Offer { .. }
+        | Request::Blobs
+        | Request::Share { .. }
+        | Request::Unshare { .. }
+        | Request::LogInfo
+        | Request::LogArchives
+        | Request::LogSessions { .. }
+        | Request::LogRead { .. }
+        | Request::LogPause { .. }
+        | Request::Report { .. }
+        | Request::LogSend { .. }
+        | Request::Agents
+        | Request::LogOverview { .. }
+        | Request::LogSignals { .. }
+        | Request::AgentConfig
+        | Request::Meta { .. }
+        | Request::Connect { .. }
+        | Request::LanBookmarks
+        | Request::Forward { .. } => {
+            format!("{request:?}")
+        }
+    }
+}
+
 /// `LogSend`: a part of a transcript as a Markdown file on the machine `to`,
 /// typed into `session` there (empty: not typed). As `Share`.
 async fn log_send(
@@ -1008,9 +1053,7 @@ async fn log_send(
         let (name, doc) = logbook::serve::markdown(state, &selection).await?;
         if to == me {
             let dir = files::downloads(&state.env)?;
-            std::fs::create_dir_all(&dir)?;
-            let path = dir.join(name);
-            std::fs::write(&path, doc)?;
+            let path = files::place(&dir, &name, doc.as_bytes())?;
             let paths = vec![path.display().to_string()];
             let typed = match session {
                 Some(session) => {
@@ -1022,15 +1065,9 @@ async fn log_send(
             return Ok(Response::Delivered { paths, typed });
         }
         // Sent from a temporary copy: the target keeps the file.
-        let dir = state.paths.state.join("logbook-send");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(name);
-        std::fs::write(&path, doc)?;
-        let delivered =
-            local::send_files(state.endpoint(), &state.paths, &state.connections, std::slice::from_ref(&path), to, session, &mut send)
-                .await;
-        let _ = std::fs::remove_file(&path);
-        delivered
+        let staged = files::Staged::new(&state.paths, &name, doc.as_bytes())?;
+        let sent = std::slice::from_ref(&staged.path);
+        local::send_files(state.endpoint(), &state.paths, &state.connections, sent, to, session, &mut send).await
     }
     .await;
     let reply = sent.unwrap_or_else(|e| Response::Error(format!("{e:#}")));
@@ -1139,4 +1176,39 @@ async fn pipe(
         send.finish()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use et_proto::{logbook, Note};
+
+    #[test]
+    fn a_request_in_the_log_shows_no_text_and_no_secret() {
+        const S: &str = "SENTINEL";
+        let note = Note { kind: "notify".into(), machine: "m".into(), session: "s".into(), title: S.into(), body: S.into() };
+        let ask: logbook::Ask = logbook::Ask { id: "a".into(), text: S.into(), yes: false };
+        let key = [0xAB; 32];
+        let requests = [
+            Request::Answer { session: "s".into(), ask_id: "a".into(), text: S.into() },
+            Request::Board { json: S.into() },
+            Request::Notify { note: note.clone() },
+            Request::NotifyAsk { note, ask },
+            Request::Grouping { change_json: S.into() },
+            Request::MetaDecision { json: S.into() },
+            Request::Exec { script: S.into() },
+            Request::ExecOn { host: "m".into(), script: S.into() },
+            Request::ConfigWrite { path: "p".into(), base: String::new(), content: S.into() },
+            Request::NetworkRotate { chain: vec![], key },
+            Request::Pair { secret: key, device_name: "d".into() },
+            Request::Join { secret: key, name: "n".into(), kind: Kind::Device },
+            Request::Deliver { hash: key, session: None },
+        ];
+        for request in requests {
+            let text = request_summary(&request);
+            // 0xAB is 171 in `Debug`.
+            assert!(!text.contains(S) && !text.contains("171") && !text.is_empty(), "{text}");
+        }
+        assert_eq!(request_summary(&Request::Ping), "Ping");
+    }
 }

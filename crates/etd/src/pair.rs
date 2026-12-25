@@ -33,9 +33,8 @@ pub fn create(paths: &Paths, addr: EndpointAddr, host_name: String, kind: Kind) 
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     let expires = now_secs() + TTL.as_secs();
-    let dir = paths.pending();
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join(hash_hex(&secret)), format!("{expires} {}", kind_name(kind))).context("write pending secret")?;
+    let pending = format!("{expires} {}", kind_name(kind));
+    et_proto::private::write(&paths.pending().join(hash_hex(&secret)), pending.as_bytes()).context("write pending secret")?;
     Ok(Ticket { addr, secret, expires, host_name })
 }
 

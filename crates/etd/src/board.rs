@@ -179,15 +179,7 @@ fn load(file: &Path) -> anyhow::Result<Board> {
 }
 
 fn write_atomic(path: &Path, board: &Board) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, serde_json::to_vec(board)?).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(written?)
+    Ok(et_proto::private::write(path, &serde_json::to_vec(board)?)?)
 }
 
 /// The daemon delivers the Board's pushes (`events::deliver_with`).

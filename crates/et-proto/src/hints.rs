@@ -67,20 +67,6 @@ fn addr_of(id: EndpointId, seen: &[Seen]) -> EndpointAddr {
     })
 }
 
-/// Writes `value` as JSON to a temporary file beside `path`, then renames it
-/// over `path`: a reader never sees half a file.
-fn write_atomic<T: Serialize>(path: &std::path::Path, value: &T) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, serde_json::to_vec(value)?).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(written?)
-}
-
 impl Hints {
     /// The saved paths in `file`, those still young enough. A missing or
     /// unreadable file is an empty start.
@@ -173,7 +159,7 @@ impl Hints {
             changed.then(|| Saved { peers: peers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() })
         };
         if let Some(saved) = saved {
-            if let Err(e) = write_atomic(&self.file, &saved) {
+            if let Err(e) = serde_json::to_vec(&saved).map_err(Into::into).and_then(|b| crate::private::write(&self.file, &b)) {
                 warn!("hints: {e:#}");
             }
         }

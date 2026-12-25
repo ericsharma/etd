@@ -266,7 +266,7 @@ pub async fn run(state: Arc<State>) {
                 }
             }
         }
-        if let Err(e) = config::write_json(&state.paths().logbook_status(), &status) {
+        if let Err(e) = config::write_status_json(&state.paths().logbook_status(), &status) {
             warn!("logbook status: {e:#}");
         }
         tokio::time::sleep(TICK).await;

@@ -392,9 +392,7 @@ fn write_file(home: &Path, backups: &Path, path: &str, base: &str, content: &str
             dir = backups.join(format!("{now}-{n}"));
         }
         let copy = dir.join(rel);
-        std::fs::create_dir_all(copy.parent().context("backup folder")?)?;
-        std::fs::write(&copy, old)?;
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600))?;
+        et_proto::private::write(&copy, old)?;
         backup = copy.display().to_string();
     }
     // Empty content removes the file (the undo of a new file).

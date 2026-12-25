@@ -4,13 +4,12 @@
 //! Every read-change-write holds `network.lock`, so the daemon and a CLI
 //! command (`etd revoke`) cannot overwrite each other's change.
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 
 use anyhow::{bail, Context};
 use et_proto::network::{Kind, Network, Rotation, Signed, State};
-use et_proto::{read_frame, write_frame, Request, Response, Ticket, ALPN};
+use et_proto::{private, read_frame, write_frame, Request, Response, Ticket, ALPN};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use tracing::{debug, info, warn};
 
@@ -24,7 +23,7 @@ struct Lock {
 
 impl Lock {
     fn take(paths: &Paths) -> anyhow::Result<Self> {
-        fs::create_dir_all(&paths.config)?;
+        private::make_dir(&paths.config)?;
         let file = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(paths.network_lock())?;
         // SAFETY: flock on a file descriptor we own; it is released on close.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -47,23 +46,13 @@ fn save(paths: &Paths, signed: &Signed) -> anyhow::Result<()> {
     config::write_json(&paths.network(), signed)
 }
 
+/// The network key. `None` on a managed machine, and before the first start.
 pub fn load_key(paths: &Paths) -> anyhow::Result<Option<SecretKey>> {
-    match fs::read(paths.network_key()) {
-        Ok(bytes) => {
-            let bytes: [u8; 32] = bytes.try_into().ok().context("network.key: not a 32-byte key")?;
-            Ok(Some(SecretKey::from_bytes(&bytes)))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context("read network.key"),
-    }
+    config::load_key(&paths.network_key())
 }
 
 fn save_key(paths: &Paths, key: &SecretKey) -> anyhow::Result<()> {
-    let tmp = paths.network_key().with_extension("tmp");
-    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    file.write_all(&key.to_bytes())?;
-    fs::rename(&tmp, paths.network_key())?;
-    Ok(())
+    Ok(private::write(&paths.network_key(), &key.to_bytes())?)
 }
 
 /// The network, made on the first start: this machine makes the network key
@@ -580,6 +569,19 @@ mod tests {
         assert!(load_key(&paths).unwrap().is_some());
         // A second start keeps the same network.
         assert_eq!(ensure(&paths, me, "trigkey").unwrap(), signed);
+    }
+
+    #[test]
+    fn a_key_that_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, paths) = paths();
+        ensure(&paths, SecretKey::generate().public(), "trigkey").unwrap();
+        assert!(load_key(&paths).unwrap().is_some());
+        for mode in [0o644, 0o640, 0o604] {
+            fs::set_permissions(paths.network_key(), fs::Permissions::from_mode(mode)).unwrap();
+            let err = load_key(&paths).unwrap_err();
+            assert!(format!("{err:#}").contains("chmod 600"), "{err:#}");
+        }
     }
 
     #[test]

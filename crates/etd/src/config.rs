@@ -1,11 +1,12 @@
 //! Files: the endpoint key, paired devices, pending pairings, and status.
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
+use et_proto::private;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -138,7 +139,14 @@ impl DaemonLock {
     /// Fails if another etd runs with the same files (the same iroh key).
     pub fn take(paths: &Paths) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd;
-        fs::create_dir_all(&paths.state)?;
+        for dir in [&paths.config, &paths.state, &paths.data] {
+            private::make_dir(dir).with_context(|| format!("make {}", dir.display()))?;
+            // One made by an older etd: closed to others now. Not fatal: the
+            // daemon is the way in to this machine.
+            if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+                tracing::warn!("{}: other users may be able to read it: {e}", dir.display());
+            }
+        }
         let path = paths.daemon_lock();
         let file = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path)?;
         // SAFETY: flock on a file descriptor we own; it is released on close.
@@ -155,26 +163,43 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Reads a file with a secret. A missing file is `None`; one that other users
+/// may open is an error: the secret may be known.
+pub fn read_secret(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    let read = || -> std::io::Result<(u32, Vec<u8>)> {
+        let mut file = fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((file.metadata()?.permissions().mode(), bytes))
+    };
+    match read() {
+        Ok((mode, _)) if mode & 0o077 != 0 => bail!("{}: readable by others; run chmod 600", path.display()),
+        Ok((_, bytes)) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// The 32-byte key at `path`, if there is one.
+pub fn load_key(path: &Path) -> anyhow::Result<Option<SecretKey>> {
+    let Some(bytes) = read_secret(path)? else { return Ok(None) };
+    let bytes: [u8; 32] = bytes.try_into().ok().with_context(|| format!("{}: not a 32-byte key", path.display()))?;
+    Ok(Some(SecretKey::from_bytes(&bytes)))
+}
+
 /// Loads the 32-byte key at `path`, or makes one (mode 0600).
 pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let bytes: [u8; 32] = bytes.try_into().ok().with_context(|| format!("{}: not a 32-byte key", path.display()))?;
-            if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
-                bail!("{}: key is readable by others; run chmod 600", path.display());
-            }
-            Ok(SecretKey::from_bytes(&bytes))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    match load_key(path)? {
+        Some(key) => Ok(key),
+        None => {
             let key = SecretKey::generate();
             if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
+                private::make_dir(dir)?;
             }
             let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
             file.write_all(&key.to_bytes())?;
             Ok(key)
         }
-        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
 }
 
@@ -187,21 +212,15 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> 
     }
 }
 
-/// Writes through a temporary file, so a reader never sees half a file.
-/// The temporary name is this write's own: two writers (the daemon and a
-/// CLI run) never share one.
+/// Writes JSON, mode 0600 ([`private::write`]).
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
-    let written = fs::write(&tmp, serde_json::to_vec_pretty(value)?).and_then(|()| fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(written?)
+    Ok(private::write(path, &serde_json::to_vec_pretty(value)?)?)
+}
+
+/// [`write_json`] for a status that is written again and again
+/// ([`private::write_unsynced`]).
+pub fn write_status_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    Ok(private::write_unsynced(path, &serde_json::to_vec_pretty(value)?)?)
 }
 
 /// An exclusive `flock` on `<path>.lock`, held until dropped: for files
@@ -369,6 +388,35 @@ pub fn running_status(paths: &Paths) -> anyhow::Result<Option<Status>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn json_and_the_folders_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new/x.json");
+        write_json(&file, &1).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        write_json(&file, &2).unwrap();
+        assert_eq!(mode(&file), 0o600, "written again");
+        assert_eq!(fs::read_dir(dir.path().join("new")).unwrap().count(), 1, "no temporary file stays");
+
+        // Folders of an older etd: closed when the daemon starts.
+        let at = |name: &str| dir.path().join(name);
+        let paths = Paths { config: at("config"), state: at("state"), data: at("data") };
+        for d in [&paths.config, &paths.state, &paths.data] {
+            fs::create_dir(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _lock = DaemonLock::take(&paths).unwrap();
+        for d in [&paths.config, &paths.state, &paths.data] {
+            assert_eq!(mode(d), 0o700, "{}", d.display());
+        }
+    }
 
     #[test]
     fn a_second_daemon_with_the_same_files_is_refused() {

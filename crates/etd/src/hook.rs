@@ -850,7 +850,11 @@ pub fn install(add: bool) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&after)? + "\n")?;
+    et_proto::private::write(&tmp, (serde_json::to_string_pretty(&after)? + "\n").as_bytes())?;
+    // The file keeps its mode; a new one is the owner's only.
+    if let Ok(meta) = std::fs::metadata(&file) {
+        std::fs::set_permissions(&tmp, meta.permissions())?;
+    }
     std::fs::rename(&tmp, &file)?;
     if add {
         println!("{}: etd's Board hooks on {} (new Claude Code sessions)", file.display(), EVENTS.join(", "));

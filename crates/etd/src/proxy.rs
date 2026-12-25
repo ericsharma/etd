@@ -32,7 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
-use crate::config::Paths;
+use crate::config::{self, Paths};
 use crate::server::State;
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -333,8 +333,8 @@ fn lookup_blocking(name: &str, port: u16, family: libc::c_int) -> anyhow::Result
 /// The proxy password, made at the first start (`<state>/proxy-password`, 0600).
 fn password(paths: &Paths) -> anyhow::Result<String> {
     let file = paths.proxy_password();
-    if let Ok(text) = std::fs::read_to_string(&file) {
-        let text = text.trim().to_string();
+    if let Some(bytes) = config::read_secret(&file)? {
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
         if !text.is_empty() {
             return Ok(text);
         }
@@ -342,14 +342,7 @@ fn password(paths: &Paths) -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     let password = data_encoding::HEXLOWER.encode(&bytes);
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(&file)?, password.as_bytes())?;
+    et_proto::private::write(&file, password.as_bytes())?;
     Ok(password)
 }
 
@@ -652,6 +645,21 @@ mod tests {
         assert!(pac.contains("isInNet(host, \"192.168.0.0\", \"255.255.255.0\")"), "{pac}");
         assert!(pac.trim_end().ends_with("return \"DIRECT\";\n}"), "{pac}");
         assert!(!proxy("").pac().contains("isInNet"), "no network unless listed");
+    }
+
+    #[test]
+    fn a_password_that_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let made = password(&paths).unwrap();
+        assert_eq!(password(&paths).unwrap(), made);
+        let file = paths.proxy_password();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = password(&paths).unwrap_err();
+        assert!(format!("{err:#}").contains("chmod 600"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), made, "not replaced");
     }
 
     #[test]

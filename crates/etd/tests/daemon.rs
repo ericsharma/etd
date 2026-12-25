@@ -191,6 +191,21 @@ async fn daemon_end_to_end() {
     let reply = upload("~/.cache/et-uploads/a.png", b"png bytes").await;
     assert!(matches!(reply, Response::Uploaded { .. }), "{reply:?}");
     assert_eq!(std::fs::read(home.path().join(".cache/et-uploads/a.png")).unwrap(), b"png bytes");
+    // A file that exists keeps its mode.
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o600, 0o755] {
+        let file = home.path().join(".env");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let reply = upload("~/.env", b"TOKEN=x").await;
+        assert!(matches!(reply, Response::Uploaded { .. }), "{reply:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"TOKEN=x");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, mode);
+    }
+    // The longest name a file system takes (255 bytes).
+    let long: &'static str = Box::leak(format!("~/{}", "n".repeat(255)).into_boxed_str());
+    let reply = upload(long, b"x").await;
+    assert!(matches!(reply, Response::Uploaded { .. }), "{reply:?}");
     assert!(matches!(upload("/etc/etd-test", b"x").await, Response::Error(_)));
     assert!(matches!(upload("~/../escape", b"x").await, Response::Error(_)));
     std::os::unix::fs::symlink("/tmp", home.path().join("out")).unwrap();

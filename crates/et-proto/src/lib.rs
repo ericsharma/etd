@@ -27,6 +27,7 @@ pub mod hints;
 pub mod locks;
 pub mod logbook;
 pub mod network;
+pub mod private;
 /// Own relays (`ETD_RELAYS`) or n0's: the endpoint builder for both.
 pub mod relays;
 pub mod repos;

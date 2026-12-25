@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -155,7 +156,7 @@ pub fn log_delivery(paths: &Paths, tops: &[PathBuf], from: &str, session: Option
         lines.push('\n');
     }
     let _log = DELIVERIES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(paths.deliveries())?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(paths.deliveries())?;
     std::io::Write::write_all(&mut file, lines.as_bytes())?;
     Ok(())
 }
@@ -220,10 +221,55 @@ pub fn unshare(paths: &Paths, downloads: &Path, path: &str) -> anyhow::Result<()
         text.push_str(&serde_json::to_string(&l)?);
         text.push('\n');
     }
-    let tmp = paths.deliveries().with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, paths.deliveries())?;
-    Ok(())
+    Ok(et_proto::private::write(&paths.deliveries(), text.as_bytes())?)
+}
+
+/// Writes `bytes` as `name` in `downloads`, mode 0600, under the first free
+/// name, as a delivery from another machine would.
+pub fn place(downloads: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    let (targets, tops) = plan(&[name.to_string()], downloads)?;
+    let top = match (&targets[..], &tops[..]) {
+        ([_], [top]) if top.part.is_some() => top,
+        _ => {
+            tops.iter().for_each(Top::release);
+            bail!("{name:?} is not a file name");
+        }
+    };
+    // Over the empty file that holds the name.
+    if let Err(e) = et_proto::private::write(&top.path, bytes) {
+        top.release();
+        return Err(e).with_context(|| format!("write {}", top.path.display()));
+    }
+    Ok(top.path.clone())
+}
+
+/// A file to send, in a folder of its own: two sends at once never share it,
+/// and the receiver sees its real name. Dropping it removes both.
+#[derive(Debug)]
+pub struct Staged {
+    dir: PathBuf,
+    pub path: PathBuf,
+}
+
+impl Staged {
+    pub fn new(paths: &Paths, name: &str, bytes: &[u8]) -> anyhow::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = paths.state.join("logbook-send");
+        et_proto::private::make_dir(&root)?;
+        // Made by an older etd, maybe open to others.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        let dir = root.join(format!("{}-{n}", std::process::id()));
+        let staged = Self { path: dir.join(name), dir };
+        et_proto::private::write(&staged.path, bytes)?;
+        Ok(staged)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// `$ETD_DOWNLOADS` (a leading `~/` is the home directory), else
@@ -430,6 +476,30 @@ mod tests {
             assert!(plan(&names, d).is_err(), "{names:?} was allowed");
         }
         assert_eq!(std::fs::read_dir(d).unwrap().count(), 0, "something was created");
+    }
+
+    #[test]
+    fn placed_and_staged_files_are_private_and_never_share_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let first = place(dir.path(), "log.md", b"one").unwrap();
+        let second = place(dir.path(), "log.md", b"two").unwrap();
+        assert_eq!(second, dir.path().join("log (2).md"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one", "not written over");
+        assert_eq!((mode(&first), mode(&second)), (0o600, 0o600));
+        assert!(place(dir.path(), "../out.md", b"x").is_err());
+        assert!(place(dir.path(), "a/b.md", b"x").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "nothing else was made");
+
+        let paths = Paths::at(dir.path().join("etd"));
+        let root = paths.state.join("logbook-send");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (a, b) = (Staged::new(&paths, "log.md", b"a").unwrap(), Staged::new(&paths, "log.md", b"b").unwrap());
+        assert_eq!((std::fs::read(&a.path).unwrap(), std::fs::read(&b.path).unwrap()), (b"a".to_vec(), b"b".to_vec()));
+        assert_eq!((mode(&a.path), mode(&root)), (0o600, 0o700));
+        drop((a, b));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     /// One disk holding the store and downloads needs room for two copies.

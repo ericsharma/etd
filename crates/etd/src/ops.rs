@@ -1,4 +1,5 @@
 //! `Exec` and `Upload`.
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -6,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use et_proto::{Response, MAX_EXEC_OUTPUT, MAX_UPLOAD};
 use iroh::endpoint::RecvStream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::tmux::Env;
@@ -102,7 +103,7 @@ pub async fn upload(env: &Env, path: &str, len: u64, recv: &mut RecvStream) -> R
     }
 }
 
-async fn try_upload(env: &Env, path: &str, len: u64, recv: &mut RecvStream) -> anyhow::Result<PathBuf> {
+async fn try_upload<R: AsyncRead + Unpin>(env: &Env, path: &str, len: u64, recv: &mut R) -> anyhow::Result<PathBuf> {
     if len > MAX_UPLOAD {
         bail!("upload too large: {len} bytes (max {MAX_UPLOAD})");
     }
@@ -118,22 +119,29 @@ async fn try_upload(env: &Env, path: &str, len: u64, recv: &mut RecvStream) -> a
     // upload uses at the same time.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!(".{}.{}-{n}.etd-upload", name.to_string_lossy(), std::process::id()));
-    let mut file =
-        tokio::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).await.with_context(|| format!("create {}", tmp.display()))?;
+    // Without the target's name: that one may be as long as names can be.
+    let tmp = parent.join(format!(".{}-{n}.etd-upload", std::process::id()));
+    // A file that is replaced keeps its mode, and the new one is never wider.
+    let mode = tokio::fs::symlink_metadata(&real_target).await.ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o777);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(mode.unwrap_or(0o666));
+    let mut file = options.open(&tmp).await.with_context(|| format!("create {}", tmp.display()))?;
     let written = async {
         let mut left = len;
         let mut buf = vec![0u8; 64 * 1024];
         while left > 0 {
             let want = buf.len().min(left as usize);
             let n = match recv.read(&mut buf[..want]).await {
-                Ok(Some(n)) => n,
-                Ok(None) | Err(_) => bail!("stream ended after {} of {len} bytes", len - left),
+                Ok(n) if n > 0 => n,
+                Ok(_) | Err(_) => bail!("stream ended after {} of {len} bytes", len - left),
             };
             file.write_all(&buf[..n]).await?;
             left -= n as u64;
         }
         file.flush().await?;
+        if let Some(mode) = mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode)).await?;
+        }
         drop(file);
         // Replaces a symlink at `target` itself, never what it points to.
         tokio::fs::rename(&tmp, &real_target).await?;
@@ -184,6 +192,25 @@ mod tests {
         let made = make_parent(&home, &home.join("a/b")).await.unwrap();
         assert_eq!(made, home.canonicalize().unwrap().join("a/b"));
         assert!(made.is_dir());
+    }
+
+    #[tokio::test]
+    async fn upload_keeps_the_mode_of_the_file_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::from([("HOME".to_string(), dir.path().display().to_string())]);
+        let file = dir.path().join(".env");
+        for mode in [0o600, 0o755, 0o400] {
+            let _ = std::fs::remove_file(&file);
+            std::fs::write(&file, "old").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            try_upload(&env, "~/.env", 3, &mut &b"new"[..]).await.unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, mode);
+        }
+        // Cut short: the old file stays, and nothing else.
+        assert!(try_upload(&env, "~/.env", 9, &mut &b"cut"[..]).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
