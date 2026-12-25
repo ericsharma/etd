@@ -1027,6 +1027,7 @@ dependencies = [
  "iroh",
  "iroh-blobs",
  "iroh-relay",
+ "libc",
  "postcard",
  "serde",
  "serde_json",

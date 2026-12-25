@@ -879,7 +879,7 @@ async fn check(env: &Env, work: &Work) -> anyhow::Result<Checked> {
         }
     }
     let org = login()?.context("Claude Code there is not logged in (`claude auth login`)")?;
-    let (_, free) = files::disk(&repo)?;
+    let (_, free) = et_proto::files::disk(&repo)?;
     // Three times: etd's store, the folder that arrives, the worktree.
     let need = work.size.saturating_mul(3).saturating_add(FREE_MARGIN);
     ensure!(free >= need, "not enough disk there: {} MB free, {} MB needed", free / 1_000_000, need / 1_000_000);

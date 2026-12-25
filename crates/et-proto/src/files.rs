@@ -32,6 +32,10 @@ use crate::{read_frame, write_frame, Request, Response};
 pub const GC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Tags that keep a delivery's blobs while it runs.
 pub const RECV_TAG: &str = "recv/";
+/// Most files in one send.
+pub const MAX_ITEMS: usize = 100_000;
+/// Progress is reported at most this often.
+pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 /// A blob store, and the collections offered from it.
 pub struct Files {
@@ -242,6 +246,83 @@ fn name_of(rel: &Path) -> anyhow::Result<String> {
     Ok(parts.join("/"))
 }
 
+/// The names of a sender's collection, split at `/`, if it can be written
+/// out: not too many, each part a plain file name, no name twice, and none
+/// that is both a file and a folder (`notes`, `notes/a.txt`), which would
+/// fail half way through writing.
+pub fn check_names(names: &[String]) -> anyhow::Result<Vec<Vec<&str>>> {
+    if names.len() > MAX_ITEMS {
+        bail!("the sender's collection has {} files, more than {MAX_ITEMS}", names.len());
+    }
+    let split = names.iter().map(|name| name.split('/').map(checked).collect()).collect::<anyhow::Result<_>>()?;
+    let files: HashSet<&str> = names.iter().map(String::as_str).collect();
+    if files.len() != names.len() {
+        bail!("the sender's collection has a name twice");
+    }
+    for name in names {
+        for (i, _) in name.match_indices('/') {
+            if files.contains(&name[..i]) {
+                bail!("the sender's collection has {:?} as a file and as a folder", &name[..i]);
+            }
+        }
+    }
+    Ok(split)
+}
+
+/// A name part from the sender: no `..`, no separators, not empty, and no
+/// control characters (the path can be typed into a session, where `\r` is
+/// Enter: Board #242).
+fn checked(part: &str) -> anyhow::Result<&str> {
+    if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\']) || part.chars().any(char::is_control) {
+        bail!("bad file name from the sender: {part:?}");
+    }
+    Ok(part)
+}
+
+/// Refuses a transfer that would leave less than `margin` free. The bytes are
+/// written twice, into the store and then copied out (until garbage
+/// collection), so one disk that holds both needs room for both. Each side:
+/// its directory, and the bytes to write there. A disk whose free space
+/// cannot be read counts as full.
+pub fn enough_space(store: (&Path, u64), out: (&Path, u64), margin: u64) -> anyhow::Result<()> {
+    let (store_disk, store_free) = disk(store.0).with_context(|| format!("free space on {}", store.0.display()))?;
+    let (out_disk, out_free) = disk(out.0).with_context(|| format!("free space on {}", out.0.display()))?;
+    let checks: &[(&Path, u64, u64)] = if store_disk == out_disk {
+        &[(out.0, out_free, store.1.saturating_add(out.1))]
+    } else {
+        &[(store.0, store_free, store.1), (out.0, out_free, out.1)]
+    };
+    for &(dir, free, need) in checks {
+        if free < need.saturating_add(margin) {
+            bail!("not enough space on {}: {} free, {} needed + {} to stay free", dir.display(), mb(free), mb(need), mb(margin));
+        }
+    }
+    Ok(())
+}
+
+/// The disk (device id) of `path` (or its nearest parent), and the bytes
+/// free on it for this user.
+pub fn disk(path: &Path) -> anyhow::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let mut p = path;
+    while std::fs::symlink_metadata(p).is_err() {
+        p = p.parent().context("no existing parent")?;
+    }
+    let dev = std::fs::metadata(p)?.dev();
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes())?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid C string and a statvfs to write into.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok((dev, s.f_bavail as u64 * s.f_frsize as u64))
+}
+
+pub fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +340,28 @@ mod tests {
         assert_eq!(name_of(Path::new("out/a.txt")).unwrap(), "out/a.txt");
         assert!(name_of(Path::new("out/a\rid\r")).is_err());
         assert!(name_of(Path::new("a\x1b")).is_err());
+    }
+
+    #[test]
+    fn too_many_names_are_refused() {
+        let names: Vec<String> = (0..=MAX_ITEMS).map(|i| i.to_string()).collect();
+        assert!(check_names(&names).is_err());
+        assert_eq!(check_names(&names[1..]).unwrap().len(), MAX_ITEMS);
+    }
+
+    /// One disk holding the store and the copy needs room for both.
+    #[test]
+    fn space_counts_both_copies_on_one_disk() {
+        const MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, out) = (dir.path().join("blobs"), dir.path().join("etd-downloads"));
+        let check = |total| enough_space((&store, total), (&out, total), MARGIN);
+        let (_, free) = disk(dir.path()).unwrap();
+        assert!(check(1).is_ok() || free < MARGIN + 2);
+        // Fits once, not twice (with room for the free space to move a little).
+        if free > MARGIN + 300_000_000 {
+            assert!(check((free - MARGIN) * 2 / 3).is_err());
+        }
+        assert!(check(u64::MAX / 2).is_err());
     }
 }

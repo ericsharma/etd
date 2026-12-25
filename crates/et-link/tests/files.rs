@@ -96,6 +96,15 @@ async fn send_files_to_a_machine() {
     assert_eq!(std::fs::read(&local).unwrap(), big);
     assert_eq!(seen.done.load(Ordering::Relaxed), big.len() as u64);
 
+    // The same file twice at once, into one directory: both get all of it.
+    let twice = tempfile::tempdir().unwrap();
+    let fetch = || host.fetch_file(clip.path.clone(), twice.path().display().to_string(), Arc::new(Seen::default()));
+    let (one, two) = tokio::join!(fetch(), fetch());
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_eq!(one, two);
+    assert!(std::fs::read(&one).unwrap() == big);
+    assert_eq!(files_under(twice.path()), [(one.into(), big.len() as u64)], "a temporary file was left");
+
     // Stopped while it is written out (iOS ends the app, a full disk): the
     // next fetch must not take the cut-off file for the whole one. Where the
     // disk clones files (APFS, btrfs) the write cannot be caught half way.
@@ -119,6 +128,7 @@ async fn send_files_to_a_machine() {
     std::fs::OpenOptions::new().write(true).open(&local).unwrap().set_len(1_000_000).unwrap();
     let left = std::path::Path::new(&local).with_file_name(".0-0.et-part");
     std::fs::write(&left, b"left").unwrap();
+    std::fs::write(cut.path().join(".et-parts/.0-1.et-part"), b"left").unwrap();
     let local = host.fetch_file(clip.path.clone(), cut_dir, Arc::new(Seen::default())).await.unwrap();
     assert!(std::fs::read(&local).unwrap() == big, "a cut-off file was not replaced");
     assert_eq!(files_under(cut.path()), [(local.into(), big.len() as u64)], "a temporary file was left");

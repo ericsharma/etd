@@ -2,15 +2,13 @@
 //! `etd send` (et_proto::files has the sending side, shared with the apps).
 //! Files land in `~/etd-downloads/`.
 use std::collections::BTreeMap;
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, Context};
-use et_proto::files::{Files, GC_EVERY, RECV_TAG};
+use et_proto::files::{check_names, enough_space, mb, Files, GC_EVERY, MAX_ITEMS, PROGRESS_EVERY, RECV_TAG};
 use et_proto::{Response, SharedItem};
 use iroh::endpoint::Connection;
 use iroh_blobs::api::blobs::{ExportMode, ExportOptions};
@@ -30,10 +28,6 @@ use crate::tmux::Env;
 
 /// A delivery must leave this much free on the disk.
 const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
-/// Most files in one send.
-const MAX_ITEMS: u64 = 100_000;
-/// `Progress` frames at most this often.
-const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 /// The store, opened at first use (most etds never send a file).
 #[derive(Debug, Default)]
@@ -59,11 +53,11 @@ pub async fn deliver<W: AsyncWrite + Unpin>(
     out: &mut W,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let content = HashAndFormat::hash_seq(hash);
-    let (_, sizes) = iroh_blobs::get::request::get_hash_seq_and_sizes(conn, &hash, 32 * MAX_ITEMS, None)
+    let (_, sizes) = iroh_blobs::get::request::get_hash_seq_and_sizes(conn, &hash, 32 * (MAX_ITEMS as u64 + 1), None)
         .await
         .context("ask the sender for the sizes")?;
     let total: u64 = sizes.iter().sum();
-    enough_space(files.dir(), downloads, total)?;
+    enough_space((files.dir(), total), (downloads, total), FREE_MARGIN)?;
     let tag = format!("{RECV_TAG}{hash}");
     files.store().tags().set(&tag, content).await?;
     let result = fetch_and_export(files, conn, content, total, downloads, moves, out).await;
@@ -316,16 +310,6 @@ pub fn printable(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
 }
 
-/// A name part from the sender: no `..`, no separators, not empty, and no
-/// control characters (the path can be typed into a session, where `\r` is
-/// Enter: Board #242).
-fn checked(part: &str) -> anyhow::Result<&str> {
-    if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\']) || part.chars().any(char::is_control) {
-        bail!("bad file name from the sender: {part:?}");
-    }
-    Ok(part)
-}
-
 /// A top-level path a delivery has claimed under the downloads folder.
 #[derive(Debug, PartialEq)]
 struct Top {
@@ -356,21 +340,7 @@ impl Top {
 /// empty file), so two deliveries at the same time never pick the same one.
 /// Names are checked before anything is created.
 fn plan(names: &[String], dir: &Path) -> anyhow::Result<(Vec<PathBuf>, Vec<Top>)> {
-    let split: Vec<Vec<&str>> =
-        names.iter().map(|name| name.split('/').map(checked).collect::<anyhow::Result<_>>()).collect::<anyhow::Result<_>>()?;
-    // A name that is both a file and a folder (`notes`, `notes/a.txt`) would
-    // fail half way through writing.
-    let files: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    if files.len() != names.len() {
-        bail!("the sender's collection has a name twice");
-    }
-    for name in names {
-        for (i, _) in name.match_indices('/') {
-            if files.contains(&name[..i]) {
-                bail!("the sender's collection has {:?} as a file and as a folder", &name[..i]);
-            }
-        }
-    }
+    let split = check_names(names)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut claimed: BTreeMap<&str, usize> = BTreeMap::new();
     let mut tops: Vec<Top> = Vec::new();
@@ -427,51 +397,10 @@ fn claim(dir: &Path, name: &str, is_file: bool) -> anyhow::Result<Top> {
     bail!("no free name for {name} in {}", dir.display())
 }
 
-/// Refuses a delivery of `total` bytes that would leave less than
-/// `FREE_MARGIN` free. The bytes are written twice, into the store and then
-/// copied to downloads (until garbage collection), so one disk that holds
-/// both needs room for both. A disk whose free space cannot be read counts
-/// as full.
-fn enough_space(store: &Path, downloads: &Path, total: u64) -> anyhow::Result<()> {
-    let (store_disk, store_free) = disk(store).with_context(|| format!("free space on {}", store.display()))?;
-    let (downloads_disk, downloads_free) = disk(downloads).with_context(|| format!("free space on {}", downloads.display()))?;
-    let checks: &[(&Path, u64, u64)] = if store_disk == downloads_disk {
-        &[(downloads, downloads_free, total.saturating_mul(2))]
-    } else {
-        &[(store, store_free, total), (downloads, downloads_free, total)]
-    };
-    for &(dir, free, need) in checks {
-        if free < need.saturating_add(FREE_MARGIN) {
-            bail!("not enough space on {}: {} free, {} needed + 2 GB", dir.display(), mb(free), mb(need));
-        }
-    }
-    Ok(())
-}
-
-/// The disk (device id) of `path` (or its nearest parent), and the bytes
-/// free on it for this user.
-pub(crate) fn disk(path: &Path) -> anyhow::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let mut p = path;
-    while std::fs::symlink_metadata(p).is_err() {
-        p = p.parent().context("no existing parent")?;
-    }
-    let dev = std::fs::metadata(p)?.dev();
-    let c = CString::new(p.as_os_str().as_bytes())?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid C string and a statvfs to write into.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok((dev, s.f_bavail as u64 * s.f_frsize as u64))
-}
-
-fn mb(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -550,21 +479,6 @@ mod tests {
     fn printable_shows_control_characters_as_text() {
         assert_eq!(printable("/h/é (2).md"), "/h/é (2).md");
         assert_eq!(printable("a\r\n\x1b[2Jb\x03"), "a\\r\\n\\u{1b}[2Jb\\u{3}");
-    }
-
-    /// One disk holding the store and downloads needs room for two copies.
-    #[test]
-    fn space_counts_both_copies_on_one_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, downloads) = (dir.path().join("blobs"), dir.path().join("etd-downloads"));
-        let (_, free) = disk(dir.path()).unwrap();
-        assert!(enough_space(&store, &downloads, 1).is_ok() || free < FREE_MARGIN + 2);
-        // Fits once, not twice (with room for the free space to move a little).
-        if free > FREE_MARGIN + 300_000_000 {
-            let total = (free - FREE_MARGIN) * 2 / 3;
-            assert!(enough_space(&store, &downloads, total).is_err());
-        }
-        assert!(enough_space(&store, &downloads, u64::MAX / 2).is_err());
     }
 
     /// Deliver between two stores, then let both collect garbage: the

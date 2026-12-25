@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 
 mod agentcfg;
 mod agents;
+mod fetch;
 mod logbook;
 mod mm;
 pub use agents::*;
@@ -455,111 +456,6 @@ pub struct SharedFile {
     pub session: Option<String>,
 }
 
-/// The hidden name a fetched file is written under, then renamed from: a
-/// write that stops half way never leaves a cut-off file under the real name.
-/// It is beside the top-level item, not inside a fetched folder (the app shows
-/// that), and used once: a cancelled export can still write for a moment.
-struct Part(std::path::PathBuf);
-
-impl Part {
-    const SUFFIX: &str = ".et-part";
-
-    fn prefix() -> String {
-        format!(".{}-", std::process::id())
-    }
-
-    fn new(dir: &std::path::Path) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(dir.join(format!("{}{n}{}", Self::prefix(), Self::SUFFIX)))
-    }
-
-    /// Removes what an app that was ended left in `dir`.
-    fn sweep(dir: &std::path::Path) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') && name.ends_with(Self::SUFFIX) && !name.starts_with(&Self::prefix()) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
-impl Drop for Part {
-    /// After the rename there is nothing to remove.
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Fetches collection `hash` over `conn` (inside an et/1 `Blobs` stream)
-/// and writes it under `dir`. Returns the top-level item's path.
-async fn fetch_into(
-    conn: &iroh::endpoint::Connection,
-    hash: iroh_blobs::Hash,
-    dir: &std::path::Path,
-    total: u64,
-    progress: &dyn SendProgress,
-) -> Result<String, LinkError> {
-    use iroh_blobs::api::blobs::{BlobStatus, ExportMode, ExportOptions};
-    use iroh_blobs::api::remote::GetProgressItem;
-    use n0_future::StreamExt;
-    let files = fetched().await?;
-    let store = files.store();
-    let content = iroh_blobs::HashAndFormat::hash_seq(hash);
-    let tag = format!("fetch/{hash}");
-    let other = |e: anyhow::Error| LinkError::Protocol { message: format!("{e:#}") };
-    store.tags().set(&tag, content).await.map_err(|e| other(e.into()))?;
-    let result = async {
-        let (mut up, down) = conn.open_bi().await.map_err(|e| closed(&e))?;
-        write_frame(&mut up, &Request::Blobs).await.map_err(stream_error)?;
-        let pair = iroh_blobs::get::StreamPair::new(conn.stable_id() as u64, down, up);
-        let mut fetch = store.remote().fetch(pair, content).stream();
-        loop {
-            match fetch.next().await {
-                Some(GetProgressItem::Progress(done)) => progress.on_progress(done, total),
-                Some(GetProgressItem::Done(_)) => break,
-                Some(GetProgressItem::Error(e)) => return Err(LinkError::Closed { message: format!("fetch: {e}") }),
-                None => return Err(LinkError::Closed { message: "fetch ended".into() }),
-            }
-        }
-        progress.on_progress(total, total);
-        let collection =
-            iroh_blobs::format::collection::Collection::load(hash, store.as_ref()).await.map_err(|e| other(anyhow::anyhow!("{e}")))?;
-        Part::sweep(dir);
-        let mut top = None;
-        for (name, item) in collection.iter() {
-            let parts: Vec<&str> = name.split('/').collect();
-            if parts.iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\')) {
-                return Err(LinkError::Protocol { message: format!("bad file name {name:?}") });
-            }
-            top.get_or_insert_with(|| dir.join(parts[0]));
-            let target = parts.iter().fold(dir.to_path_buf(), |p, part| p.join(part));
-            // An app from before `Part` could leave a cut-off file here: only
-            // one of the full size counts as there.
-            let size = match store.blobs().status(*item).await.map_err(|e| other(e.into()))? {
-                BlobStatus::Complete { size } => size,
-                _ => return Err(other(anyhow::anyhow!("{name:?} was not fetched whole"))),
-            };
-            if std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == size) {
-                continue;
-            }
-            std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(invalid)?;
-            let part = Part::new(dir);
-            store
-                .export_with_opts(ExportOptions { hash: *item, target: part.0.clone(), mode: ExportMode::Copy })
-                .await
-                .map_err(|e| other(anyhow::anyhow!("write {}: {e}", target.display())))?;
-            std::fs::rename(&part.0, &target).map_err(|e| other(anyhow::anyhow!("write {}: {e}", target.display())))?;
-        }
-        top.map(|t| t.display().to_string()).ok_or_else(|| LinkError::Protocol { message: "empty".into() })
-    }
-    .await;
-    let _ = store.tags().delete(&tag).await;
-    result
-}
-
 /// The app's blob store for sending, in its temporary directory: it holds
 /// only references to the files being sent.
 static FILES: tokio::sync::OnceCell<Arc<Files>> = tokio::sync::OnceCell::const_new();
@@ -570,21 +466,6 @@ async fn files() -> Result<Arc<Files>, LinkError> {
         .await
         .cloned()
         .map_err(|e| LinkError::Invalid { message: format!("file store: {e:#}") })
-}
-
-/// The store `fetch_file` writes into, apart from the send store. That one
-/// holds references to files elsewhere; once such a file is moved or deleted
-/// (iOS deletes a picked photo's copy), its reference would stand in for the
-/// same bytes fetched back, and the copy out failed (`Error::Io`, or "local
-/// failure"). This store only ever holds bytes it owns.
-static FETCHED: tokio::sync::OnceCell<Arc<Files>> = tokio::sync::OnceCell::const_new();
-
-async fn fetched() -> Result<Arc<Files>, LinkError> {
-    FETCHED
-        .get_or_try_init(|| async { Files::open(&std::env::temp_dir().join("et-link-fetched"), GC_EVERY).await })
-        .await
-        .cloned()
-        .map_err(|e| LinkError::Invalid { message: format!("fetch store: {e:#}") })
 }
 
 /// One connection to one machine's etd.
@@ -833,7 +714,7 @@ impl RemoteHost {
         };
         progress.on_progress(0, total);
         let dir = std::path::PathBuf::from(into).join(&hash.to_hex()[..16]);
-        let fetched = fetch_into(&self.conn, hash, &dir, total, progress.as_ref()).await;
+        let fetched = fetch::fetch_into(fetch::fetched().await?.as_ref(), &self.conn, hash, &dir, total, progress.as_ref()).await;
         let _ = offer_up.finish();
         fetched
     }
