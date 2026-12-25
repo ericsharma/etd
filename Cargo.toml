@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/et-proto", "crates/etd", "crates/et-link"]
 
 [workspace.package]
-version = "0.0.43"
+version = "0.0.44"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
