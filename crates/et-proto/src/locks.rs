@@ -30,7 +30,7 @@ pub struct Hold {
     pub token: String,
     pub since: u64,
     pub expiry: u64,
-    /// The command, shortened.
+    /// The program, shortened. Not its arguments, which can hold a secret.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
 }

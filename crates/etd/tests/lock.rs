@@ -7,9 +7,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use et_proto::board::{Caller, Op, Reply, Who};
+use et_proto::board::{Ask, Caller, Op, Reply, Who};
+use et_proto::locks::LockView;
 use et_proto::network::Kind;
-use et_proto::ALPN;
+use et_proto::{Request, Response, ALPN};
 use etd::config::Paths;
 use etd::local::Connections;
 use etd::{board, local, pair, server};
@@ -163,4 +164,97 @@ async fn a_lock_never_stops_the_command() {
     let (code, said) = stderr(etd(nowhere.path(), "a", &["lock", "run", "a b", "--", "true"]).spawn().unwrap()).await;
     assert_ne!(code, Some(0));
     assert!(said.contains("a lock name"), "{said}");
+}
+
+/// One machine, `hub`, that keeps the Board.
+async fn one_hub(home: &Path, paths: &Paths) -> iroh::protocol::Router {
+    let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+    etd::network::ensure(paths, hub.id(), "hub").unwrap();
+    archive_is_hub(paths);
+    let env = [("HOME".to_string(), home.display().to_string())].into_iter().collect();
+    let router = server::serve(hub.clone(), server::State::new(paths.clone(), env));
+    socket(&hub, paths).await;
+    router
+}
+
+/// Board #268: `xcode` on mac-mini is `mac-mini/xcode`, also for a script
+/// that runs inside the run that holds it by its full name.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_short_name_inside_full_name_does_not_deadlock() {
+    let (home, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths::at(files.path().into());
+    let _router = one_hub(home.path(), &paths).await;
+    let bin = env!("CARGO_BIN_EXE_etd");
+    for (outer, inner) in [("hub/xcode", "xcode"), ("xcode", "hub/xcode"), ("xcode", "xcode")] {
+        let script = format!("'{bin}' lock run {inner} -- echo ran");
+        let run = etd(files.path(), "a", &["lock", "run", outer, "--", "sh", "-c", &script]).output();
+        let out = tokio::time::timeout(Duration::from_secs(20), run).await;
+        let out = out.unwrap_or_else(|_| panic!("{inner} inside {outer} waits for itself")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n", "{inner} inside {outer}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{inner} inside {outer}");
+    }
+
+    // Another machine's lock of that name is another lock.
+    let script = format!("echo $ETD_LOCKS; '{bin}' lock run xcode -- sh -c 'echo $ETD_LOCKS'");
+    let out = etd(files.path(), "a", &["lock", "run", "mac-mini/xcode", "--", "sh", "-c", &script]).output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "mac-mini/xcode\nmac-mini/xcode xcode hub/xcode\n");
+    assert!(locks(&paths).await.is_empty());
+}
+
+/// Board #268: the Board is every agent's to read, and a command line can
+/// hold a token.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_board_shows_the_program_not_its_arguments() {
+    let (home, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let paths = Paths::at(files.path().into());
+    let _router = one_hub(home.path(), &paths).await;
+    let script = format!("'{}' lock list", env!("CARGO_BIN_EXE_etd"));
+    let out = etd(files.path(), "a", &["lock", "run", "deploy", "--", "sh", "-c", &script, "--token=hunter2"]).output().await.unwrap();
+    let list = String::from_utf8_lossy(&out.stdout);
+    assert!(list.contains("hub/deploy") && list.trim_end().ends_with("· sh"), "{list}");
+    assert!(!list.contains("hunter2"), "{list}");
+}
+
+/// Board #268: a SIGTERM that comes while the Board gives the lock: the run
+/// ends as a stopped command would, gives the lock back, and runs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_before_the_command_starts_gives_the_lock_back() {
+    let files = tempfile::tempdir().unwrap();
+    let paths = Paths::at(files.path().into());
+    let etd_socket = local::socket_path(&paths);
+    std::fs::create_dir_all(etd_socket.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&etd_socket).unwrap();
+    let ran = files.path().join("ran");
+    let script = format!("touch '{}'; exec sleep 60", ran.display());
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let run = etd(files.path(), "a", &["lock", "run", "trigkey/deploy", "--", "sh", "-c", &script]).spawn().unwrap();
+        let pid = run.id().unwrap() as libc::pid_t;
+        let ops = async {
+            let mut ops = vec![];
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let Some(Request::Board { json }) = local::receive::<_, Request>(&mut stream).await.unwrap() else { panic!() };
+                let op = serde_json::from_str::<Ask>(&json).unwrap().op;
+                let done = matches!(op, Op::Unlock { .. });
+                let reply = if done {
+                    Reply::Ok
+                } else {
+                    unsafe { libc::kill(pid, signal) };
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Reply::Lock { held: true, lock: LockView { name: "trigkey/deploy".into(), held: None, waiting: vec![] } }
+                };
+                let answer = Response::Board { json: serde_json::to_string(&reply).unwrap() };
+                local::send(&mut stream, &answer).await.unwrap();
+                ops.push(op);
+                if done {
+                    return ops;
+                }
+            }
+        };
+        let ops = tokio::time::timeout(Duration::from_secs(15), ops).await.expect("the lock is given back");
+        assert!(matches!(&ops[..], [Op::Lock { .. }, Op::Unlock { .. }]), "{ops:?}");
+        let (code, said) = tokio::time::timeout(Duration::from_secs(15), stderr(run)).await.unwrap();
+        assert_eq!((code, said.as_str()), (Some(128 + signal), ""));
+        assert!(!ran.exists(), "the command never ran");
+    }
 }

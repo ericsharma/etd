@@ -7,7 +7,11 @@
 //! warning, and the command runs. The command is this process's child, not
 //! etd's: a deploy that restarts etd (also the Board's) does not end it, and
 //! a beat that fails then is tried again at the next one. A nested run of the
-//! same lock (a script that calls another) holds it already (`ETD_LOCKS`).
+//! same lock (a script that calls another) holds it already (`ETD_LOCKS`), by
+//! its short name too: `xcode` inside `mac-mini/xcode` on mac-mini.
+//!
+//! The Board shows the program, not its arguments: every agent reads it, and
+//! a command line can hold a token.
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -83,19 +87,27 @@ pub fn lines(locks: &[LockView]) -> Vec<String> {
 
 /// Takes the lock, runs `command`, gives the lock back: the command's exit code.
 async fn run(paths: &Paths, name: &str, command: &[String]) -> anyhow::Result<i32> {
+    // One for the whole run, before the lock is asked for: a signal at any
+    // moment from then on is seen, and the lock given back.
+    let mut stop = Stop::new();
     let held_above = std::env::var(HELD).unwrap_or_default();
     if held_above.split_whitespace().any(|n| n == name) {
-        return exec(command, &held_above).await;
+        return exec(command, &held_above, &mut stop).await;
     }
     let by = caller();
     let token = token()?;
-    let label = command.join(" ");
-    let full = take(paths, &by, name, &token, &label).await;
-    // By the name asked for, and by the full one (`xcode`: `mac-mini/xcode`).
-    let mut held: Vec<&str> = held_above.split_whitespace().chain([name]).collect();
-    held.extend(full.as_deref().filter(|f| *f != name));
-    let beats = full.is_some().then(|| tokio::spawn(beat(paths.clone(), by.clone(), name.to_string(), token.clone())));
-    let code = exec(command, &held.join(" ")).await;
+    let lock = match take(paths, &by, name, &token, &command[0], &mut stop).await {
+        Ok(lock) => lock,
+        Err(code) => return Ok(code),
+    };
+    let mut held: Vec<String> = held_above.split_whitespace().map(String::from).collect();
+    held.extend(names(name, lock.as_ref()));
+    let beats = lock.is_some().then(|| tokio::spawn(beat(paths.clone(), by.clone(), name.to_string(), token.clone())));
+    // A signal that came while the Board gave the lock: nothing runs.
+    let code = match stop.within(Duration::from_millis(1)).await {
+        Some(code) => Ok(code),
+        None => exec(command, &held.join(" "), &mut stop).await,
+    };
     if let Some(beats) = beats {
         beats.abort();
         give_back(paths, &by, name, &token).await;
@@ -103,11 +115,27 @@ async fn run(paths: &Paths, name: &str, command: &[String]) -> anyhow::Result<i3
     code
 }
 
-/// Waits for the lock: its full name once this run holds it, None when the
-/// command runs without it (the Board cannot be reached).
-async fn take(paths: &Paths, by: &Caller, name: &str, token: &str, label: &str) -> Option<String> {
+/// The names a nested run may ask for the lock `name` by: that one, the full
+/// one, and the short one when it is a lock of this machine (`mac-mini/xcode`
+/// is `xcode` on mac-mini). The Board's answer says which machine this is.
+fn names(name: &str, lock: Option<&LockView>) -> Vec<String> {
+    let mut names = vec![name.to_string()];
+    let Some(lock) = lock else { return names };
+    let here = lock.held.as_ref().map(|h| h.machine.as_str());
+    let short = lock.name.split_once('/').filter(|(machine, short)| Some(*machine) == here && !short.contains('/'));
+    for other in short.map(|(_, short)| short).into_iter().chain([lock.name.as_str()]) {
+        if other != name {
+            names.push(other.to_string());
+        }
+    }
+    names
+}
+
+/// Waits for the lock: the lock once this run holds it, None when the command
+/// runs without it (the Board cannot be reached). An error: a signal came, and
+/// the run ends with this code.
+async fn take(paths: &Paths, by: &Caller, name: &str, token: &str, label: &str, stop: &mut Stop) -> Result<Option<LockView>, i32> {
     let (mut answered, mut said, mut away) = (false, false, None::<Instant>);
-    let mut stop = Stop::new();
     loop {
         let op = Op::Lock { name: name.into(), token: token.into(), label: label.into(), keep: false };
         match ask_as(paths, by.clone(), op).await {
@@ -115,7 +143,7 @@ async fn take(paths: &Paths, by: &Caller, name: &str, token: &str, label: &str) 
                 if said {
                     eprintln!("etd lock: {} is yours now", lock.name);
                 }
-                return Some(lock.name);
+                return Ok(Some(lock));
             }
             Ok(Reply::Lock { held: false, lock }) => {
                 answered = true;
@@ -130,13 +158,13 @@ async fn take(paths: &Paths, by: &Caller, name: &str, token: &str, label: &str) 
             }
             Ok(other) => {
                 eprintln!("etd lock: warning: the Board answered {other:?}; {name} is not locked, the command runs");
-                return None;
+                return Ok(None);
             }
             Err(e) if !answered => {
                 let e = format!("{e:#}");
                 let e = if e.contains("unknown variant `lock`") { "the Board's etd is older than etd lock".into() } else { e };
                 eprintln!("etd lock: warning: {e}; {name} is not locked, the command runs");
-                return None;
+                return Ok(None);
             }
             Err(e) => {
                 let since = *away.get_or_insert_with(|| {
@@ -148,7 +176,7 @@ async fn take(paths: &Paths, by: &Caller, name: &str, token: &str, label: &str) 
                         "etd lock: warning: the Board has not answered for {} min; {name} is not locked, the command runs",
                         AWAY_MAX.as_secs() / 60
                     );
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -156,7 +184,7 @@ async fn take(paths: &Paths, by: &Caller, name: &str, token: &str, label: &str) 
             // Out of the line, then gone, as a stopped command would be.
             let leave = Op::Unlock { name: name.into(), token: token.into() };
             let _ = tokio::time::timeout(Duration::from_secs(5), ask_as(paths, by.clone(), leave)).await;
-            std::process::exit(code);
+            return Err(code);
         }
     }
 }
@@ -201,8 +229,7 @@ async fn give_back(paths: &Paths, by: &Caller, name: &str, token: &str) {
 /// Runs `command` with `ETD_LOCKS=held`: its exit code (128 + the signal
 /// that ended it). SIGTERM and SIGHUP to this process go on to the command,
 /// which ends it as it chooses; Ctrl-C reaches it from the terminal.
-async fn exec(command: &[String], held: &str) -> anyhow::Result<i32> {
-    let mut stop = Stop::new();
+async fn exec(command: &[String], held: &str, stop: &mut Stop) -> anyhow::Result<i32> {
     let spawned = tokio::process::Command::new(&command[0]).args(&command[1..]).env(HELD, held).spawn();
     let mut child = spawned.with_context(|| format!("{}: cannot run it", command[0]))?;
     let pid = child.id();
@@ -258,8 +285,9 @@ impl Stop {
     /// Waits `wait`; a signal first: the exit code it stands for.
     async fn within(&mut self, wait: Duration) -> Option<i32> {
         tokio::select! {
-            () = tokio::time::sleep(wait) => None,
+            biased;
             signal = self.next() => Some(128 + signal.unwrap_or(libc::SIGINT)),
+            () = tokio::time::sleep(wait) => None,
         }
     }
 }
