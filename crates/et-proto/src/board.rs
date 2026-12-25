@@ -257,6 +257,9 @@ pub struct Task {
     /// Set on a child agent's task: the agent that started it (Board #119).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<Parent>,
+    /// As `Note::shell`: a shell added it (Board #300).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shell: String,
 }
 
 /// A task's git worktree on one machine.
@@ -269,6 +272,11 @@ pub struct Tree {
 }
 
 impl Task {
+    /// Who added it, in words.
+    pub fn said_by(&self) -> String {
+        said_by(&self.by, &self.shell)
+    }
+
     /// An agent of this task starts on `machine`: with a branch, in a worktree.
     pub(crate) fn tree_on(&mut self, machine: &str) {
         if !self.branch.is_empty() && !self.trees.iter().any(|t| t.machine == machine) {
@@ -1102,6 +1110,7 @@ impl Board {
                     budget: None,
                     needs,
                     parent: None,
+                    shell: self.shell.clone(),
                 });
                 Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
             }

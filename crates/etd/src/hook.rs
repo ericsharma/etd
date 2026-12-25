@@ -1378,6 +1378,7 @@ mod tests {
             budget: None,
             needs: vec![],
             parent: None,
+            shell: String::new(),
         }
     }
 

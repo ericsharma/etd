@@ -900,6 +900,23 @@ async fn shell_tell_not_treated_as_app_approval() {
     let show = String::from_utf8(show.stdout).unwrap();
     let note = show.split("Notes").nth(1).unwrap();
     assert!(note.contains("a shell on hub, not confirmed in the app") && !note.contains("  you ·"), "{show}");
+    // The task itself too (Board #300); one from the app says `you`.
+    let by = |show: &str| show.lines().find(|l| l.starts_with("  by ")).unwrap_or_default().to_string();
+    assert!(by(&show).starts_with("  by       a shell on hub, not confirmed in the app · "), "{show}");
+    let task = NewTask {
+        title: "From the app".into(),
+        body: String::new(),
+        project: None,
+        for_: Some(Who::Anyone),
+        after: vec![],
+        refs: vec![],
+        needs: vec![],
+        anyway: false,
+    };
+    app(&hub, &paths, &connections, Op::Add { task }).await.unwrap();
+    let show = etd(&["task", "show", "2"], true).wait_with_output().await.unwrap();
+    let show = String::from_utf8(show.stdout).unwrap();
+    assert!(by(&show).starts_with("  by       you · "), "{show}");
 
     // The owner in the app, and a shell's message that the owner confirmed there.
     let to = || "hub/work".parse().unwrap();
