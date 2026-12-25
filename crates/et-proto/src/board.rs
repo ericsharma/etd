@@ -722,6 +722,9 @@ pub enum Reply {
     Pending {
         id: u32,
         what: String,
+        /// The app confirmed it, and it is being made now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        running: bool,
     },
     /// `held`: the run holds the lock now; else it is in line.
     Lock {

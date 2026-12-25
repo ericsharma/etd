@@ -783,7 +783,7 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     let refused = |reply: Reply, why: &str| assert!(matches!(&reply, Reply::Error { error } if error.contains(why)), "{why}: {reply:?}");
     refused(laptop_says(forged.into()).await, "only the app");
     let on = laptop_says(r#"{"by":{"kind":"you"},"op":{"op":"autopilot_set","on":true},"app":true}"#.into()).await;
-    assert_eq!(on, Reply::Pending { id: 2, what: "Autopilot on (from a shell on laptop)".into() });
+    assert_eq!(on, Reply::Pending { id: 2, what: "Autopilot on (from a shell on laptop)".into(), running: false });
     confirm_push(&mut pushes);
     assert!(!autopilot_on().await);
     assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 2, yes: false }).await.unwrap(), Reply::Ok);

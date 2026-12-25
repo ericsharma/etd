@@ -268,10 +268,13 @@ async fn confirm(here: &Here<'_>, id: u32, yes: bool) -> Reply {
     let now = config::now_secs();
     let held = {
         let mut board = store.board.lock().await;
+        let before = board.confirms.clone();
         let held = board.answer(id, yes, now);
         if held.is_ok() {
             if let Err(e) = save(&store, &board) {
-                warn!("board: not saved: {e:#}");
+                // Not made: after a restart, a second Confirm would make it again.
+                board.confirms = before;
+                return Reply::Error { error: format!("the Board was not saved: {e:#}; nothing changed") };
             }
         }
         held
@@ -1436,20 +1439,33 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
 /// How long a shell waits for the app's answer to an owner-only change.
 const CONFIRM_POLL: Duration = Duration::from_secs(60);
 
+/// How long it waits for a change that the app confirmed and that is being
+/// made (a merge, then a start).
+const CONFIRMED_POLL: Duration = Duration::from_secs(180);
+
 /// An owner-only change from a shell waits for the app (Board #41): says
-/// so, then asks again every second for up to 60 s. The answer: the
-/// change's reply; Deny or no answer: an error, and nothing changed.
+/// so, then asks again every second for up to 60 s, and on until a
+/// confirmed change is made. The answer: the change's reply; Deny or no
+/// answer: an error, and nothing changed.
 pub(crate) async fn wait_for_app(paths: &Paths, reply: Reply) -> anyhow::Result<Reply> {
-    let Reply::Pending { id, what } = reply else { return Ok(reply) };
+    let Reply::Pending { id, what, .. } = reply else { return Ok(reply) };
     eprintln!("pending: confirm it on your phone ({what})");
     let wait = std::env::var("ETD_CONFIRM_POLL_SECS").ok().and_then(|s| s.parse().ok()).map_or(CONFIRM_POLL, Duration::from_secs);
-    let until = tokio::time::Instant::now() + wait;
+    let mut until = tokio::time::Instant::now() + wait;
+    let mut confirmed = false;
     while tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_secs(1)).await;
         match ask_as(paths, caller(), Op::Pending { id }).await? {
+            Reply::Pending { running: true, .. } if !confirmed => {
+                eprintln!("confirmed: it is being made");
+                (confirmed, until) = (true, tokio::time::Instant::now() + CONFIRMED_POLL);
+            }
             Reply::Pending { .. } => continue,
             answer => return Ok(answer),
         }
+    }
+    if confirmed {
+        bail!("confirmed, but not made after {} s: look at it with `etd task`", CONFIRMED_POLL.as_secs());
     }
     bail!(
         "no answer in {} s: nothing changed yet. Confirm on your phone still makes it, until 10 minutes after the ask (`etd board` lists it)",
@@ -2258,6 +2274,70 @@ mod tests {
         set(Status::Starting { by: agent("hub"), since: 3, with: vec![] }).await;
         assert!(start(&here, &store, 1, "hub", "task-1", "", By::Owner).await.is_err());
         assert_eq!(status().await, Status::Open);
+    }
+
+    /// Board #253: the shell that asked hears the change's own answer, once
+    /// it is made, and not `ok` while the agent still starts.
+    #[tokio::test]
+    async fn pending_stays_pending_while_confirmed_action_runs_then_returns_real_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, file) = board_file(dir.path());
+        let store = store(&paths);
+        // `mm new` waits for the test, then fails.
+        let go = dir.path().join("go");
+        let body = format!("[ \"$1\" = new ] || exit 1; echo x >> {0}.at; while [ ! -e {0} ]; do sleep 0.05; done; exit 1", go.display());
+        crate::testing::script(dir.path(), "mm", &body);
+        let mut env: crate::tmux::Env = std::env::vars().collect();
+        env.insert("HOME".into(), dir.path().to_str().unwrap().into());
+        env.insert("PATH".into(), format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap()));
+        store.env.set(env).unwrap();
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let connections = Connections::default();
+        let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: "hub" };
+        let ask = |op, app| gate(&here, Ask { by: owner(), op }, "hub", app);
+        let task = NewTask {
+            title: "x".into(),
+            body: String::new(),
+            project: None,
+            for_: Some(Who::Anyone),
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: false,
+        };
+        ask(Op::Add { task }, false).await;
+        let start = || Op::Start { id: 1, on: "hub".into(), with: vec![] };
+
+        // Not saved: not made, and it still waits for the app.
+        assert!(matches!(ask(start(), false).await, Reply::Pending { id: 1, .. }));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let Reply::Error { error } = ask(Op::Confirm { id: 1, yes: true }, true).await else { panic!("it was made") };
+        assert!(error.contains("not saved"), "{error}");
+        std::fs::remove_dir(&file).unwrap();
+        assert_eq!(store.board.lock().await.tasks[0].status, Status::Open);
+        assert!(!go.with_extension("at").exists(), "no agent started");
+
+        let polls = async {
+            while !go.with_extension("at").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let reply = ask(Op::Pending { id: 1 }, false).await;
+            assert!(matches!(reply, Reply::Pending { running: true, .. }), "it starts now: {reply:?}");
+            let Reply::Error { error } = ask(Op::Confirm { id: 1, yes: true }, true).await else { panic!("made twice") };
+            assert!(error.contains("no change 1 waits"), "{error}");
+            std::fs::write(&go, "").unwrap();
+        };
+        let (made, ()) = tokio::join!(ask(Op::Confirm { id: 1, yes: true }, true), polls);
+        assert!(matches!(&made, Reply::Error { error } if error.contains("start on hub failed")), "{made:?}");
+        assert_eq!(ask(Op::Pending { id: 1 }, false).await, made);
+
+        // `etd task done` writes the plan row from the task in the answer.
+        store.board.lock().await.tasks[0].status = Status::Review { by: Who::Agent("hub/a".into()), at: 1, delivery: "abc".into() };
+        let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
+        assert!(matches!(ask(done, false).await, Reply::Pending { id: 2, running: false, .. }));
+        ask(Op::Confirm { id: 2, yes: true }, true).await;
+        assert!(matches!(ask(Op::Pending { id: 2 }, false).await, Reply::Changed { task } if task.status.word() == "done"));
     }
 
     /// Board #220: a failed start opens the tasks it was to do after its own.

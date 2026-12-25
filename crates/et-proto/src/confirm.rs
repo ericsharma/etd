@@ -38,6 +38,11 @@ pub struct Confirm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 pub enum Answer {
+    /// Confirmed: the change is being made (an agent starts, a branch is
+    /// merged: up to 2 minutes). For the shell it is still pending.
+    Running {
+        at: u64,
+    },
     /// Confirmed: the change was made; `reply` is its answer.
     Done {
         reply: Box<Reply>,
@@ -289,7 +294,7 @@ impl Board {
         let push =
             Push { from: Who::You, body: format!("Confirm: {what}?"), task: ask.op.task(), category: CONFIRM_CATEGORY, confirm: Some(id) };
         self.confirms.push(Confirm { id, what: what.clone(), ask, machine: machine.to_string(), asked: now, answer: None });
-        Outcome { reply: Reply::Pending { id, what }, pushes: vec![push], changed: true, action: None }
+        Outcome { reply: Reply::Pending { id, what, running: false }, pushes: vec![push], changed: true, action: None }
     }
 
     /// The app's answer to pending change `id`. Confirm: the ask to make
@@ -303,8 +308,8 @@ impl Board {
             c.answer = Some(Answer::Denied { at: now });
             return Ok(None);
         }
-        // Done at once, so a second Confirm cannot make it twice.
-        c.answer = Some(Answer::Done { reply: Box::new(Reply::Ok), at: now });
+        // Answered at once, so a second Confirm cannot make it twice.
+        c.answer = Some(Answer::Running { at: now });
         Ok(Some((c.ask.clone(), c.machine.clone())))
     }
 
@@ -319,10 +324,20 @@ impl Board {
     pub(crate) fn pending(&self, id: u32) -> Result<Reply, String> {
         let c = self.confirms.iter().find(|c| c.id == id).ok_or_else(|| format!("no pending change {id}"))?;
         match &c.answer {
-            None => Ok(Reply::Pending { id, what: c.what.clone() }),
+            None => Ok(Reply::Pending { id, what: c.what.clone(), running: false }),
+            Some(Answer::Running { .. }) => Ok(Reply::Pending { id, what: c.what.clone(), running: true }),
             Some(Answer::Done { reply, .. }) => Ok((**reply).clone()),
             Some(Answer::Denied { .. }) => Err(format!("denied on the phone: nothing changed ({})", c.what)),
             Some(Answer::Expired { .. }) => Err(format!("not confirmed in 10 minutes: nothing changed ({})", c.what)),
+        }
+    }
+
+    /// The Board's etd started again (`Board::restarted`): what it was making
+    /// then is not made on, and nobody saw how far it came.
+    pub(crate) fn confirms_restarted(&mut self, now: u64) {
+        for c in self.confirms.iter_mut().filter(|c| matches!(c.answer, Some(Answer::Running { .. }))) {
+            let error = format!("the Board's etd started again while it made this change: look whether it was made ({})", c.what);
+            c.answer = Some(Answer::Done { reply: Box::new(Reply::Error { error }), at: now });
         }
     }
 
@@ -345,7 +360,9 @@ impl Board {
             c.answer = Some(Answer::Expired { at: now });
         }
         self.confirms.retain(|c| match &c.answer {
-            Some(Answer::Done { at, .. } | Answer::Denied { at } | Answer::Expired { at }) => now < at + CONFIRM_KEEP,
+            Some(Answer::Running { at } | Answer::Done { at, .. } | Answer::Denied { at } | Answer::Expired { at }) => {
+                now < at + CONFIRM_KEEP
+            }
             None => true,
         });
         self.confirms != before
@@ -508,7 +525,7 @@ mod tests {
         let mut board = board_with_task();
         let accept = Ask { by: owner(), op: Op::Change { id: 1, change: Change::Auto { on: true } } };
         let out = board.hold(accept.clone(), "gmktec", 1000);
-        let Reply::Pending { id, what } = &out.reply else { panic!("{:?}", out.reply) };
+        let Reply::Pending { id, what, .. } = &out.reply else { panic!("{:?}", out.reply) };
         assert_eq!(what, "Auto on for #1 Fix it (from a shell on gmktec)");
         assert_eq!(out.pushes[0].body, format!("Confirm: {what}?"));
         assert_eq!((out.pushes[0].category, out.pushes[0].confirm, out.pushes[0].task), ("confirm", Some(*id), Some(1)));
@@ -531,11 +548,21 @@ mod tests {
         assert!(error.contains("denied"), "{error}");
 
         // No answer in 10 minutes: expired; a late Confirm does nothing.
+        let accept2 = accept.clone();
         board.hold(accept, "gmktec", 3000);
         let Reply::Error { error } = poll2(&mut board, 3, 3000 + CONFIRM_WAIT) else { panic!() };
         assert!(error.contains("not confirmed in 10 minutes"), "{error}");
         assert!(board.answer(3, true, 3000 + CONFIRM_WAIT + 1).is_err());
         assert!(!board.tasks[0].auto);
+
+        // Confirmed, and etd went away while it was made: nobody knows.
+        board.hold(accept2, "gmktec", 5000);
+        assert!(board.answer(4, true, 5010).unwrap().is_some());
+        assert!(matches!(poll2(&mut board, 4, 5020), Reply::Pending { running: true, .. }));
+        assert!(board.confirm_views().is_empty(), "nothing to answer");
+        board.restarted(5030);
+        let Reply::Error { error } = poll2(&mut board, 4, 5040) else { panic!() };
+        assert!(error.contains("started again while"), "{error}");
 
         // Gone later.
         board.apply(Ask { by: owner(), op: Op::Overview }, "gmktec", 10_000);

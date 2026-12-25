@@ -195,11 +195,13 @@ impl Board {
 
     /// The Board's etd started: each held lock gets a new `LOCK_TTL`, as its
     /// holder could not renew it while the Board was away (a deploy restarts
-    /// etd, also on the Board's machine).
+    /// etd, also on the Board's machine). A confirmed change that it was
+    /// making is answered (`confirms_restarted`).
     pub fn restarted(&mut self, now: u64) {
         for hold in self.locks.values_mut().filter_map(|l| l.held.as_mut()) {
             hold.expiry = hold.expiry.max(now + LOCK_TTL);
         }
+        self.confirms_restarted(now);
     }
 }
 
