@@ -928,39 +928,55 @@ impl Board {
         let mut seen = false;
         if let Caller::Agent { claude_session, project, cwd, .. } = &ask.by {
             let name = me.to_string();
+            let known = self.agents.get(&name).cloned();
             // A request from a gone agent: it is back (a resumed session), in
-            // a state its next hook reports. Not a lock's beat: an
-            // `etd lock run` that outlives its session holds nothing (#143).
-            let beat = matches!(&ask.op, Op::Lock { .. } | Op::Unlock { .. });
-            let state = self.agents.get(&name).map(|a| a.state.clone()).filter(|s| s != GONE || beat).unwrap_or_default();
-            let known = self.agents.get(&name);
-            let prompted = known.map_or(0, |a| a.prompted);
+            // a state its next hook reports.
+            let gone = known.as_ref().is_some_and(|a| a.state == GONE);
+            let hook = matches!(ask.op, Op::Seen { .. });
             // Asked for it by etd itself (`etd move`), which knows only its
             // name: what is known stays, and one that is gone stays gone
             // (Board #159). A hook and a command always know their folder.
-            let for_it = claude_session.is_empty() && project.is_empty() && cwd.is_empty() && !matches!(ask.op, Op::Seen { .. });
-            if !(for_it && known.is_some_and(|a| a.state == GONE)) {
-                let agent = match known.filter(|_| for_it) {
-                    Some(known) => Agent { seen: now, state, ..known.clone() },
-                    None => Agent {
-                        name: name.clone(),
-                        machine: machine.to_string(),
-                        claude_session: claude_session.clone(),
-                        project: project.clone(),
-                        cwd: cwd.clone(),
-                        seen: now,
-                        state,
-                        prompted,
-                    },
+            let for_it = claude_session.is_empty() && project.is_empty() && cwd.is_empty() && !hook;
+            // `etd lock run` can outlive its session, also into a next one by
+            // that name (Board #143, #256): it says nothing of an agent that
+            // is known, and is never the agent a task was started for.
+            let beat = matches!(&ask.op, Op::Lock { .. } | Op::Unlock { .. });
+            if !(for_it && gone || beat && known.is_some()) {
+                let mut agent = Agent {
+                    name: name.clone(),
+                    machine: machine.to_string(),
+                    claude_session: claude_session.clone(),
+                    project: project.clone(),
+                    cwd: cwd.clone(),
+                    seen: now,
+                    state: String::new(),
+                    prompted: 0,
                 };
+                if let Some(known) = known {
+                    agent.prompted = known.prompted;
+                    if !gone {
+                        agent.state = known.state;
+                    }
+                    // A command runs in any folder (`cd /tmp && etd task
+                    // list`): only a hook says where the session works.
+                    if !gone && !hook {
+                        if !known.claude_session.is_empty() {
+                            agent.claude_session = known.claude_session;
+                        }
+                        if !known.project.is_empty() || !known.cwd.is_empty() {
+                            (agent.project, agent.cwd) = (known.project, known.cwd);
+                        }
+                    }
+                }
                 self.agents.insert(name, agent);
+                seen = true;
             }
-            seen = true;
             // Its first request: the agent a task was started for runs. A
             // "gone" report is never that: it comes from an earlier session
             // by the same name, ended for this start (`Op::Seen` drops it).
-            let gone = matches!(&ask.op, Op::Seen { state, .. } if state == GONE);
-            for task in self.tasks.iter_mut().filter(|_| !gone) {
+            // Nor is what etd asks for an agent that is gone.
+            let ended = matches!(&ask.op, Op::Seen { state, .. } if state == GONE);
+            for task in self.tasks.iter_mut().filter(|_| seen && !ended && !beat) {
                 if let Status::Starting { by, since, .. } = &task.status {
                     if *by == me {
                         task.status = Status::Doing { by: me.clone(), since: *since };
@@ -2232,6 +2248,84 @@ mod tests {
         assert_eq!((board.agents["trigkey/fix"].state.as_str(), board.agents["trigkey/fix"].seen), (GONE, 300));
         board.apply(Ask { by: whole, op: Op::Overview }, "trigkey", 500);
         assert_ne!(board.agents["trigkey/fix"].state, GONE);
+    }
+
+    /// Board #256: an `etd lock run` that outlives its session is not the
+    /// next session by that name.
+    #[test]
+    fn lock_beat_from_gone_agent_does_not_start_new_task_or_overwrite_metadata() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
+        let start = || Op::Start { id: 1, on: "trigkey".into(), with: vec![] };
+        let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+        let lock = |keep| Op::Lock { name: "deploy".into(), token: "1".into(), label: String::new(), keep };
+        let unlock = || Op::Unlock { name: "deploy".into(), token: "1".into() };
+        let caller = |claude_session: &str, project: &str, cwd: &str| Caller::Agent {
+            session: "task-1".into(),
+            claude_session: claude_session.into(),
+            project: project.into(),
+            cwd: cwd.into(),
+        };
+        let (hook, run) = (|| caller("u1", "etd", "/home/e/etd"), || caller("", "", "/tmp"));
+        board.apply(Ask { by: you(), op: start() }, "trigkey", 100);
+        board.apply(Ask { by: hook(), op: seen("working") }, "trigkey", 110);
+        let known = board.agents["trigkey/task-1"].clone();
+        let held = |out: Outcome| matches!(out.reply, Reply::Lock { held: true, .. });
+        assert!(held(board.apply(Ask { by: run(), op: lock(false) }, "trigkey", 120)));
+        assert!(held(board.apply(Ask { by: run(), op: lock(true) }, "trigkey", 130)));
+        assert_eq!(board.agents["trigkey/task-1"], known, "a lock says nothing of its agent");
+
+        // The session ends; its run beats on while the task starts again.
+        board.apply(Ask { by: hook(), op: seen(GONE) }, "trigkey", 140);
+        board.apply(Ask { by: you(), op: Op::Change { id: 1, change: Change::Reopen } }, "trigkey", 150);
+        board.apply(Ask { by: you(), op: start() }, "trigkey", 160);
+        let gone = board.agents["trigkey/task-1"].clone();
+        for (by, op) in [(run(), lock(true)), (run(), lock(false)), (run(), unlock()), (caller("", "", ""), Op::Overview)] {
+            board.apply(Ask { by, op: op.clone() }, "trigkey", 170);
+            assert_eq!(board.tasks[0].status.word(), "starting", "{op:?}");
+            assert_eq!(board.agents["trigkey/task-1"], gone, "{op:?}");
+        }
+        board.apply(Ask { by: caller("u2", "etd", "/home/e/etd"), op: seen("idle") }, "trigkey", 180);
+        assert_eq!((board.tasks[0].status.word(), board.agents["trigkey/task-1"].claude_session.as_str()), ("doing", "u2"));
+
+        // An agent with no hooks is not known yet: it gets a lock all the same.
+        let other = Caller::Agent { session: "x".into(), claude_session: String::new(), project: String::new(), cwd: "/tmp".into() };
+        assert!(held(board.apply(Ask { by: other, op: lock(false) }, "gmktec", 190)));
+    }
+
+    /// Board #256: a command can run in any folder (`cd /tmp && etd task
+    /// list`); only the hooks say where the session works.
+    #[test]
+    fn agent_cli_from_other_cwd_keeps_hook_project_and_cwd() {
+        let mut board = Board::default();
+        let caller = |claude_session: &str, project: &str, cwd: &str| Caller::Agent {
+            session: "fix".into(),
+            claude_session: claude_session.into(),
+            project: project.into(),
+            cwd: cwd.into(),
+        };
+        let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+        let known = |board: &Board| {
+            let a = &board.agents["trigkey/fix"];
+            (a.claude_session.clone(), a.project.clone(), a.cwd.clone(), a.seen)
+        };
+        let is = |claude_session: &str, project: &str, cwd: &str, at| (claude_session.into(), project.into(), cwd.into(), at);
+        // A command before any hook: what it says is all there is.
+        board.apply(Ask { by: caller("", "", "/tmp"), op: Op::Overview }, "trigkey", 90);
+        assert_eq!(known(&board), is("", "", "/tmp", 90));
+        board.apply(Ask { by: caller("u1", "etd", "/home/e/etd"), op: seen("working") }, "trigkey", 100);
+        for (by, at) in [(caller("", "", "/tmp"), 110), (caller("u9", "et-ios", "/home/e/et-ios"), 120)] {
+            board.apply(Ask { by, op: Op::Overview }, "trigkey", at);
+            assert_eq!(known(&board), is("u1", "etd", "/home/e/etd", at));
+        }
+        assert_eq!(board.agents["trigkey/fix"].state, "working");
+        // Its hook does: the session moved to another folder.
+        board.apply(Ask { by: caller("u1", "et-ios", "/home/e/et-ios"), op: seen("working") }, "trigkey", 130);
+        assert_eq!(known(&board), is("u1", "et-ios", "/home/e/et-ios", 130));
+        // Ended: what a next session by that name says is its own.
+        board.apply(Ask { by: caller("u1", "et-ios", "/home/e/et-ios"), op: seen(GONE) }, "trigkey", 140);
+        board.apply(Ask { by: caller("u2", "", "/srv"), op: Op::Overview }, "trigkey", 150);
+        assert_eq!(known(&board), is("u2", "", "/srv", 150));
     }
 
     #[test]
