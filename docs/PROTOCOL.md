@@ -265,7 +265,7 @@ et-ios `docs/PLAN-logbook-v2.md`. All answers are JSON, so new fields do not bre
 
 ## The local socket (`etd-ssh`)
 
-Not over iroh: a Unix socket in etd's state directory (`etd.sock`, mode 0600, or `$ETD_SOCKET`), with the same frames. `etd-ssh` is an `ssh` stand-in for manymux (`MM_SSH=etd-ssh`):
+Not over iroh: a Unix socket in etd's state directory (`etd.sock`, mode 0600, or `$ETD_SOCKET`), with the same frames. etd changes the mode of no other directory: one that `$ETD_SOCKET` names must belong to the user with mode 0700, or not exist yet, else etd does not listen there. `etd-ssh` is an `ssh` stand-in for manymux (`MM_SSH=etd-ssh`):
 
 - `etd-ssh [options] <machine> -- mm agent` sends `Agent { host: Some(machine) }`; the local etd connects to that machine's etd (it keeps the connection) and opens `Agent { host: None }` there. Then the stream is the pipe.
 - Any other command sends `ExecOn { host: machine, script }`; the local etd runs it there as `Exec`. Output goes to stdout; the exit code becomes etd-ssh's.

@@ -8,10 +8,11 @@
 //!
 //! They come from the local socket (`etd-ssh`, manymux's `MM_SSH`), with the
 //! same et/1 frames as over iroh, or from a member over iroh. The socket is
-//! in etd's state directory, mode 0600, so only this user can use it.
+//! mode 0600 in a directory that is mode 0700 (etd's state directory, unless
+//! `$ETD_SOCKET` names another), so only this user can use it.
 use std::collections::HashMap;
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +31,8 @@ use tracing::{debug, warn};
 use crate::config::Paths;
 use crate::{files, network, wake};
 
-/// `$ETD_SOCKET`, else `etd.sock` in etd's state directory.
+/// `$ETD_SOCKET` (in a directory private to this user), else `etd.sock` in
+/// etd's state directory.
 pub fn socket_path(paths: &Paths) -> PathBuf {
     std::env::var_os("ETD_SOCKET").map(PathBuf::from).unwrap_or_else(|| paths.state.join("etd.sock"))
 }
@@ -162,16 +164,47 @@ pub(crate) async fn accepted<T, F: Future<Output = std::io::Result<T>>>(what: &s
     }
 }
 
+/// Removes the socket at `path`, if there is one; never another file.
+fn remove_socket(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => Ok(std::fs::remove_file(path)?),
+        Ok(_) => bail!("ETD_SOCKET: {} exists and is not a socket", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("look at {}", path.display())),
+    }
+}
+
+/// Listens on `path`, which only this user can open: its directory is mode
+/// 0700, so nobody else reaches the socket, not even before its own mode is
+/// set. etd makes only its state directory so. Any other directory
+/// (`$ETD_SOCKET`) may be `/tmp` or `$HOME`: it must be private already, or
+/// not exist yet.
+fn listen(path: &Path, state: &Path) -> anyhow::Result<UnixListener> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    et_proto::private::make_dir(dir).with_context(|| format!("make {}", dir.display()))?;
+    if dir == state {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    } else {
+        let meta = std::fs::metadata(dir)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            bail!(
+                "ETD_SOCKET: {} is not private to this user (mode {:o}); put the socket in a directory of its own with mode 700",
+                dir.display(),
+                meta.mode() & 0o7777
+            );
+        }
+    }
+    // One that an etd which stopped left behind.
+    remove_socket(path)?;
+    let listener = UnixListener::bind(path).with_context(|| format!("listen on {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 /// Serves the local socket until the task is dropped.
 pub async fn serve(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) -> anyhow::Result<()> {
-    let path = socket_path(&paths);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).with_context(|| format!("listen on {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let listener = listen(&socket_path(&paths), &paths.state)?;
     loop {
         let (stream, _) = accepted("local socket", || listener.accept()).await;
         let (endpoint, paths, connections) = (endpoint.clone(), paths.clone(), connections.clone());
@@ -387,8 +420,7 @@ pub fn spawn(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) ->
 
 /// Removes the socket file (at stop).
 pub fn remove(paths: &Paths) {
-    let path: &Path = &socket_path(paths);
-    let _ = std::fs::remove_file(path);
+    let _ = remove_socket(&socket_path(paths));
 }
 
 #[cfg(test)]
@@ -429,6 +461,42 @@ mod tests {
         })
         .await;
         assert_eq!(got, 3);
+    }
+
+    /// `$ETD_SOCKET` may name any directory: etd changes only its own.
+    #[tokio::test]
+    async fn a_socket_elsewhere_leaves_its_directory_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let make = |name: &str, mode: u32| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let state = make("state", 0o755);
+        // As $HOME often is, a shared one, and /tmp.
+        for shared in [0o755, 0o770, 0o1777] {
+            let other = make(&format!("{shared:o}"), shared);
+            let err = listen(&other.join("etd.sock"), &state).unwrap_err();
+            assert!(format!("{err:#}").contains("ETD_SOCKET"), "{err:#}");
+            assert_eq!(mode(&other), shared);
+            assert!(!other.join("etd.sock").exists());
+        }
+        // A private directory is good, and a new one is made private.
+        let private = make("private", 0o700);
+        for path in [private.join("etd.sock"), dir.path().join("new/etd.sock"), state.join("etd.sock")] {
+            for _ in 0..2 {
+                // Also over the socket that an etd which stopped left behind.
+                let _listener = listen(&path, &state).unwrap();
+                assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700), "{}", path.display());
+            }
+        }
+        // Only a socket is replaced.
+        let file = private.join("notes");
+        std::fs::write(&file, "mine").unwrap();
+        assert!(listen(&file, &state).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
     }
 
     #[tokio::test]
