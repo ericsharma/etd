@@ -233,7 +233,18 @@ pub fn write_status_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result
 /// that the daemon and a CLI command both read, change and write.
 #[derive(Debug)]
 pub struct FileLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for FileLock {
+    /// Gives it back by name. Closing the file is not enough: a child process
+    /// that starts at that moment has a copy of it until its `exec`, and the
+    /// lock would last as long.
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock on a descriptor we own.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl FileLock {
@@ -254,7 +265,7 @@ impl FileLock {
             fs::create_dir_all(dir)?;
         }
         let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock)?;
-        // SAFETY: flock on a descriptor we own; released when it closes.
+        // SAFETY: flock on a descriptor we own; released on drop.
         if unsafe { libc::flock(file.as_raw_fd(), how) } != 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -262,7 +273,7 @@ impl FileLock {
             }
             return Err(e).with_context(|| format!("lock {}", lock.display()));
         }
-        Ok(Some(Self { _file: file }))
+        Ok(Some(Self { file }))
     }
 }
 
@@ -444,5 +455,18 @@ mod tests {
         again.expect("free again after the first one ends");
         let other = tempfile::tempdir().unwrap();
         DaemonLock::take(&Paths::at(other.path().into())).expect("other files, other lock");
+    }
+
+    /// A child process that starts has a copy of every open file until its
+    /// `exec`: that copy must not keep a lock that was given back.
+    #[test]
+    fn a_lock_given_back_is_free_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run");
+        let lock = FileLock::try_take(&path).unwrap().unwrap();
+        let _in_a_child = lock.file.try_clone().unwrap();
+        assert!(FileLock::try_take(&path).unwrap().is_none(), "held");
+        drop(lock);
+        assert!(FileLock::try_take(&path).unwrap().is_some(), "given back");
     }
 }
