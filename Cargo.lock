@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "et-link"
-version = "0.0.44"
+version = "0.0.45"
 dependencies = [
  "anyhow",
  "et-proto",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "et-proto"
-version = "0.0.44"
+version = "0.0.45"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "etd"
-version = "0.0.44"
+version = "0.0.45"
 dependencies = [
  "anyhow",
  "bytes",
