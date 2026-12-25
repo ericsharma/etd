@@ -9,12 +9,14 @@
 //! git repository (the skills repo) is listed but not written: it changes
 //! through an agent, which commits it (D8).
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
+use std::ops::Range;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context};
-use et_proto::{read_frame, write_frame, Request, Response};
+use et_proto::{private, read_frame, write_frame, Request, Response};
 use iroh::Endpoint;
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info};
@@ -103,38 +105,86 @@ fn in_git(home: &Path, path: &Path) -> bool {
     path.ancestors().skip(1).take_while(|d| d.starts_with(home) && *d != home).any(|d| d.join(".git").exists())
 }
 
-/// Every `@path` target in a `CLAUDE.md` (outside fenced code blocks),
-/// including paths outside `home`, through symlinks, or not on disk yet.
-fn import_targets(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
-    let dir = file.parent().unwrap_or(home);
-    let mut in_code = false;
-    let mut found = Vec::new();
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_code = !in_code;
-        }
-        if in_code {
-            continue;
-        }
-        for word in line.split_whitespace() {
-            let Some(target) = word.strip_prefix('@') else { continue };
-            let target = target.trim_end_matches(['.', ',', ';', ')']);
-            if target.is_empty() || target.contains('`') {
-                continue;
-            }
-            let path = match target.strip_prefix("~/") {
-                Some(rest) => home.join(rest),
-                None => dir.join(target),
-            };
-            found.push(path);
-        }
+/// Where `text` is code, in order: an `@` there is no import. Only where that
+/// is sure. Claude Code has its own Markdown parser, so a fence that is not
+/// closed, or that it could see closed sooner (```` ```~ ````), is text, and
+/// so is what is code only with or only without front matter.
+fn code(text: &str) -> [Vec<Range<usize>>; 2] {
+    let closed = |block: &str| {
+        let mut lines = block.trim_end().lines();
+        let open = lines.next().unwrap_or_default().trim_start();
+        let run = &open[..open.len() - open.trim_start_matches(open.chars().next().unwrap_or_default()).len()];
+        let mut ends = lines.map(|l| l.trim().starts_with(run) && l.trim().chars().all(|c| c == '`' || c == '~'));
+        ends.any(|end| end) && ends.next().is_none()
+    };
+    [Options::empty(), Options::ENABLE_YAML_STYLE_METADATA_BLOCKS].map(|more| {
+        let events = Parser::new_ext(text, Options::ENABLE_TABLES | more).into_offset_iter();
+        events
+            .filter(|(event, at)| match event {
+                Event::Code(_) => true,
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => closed(&text[at.clone()]),
+                _ => false,
+            })
+            .map(|(_, at)| at)
+            .collect()
+    })
+}
+
+/// Each `@word` in `text` that is not in code (`code`), an address
+/// (`eric@example.org`) or a URL (`https://example.org/@eric`): the character
+/// before the `@`, and the word.
+fn mentions(text: &str) -> Vec<(Option<char>, &str)> {
+    let code = code(text);
+    let in_code = |at: usize| code.iter().all(|c| c.get(c.partition_point(|r| r.end <= at)).is_some_and(|r| r.contains(&at)));
+    text.match_indices('@')
+        .filter(|(at, _)| !in_code(*at))
+        .filter_map(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let word = text[at + 1..].split(char::is_whitespace).next().unwrap_or_default();
+            let word = word.trim_end_matches(|c: char| ".,;:!?)]}>'\"`*_|".contains(c));
+            let path = word.starts_with(|c: char| c.is_alphanumeric() || "._-~/\\".contains(c));
+            (path && !before.is_some_and(|c| c.is_alphanumeric() || c == '/')).then_some((before, word))
+        })
+        .collect()
+}
+
+/// The path that `@word` in `file` names.
+fn target(home: &Path, file: &Path, word: &str) -> PathBuf {
+    match word.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => file.parent().unwrap_or(home).join(word),
     }
-    found
 }
 
 /// The `@path` imports in a `CLAUDE.md`, as files that exist in `home`.
 fn imports(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
-    import_targets(home, file, text).into_iter().filter(|p| listable(home, p) && p.is_file()).collect()
+    mentions(text)
+        .into_iter()
+        .filter(|(before, _)| before.is_none_or(char::is_whitespace))
+        .map(|(_, word)| target(home, file, word))
+        .filter(|p| listable(home, p) && p.is_file())
+        .collect()
+}
+
+/// An `@` in `text`, the new content of `file`, that names what no agent
+/// should read (a key, settings, anything outside home), also if it is not on
+/// disk yet. In `CLAUDE.md` every `@word` must be an instruction file.
+/// Elsewhere it can be a person or a package (`@eric`, `@types/node`), so a
+/// bare word counts only if there is such a file.
+fn bad_import(home: &Path, file: &Path, text: &str) -> Option<PathBuf> {
+    let strict = file == home.join(".claude/CLAUDE.md");
+    let counts = |word: &str| {
+        let path = word.starts_with(['/', '~', '.']) || word.contains("..") || word.contains('\\');
+        let full = target(home, file, word);
+        strict || path || (full.symlink_metadata().is_ok() && !full.is_dir())
+    };
+    mentions(text)
+        .into_iter()
+        // `[@a.txt](b.md)`: the import can be the word or only its start.
+        .flat_map(|(_, word)| [word, word.split(|c: char| "()[]<>'\"`*|".contains(c)).next().unwrap_or(word)])
+        .filter(|word| counts(word))
+        .map(|word| target(home, file, word))
+        .find(|path| !import_allowed(home, path))
 }
 
 /// Whether `write_file` may accept an `@` import of `path` (Board #154):
@@ -168,7 +218,7 @@ fn instruction_shaped(home: &Path, path: &Path) -> bool {
         rel.parent().into_iter().flat_map(|p| p.components()).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let hidden =
         folders.iter().enumerate().any(|(i, f)| f.starts_with('.') && !(i == 0 && [".claude", ".codex", ".gemini"].contains(&f.as_str())));
-    let hooks = folders.iter().any(|f| f == "hooks");
+    let hooks = folders.iter().any(|f| f.eq_ignore_ascii_case("hooks"));
     md && !settings && !hidden && !hooks
 }
 
@@ -346,6 +396,24 @@ fn writable(home: &Path, path: &str) -> anyhow::Result<PathBuf> {
     Ok(full)
 }
 
+/// The bytes and the mode of a plain file; None if there is none. A link is
+/// an error, also one made since `writable` looked.
+fn read_plain(path: &Path) -> std::io::Result<Option<(Vec<u8>, u32)>> {
+    let open = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path);
+    let mut file = match open {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(Some((bytes, meta.permissions().mode() & 0o777)))
+}
+
 /// Replaces `path` with `content` if its sha256 is still `base` (empty: it
 /// must not exist; empty `content`: remove it). The old file goes to
 /// `backups/<time>/` first: returns that copy's path, or an empty string
@@ -357,33 +425,28 @@ fn write_file(home: &Path, backups: &Path, path: &str, base: &str, content: &str
     if let Some(secret) = SECRETS.iter().find(|s| content.contains(*s)) {
         bail!("the new content looks like it holds a secret ({secret}…): not written");
     }
+    // One write at a time, by this process or another: the checks, the
+    // backup and the rename of two writes must not interleave.
+    private::make_dir(backups)?;
+    std::fs::set_permissions(backups, std::fs::Permissions::from_mode(0o700))?;
+    let _writing = config::FileLock::take(&backups.join("write"))?;
     let full = writable(home, path)?;
-    // An instruction file that would import a file no agent should read
-    // (a key, settings, anything outside home): Claude Code would load it into
-    // every session. Check every `@` target, even outside home or not on disk yet.
-    if let Some(bad) = import_targets(home, &full, content).into_iter().find(|p| !import_allowed(home, p)) {
+    // Claude Code would load it into every session.
+    if let Some(bad) = bad_import(home, &full, content) {
         bail!("the new content imports {}, which is not an agent instruction file: not written", tilde(home, &bad));
     }
-    // One write at a time: the hash check, the backup and the rename of two
-    // writes of one file must not interleave.
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let old = match std::fs::read(&full) {
-        Ok(old) => Some(old),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("read {path}")),
-    };
+    let old = read_plain(&full).with_context(|| format!("read {path}"))?;
     match (&old, base) {
         (None, "") if content.is_empty() => bail!("{path} does not exist: nothing to remove"),
         (None, "") => {}
         (None, _) => bail!("{path} does not exist any more"),
         (Some(_), "") => bail!("{path} exists now: read it again"),
-        (Some(old), base) if sha256_hex(old) != base => bail!("{path} changed since it was read: read it again"),
+        (Some((old, _)), base) if sha256_hex(old) != base => bail!("{path} changed since it was read: read it again"),
         _ => {}
     }
-    let mode = std::fs::metadata(&full).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
+    let mode = old.as_ref().map_or(0o644, |(_, mode)| *mode);
     let mut backup = String::new();
-    if let Some(old) = &old {
+    if let Some((old, _)) = &old {
         let rel = full.strip_prefix(home)?;
         let mut dir = backups.join(now.to_string());
         let mut n = 1;
@@ -392,7 +455,7 @@ fn write_file(home: &Path, backups: &Path, path: &str, base: &str, content: &str
             dir = backups.join(format!("{now}-{n}"));
         }
         let copy = dir.join(rel);
-        et_proto::private::write(&copy, old)?;
+        private::write(&copy, old)?;
         backup = copy.display().to_string();
     }
     // Empty content removes the file (the undo of a new file).
@@ -405,9 +468,10 @@ fn write_file(home: &Path, backups: &Path, path: &str, base: &str, content: &str
     // A new file of its own (never through a link, never another write's).
     let tmp = parent.join(format!(".{}.{}-{now}.etd-tmp", full.file_name().context("no file name")?.to_string_lossy(), std::process::id()));
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         std::io::Write::write_all(&mut file, content.as_bytes())?;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_data()?;
         std::fs::rename(&tmp, &full)
     })();
     if let Err(e) = written {
@@ -423,8 +487,13 @@ fn backups(paths: &Paths) -> PathBuf {
 
 /// `ConfigWrite`: `ConfigWritten { backup }`.
 pub async fn write(env: &Env, paths: &Paths, path: &str, base: &str, content: &str) -> Response {
-    let written = home(env).and_then(|home| write_file(&home, &backups(paths), path, base, content, config::now_secs()));
-    match written {
+    let (backups, now) = (backups(paths), config::now_secs());
+    let (file, base, content) = (path.to_string(), base.to_string(), content.to_string());
+    let written = async {
+        let home = home(env)?;
+        tokio::task::spawn_blocking(move || write_file(&home, &backups, &file, &base, &content, now)).await?
+    };
+    match written.await {
         Ok(backup) => {
             info!("agent instructions: {path} written (backup: {})", if backup.is_empty() { "none, a new file" } else { &backup });
             Response::ConfigWritten { backup }
@@ -739,6 +808,92 @@ mod tests {
         put(&h.join("store/rules.md"), "Be brief.");
         std::os::unix::fs::symlink(h.join("store/rules.md"), h.join(".claude/rules.md")).unwrap();
         write_file(h, &b, "~/.claude/CLAUDE.md", &base, "@rules.md\n@~/notes/future.md\n", 1).unwrap();
+    }
+
+    /// Board #245: text that only looks like code, and an `@` after
+    /// punctuation. Code itself may name anything.
+    #[test]
+    fn an_import_cannot_hide_behind_code_or_punctuation() {
+        let home = home_dir();
+        let h = home.path();
+        let b = h.join("backups");
+        put(&h.join(".claude/Hooks/pre.md"), "hook");
+        let base = sha256_hex(&std::fs::read(h.join(".claude/CLAUDE.md")).unwrap());
+        let write = |text: &str| write_file(h, &b, "~/.claude/CLAUDE.md", &base, text, 1);
+        for bad in [
+            // Fences: another character, a longer one, text after it, never closed.
+            "~~~\n```\n~~~\n@/etc/passwd\n",
+            "````\n```\n````\n@/etc/passwd\n",
+            "```\n``` text\n```\n@/etc/passwd\n",
+            "```\n@/etc/passwd\n",
+            // Claude Code's parser ends a fence here, CommonMark does not.
+            "```\n```~\n@/etc/passwd\n```\n",
+            // In a list, in HTML, in front matter.
+            "- ```\n  x\n  ```\n@/etc/passwd\n```\nx\n```\n",
+            "<!--\n```\n-->\n\n@/etc/passwd\n\n```\nx\n```\n",
+            "---\n```\n---\n```\n@/etc/passwd\n```\n",
+            // Backticks that are no pair.
+            "@~/.ssh/id_ed25519`\n",
+            "a ` b\n` @/etc/passwd `\n",
+            "| ` | @/etc/passwd ` |\n|---|---|\n",
+            "(@/etc/passwd)\n",
+            "\"@/run/secrets/token\"\n",
+            "**@/etc/passwd**\n",
+            "[@~/secret.txt](x.md)\n",
+            "@x.md(/../../.ssh/id_ed25519\n",
+            "@~/.claude/Hooks/pre.md\n",
+            "@settings.local.json\n",
+        ] {
+            let err = write(bad).expect_err(&format!("must refuse {bad:?}")).to_string();
+            assert!(err.contains("not an agent instruction file"), "{bad:?}: {err}");
+        }
+        let good = "```sh\ncurl -d @/tmp/x\n```\n~~~\n@/etc/passwd\n~~~\n````\n```\n@/etc/passwd\n```\n````\n\
+                    `@types/node`, ``a ` @/etc/passwd``, eric@example.org, https://example.org/@eric/1.\n\
+                    @adhd-rules.md, (@nested.md) and \"@~/notes/future.md\".\n";
+        write(good).unwrap();
+    }
+
+    /// Board #245: only Claude Code's own file is all imports. Elsewhere `@`
+    /// also names people and packages.
+    #[test]
+    fn prose_may_mention_people_and_packages() {
+        let home = home_dir();
+        let h = home.path();
+        let b = h.join("backups");
+        put(&h.join(".claude/projects/-srv-app/memory/key.txt"), "key");
+        let prose = "@eric uses @types/node, @scope/pkg@1.2 and @TODO. Ask @eric's team.\n";
+        for path in ["~/.claude/projects/-srv-app/memory/a.md", "~/.codex/AGENTS.md", "~/.gemini/GEMINI.md", "~/.claude/nested.md"] {
+            let base = std::fs::read(h.join(&path[2..])).map(|old| sha256_hex(&old)).unwrap_or_default();
+            for bad in ["@/etc/passwd", "@~/.ssh/new", "(@../../../settings.json)", "@.env", "@a\\ /../../../../.ssh/new"] {
+                let err = write_file(h, &b, path, &base, &format!("{prose}{bad}\n"), 1).expect_err(bad).to_string();
+                assert!(err.contains("not an agent instruction file"), "{path}: {bad}: {err}");
+            }
+            write_file(h, &b, path, &base, prose, 1).unwrap();
+        }
+        // A bare name that is a file.
+        let err = write_file(h, &b, "~/.claude/projects/-srv-app/memory/b.md", "", "@key.txt", 1).unwrap_err().to_string();
+        assert!(err.contains("memory/key.txt, which is not"), "{err}");
+    }
+
+    #[test]
+    fn backups_are_private_and_the_file_keeps_its_mode() {
+        let home = home_dir();
+        let h = home.path();
+        let b = h.join("backups");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Made by an older etd.
+        std::fs::create_dir(&b).unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = h.join(".codex/AGENTS.md");
+        for (n, wanted) in [0o600, 0o644, 0o640].into_iter().enumerate() {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(wanted)).unwrap();
+            let base = sha256_hex(&std::fs::read(&file).unwrap());
+            let backup = write_file(h, &b, "~/.codex/AGENTS.md", &base, &format!("rules {n}"), 7).unwrap();
+            assert_eq!((mode(&file), mode(Path::new(&backup))), (wanted, 0o600));
+            for dir in Path::new(&backup).ancestors().skip(1).take_while(|d| d.starts_with(&b)) {
+                assert_eq!(mode(dir), 0o700, "{}", dir.display());
+            }
+        }
     }
 
     #[test]
