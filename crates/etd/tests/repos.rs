@@ -165,7 +165,7 @@ async fn a_push_on_one_machine_is_on_the_other_a_moment_later() {
     assert!(hub.app("laptop").await.fix);
     assert!(hub.sh("etd repos").await.contains("laptop: 1 commit behind, 1 file changed\n"));
     let start = r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s","cwd":"'"$PWD"'"}"#;
-    let told = laptop.sh(&format!("echo '{start}' | MM_SESSION=new etd hook claude")).await;
+    let told = laptop.sh(&format!("echo '{start}' | ETD_HOOK_PATIENCE=20 MM_SESSION=new etd hook claude")).await;
     assert!(told.contains("not level with origin: 1 commit behind, 1 file changed"), "{told}");
     assert_eq!(laptop.sh("cat a").await, "mine");
 }

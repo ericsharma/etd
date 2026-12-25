@@ -52,6 +52,7 @@ fn etd(home: &Path, session: &str, args: &[&str]) -> Command {
         .env("ETD_HOME", home)
         .env("CLAUDECODE", "1")
         .env("MM_SESSION", session)
+        .env("ETD_HOOK_PATIENCE", "20")
         .env_remove("ETD_SOCKET")
         .env_remove("ETD_BOARD")
         .env_remove("ETD_LOCKS")

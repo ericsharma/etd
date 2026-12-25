@@ -50,6 +50,12 @@ const AUTOPILOT_COMMAND: &str = "[ -n \"$ETD_AUTOPILOT\" ] && command -v etd >/d
 /// Longest `git status` for a folder that others are in too.
 const GIT_LIMIT: Duration = Duration::from_millis(800);
 
+/// `limit`, `$ETD_HOOK_PATIENCE` times as long: the tests start real hooks, and
+/// a machine that compiles beside them can need more than 3 s for one.
+fn patient(limit: Duration) -> Duration {
+    limit * std::env::var("ETD_HOOK_PATIENCE").ok().and_then(|n| n.parse().ok()).filter(|n| (1..=60).contains(n)).unwrap_or(1)
+}
+
 /// The fields of Claude Code's hook input that matter here.
 #[derive(Debug, Default, Deserialize)]
 struct Event {
@@ -78,12 +84,12 @@ pub async fn claude(paths: &Paths) {
     let mut input = String::new();
     let mut stdin = tokio::io::stdin().take(1 << 20);
     let read = stdin.read_to_string(&mut input);
-    if !matches!(tokio::time::timeout(LIMIT, read).await, Ok(Ok(_))) {
+    if !matches!(tokio::time::timeout(patient(LIMIT), read).await, Ok(Ok(_))) {
         return;
     }
     let Ok(event) = serde_json::from_str::<Event>(&input) else { return };
     let left = Left::default();
-    if let Some(out) = answer(paths, &event, Autopilot::from_env().as_ref(), &left, LIMIT).await {
+    if let Some(out) = answer(paths, &event, Autopilot::from_env().as_ref(), &left, patient(LIMIT)).await {
         println!("{out}");
     }
     if left.end.load(Ordering::Relaxed) {
@@ -237,7 +243,7 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
                 note_told(paths, &event.session_id, shared.as_ref().is_some_and(|s| !s.here.is_empty()));
                 if event.source == "startup" && !shared.as_ref().is_some_and(|s| !s.here.is_empty()) {
                     // A big repository must not cost the agent the rest of this text.
-                    let look = tokio::time::timeout(Duration::from_secs(1), crate::repos::not_level(&event.cwd));
+                    let look = tokio::time::timeout(patient(Duration::from_secs(1)), crate::repos::not_level(&event.cwd));
                     if let Ok(Some(state)) = look.await {
                         text.push_str(&format!(
                             "This checkout is not level with origin: {state}. Work in it that you did not make belongs to someone: look at it first, and never discard it.\n"
@@ -376,7 +382,7 @@ impl Shared {
             .map(|a| &a.agent)
             .filter(|a| a.name != me && a.machine == machine && board::checkout_of(Path::new(&a.cwd)) == Some(checkout.as_path()));
         let mut here: Vec<_> = here.collect();
-        if !(new && !here.is_empty() && has_changes(&checkout, GIT_LIMIT).await) {
+        if !(new && !here.is_empty() && has_changes(&checkout, patient(GIT_LIMIT)).await) {
             here.retain(|a| matches!(a.state.as_str(), "working" | "needs-you"));
         }
         Some(Shared { here: here.into_iter().map(|a| a.name.clone()).collect(), checkout, base, new })

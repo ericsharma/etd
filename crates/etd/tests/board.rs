@@ -180,6 +180,7 @@ async fn agents_and_the_owner_share_one_board() {
         async move {
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
                 .args(["hook", "claude"])
+                .env("ETD_HOOK_PATIENCE", "20")
                 .env("ETD_HOME", home)
                 .env("MM_SESSION", "work")
                 .env_remove("ETD_SOCKET")
@@ -331,6 +332,7 @@ async fn an_agent_in_a_busy_folder_gets_its_own_worktree() {
         async move {
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
                 .args(["hook", "claude"])
+                .env("ETD_HOOK_PATIENCE", "20")
                 .env("ETD_HOME", etd_home)
                 .env("HOME", home)
                 .env("MM_SESSION", session)
@@ -868,6 +870,7 @@ async fn shell_tell_not_treated_as_app_approval() {
     let etd = |args: &[&str], claude: bool| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"));
         command.args(args).env("ETD_HOME", files.path()).env("MM_SESSION", "work").env("ETD_CONFIRM_POLL_SECS", "1");
+        command.env("ETD_HOOK_PATIENCE", "20");
         command.env_remove("ETD_SOCKET").env_remove("ETD_BOARD").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
         if claude {
             command.env("CLAUDECODE", "1");
@@ -1117,7 +1120,7 @@ async fn an_agent_starts_a_child_on_another_machine_and_gets_its_answer() {
         laptop_bin.path(),
         "claude",
         &format!(
-            r#"export CLAUDECODE=1 CLAUDE_CODE_SESSION_ID="uuid-$MM_SESSION"
+            r#"export CLAUDECODE=1 ETD_HOOK_PATIENCE=20 CLAUDE_CODE_SESSION_ID="uuid-$MM_SESSION"
 n=${{MM_SESSION#task-}}
 echo "$*" > '{logs}/claude-'$n
 hook() {{ echo "{{\"session_id\":\"uuid-$MM_SESSION\",\"cwd\":\"$PWD\",\"hook_event_name\":\"$1\",\"permission_mode\":\"$3\",\"source\":\"$2\"}}" | etd hook claude; }}
@@ -1160,6 +1163,7 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)$got""#
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CODE_SESSION_ID", "uuid-work")
             .env("MM_SESSION", "work")
+            .env("ETD_HOOK_PATIENCE", "20")
             .kill_on_drop(true) // a failed test does not wait for `etd agent wait`
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
