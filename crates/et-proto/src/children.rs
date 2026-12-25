@@ -154,11 +154,8 @@ impl Board {
         task.branch = session.clone();
         task.tree_on(&on);
         task.parent = Some(parent);
-        task.notes.push(Note {
-            by: me.clone(),
-            at: now,
-            text: format!("child agent of {me}, started on {on} (worktree branch {session})"),
-        });
+        let text = format!("child agent of {me}, started on {on} (worktree branch {session})");
+        task.notes.push(Note::new(me.clone(), now, text));
         Ok(Outcome {
             reply: Reply::Started { id, machine: on.clone(), session: session.clone(), with: vec![] },
             pushes: vec![],
@@ -231,7 +228,7 @@ impl Board {
             changed = true;
             if !task.status.closed() {
                 let text = format!("its parent {} ended first: it comes to the owner", parent.by);
-                task.notes.push(Note { by: Who::You, at: now, text });
+                task.notes.push(Note::new(Who::You, now, text));
                 task.updated = now;
             }
         }
@@ -282,7 +279,7 @@ impl Board {
             let Some(text) = text else { continue };
             let to = parent.by.clone();
             out.wakes.extend(self.wake_plan(&to).0);
-            self.message(Message { id: 0, from: agent, to, task: Some(id), text, at: now, read: None });
+            self.message(Message { id: 0, from: agent, to, task: Some(id), text, at: now, read: None, shell: String::new() });
         }
         out
     }

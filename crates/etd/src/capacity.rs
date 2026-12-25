@@ -275,7 +275,7 @@ async fn send(state: &State, usage: Usage, abilities: Abilities) -> Option<Strin
     };
     let ask = Ask { by: Caller::You { project: String::new() }, op };
     let json = serde_json::to_string(&ask).unwrap_or_default();
-    let reply = crate::board::handle(state.endpoint(), state.paths(), state.connections(), crate::board::Source::Socket, &json).await;
+    let reply = crate::board::handle(state.endpoint(), state.paths(), state.connections(), crate::board::Source::Daemon, &json).await;
     debug!("capacity: {reply:?}");
     let Response::Board { json } = reply else { return Some("an unexpected answer".into()) };
     match serde_json::from_str(&json) {

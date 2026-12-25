@@ -45,7 +45,7 @@ impl Board {
         let task = self.tasks.iter_mut().find(|t| t.id == id && matches!(&t.status, Status::Starting { by, .. } if *by == agent))?;
         if since.is_none() {
             let text = format!("{machine} is off or asleep: the agent starts when it is back (for 24 h)");
-            task.notes.push(Note { by: Who::You, at: now, text });
+            task.notes.push(Note::new(Who::You, now, text));
         }
         task.status =
             Status::Waiting { machine: machine.into(), session: session.into(), since: since.unwrap_or(now), resume: resume.into() };
@@ -107,7 +107,7 @@ impl Board {
             }
             let text = format!("{machine} was off for 24 h: not started, open again");
             pushes.push(Push::new(&Who::You, format!("#{} {}: {text}", task.id, task.title), Some(task.id)));
-            task.notes.push(Note { by: Who::You, at: now, text });
+            task.notes.push(Note::new(Who::You, now, text));
             task.status = Status::Open;
             task.updated = now;
         }

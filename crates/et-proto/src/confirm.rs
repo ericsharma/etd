@@ -5,7 +5,9 @@
 //! owner-only change from a shell (the local socket, or another machine) is
 //! kept as pending and pushed to the phone with Confirm and Deny; only the
 //! app (a device over iroh) answers. Deny, or no answer in 10 minutes:
-//! nothing happens.
+//! nothing happens. The messages and notes a shell leaves at once say that
+//! they are from a shell (`said_by`), so no agent reads them as the owner's
+//! approval (Board #236).
 use serde::{Deserialize, Serialize};
 
 use crate::board::{Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Who};
@@ -93,6 +95,16 @@ impl Op {
     }
 }
 
+/// Who said a message or a note, in words: `shell` is not empty when it came
+/// from a shell that spoke for the owner without the app's Confirm.
+pub(crate) fn said_by(who: &Who, shell: &str) -> String {
+    if shell.is_empty() {
+        who.to_string()
+    } else {
+        format!("a shell on {shell}, not confirmed in the app")
+    }
+}
+
 pub(crate) fn short(text: &str, max: usize) -> String {
     let text = text.trim();
     match text.char_indices().nth(max) {
@@ -110,13 +122,42 @@ impl Board {
         }
     }
 
+    /// What a change that takes task `id` from where it is goes past.
+    fn past(&self, id: u32) -> String {
+        match self.tasks.iter().find(|t| t.id == id).map(|t| &t.status) {
+            Some(Status::Starting { by, .. } | Status::Doing { by, .. }) => format!(" ({by} is at work on it)"),
+            Some(Status::Waiting { machine, .. }) => format!(" (it starts when {machine} is back)"),
+            _ => " without your review".into(),
+        }
+    }
+
     /// Waits for the owner's Confirm when it comes from a shell: an owner-only
-    /// change, or one that takes a delivered task out of review. A claim does
-    /// too: after it, `done` would skip the review (Board #147).
+    /// change, or one that takes a task out of review, or from the agent that
+    /// has it (doing, starting, waiting for its machine): `done` would skip
+    /// the review and the merge (Board #236). A claim does too: after it,
+    /// `done` would skip the review (Board #147).
     pub fn needs_confirm(&self, op: &Op) -> bool {
+        let active =
+            |s: &Status| matches!(s, Status::Review { .. } | Status::Starting { .. } | Status::Doing { .. } | Status::Waiting { .. });
         op.owner_only()
             || matches!(op, Op::Change { id, change }
-                if (change.moves() || *change == Change::Claim) && self.tasks.iter().any(|t| t.id == *id && matches!(t.status, Status::Review { .. })))
+                if (change.moves() || *change == Change::Claim) && self.tasks.iter().any(|t| t.id == *id && active(&t.status)))
+    }
+
+    /// One request, held for the app's Confirm or applied: in one step, so
+    /// the task it is about cannot move between the two. `app`: the owner in
+    /// the app asks; else a `You` is a shell on `machine`.
+    pub fn request(&mut self, ask: Ask, machine: &str, app: bool, now: u64) -> Outcome {
+        if app || !matches!(ask.by, Caller::You { .. }) {
+            return self.apply(ask, machine, now);
+        }
+        if self.needs_confirm(&ask.op) {
+            return self.hold(ask, machine, now);
+        }
+        self.shell = machine.to_string();
+        let out = self.apply(ask, machine, now);
+        self.shell.clear();
+        out
     }
 
     /// What an op that waits for Confirm does, in words.
@@ -153,12 +194,12 @@ impl Board {
                 Change::Revise { text } => format!("revise {}: {}", self.named(*id), short(text, 80)),
                 Change::Auto { on } => format!("Auto {} for {}", on_off(*on), self.named(*id)),
                 Change::Priority { on } => format!("priority {} for {}", on_off(*on), self.named(*id)),
-                Change::Done { .. } => format!("mark {} done without your review", self.named(*id)),
-                Change::Drop { .. } => format!("drop {} without your review", self.named(*id)),
+                Change::Done { .. } => format!("mark {} done{}", self.named(*id), self.past(*id)),
+                Change::Drop { .. } => format!("drop {}{}", self.named(*id), self.past(*id)),
                 Change::Block { why } => format!("block {}: {}", self.named(*id), short(why, 80)),
-                Change::Reopen => format!("reopen {} without your review", self.named(*id)),
-                Change::Give { to } => format!("give {} to {to}", self.named(*id)),
-                Change::Claim => format!("claim {} for you without your review", self.named(*id)),
+                Change::Reopen => format!("reopen {}{}", self.named(*id), self.past(*id)),
+                Change::Give { to } => format!("give {} to {to}{}", self.named(*id), self.past(*id)),
+                Change::Claim => format!("claim {} for you{}", self.named(*id), self.past(*id)),
                 other => format!("{other:?} {}", self.named(*id)),
             },
             other => format!("{other:?}"),
@@ -291,6 +332,42 @@ mod tests {
         assert!(board.needs_confirm(&Op::Change { id: 1, change: Change::Accept }));
         assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Note { text: "x".into() } }));
         assert_eq!(board.what(&done, "gmktec"), "mark #1 Fix it done without your review");
+    }
+
+    /// Board #236: a shell takes no task from the agent at work on it, nor
+    /// one that is starting or waits for its machine, past Confirm.
+    #[test]
+    fn shell_cannot_done_or_reopen_doing_task_without_confirm() {
+        let mut board = board_with_task();
+        let agent = Who::Agent("trigkey/task-1".into());
+        let changes = || {
+            let note = String::new;
+            [
+                Change::Done { note: note() },
+                Change::Drop { note: note() },
+                Change::Block { why: "x".into() },
+                Change::Reopen,
+                Change::Give { to: Who::You },
+                Change::Claim,
+            ]
+        };
+        for status in [
+            Status::Starting { by: agent.clone(), since: 100 },
+            Status::Doing { by: agent.clone(), since: 100 },
+            Status::Waiting { machine: "gmktec".into(), session: "task-1".into(), since: 100, resume: String::new() },
+        ] {
+            board.tasks[0].status = status.clone();
+            for change in changes() {
+                assert!(board.needs_confirm(&Op::Change { id: 1, change: change.clone() }), "{change:?} on {}", status.word());
+            }
+            assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Note { text: "x".into() } }), "{}", status.word());
+        }
+        for status in [Status::Open, Status::Blocked { why: "x".into() }, Status::Done { at: 100 }] {
+            board.tasks[0].status = status.clone();
+            for change in changes() {
+                assert!(!board.needs_confirm(&Op::Change { id: 1, change: change.clone() }), "{change:?} on {}", status.word());
+            }
+        }
     }
 
     #[test]

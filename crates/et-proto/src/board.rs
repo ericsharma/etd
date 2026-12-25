@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::abilities::{self, Abilities};
 use crate::autopilot::{ApprovalView, Autopilot, Budget, Capacity, MachineView, Summary, Window};
 use crate::children::{review_push, ChildView, Parent};
-use crate::confirm::{Confirm, ConfirmView};
+use crate::confirm::{said_by, Confirm, ConfirmView};
 
 pub const MAX_TITLE: usize = 200;
 pub const MAX_TEXT: usize = 8000;
@@ -23,6 +23,8 @@ const MAX_MESSAGES: usize = 2000;
 /// An agent not seen for this long leaves the overview and cannot be named
 /// by its machine alone.
 pub const AGENT_FRESH: u64 = 24 * 3600;
+/// The longest pause an agent's report of a usage limit makes on its machine.
+pub const LIMIT_MAX: u64 = 24 * 3600;
 /// The state of an agent whose session ended (`SessionEnd`): it leaves the
 /// overview at once. Any later request from it brings it back.
 pub const GONE: &str = "gone";
@@ -181,6 +183,21 @@ pub struct Note {
     pub by: Who,
     pub at: u64,
     pub text: String,
+    /// By `you`, but from a shell on this machine without the app's Confirm:
+    /// an agent can do that too, so it is no approval (Board #236).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shell: String,
+}
+
+impl Note {
+    pub fn new(by: Who, at: u64, text: String) -> Note {
+        Note { by, at, text, shell: String::new() }
+    }
+
+    /// Who wrote it, in words.
+    pub fn said_by(&self) -> String {
+        said_by(&self.by, &self.shell)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +284,16 @@ pub struct Message {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<u64>,
+    /// As `Note::shell`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shell: String,
+}
+
+impl Message {
+    /// Who sent it, in words.
+    pub fn said_by(&self) -> String {
+        said_by(&self.from, &self.shell)
+    }
 }
 
 /// An agent the Board has seen: each request from one updates it.
@@ -853,6 +880,10 @@ pub struct Board {
     /// counts once (`signed.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signed: Vec<(u64, u64)>,
+    /// While a shell's request is applied (`Board::request`): its machine,
+    /// for the messages and notes it leaves. Else empty.
+    #[serde(skip)]
+    pub shell: String,
 }
 
 fn err(error: impl Into<String>) -> Outcome {
@@ -1062,7 +1093,16 @@ impl Board {
                     pushes.push(Push::new(me, format!("{about}{}", text.trim()), task));
                 }
                 let text = text.trim().to_string();
-                let id = self.message(Message { id: 0, from: me.clone(), to: to.clone(), task, text, at: now, read: None });
+                let id = self.message(Message {
+                    id: 0,
+                    from: me.clone(),
+                    to: to.clone(),
+                    task,
+                    text,
+                    at: now,
+                    read: None,
+                    shell: self.shell.clone(),
+                });
                 let (action, wake) = if wake { self.wake_plan(&to) } else { (None, String::new()) };
                 Ok(Outcome { reply: Reply::Told { id, to, wake }, pushes, changed: true, action })
             }
@@ -1104,14 +1144,14 @@ impl Board {
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == *w) {
                         // Its first request makes them all `doing`.
                         task.status = Status::Starting { by: agent.clone(), since: now };
-                        task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session}), after #{id}") });
+                        task.notes.push(Note::new(Who::You, now, format!("started on {machine} ({session}), after #{id}")));
                     }
                 }
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
                     task.status = Status::Starting { by: agent, since: now };
                     task.tree_on(&machine);
                     let also = if with.is_empty() { String::new() } else { format!(", then {}", ids_text(&with)) };
-                    task.notes.push(Note { by: Who::You, at: now, text: format!("started on {machine} ({session}){also}") });
+                    task.notes.push(Note::new(Who::You, now, format!("started on {machine} ({session}){also}")));
                 }
                 out.pushes.clear();
                 out.reply = Reply::Started { id, machine: machine.clone(), session: session.clone(), with };
@@ -1245,9 +1285,13 @@ impl Board {
                     return Err("an agent reports only a usage limit it hit; etd reports the usage".into());
                 }
                 let cap = self.autopilot.machines.entry(machine.to_string()).or_default();
+                let window = |w: Option<Window>| w.map(|w| Window { used: w.used.max(0.0), ..w });
+                let (five_hour, weekly) = (window(five_hour), window(weekly));
                 if limited_until > now {
-                    // From an agent's session: only the limit, the usage and abilities stay.
-                    cap.limited_until = limited_until;
+                    // From an agent's session: only the limit, the usage and
+                    // abilities stay. It ends no pause early, and makes none
+                    // without an end (Board #236).
+                    cap.limited_until = limited_until.max(cap.limited_until).min(now.saturating_add(LIMIT_MAX));
                 } else {
                     let limited_until = if cap.limited_until > now { cap.limited_until } else { 0 };
                     let abilities = abilities.or_else(|| cap.abilities.clone());
@@ -1362,6 +1406,7 @@ impl Board {
             .chain(by.map(Who::to_string))
             .filter_map(|name| name.split_once('/').filter(|(_, s)| *s == session).map(|(m, _)| m.to_string()))
             .collect();
+        let shell = self.shell.clone();
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("checked");
         let was_closed = task.status.closed();
         let mut pushes = vec![];
@@ -1369,7 +1414,7 @@ impl Board {
         let mut message = None;
         let note = |task: &mut Task, text: &str| {
             if !text.trim().is_empty() {
-                task.notes.push(Note { by: me.clone(), at: now, text: text.trim().to_string() });
+                task.notes.push(Note { by: me.clone(), at: now, text: text.trim().to_string(), shell: shell.clone() });
             }
         };
         match change {
@@ -1537,7 +1582,7 @@ impl Board {
             task.trees.iter_mut().for_each(|t| t.tried = None);
             if task.trees.is_empty() && !task.branch.is_empty() {
                 let text = format!("a worktree of {} may be left: etd does not know on which machine", task.branch);
-                task.notes.push(Note { by: Who::You, at: now, text });
+                task.notes.push(Note::new(Who::You, now, text));
             }
         }
         if task.status.closed() && task.child_of(me) {
@@ -1548,7 +1593,7 @@ impl Board {
         task.updated = now;
         let task = task.clone();
         if let Some((to, text)) = message {
-            self.message(Message { id: 0, from: me.clone(), to, task: Some(task.id), text, at: now, read: None });
+            self.message(Message { id: 0, from: me.clone(), to, task: Some(task.id), text, at: now, read: None, shell });
         }
         Ok(Outcome { reply: Reply::Changed { task }, pushes, changed: true, action })
     }

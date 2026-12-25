@@ -489,11 +489,8 @@ impl Board {
             task.branch = branch.clone();
             task.tree_on(&machine);
             let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
-            task.notes.push(Note {
-                by: Who::You,
-                at: now,
-                text: format!("Autopilot started it on {machine} ({why}; 5h: {} used{place})", pct(used)),
-            });
+            let text = format!("Autopilot started it on {machine} ({why}; 5h: {} used{place})", pct(used));
+            task.notes.push(Note::new(Who::You, now, text));
             task.updated = now;
             if let Some(a) = approval.and_then(|a| self.autopilot.approvals.iter_mut().find(|x| x.id == a)) {
                 a.starts.retain(|t| now.saturating_sub(*t) < DAY);
@@ -541,7 +538,7 @@ impl Board {
         }
         for (id, why) in &stuck {
             let task = self.tasks.iter_mut().find(|t| t.id == *id).expect("listed");
-            task.notes.push(Note { by: Who::You, at: now, text: format!("blocked: {why}") });
+            task.notes.push(Note::new(Who::You, now, format!("blocked: {why}")));
             task.status = Status::Blocked { why: why.to_string() };
             task.updated = now;
         }
@@ -1262,6 +1259,35 @@ mod tests {
         report(&mut board, "trigkey", 10.0, 10.0, NOW + 60);
         assert_eq!(board.machine_views(NOW + 60)[0].paused_until, Some(NOW + 3600), "a new report keeps the limit");
         assert_eq!(board.machine_views(NOW + 3601)[0].paused_until, None);
+    }
+
+    /// Board #236: an agent's report of a limit pauses a machine for a day at
+    /// most, and never ends a pause early.
+    #[test]
+    fn agent_cannot_set_unbounded_or_shorten_limited_until() {
+        let mut board = Board::default();
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        let limit = |board: &mut Board, limited_until, now| {
+            let op = Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until, projects: vec![], abilities: None };
+            assert_eq!(ask(board, agent("a", ""), "trigkey", op, now).reply, Reply::Ok);
+            board.machine_views(now)[0].paused_until
+        };
+        assert_eq!(limit(&mut board, NOW + 3600, NOW), Some(NOW + 3600));
+        assert_eq!(limit(&mut board, NOW + 1, NOW), Some(NOW + 3600), "not shorter");
+        assert_eq!(limit(&mut board, NOW + 7200, NOW), Some(NOW + 7200), "a later one counts");
+        assert_eq!(limit(&mut board, u64::MAX, NOW), Some(NOW + 24 * 3600), "a day at most");
+        // One saved before this rule ends too.
+        board.autopilot.machines.get_mut("trigkey").unwrap().limited_until = u64::MAX;
+        assert_eq!(limit(&mut board, NOW + 60, NOW), Some(NOW + 24 * 3600));
+    }
+
+    /// Board #236: less than nothing used would be room for ever.
+    #[test]
+    fn usage_is_never_below_zero() {
+        let mut board = Board::default();
+        report(&mut board, "trigkey", -1e9, -5.0, NOW);
+        let view = &board.machine_views(NOW)[0];
+        assert_eq!((view.five_hour.as_ref().unwrap().used, view.weekly.as_ref().unwrap().used), (0.0, 0.0));
     }
 
     /// Board #118: a task with `needs` does not start on a machine without them,
