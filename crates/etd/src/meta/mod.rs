@@ -28,7 +28,7 @@ use crate::agentcfg::{self, Snapshot, SECRETS};
 use crate::config::{self, Paths};
 use crate::logbook::signals::{self, Signal};
 use crate::logbook::store::{Entry, Store};
-use crate::logbook::watcher::Model;
+use crate::logbook::watcher::{going_on, join_or_start, Model, Run};
 use crate::logbook::{send, settings};
 use crate::server::State;
 use crate::tmux::Env;
@@ -937,16 +937,10 @@ async fn with_followup(logbook: &Path, entries: Vec<(Entry, PathBuf)>, mut run: 
 
 // ---- The requests ----
 
-#[derive(Debug, Clone)]
-enum Progress {
-    Working { stage: String, done: u32, total: u32 },
-    Done(Result<String, String>),
-}
-
 /// The running run of each archive (by its logbook folder): a second
 /// Refresh joins it.
-fn running() -> &'static Mutex<HashMap<PathBuf, watch::Receiver<Progress>>> {
-    static RUNNING: OnceLock<Mutex<HashMap<PathBuf, watch::Receiver<Progress>>>> = OnceLock::new();
+fn running() -> &'static Mutex<HashMap<PathBuf, Option<watch::Receiver<Run>>>> {
+    static RUNNING: OnceLock<Mutex<HashMap<PathBuf, Option<watch::Receiver<Run>>>>> = OnceLock::new();
     RUNNING.get_or_init(Default::default)
 }
 
@@ -954,33 +948,23 @@ fn not_archive() -> Response {
     Response::Error("not a Logbook archive (etd logbook archive on)".into())
 }
 
-async fn start(state: &State) -> anyhow::Result<watch::Receiver<Progress>> {
+async fn start(state: &State) -> anyhow::Result<watch::Receiver<Run>> {
     let logbook = state.paths().logbook();
-    let busy = |r: &watch::Receiver<Progress>| !matches!(*r.borrow(), Progress::Done(_));
-    if let Some(run) = running().lock().unwrap().get(&logbook).filter(|r| busy(r)) {
-        return Ok(run.clone());
+    if let Some(run) = running().lock().unwrap().get(&logbook).and_then(|run| going_on(run.as_ref())) {
+        return Ok(run);
     }
     let entries: Vec<(Entry, PathBuf)> = {
         let store = state.logbook().get(state.paths()).await?;
         let store = store.lock().await;
         store.entries().map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect()
     };
-    let (tx, rx) = watch::channel(Progress::Working { stage: "Machines".into(), done: 0, total: 1 });
-    {
-        let mut all = running().lock().unwrap();
-        if let Some(run) = all.get(&logbook).filter(|r| busy(r)) {
-            return Ok(run.clone());
-        }
-        all.insert(logbook.clone(), rx.clone());
-    }
     let (endpoint, paths, connections) = (state.endpoint().clone(), state.paths().clone(), state.connections().clone());
     let model = Model { dir: dir(&logbook).join("model"), ..Model::new(state.env(), &logbook) };
-    info!("meta: run started");
-    // Its own task: the run goes on if the asker leaves.
-    tokio::spawn(async move {
-        let progress = |stage: &str, done: u32, total: u32| {
-            let _ = tx.send(Progress::Working { stage: stage.into(), done, total });
-        };
+    let mut all = running().lock().unwrap();
+    // Another Refresh may have started one meanwhile: then that one.
+    Ok(join_or_start(all.entry(logbook.clone()).or_default(), ("Machines", 1), |runner| async move {
+        info!("meta: run started");
+        let progress = |stage: &str, done: u32, total: u32| runner.working(stage, done, total);
         let snapshots = agentcfg::everywhere(&endpoint, &paths, &connections).await;
         progress("Machines", 1, 1);
         let made = build(&logbook, &model, entries, snapshots, &progress).await;
@@ -988,9 +972,8 @@ async fn start(state: &State) -> anyhow::Result<watch::Receiver<Progress>> {
             warn!("meta: {e:#}");
             format!("{e:#}")
         });
-        let _ = tx.send(Progress::Done(made));
-    });
-    Ok(rx)
+        runner.done(made);
+    }))
 }
 
 /// `Meta { refresh }`: the last findings, or a new run with
@@ -1030,9 +1013,9 @@ pub async fn serve(state: &State, refresh: bool, mut send: SendStream) -> anyhow
             Ok(mut run) => loop {
                 let now = run.borrow_and_update().clone();
                 match now {
-                    Progress::Done(Ok(json)) => break Response::Meta { json },
-                    Progress::Done(Err(e)) => break Response::Error(e),
-                    Progress::Working { stage, done, total } => {
+                    Run::Done(Ok(json)) => break Response::Meta { json },
+                    Run::Done(Err(e)) => break Response::Error(e),
+                    Run::Working { stage, done, total } => {
                         if write_frame(&mut send, &Response::ReportProgress { stage, done, total }).await.is_err() {
                             // The asker left; the run goes on.
                             return Ok(());

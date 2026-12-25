@@ -26,11 +26,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use super::settings;
-use super::store::{Entry, Store};
+use super::store::{read_lines, Entry, Store};
 use crate::config::{self, Paths};
 use crate::server::State;
 use crate::tmux::Env;
@@ -57,6 +57,9 @@ const NIGHTLY_RETRY: u64 = 3600;
 /// A `ReportProgress` frame at least this often, so the asker knows the
 /// report still runs (stage 2 is one call of 1–3 min).
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// A transcript is read in parts of this size: a digest's memory does not
+/// grow with the file.
+const PART: usize = 4 << 20;
 
 /// A report (et-ios `LogbookReport`): §4.4 plus `id` and `taken`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,19 +166,69 @@ struct Digest {
     at: u64,
 }
 
-/// A report run, as its askers see it.
-#[derive(Debug, Clone)]
-enum Run {
+/// A report run (or a meta run), as its askers see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Run {
     Working { stage: String, done: u32, total: u32 },
     Done(Result<String, String>),
+}
+
+/// The run's end of the channel. Its askers always get a `Done`: a run that
+/// panics drops this, and without one the last `Working` would stay for good
+/// and each later Refresh would join a run that is not there (Board #264).
+#[derive(Debug)]
+pub(crate) struct Runner(watch::Sender<Run>);
+
+impl Runner {
+    pub(crate) fn working(&self, stage: &str, done: u32, total: u32) {
+        self.0.send_replace(Run::Working { stage: stage.into(), done, total });
+    }
+
+    pub(crate) fn done(self, made: Result<String, String>) {
+        self.0.send_replace(Run::Done(made));
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|run| {
+            let ended = matches!(run, Run::Done(_));
+            if !ended {
+                *run = Run::Done(Err("the run stopped before its end (a bug: see etd's log); try again".into()));
+            }
+            !ended
+        });
+    }
+}
+
+/// The run in `slot`, if it still goes on.
+pub(crate) fn going_on(slot: Option<&watch::Receiver<Run>>) -> Option<watch::Receiver<Run>> {
+    slot.filter(|r| !matches!(*r.borrow(), Run::Done(_))).cloned()
+}
+
+/// The run in `slot` that still goes on, else a new one: `make`, in its own
+/// task, so it goes on if the asker leaves.
+pub(crate) fn join_or_start<F>(
+    slot: &mut Option<watch::Receiver<Run>>,
+    (stage, total): (&str, u32),
+    make: impl FnOnce(Runner) -> F,
+) -> watch::Receiver<Run>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Some(run) = going_on(slot.as_ref()) {
+        return run;
+    }
+    let (tx, rx) = watch::channel(Run::Working { stage: stage.into(), done: 0, total });
+    *slot = Some(rx.clone());
+    tokio::spawn(make(Runner(tx)));
+    rx
 }
 
 /// The archive's watcher: at most one report runs; a second Refresh joins it.
 #[derive(Debug, Default)]
 pub struct Watcher {
     running: std::sync::Mutex<Option<watch::Receiver<Run>>>,
-    /// One writer of `projects.json` and the reports at a time.
-    files: Mutex<()>,
 }
 
 fn dir(logbook: &Path) -> PathBuf {
@@ -188,6 +241,13 @@ fn reports(logbook: &Path) -> PathBuf {
 
 fn choices_path(logbook: &Path) -> PathBuf {
     dir(logbook).join("projects.json")
+}
+
+/// One writer of `projects.json` and the reports at a time, also between the
+/// daemon and `etd logbook report --refresh`. Held for a moment only.
+async fn lock_choices(logbook: &Path) -> anyhow::Result<config::FileLock> {
+    let path = choices_path(logbook);
+    tokio::task::spawn_blocking(move || config::FileLock::take(&path)).await?
 }
 
 /// A report id is its time: digits only (also a file name).
@@ -395,8 +455,41 @@ impl Model {
     }
 }
 
+/// The exchanges in `path` from `from` to `to` (whole lines), and how far
+/// that is.
+fn exchanges(path: &Path, from: u64, to: u64) -> std::io::Result<(u64, String)> {
+    let (mut at, mut out) = (from, String::new());
+    while at < to {
+        let (start, mut bytes) = read_lines(path, at, PART.min((to - at) as usize))?;
+        // Lines the index does not know yet can be dropped again (store.rs).
+        bytes.truncate(to.saturating_sub(start) as usize);
+        if bytes.is_empty() {
+            break;
+        }
+        at = start + bytes.len() as u64;
+        out.push_str(&render(&bytes));
+    }
+    Ok((at, out))
+}
+
+/// What a new digest starts from: the last one that still holds, how far the
+/// transcript goes now, and the exchanges between.
+async fn new_exchanges(file: PathBuf, bytes: u64, old: Option<Digest>) -> anyhow::Result<(Option<Digest>, u64, String)> {
+    let shown = file.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let to = std::fs::metadata(&file)?.len().min(bytes);
+        // Shorter than what the digest is about: the archive's copy was made
+        // again, so from its start.
+        let old = old.filter(|d| d.offset <= to);
+        let (to, text) = exchanges(&file, old.as_ref().map_or(0, |d| d.offset), to)?;
+        std::io::Result::Ok((old, to, text))
+    })
+    .await?
+    .with_context(|| format!("read {shown}"))
+}
+
 /// Stage 1: the digests of the transcripts in `entries` (with their files),
-/// new ones only where a transcript grew.
+/// new ones only where a transcript changed.
 async fn digests(
     model: &Model,
     entries: &[(Entry, PathBuf)],
@@ -413,7 +506,8 @@ async fn digests(
         .iter()
         .filter_map(|(e, file)| {
             let old = all.get(&key(&e.machine, &e.session_id)).cloned();
-            (old.as_ref().map_or(0, |d| d.offset) < e.bytes).then(|| (e.clone(), file.clone(), old))
+            // Also a smaller one: the archive's copy was made again.
+            (old.as_ref().map_or(0, |d| d.offset) != e.bytes).then(|| (e.clone(), file.clone(), old))
         })
         .collect();
     let total = todo.len() as u32;
@@ -424,29 +518,28 @@ async fn digests(
         let (model, limit) = (model.clone(), limit.clone());
         runs.spawn(async move {
             let _turn = limit.acquire_owned().await;
-            let made = async {
-                let from = old.as_ref().map_or(0, |d| d.offset);
-                let bytes = tokio::fs::read(&file).await.with_context(|| format!("read {}", file.display()))?;
-                let to = (bytes.len() as u64).min(e.bytes);
-                let exchanges = render(&bytes[(from.min(to) as usize)..to as usize]);
-                if exchanges.trim().is_empty() {
-                    // Nothing to say (tool output, titles): only the offset moves.
-                    return anyhow::Ok(old.map(|d| Digest { offset: to, ..d }).unwrap_or(Digest {
-                        offset: to,
-                        text: String::new(),
-                        at: 0,
-                    }));
+            let (asked, made) = match new_exchanges(file, e.bytes, old).await {
+                Err(e) => (false, Err(e)),
+                // Nothing to say (tool output, titles): only the offset moves.
+                Ok((old, to, text)) if text.trim().is_empty() => {
+                    let (text, at) = old.map_or((String::new(), 0), |d| (d.text, d.at));
+                    (false, Ok(Digest { offset: to, text, at }))
                 }
-                let text = model.ask(&digest_prompt(&e, old.as_ref().map(|d| d.text.as_str()), &exchanges), DIGEST_TIMEOUT).await?;
-                Ok(Digest { offset: to, text, at: config::now_secs() })
+                Ok((old, to, text)) => {
+                    let prompt = digest_prompt(&e, old.as_ref().map(|d| d.text.as_str()), &text);
+                    let answer = model.ask(&prompt, DIGEST_TIMEOUT).await;
+                    (true, answer.map(|text| Digest { offset: to, text, at: config::now_secs() }))
+                }
             };
-            (key(&e.machine, &e.session_id), made.await)
+            (key(&e.machine, &e.session_id), asked, made)
         });
     }
-    let (mut done, mut first_error) = (0, None);
+    let (mut done, mut asks, mut failed, mut first_error) = (0, 0, 0, None);
     while let Some(joined) = runs.join_next().await {
-        let (key, made) = joined?;
+        let (key, asked, made) = joined?;
         done += 1;
+        asks += u32::from(asked);
+        failed += u32::from(asked && made.is_err());
         match made {
             Ok(digest) => {
                 all.insert(key, digest);
@@ -460,10 +553,13 @@ async fn digests(
         }
         progress("Digests", done, total);
     }
-    if let Some(e) = first_error.filter(|_| all.is_empty()) {
-        return Err(e);
+    match first_error {
+        // The model answered not once: a report from the old digests would
+        // look new.
+        Some(e) if asks > 0 && failed == asks => Err(e.context(format!("none of the {asks} new digests could be made"))),
+        Some(e) if all.is_empty() => Err(e),
+        _ => Ok(all),
     }
-    Ok(all)
 }
 
 // ---- Stage 2: the report ----
@@ -646,9 +742,13 @@ pub async fn build(
     logbook: &Path,
     model: &Model,
     entries: Vec<(Entry, PathBuf)>,
-    files: &Mutex<()>,
     progress: &(dyn Fn(&str, u32, u32) + Send + Sync),
 ) -> anyhow::Result<Report> {
+    // One at a time, the daemon's (the app, the nightly one) or a CLI's: two
+    // would pay the model twice and each lose the other's digests.
+    let Some(_running) = config::FileLock::try_take(&dir(logbook).join("run"))? else {
+        bail!("a report is being made already; try again when it is done");
+    };
     let now = config::now_secs();
     std::fs::create_dir_all(&model.dir).with_context(|| format!("make {}", model.dir.display()))?;
     let entries: Vec<(Entry, PathBuf)> = entries.into_iter().filter(|(e, _)| now.saturating_sub(e.last) <= WINDOW).collect();
@@ -673,7 +773,7 @@ pub async fn build(
             parse_answer(&model.ask(&again, REPORT_TIMEOUT).await?)?
         }
     };
-    let _files = files.lock().await;
+    let _writing = lock_choices(logbook).await?;
     // Read again: the owner can change a grouping while the model works.
     let choices: Choices = config::read_json(&choices_path(logbook))?.unwrap_or_default();
     let taken = config::now_secs().max(latest(logbook)?.map_or(0, |r| r.taken + 1));
@@ -692,9 +792,9 @@ fn not_archive() -> Response {
 
 impl Watcher {
     /// The running report, else a new one.
-    async fn start(self: &Arc<Self>, state: &State) -> anyhow::Result<watch::Receiver<Run>> {
-        if let Some(run) = self.running.lock().unwrap().as_ref().filter(|r| !matches!(*r.borrow(), Run::Done(_))) {
-            return Ok(run.clone());
+    async fn start(&self, state: &State) -> anyhow::Result<watch::Receiver<Run>> {
+        if let Some(run) = going_on(self.running.lock().unwrap().as_ref()) {
+            return Ok(run);
         }
         let logbook = state.paths().logbook();
         let entries: Vec<(Entry, PathBuf)> = {
@@ -702,28 +802,18 @@ impl Watcher {
             let store = store.lock().await;
             store.entries().map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect()
         };
-        let mut running = self.running.lock().unwrap();
-        // Another Refresh started one meanwhile.
-        if let Some(run) = running.as_ref().filter(|r| !matches!(*r.borrow(), Run::Done(_))) {
-            return Ok(run.clone());
-        }
-        let (tx, rx) = watch::channel(Run::Working { stage: "Digests".into(), done: 0, total: 0 });
-        *running = Some(rx.clone());
-        let (model, me) = (Model::new(state.env(), &logbook), self.clone());
-        info!("logbook: report started");
-        // Its own task: the report goes on if the asker leaves.
-        tokio::spawn(async move {
-            let progress = |stage: &str, done: u32, total: u32| {
-                let _ = tx.send(Run::Working { stage: stage.into(), done, total });
-            };
-            let made = build(&logbook, &model, entries, &me.files, &progress).await;
+        let model = Model::new(state.env(), &logbook);
+        // Another Refresh may have started one meanwhile: then that one.
+        Ok(join_or_start(&mut self.running.lock().unwrap(), ("Digests", 0), |runner| async move {
+            info!("logbook: report started");
+            let progress = |stage: &str, done: u32, total: u32| runner.working(stage, done, total);
+            let made = build(&logbook, &model, entries, &progress).await;
             let made = made.and_then(|r| Ok(serde_json::to_string(&r)?)).map_err(|e| {
                 warn!("logbook: report: {e:#}");
                 format!("{e:#}")
             });
-            let _ = tx.send(Run::Done(made));
-        });
-        Ok(rx)
+            runner.done(made);
+        }))
     }
 }
 
@@ -771,15 +861,15 @@ pub async fn grouping(state: &State, change_json: &str) -> Response {
     if !settings(state.paths()).archive {
         return not_archive();
     }
-    match change(&state.paths().logbook(), &state.logbook().watcher.files, change_json, config::now_secs()).await {
+    match change(&state.paths().logbook(), change_json, config::now_secs()).await {
         Ok(()) => Response::Pong,
         Err(e) => Response::Error(format!("{e:#}")),
     }
 }
 
-async fn change(logbook: &Path, files: &Mutex<()>, change_json: &str, now: u64) -> anyhow::Result<()> {
+async fn change(logbook: &Path, change_json: &str, now: u64) -> anyhow::Result<()> {
     let change: Change = serde_json::from_str(change_json).context("not a grouping change")?;
-    let _files = files.lock().await;
+    let _writing = lock_choices(logbook).await?;
     let mut choices: Choices = config::read_json(&choices_path(logbook))?.unwrap_or_default();
     let mut last = latest(logbook)?;
     match (change.decision.as_str(), change.kind.as_str()) {
@@ -985,7 +1075,7 @@ pub async fn cli(paths: &Paths, env: &Env, refresh: bool) -> anyhow::Result<Opti
         })
         .collect();
     let progress = |stage: &str, done: u32, total: u32| eprintln!("{stage} {done}/{total}");
-    build(&logbook, &Model::new(env, &logbook), entries, &Mutex::new(()), &progress).await.map(Some)
+    build(&logbook, &Model::new(env, &logbook), entries, &progress).await.map(Some)
 }
 
 #[cfg(test)]
@@ -1147,12 +1237,10 @@ esac"#,
             // Too old for a report.
             (entry("gmktec", "c3", JSONL.len() as u64, now - WINDOW - 10), file("c3")),
         ];
-        let model =
-            Model { program: fake_claude(tmp.path()), env: [("PATH".into(), std::env::var("PATH").unwrap())].into(), dir: dir(&logbook) };
-        let files = Mutex::new(());
+        let model = model(tmp.path(), fake_claude(tmp.path()));
         let seen = std::sync::Mutex::new(Vec::new());
         let progress = |stage: &str, done: u32, total: u32| seen.lock().unwrap().push(format!("{stage} {done}/{total}"));
-        let first = build(&logbook, &model, entries.clone(), &files, &progress).await.unwrap();
+        let first = build(&logbook, &model, entries.clone(), &progress).await.unwrap();
         assert_eq!(calls(tmp.path()), 3, "2 digests and the report");
         assert_eq!(seen.lock().unwrap().first().unwrap(), "Digests 0/2");
         assert_eq!(seen.lock().unwrap().last().unwrap(), "Report 1/1");
@@ -1161,17 +1249,17 @@ esac"#,
         assert_eq!(latest(&logbook).unwrap().unwrap(), first);
 
         // The owner moves a session out and rejects the proposal.
-        change(&logbook, &files, r#"{"decision":"edit","kind":"move","key":"gmktec/b2","to":""}"#, now).await.unwrap();
-        change(&logbook, &files, r#"{"decision":"reject","kind":"rename","detail":"CI to Build","why":"clearer"}"#, now).await.unwrap();
-        change(&logbook, &files, r#"{"decision":"edit","kind":"rename","project":"ci","name":"Green CI"}"#, now).await.unwrap();
-        assert!(change(&logbook, &files, r#"{"decision":"edit","kind":"move","to":"ci"}"#, now).await.is_err());
+        change(&logbook, r#"{"decision":"edit","kind":"move","key":"gmktec/b2","to":""}"#, now).await.unwrap();
+        change(&logbook, r#"{"decision":"reject","kind":"rename","detail":"CI to Build","why":"clearer"}"#, now).await.unwrap();
+        change(&logbook, r#"{"decision":"edit","kind":"rename","project":"ci","name":"Green CI"}"#, now).await.unwrap();
+        assert!(change(&logbook, r#"{"decision":"edit","kind":"move","to":"ci"}"#, now).await.is_err());
         let shown = latest(&logbook).unwrap().unwrap();
         assert_eq!((shown.id.as_str(), shown.unassigned.as_slice()), (first.id.as_str(), ["gmktec/b2".to_string()].as_slice()));
         assert!(shown.proposals.is_empty());
         assert_eq!(shown.projects[0].name, "Green CI");
 
         // Nothing grew: only the report runs again, and keeps the choices.
-        let second = build(&logbook, &model, entries, &files, &progress).await.unwrap();
+        let second = build(&logbook, &model, entries, &progress).await.unwrap();
         assert_eq!(calls(tmp.path()), 4);
         assert!(second.id > first.id);
         assert_eq!(second.unassigned, ["gmktec/b2"]);
@@ -1190,23 +1278,167 @@ esac"#,
         assert!(section(&logbook, &all, &second.id, "nope").is_err());
     }
 
+    fn model(tmp: &Path, program: String) -> Model {
+        Model { program, env: [("PATH".into(), std::env::var("PATH").unwrap())].into(), dir: dir(&tmp.join("logbook")) }
+    }
+
+    const NO_PROGRESS: &(dyn Fn(&str, u32, u32) + Send + Sync) = &|_, _, _| {};
+
+    #[tokio::test]
+    async fn a_run_that_panics_ends_and_the_next_refresh_starts_a_new_one() {
+        let mut slot = None;
+        let mut first = join_or_start(&mut slot, ("Digests", 0), |runner| async move {
+            runner.working("Report", 0, 1);
+            panic!("a bug in the run");
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(10), first.wait_for(|r| matches!(r, Run::Done(_)))).await;
+        let ended = ended.expect("the run ends").expect("with a Done").clone();
+        assert!(matches!(&ended, Run::Done(Err(e)) if e.contains("stopped before its end")), "{ended:?}");
+
+        // Not joined to the dead one; and one that goes on is joined.
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut second = join_or_start(&mut slot, ("Digests", 0), |runner| async move {
+            let _ = wait.await;
+            runner.done(Ok("report".into()));
+        });
+        assert!(matches!(*second.borrow(), Run::Working { .. }));
+        let joined = join_or_start(&mut slot, ("Digests", 0), |_| async { unreachable!("a second run") });
+        go.send(()).unwrap();
+        second.wait_for(|r| *r == Run::Done(Ok("report".into()))).await.unwrap();
+        assert!(joined.same_channel(&second));
+    }
+
+    /// A `claude` that keeps each digest prompt as `prompt.<n>`.
+    fn keeps_prompts(tmp: &Path) -> String {
+        let body = r#"cd "$(dirname "$0")" && echo x >> calls && cat > "prompt.$(wc -l < calls | tr -d ' ')"
+printf '{"type":"result","is_error":false,"result":"Goal: g"}'"#;
+        crate::testing::script(tmp, "claude", body);
+        tmp.join("claude").display().to_string()
+    }
+
+    fn said(text: &str) -> String {
+        format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": text}}))
+    }
+
+    #[tokio::test]
+    async fn a_digest_reads_on_from_the_last_and_again_from_the_start_of_a_shorter_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model = model(tmp.path(), keeps_prompts(tmp.path()));
+        std::fs::create_dir_all(&model.dir).unwrap();
+        let file = tmp.path().join("a1");
+        let now = config::now_secs();
+        let prompt = |n: usize| std::fs::read_to_string(tmp.path().join(format!("prompt.{n}"))).unwrap();
+        let run = |text: String, known: usize| {
+            std::fs::write(&file, text).unwrap();
+            let entries = [(entry("trigkey", "a1", known as u64, now), file.clone())];
+            let model = &model;
+            async move { digests(model, &entries, NO_PROGRESS).await.unwrap()["trigkey/a1"].clone() }
+        };
+
+        let one = said("first words, long enough");
+        assert_eq!(run(one.clone(), one.len()).await.offset, one.len() as u64);
+        // Only what came after; and not the line the index does not know yet.
+        let two = format!("{one}{}", said("second"));
+        let digest = run(format!("{two}{}", said("unknown")), two.len()).await;
+        assert_eq!(digest.offset, two.len() as u64);
+        assert!(prompt(2).contains("second") && prompt(2).contains("Goal: g"), "{}", prompt(2));
+        assert!(!prompt(2).contains("first words") && !prompt(2).contains("unknown"), "{}", prompt(2));
+        // The archive's copy was made again and is shorter now.
+        let again = said("anew");
+        assert_eq!(run(again.clone(), again.len()).await.offset, again.len() as u64);
+        assert!(prompt(3).contains("anew") && !prompt(3).contains("Goal: g"), "{}", prompt(3));
+        // Nothing changed: no call.
+        run(again.clone(), again.len()).await;
+        assert_eq!(calls(tmp.path()), 3);
+    }
+
+    #[test]
+    fn a_long_transcript_is_read_in_parts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("t");
+        let noise = format!("{}\n", serde_json::json!({"type": "attachment", "content": "x".repeat(PART / 3)}));
+        // One line alone is longer than a part.
+        let long = format!("{}\n", serde_json::json!({"type": "attachment", "content": "x".repeat(PART + 10)}));
+        let text = format!("{}{noise}{noise}{noise}{}{long}{}", said("one"), said("two"), said("three"));
+        std::fs::write(&file, &text).unwrap();
+        let to = text.len() as u64;
+        let all = "\n## Owner\none\n\n\n## Owner\ntwo\n\n\n## Owner\nthree\n\n";
+        assert_eq!(exchanges(&file, 0, to).unwrap(), (to, all.to_string()));
+        assert_eq!(exchanges(&file, to, to).unwrap(), (to, String::new()));
+    }
+
+    #[tokio::test]
+    async fn no_report_from_old_digests_when_no_new_one_can_be_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logbook = tmp.path().join("logbook");
+        let now = config::now_secs();
+        let file = |name: &str, text: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            (entry("trigkey", name, text.len() as u64, now), path)
+        };
+        let works = model(tmp.path(), fake_claude(tmp.path()));
+        build(&logbook, &works, vec![file("a1", JSONL)], NO_PROGRESS).await.unwrap();
+
+        crate::testing::script(tmp.path(), "fails", "cat > /dev/null; echo 'Please run /login' >&2; exit 1");
+        let fails = model(tmp.path(), tmp.path().join("fails").display().to_string());
+        let grown = JSONL.repeat(2);
+        let e = build(&logbook, &fails, vec![file("a1", &grown)], NO_PROGRESS).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("none of the 1 new digests") && e.contains("Please run /login"), "{e}");
+
+        // One file that cannot be read does not stop the reports for good.
+        let lost = (entry("trigkey", "b2", 10, now), tmp.path().join("not there"));
+        let report = build(&logbook, &works, vec![file("a1", JSONL), lost], NO_PROGRESS).await.unwrap();
+        assert_eq!(report.projects[0].sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_report_at_a_time_also_of_another_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logbook = tmp.path().join("logbook");
+        let file = tmp.path().join("a1");
+        std::fs::write(&file, JSONL).unwrap();
+        let entries = vec![(entry("trigkey", "a1", JSONL.len() as u64, config::now_secs()), file)];
+        let model = model(tmp.path(), fake_claude(tmp.path()));
+
+        // A lock on another open file is as good as one of another process.
+        let other = config::FileLock::take(&dir(&logbook).join("run")).unwrap();
+        let e = build(&logbook, &model, entries.clone(), NO_PROGRESS).await.unwrap_err();
+        assert!(format!("{e:#}").contains("being made already"), "{e:#}");
+        assert_eq!(calls(tmp.path()), 0, "the model is not paid twice");
+        drop(other);
+        build(&logbook, &model, entries, NO_PROGRESS).await.unwrap();
+
+        // A grouping change waits for the other one, and keeps what it wrote.
+        let other = config::FileLock::take(&choices_path(&logbook)).unwrap();
+        let mine = change(&logbook, r#"{"decision":"edit","kind":"move","key":"trigkey/a1","to":""}"#, 2);
+        tokio::pin!(mine);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut mine).await.is_err(), "it waits");
+        let theirs = Choices { renames: [("ci".to_string(), "Build".to_string())].into(), ..Default::default() };
+        config::write_json(&choices_path(&logbook), &theirs).unwrap();
+        drop(other);
+        mine.await.unwrap();
+        let kept: Choices = config::read_json(&choices_path(&logbook)).unwrap().unwrap();
+        assert_eq!((kept.renames.len(), kept.moves.len()), (1, 1));
+    }
+
     #[tokio::test]
     async fn the_same_decision_again_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let logbook = tmp.path().join("logbook");
-        let files = Mutex::new(());
         let accept = r#"{"decision":"accept","kind":"split","detail":"Panacamera out","why":"own app"}"#;
         let decided = || config::read_json::<Choices>(&choices_path(&logbook)).unwrap().unwrap().decided;
-        change(&logbook, &files, accept, 10).await.unwrap();
-        change(&logbook, &files, r#"{"decision":"accept","kind":"move","detail":"s to p","why":""}"#, 11).await.unwrap();
+        change(&logbook, accept, 10).await.unwrap();
+        change(&logbook, r#"{"decision":"accept","kind":"move","detail":"s to p","why":""}"#, 11).await.unwrap();
 
         // A second app sends the same accept later: kept as it was, in its place.
-        change(&logbook, &files, accept, 20).await.unwrap();
+        change(&logbook, accept, 20).await.unwrap();
         let after = decided();
         assert_eq!(after.iter().map(|d| (d.kind.as_str(), d.at)).collect::<Vec<_>>(), [("split", 10), ("move", 11)]);
 
         // A different decision on the same proposal still replaces it.
-        change(&logbook, &files, r#"{"decision":"reject","kind":"split","detail":"Panacamera out","why":""}"#, 30).await.unwrap();
+        change(&logbook, r#"{"decision":"reject","kind":"split","detail":"Panacamera out","why":""}"#, 30).await.unwrap();
         let after = decided();
         assert_eq!(
             after.iter().map(|d| (d.kind.as_str(), d.accepted, d.at)).collect::<Vec<_>>(),
