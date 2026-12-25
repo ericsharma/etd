@@ -5,6 +5,7 @@
 //! files Claude Code keeps: `sessions/<pid>.json` and the transcript. The
 //! environment is built from nothing, so no real session is reached.
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::Duration;
@@ -232,6 +233,14 @@ async fn machines(dir: &Path, beta_has_it: bool) -> Option<(Machine, Machine)> {
     Some((alpha, beta))
 }
 
+/// What a move left on its target. The folder that arrives holds the
+/// conversation: it is never among the files that `etd files` lists.
+fn left_of_the_transfer(m: &Machine) -> Vec<String> {
+    assert!(!m.home.join("etd-downloads").exists() && !m.paths.deliveries().exists(), "it went to the downloads");
+    let moves = std::fs::read_dir(m.paths.state.join("moves")).into_iter().flatten().flatten();
+    moves.map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("move-") || n.starts_with("out-")).collect()
+}
+
 fn said(out: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
@@ -241,6 +250,14 @@ async fn a_session_moves_with_its_branch_its_changes_and_its_new_files() {
     let dir = tempfile::tempdir().unwrap();
     let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
     let repo = alpha.home.join("proj");
+    // Names that look like options of tar, and files of the conversation
+    // that others can read (Board #243).
+    std::fs::write(repo.join("-v"), "v").unwrap();
+    std::fs::write(repo.join("--checkpoint=1"), "c").unwrap();
+    let folder_of = |dir: &Path| dir.display().to_string().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let subagents = alpha.home.join(format!(".claude/projects/{}/{ID}/subagents", folder_of(&repo)));
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(subagents.join("a.jsonl"), "{}\n").unwrap();
     let before = git(&repo, &["status", "--porcelain"]);
 
     // alpha keeps the Board, and fix does task 1.
@@ -270,8 +287,12 @@ async fn a_session_moves_with_its_branch_its_changes_and_its_new_files() {
     assert!(said(&out).contains("another Claude account"), "{}", said(&out));
     let claudes = beta.claudes();
     assert_eq!(claudes.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), [COPY]);
-    let folder = tree.display().to_string().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-    let text = std::fs::read_to_string(beta.home.join(format!(".claude/projects/{folder}/{COPY}.jsonl"))).unwrap();
+    let folder = beta.home.join(".claude/projects").join(folder_of(&tree));
+    let text = std::fs::read_to_string(folder.join(format!("{COPY}.jsonl"))).unwrap();
+    for name in [format!("{ID}.jsonl"), ID.to_string(), format!("{ID}/subagents"), format!("{ID}/subagents/a.jsonl")] {
+        let mode = std::fs::metadata(folder.join(&name)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{name}: {mode:o}");
+    }
     assert!(text.contains(r#""content":"hello""#) && !text.contains(&format!(r#""cwd":"{}""#, repo.display())), "{text}");
     assert_eq!((beta.sessions().await, alpha.sessions().await), (vec!["fix".to_string()], vec![]));
     assert!(alpha.claudes().is_empty());
@@ -280,7 +301,7 @@ async fn a_session_moves_with_its_branch_its_changes_and_its_new_files() {
     assert!(task.contains(r#""by": "beta/fix""#) && task.contains("given to beta/fix"), "{task}\n{}", said(&out));
     // alpha keeps its files; nothing is left of the transfer.
     assert_eq!(git(&repo, &["status", "--porcelain"]), before);
-    assert_eq!(std::fs::read_dir(beta.home.join("etd-downloads")).unwrap().count(), 0);
+    assert_eq!(left_of_the_transfer(&beta), Vec::<String>::new());
 
     // Back again, now the same account: the same conversation. alpha has the
     // branch checked out in ~/proj, so its commits come with no branch.
@@ -323,7 +344,7 @@ async fn when_claude_does_not_start_there_the_source_starts_again() {
     assert!(!beta.home.join("proj-fix").exists());
     assert_eq!(git(&proj, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/etd-move"]), "refs/heads/main\n");
     assert!(beta.sessions().await.is_empty());
-    assert_eq!(std::fs::read_dir(beta.home.join("etd-downloads")).unwrap().count(), 0);
+    assert_eq!(left_of_the_transfer(&beta), Vec::<String>::new());
 }
 
 /// Board #148: claude answers on beta, and the link loses that answer. The

@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context};
 use et_proto::board::{session_ok, Caller, Change, Op, Reply, Status, Who};
+use et_proto::private;
 use et_proto::{Request, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -151,8 +152,14 @@ fn env() -> Env {
     std::env::vars().collect()
 }
 
+/// How far each move is, and the folder of a move while it leaves (`out-<id>`)
+/// or after it arrived (`move-<id>`).
+pub(crate) fn dir(paths: &Paths) -> PathBuf {
+    paths.state.join("moves")
+}
+
 fn progress_file(paths: &Paths, session: &str) -> PathBuf {
-    paths.state.join("moves").join(format!("{session}.json"))
+    dir(paths).join(format!("{session}.json"))
 }
 
 fn alive(pid: u32) -> bool {
@@ -485,9 +492,10 @@ fn gather(from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Wo
     })
 }
 
-/// Writes what moves into the new folder `dir`.
+/// Writes what moves into the new folder `dir`, which only this user can
+/// open: the conversation is in it.
 fn pack(work: &Work, transcript: &Path, dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    private::make_dir(dir)?;
     let root = &work.root;
     if work.bundle {
         let file = dir.join("commits.bundle").display().to_string();
@@ -502,7 +510,9 @@ fn pack(work: &Work, transcript: &Path, dir: &Path) -> anyhow::Result<()> {
     let new = new_files(root)?;
     if !new.is_empty() {
         let list = dir.join("new.list");
-        std::fs::write(&list, new)?;
+        // `./` before each name, so that none is an option of tar (`--checkpoint-action=…`).
+        let names = new.split_inclusive(|b| *b == 0).flat_map(|name| [b"./", name].concat());
+        std::fs::write(&list, names.collect::<Vec<u8>>())?;
         tar(root, &["-cf", &dir.join("new.tar").display().to_string(), "--null", "-T", &list.display().to_string()])?;
         std::fs::remove_file(list)?;
     }
@@ -516,9 +526,26 @@ fn pack(work: &Work, transcript: &Path, dir: &Path) -> anyhow::Result<()> {
 }
 
 fn tar(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
+    run_tar(Command::new("tar").args(args), dir)
+}
+
+/// Extracts `archive` into `dir` for this user only, whatever modes it has.
+fn untar_private(dir: &Path, archive: &Path) -> anyhow::Result<()> {
+    let mut command = Command::new("tar");
+    command.arg("--no-same-permissions").arg("-xf").arg(archive);
+    // SAFETY: umask is async-signal-safe and touches no memory.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::umask(0o077);
+            Ok(())
+        })
+    };
+    run_tar(&mut command, dir)
+}
+
+fn run_tar(command: &mut Command, dir: &Path) -> anyhow::Result<()> {
     // COPYFILE_DISABLE: no `._` files from macOS.
-    let out =
-        Command::new("tar").args(args).current_dir(dir).env("COPYFILE_DISABLE", "1").stdin(Stdio::null()).output().context("run tar")?;
+    let out = command.current_dir(dir).env("COPYFILE_DISABLE", "1").stdin(Stdio::null()).output().context("run tar")?;
     ensure!(out.status.success(), "tar: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(())
 }
@@ -601,7 +628,7 @@ impl Worker<'_> {
     }
 
     fn outbox(&self, id: &str) -> PathBuf {
-        self.paths.state.join("moves").join(format!("out-{id}"))
+        dir(self.paths).join(format!("out-{id}"))
     }
 
     /// Returns at claude's prompt, with what moves as it is then.
@@ -781,7 +808,7 @@ async fn start(paths: &Paths, session: &str, to: &str) -> anyhow::Result<Progres
         "{session}: not a session name etd can move (letters, digits, - _ ., and it starts with a letter, a digit or _)"
     );
     let file = progress_file(paths, session);
-    std::fs::create_dir_all(file.parent().context("no folder")?)?;
+    private::make_dir(&dir(paths))?;
     let lock = config::FileLock::take(&file.with_extension("lock"))?;
     if progress(paths, session).is_ok_and(|p| p.state == "running") {
         bail!("{session} is moving already");
@@ -821,7 +848,7 @@ async fn start(paths: &Paths, session: &str, to: &str) -> anyhow::Result<Progres
 
 fn taken_file(paths: &Paths, id: &str) -> anyhow::Result<PathBuf> {
     ensure!(!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}: not a move");
-    Ok(paths.state.join("moves").join(format!("in-{id}.json")))
+    Ok(dir(paths).join(format!("in-{id}.json")))
 }
 
 fn taken(paths: &Paths, id: &str) -> anyhow::Result<Taken> {
@@ -869,13 +896,12 @@ async fn check(env: &Env, work: &Work) -> anyhow::Result<Checked> {
 /// Step 3a: the worktree and the transcript, from the folder that arrived.
 /// What it made is on disk before it makes the next thing, for `undo`.
 async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Result<Taken> {
-    let folder = files::inside(&files::downloads(env)?, &folder.display().to_string())?;
+    let (folder, in_downloads) = arrived(paths, env, folder)?;
     let work: Work = config::read_json(&folder.join("work.json"))?.context("no work.json arrived")?;
     ensure!(work.id == id, "another move arrived");
     let fork = check(env, &work).await?.fork;
     let repo = repo_of(env, &work)?;
     let file = taken_file(paths, id)?;
-    std::fs::create_dir_all(file.parent().context("no folder")?)?;
 
     if work.bundle {
         let bundle = folder.join("commits.bundle").display().to_string();
@@ -920,22 +946,40 @@ async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Resu
         std::fs::rename(&old, &now)?;
     }
     config::write_json(&file, &taken)?;
-    let beside = taken.transcript.parent().context("no folder")?.to_path_buf();
-    std::fs::create_dir_all(&beside)?;
-    let text = std::fs::read_to_string(folder.join("transcript.jsonl"))?;
-    let text = relocate(&text, &work.root, &dir)?;
-    std::fs::write(&taken.transcript, text)?;
-    // As claude writes them: a conversation can hold secrets.
-    std::fs::set_permissions(&taken.transcript, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    let results = folder.join("beside.tar");
-    if results.exists() {
-        tar(&beside, &["-xf", &results.display().to_string()])?;
-    }
+    put_conversation(&folder, &work, &dir, &taken.transcript)?;
     if let Some(config) = board::claude_config() {
         board::trust(&config, &cwd.canonicalize()?);
     }
-    files::unshare(paths, &files::downloads(env)?, &folder.display().to_string())?;
+    if in_downloads {
+        files::unshare(paths, &files::downloads(env)?, &folder.display().to_string())?;
+    } else {
+        std::fs::remove_dir_all(&folder)?;
+    }
     Ok(taken)
+}
+
+/// The folder that arrived, and whether it is in the downloads folder: an
+/// etd before 0.0.43, not started again after its update, puts it there.
+fn arrived(paths: &Paths, env: &Env, folder: &Path) -> anyhow::Result<(PathBuf, bool)> {
+    let folder = folder.display().to_string();
+    match files::inside(&dir(paths), &folder) {
+        Ok(folder) => Ok((folder, false)),
+        Err(_) => Ok((files::inside(&files::downloads(env)?, &folder)?, true)),
+    }
+}
+
+/// Writes the conversation in `folder` to `transcript`, with what was beside
+/// it, for claude in the worktree `dir`. For this user only: a conversation
+/// can hold secrets.
+fn put_conversation(folder: &Path, work: &Work, dir: &Path, transcript: &Path) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(folder.join("transcript.jsonl"))?;
+    let text = relocate(&text, &work.root, dir)?;
+    private::write(transcript, text.as_bytes())?;
+    let results = folder.join("beside.tar");
+    if results.exists() {
+        untar_private(transcript.parent().context("no folder")?, &results)?;
+    }
+    Ok(())
 }
 
 type Branch = Option<(String, Option<String>)>;
@@ -1105,6 +1149,11 @@ fn end(paths: &Paths, id: &str) -> anyhow::Result<bool> {
 fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
     let file = taken_file(paths, id)?;
     // The folder that arrived, if `take` did not get to its end.
+    let arrived = dir(paths).join(format!("move-{id}"));
+    if arrived.is_dir() {
+        std::fs::remove_dir_all(&arrived)?;
+    }
+    // From an older etd (`arrived`).
     let downloads = files::downloads(env)?;
     let arrived = downloads.join(format!("move-{id}"));
     if arrived.is_dir() {
@@ -1275,6 +1324,49 @@ mod tests {
         assert_eq!(all, words("--dangerously-skip-permissions --model claude-opus-5-6[1m] --permission-mode bypassPermissions"));
         assert_eq!(flags_elsewhere(&all), words("--model claude-opus-5-6[1m]"));
         assert_eq!(flags_elsewhere(&words("--permission-mode plan")), words("--permission-mode plan"));
+    }
+
+    /// Board #243.
+    #[test]
+    fn a_move_is_private_and_no_file_name_is_an_option() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, there) = (tmp.path().join("proj"), tmp.path().join("there"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        git(&root, &["init", "-q"]).unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "first"];
+        git(&root, &commit).unwrap();
+        let names = ["-v", "--checkpoint=1", "--checkpoint-action=exec=touch ran", "--to-command=touch ran", "a b"];
+        for name in names {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        // A conversation that others can read, with files beside it.
+        let id = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
+        let transcript = tmp.path().join("claude/x").join(format!("{id}.jsonl"));
+        let beside = transcript.with_extension("").join("subagents");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        std::fs::write(beside.join("a.jsonl"), "{}\n").unwrap();
+
+        let work = Work { claude_session: id.into(), root: root.clone(), ..Default::default() };
+        let out = tmp.path().join("out-1");
+        pack(&work, &transcript, &out.join("move-1")).unwrap();
+        let folder = out.join("move-1");
+        tar(&there, &["-xf", &folder.join("new.tar").display().to_string()]).unwrap();
+        for name in names {
+            assert_eq!(std::fs::read_to_string(there.join(name)).unwrap(), name);
+        }
+        assert!(!root.join("ran").exists() && !there.join("ran").exists());
+
+        let taken = tmp.path().join("projects/y").join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        put_conversation(&folder, &work, &there, &taken).unwrap();
+        let beside = taken.with_extension("");
+        for path in [&out, &folder, &taken, &beside, &beside.join("subagents"), &beside.join("subagents/a.jsonl")] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}: {mode:o}", path.display());
+        }
     }
 
     #[test]

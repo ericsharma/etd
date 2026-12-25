@@ -48,12 +48,14 @@ impl Lazy {
 
 /// `Deliver`: fetches collection `hash` over `conn` (from the member at its
 /// other end), writes it under `downloads`, and returns the top-level paths.
-/// `Progress` frames go to `out`.
+/// A session that moves here (`is_move`) goes under `moves` instead, for this
+/// user only. `Progress` frames go to `out`.
 pub async fn deliver<W: AsyncWrite + Unpin>(
     files: &Files,
     conn: &Connection,
     hash: Hash,
     downloads: &Path,
+    moves: &Path,
     out: &mut W,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let content = HashAndFormat::hash_seq(hash);
@@ -64,7 +66,7 @@ pub async fn deliver<W: AsyncWrite + Unpin>(
     enough_space(files.dir(), downloads, total)?;
     let tag = format!("{RECV_TAG}{hash}");
     files.store().tags().set(&tag, content).await?;
-    let result = fetch_and_export(files, conn, content, total, downloads, out).await;
+    let result = fetch_and_export(files, conn, content, total, downloads, moves, out).await;
     files.store().tags().delete(&tag).await?;
     result
 }
@@ -75,6 +77,7 @@ async fn fetch_and_export<W: AsyncWrite + Unpin>(
     content: HashAndFormat,
     total: u64,
     downloads: &Path,
+    moves: &Path,
     out: &mut W,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let store = files.store();
@@ -98,8 +101,18 @@ async fn fetch_and_export<W: AsyncWrite + Unpin>(
 
     let collection = Collection::load(content.hash, store.as_ref()).await?;
     let names: Vec<String> = collection.iter().map(|(name, _)| name.clone()).collect();
-    let (targets, tops) = plan(&names, downloads)?;
+    let moved = is_move(&names);
+    if moved {
+        et_proto::private::make_dir(moves)?;
+    }
+    let (targets, tops) = plan(&names, if moved { moves } else { downloads })?;
     let written = async {
+        if moved {
+            // Before the conversation is in it.
+            for top in &tops {
+                std::fs::set_permissions(&top.path, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
         for ((_, hash), target) in collection.iter().zip(targets) {
             std::fs::create_dir_all(target.parent().context("no parent")?)?;
             // A file left by an earlier try (or a symlink) is not written through.
@@ -127,6 +140,17 @@ async fn fetch_and_export<W: AsyncWrite + Unpin>(
         return Err(e);
     }
     Ok(tops.into_iter().map(|t| t.path).collect())
+}
+
+/// The folder that `etd move` sends (moves.rs): `move-<id>/`, with its
+/// `work.json`. It holds a conversation, and is no file for the user.
+fn is_move(names: &[String]) -> bool {
+    let top = names.first().and_then(|n| n.split('/').next()).unwrap_or_default();
+    let id = top.strip_prefix("move-").unwrap_or_default();
+    id.len() == 16
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && names.iter().all(|n| n.strip_prefix(top).is_some_and(|rest| rest.starts_with('/')))
+        && names.iter().any(|n| n[top.len()..] == *"/work.json")
 }
 
 /// Held while `deliveries.jsonl` is appended to or rewritten (one etd
@@ -513,6 +537,16 @@ mod tests {
     }
 
     #[test]
+    fn a_move_is_told_from_the_users_files() {
+        let is = |names: &[&str]| is_move(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        let id = "move-00112233aabbccdd";
+        assert!(is(&[&format!("{id}/transcript.jsonl"), &format!("{id}/work.json")]));
+        assert!(!is(&[&format!("{id}/work.json"), "a.txt"]), "something else too");
+        assert!(!is(&[&format!("{id}/work.json"), &format!("{id}x/a.txt")]));
+        assert!(!is(&[&format!("{id}/a.txt")]) && !is(&["move-house/work.json"]) && !is(&["work.json"]) && !is(&[]));
+    }
+
+    #[test]
     fn printable_shows_control_characters_as_text() {
         assert_eq!(printable("/h/é (2).md"), "/h/é (2).md");
         assert_eq!(printable("a\r\n\x1b[2Jb\x03"), "a\\r\\n\\u{1b}[2Jb\\u{3}");
@@ -563,8 +597,8 @@ mod tests {
         // run at any moment, also between a delivery and the look at the store.
         receiver.store().tags().set("test", HashAndFormat::hash_seq(outgoing.hash())).await.unwrap();
         sender.serve_on(&conn);
-        let downloads = dir.path().join("etd-downloads");
-        let paths = deliver(&receiver, &incoming, outgoing.hash(), &downloads, &mut tokio::io::sink()).await.unwrap();
+        let (downloads, moves) = (dir.path().join("etd-downloads"), dir.path().join("moves"));
+        let paths = deliver(&receiver, &incoming, outgoing.hash(), &downloads, &moves, &mut tokio::io::sink()).await.unwrap();
         assert_eq!(paths, [downloads.join("report.bin")]);
 
         // A second send of the same bytes is still served after the first ends.
@@ -572,13 +606,13 @@ mod tests {
         let again = sender.import(std::slice::from_ref(&original)).await.unwrap();
         assert_eq!(again.hash(), hash);
         drop(outgoing);
-        let paths = deliver(&receiver, &incoming, hash, &downloads, &mut tokio::io::sink()).await.unwrap();
+        let paths = deliver(&receiver, &incoming, hash, &downloads, &moves, &mut tokio::io::sink()).await.unwrap();
         assert_eq!(paths, [downloads.join("report (2).bin")]);
 
         // Not offered any more: a later fetch is refused.
         drop(again);
         let other = tempfile::tempdir().unwrap();
-        assert!(deliver(&receiver, &incoming, hash, other.path(), &mut tokio::io::sink()).await.is_err());
+        assert!(deliver(&receiver, &incoming, hash, other.path(), &moves, &mut tokio::io::sink()).await.is_err());
 
         // An error: a file went away during the look.
         let big_in_store = |store: &str| -> anyhow::Result<usize> {

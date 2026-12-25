@@ -895,10 +895,11 @@ async fn deliver(
     mut send: SendStream,
 ) -> anyhow::Result<()> {
     let hash = iroh_blobs::Hash::from_bytes(hash);
+    let moves = crate::moves::dir(&state.paths);
     let delivered = async {
         let files = state.connections.files.get(&state.paths).await?;
         let downloads = files::downloads(&state.env)?;
-        files::deliver(&files, conn, hash, &downloads, &mut send).await
+        files::deliver(&files, conn, hash, &downloads, &moves, &mut send).await
     }
     .await;
     let reply = match delivered {
@@ -906,8 +907,11 @@ async fn deliver(
             let paths: Vec<String> = tops.iter().map(|p| p.display().to_string()).collect();
             let from = member_name(state, peer);
             info!("files from {from}: {}", paths.join(", "));
-            if let Err(e) = files::log_delivery(&state.paths, &tops, &from, session.as_deref()) {
-                warn!("delivery log: {e:#}");
+            // A session that moves here is not one of the user's files.
+            if !tops.iter().all(|t| t.starts_with(&moves)) {
+                if let Err(e) = files::log_delivery(&state.paths, &tops, &from, session.as_deref()) {
+                    warn!("delivery log: {e:#}");
+                }
             }
             let mut typed = false;
             if let Some(session) = session {
