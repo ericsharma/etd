@@ -3,7 +3,6 @@
 //! pauses and the end of the agent. The session leader is a real `sh`
 //! process, the agent a real `sleep` under it, so the parent walk runs on
 //! the real process table.
-use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -11,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use et_proto::network::Kind;
-use et_proto::ALPN;
+use et_proto::{read_frame, write_frame, Request, Response, ALPN};
 use etd::config::Paths;
 use etd::logbook::capture::{self, Archive, Capture, Net};
-use etd::logbook::claude::Claude;
+use etd::logbook::claude::{Claude, Live, Reader};
 use etd::logbook::store::Store;
 use etd::logbook::{self, Settings};
 use etd::{network, pair, server};
@@ -87,10 +86,10 @@ async fn transcripts_go_to_the_archive() {
     let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
 
     // No archive yet: nothing to send to.
-    let (none, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (none, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
     assert!(none.is_empty());
     logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
-    let (archives, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
     assert_eq!(archives.iter().map(|a| a.name("gmktec")).collect::<Vec<_>>(), ["trigkey"]);
 
     // The session: `sh` (the leader) with the agent under it. `; true`
@@ -125,9 +124,8 @@ async fn transcripts_go_to_the_archive() {
     std::fs::write(claude.path().join(format!("projects/-home-eric/{orphan_id}.jsonl")), "{\"orphan\":true}\n").unwrap();
 
     let sessions = vec![("claude".to_string(), leader_pid)];
-    let none_paused = HashSet::new();
     let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env.clone());
-    let statuses = capture.tick(&sessions, &archives, &net, &none_paused).await;
+    let statuses = capture.tick(&sessions, &archives, &net).await;
     assert_eq!(statuses.len(), 1, "the orphan is not recorded: {statuses:?}");
     assert_eq!((statuses[0].mm_session.as_str(), statuses[0].session_id.as_str()), ("claude", id));
     assert_eq!(archived(&trigkey, id), std::fs::read_to_string(&transcript).unwrap());
@@ -135,23 +133,23 @@ async fn transcripts_go_to_the_archive() {
 
     // Half a line waits for its end.
     append(&transcript, "{\"type\":\"user\",");
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert_eq!(archived(&trigkey, id).lines().count(), 2);
     append(&transcript, "\"n\":3}\n");
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert_eq!(archived(&trigkey, id), std::fs::read_to_string(&transcript).unwrap());
 
     // The session gets another name, and the archive knows it by that.
     let named = || Store::read_entries(&trigkey.paths.logbook()).unwrap()[0].meta.mm_session.clone();
-    capture.tick(&[("guide".to_string(), leader_pid)], &archives, &net, &none_paused).await;
+    capture.tick(&[("guide".to_string(), leader_pid)], &archives, &net).await;
     assert_eq!(named(), "guide");
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert_eq!(named(), "claude");
 
     // etd restarts on gmktec: it asks where the archive is, sends nothing twice.
     let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env.clone());
     append(&transcript, "{\"n\":4}\n");
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert_eq!(archived(&trigkey, id), std::fs::read_to_string(&transcript).unwrap());
 
     // "Do not record" this session: the lines stay on gmktec; a gap line
@@ -164,25 +162,26 @@ async fn transcripts_go_to_the_archive() {
         asked: std::time::Instant::now(),
     }];
     append(&transcript, "{\"secret\":\"hunter2\"}\n");
-    capture.tick(&sessions, &paused, &net, &none_paused).await;
+    capture.tick(&sessions, &paused, &net).await;
     let text = archived(&trigkey, id);
     assert!(!text.contains("hunter2"), "{text}");
     assert!(text.ends_with("{\"type\":\"etd-gap\",\"skipped\":21}\n"), "{text}");
     append(&transcript, "{\"n\":5}\n");
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert!(archived(&trigkey, id).ends_with("\"skipped\":21}\n{\"n\":5}\n"));
 
     // The file is replaced by a shorter one: it goes as a new transcript
     // `<id>-r2` from its first byte, linked to the old one, which is kept
     // as it was and marked ended. A restart sends on under the new key.
     let state = tempfile::tempdir().unwrap();
-    let rekeyed = state.path().join("logbook-rekeyed.json");
-    let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env.clone()).remember_in(rekeyed.clone());
+    let (rekeyed, names) = (state.path().join("logbook-rekeyed.json"), state.path().join("logbook-names.json"));
+    let mut capture =
+        Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env.clone()).remember_in(rekeyed.clone(), names.clone());
     let before = archived(&trigkey, id);
     std::fs::write(&transcript, "{\"new\":1}\n").unwrap();
     let r2 = format!("{id}-r2");
     for _ in 0..3 {
-        capture.tick(&sessions, &archives, &net, &none_paused).await;
+        capture.tick(&sessions, &archives, &net).await;
     }
     assert_eq!(archived(&trigkey, id), before, "the old transcript is kept");
     assert_eq!(archived(&trigkey, &r2), "{\"new\":1}\n", "the new file, from its start");
@@ -190,9 +189,9 @@ async fn transcripts_go_to_the_archive() {
     let get = |key: &str| entries.iter().find(|e| e.session_id == key).unwrap().clone();
     assert_eq!(get(&r2).meta.previous.as_deref(), Some(id));
     assert_eq!(get(id).meta.status, "gone");
-    let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env.clone()).remember_in(rekeyed);
+    let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env.clone()).remember_in(rekeyed, names);
     append(&transcript, "{\"new\":2}\n");
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert_eq!(archived(&trigkey, &r2), "{\"new\":1}\n{\"new\":2}\n");
     assert_eq!(archived(&trigkey, id), before);
 
@@ -200,7 +199,7 @@ async fn transcripts_go_to_the_archive() {
     assert!(Command::new("kill").arg(agent_pid.to_string()).status().unwrap().success());
     let mut statuses = Vec::new();
     for _ in 0..50 {
-        statuses = capture.tick(&sessions, &archives, &net, &none_paused).await;
+        statuses = capture.tick(&sessions, &archives, &net).await;
         if statuses.is_empty() {
             break;
         }
@@ -233,7 +232,6 @@ async fn ask(conn: &iroh::endpoint::Connection, request: et_proto::Request) -> e
 #[tokio::test(flavor = "multi_thread")]
 async fn the_apps_read_the_archive() {
     use et_proto::logbook::LogSelection;
-    use et_proto::{read_frame, write_frame, Request, Response};
 
     let book = MemoryLookup::new();
     let trigkey = Machine::start("trigkey", &book).await;
@@ -243,7 +241,7 @@ async fn the_apps_read_the_archive() {
     logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
     let env: etd::tmux::Env = std::env::vars().collect();
     let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
-    let (archives, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
 
     // The agent is the session's leader here (as `ws` starts claude).
     let agent = Proc(Command::new("sleep").arg("60").spawn().unwrap());
@@ -264,8 +262,7 @@ async fn the_apps_read_the_archive() {
     let title = r#"{"type":"ai-title","aiTitle":"Fix the build"}"#;
     std::fs::write(&transcript, format!("{first}\n{reply}\n{title}\n")).unwrap();
     let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env);
-    let none_paused = HashSet::new();
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
 
     // A device would do the same; gmktec's endpoint is a member too.
     let conn = gmktec.endpoint.connect(local_addr(&trigkey.endpoint), ALPN).await.unwrap();
@@ -303,7 +300,7 @@ async fn the_apps_read_the_archive() {
     // A new line on gmktec arrives at once (the append wakes the follower).
     let later = r#"{"type":"user","uuid":"p2","message":{"role":"user","content":"Deploy it."}}"#;
     append(&transcript, &format!("{later}\n"));
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     let Some(Response::LogChunk { bytes, live, .. }) = next(&mut down).await else { panic!("a live chunk") };
     assert_eq!((String::from_utf8(bytes).unwrap(), live), (format!("{later}\n"), true));
     // The app closes its side: the archive ends the stream.
@@ -313,7 +310,7 @@ async fn the_apps_read_the_archive() {
     // Do not record: the archive drops the lines even before gmktec knows.
     assert_eq!(ask(&conn, Request::LogPause { machine: "gmktec".into(), mm_session: "claude".into(), paused: true }).await, Response::Pong);
     append(&transcript, "{\"secret\":\"hunter2\"}\n");
-    capture.tick(&sessions, &archives, &net, &none_paused).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert!(!archived(&trigkey, id).contains("hunter2"));
     let Response::LogList(list) = ask(&conn, Request::LogSessions { since: 0 }).await else { panic!("a list") };
     assert!(list[0].paused);
@@ -409,7 +406,7 @@ async fn a_resumed_session_brings_its_earlier_transcript() {
     logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
     let env: etd::tmux::Env = std::env::vars().collect();
     let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
-    let (archives, _, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, _) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
 
     let old = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
     let new = "fcca3b1b-6946-4e74-98f0-44205e969389";
@@ -430,8 +427,7 @@ async fn a_resumed_session_brings_its_earlier_transcript() {
     std::fs::write(claude.path().join(format!("projects/-Users-x/{new}.jsonl")), "{\"a\":1}\n").unwrap();
 
     let mut capture = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], env);
-    let none = HashSet::new();
-    capture.tick(&sessions, &archives, &net, &none).await;
+    capture.tick(&sessions, &archives, &net).await;
     assert_eq!(archived(&trigkey, old), earlier, "the earlier transcript, whole");
     assert_eq!(archived(&trigkey, new), "{\"a\":1}\n");
     let entries = Store::read_entries(&trigkey.paths.logbook()).unwrap();
@@ -441,7 +437,7 @@ async fn a_resumed_session_brings_its_earlier_transcript() {
 
     // A restart of etd: nothing twice, and the link stays.
     let mut again = Capture::new(vec![Box::new(Claude::at(claude.path().into()))], std::env::vars().collect());
-    again.tick(&sessions, &archives, &net, &none).await;
+    again.tick(&sessions, &archives, &net).await;
     assert_eq!(archived(&trigkey, old), earlier);
     let entries = Store::read_entries(&trigkey.paths.logbook()).unwrap();
     assert_eq!(entries.iter().find(|e| e.session_id == new).unwrap().meta.previous.as_deref(), Some(old));
@@ -459,12 +455,252 @@ async fn an_archive_that_does_not_answer_is_named() {
     logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
     let net = Net { endpoint: gmktec.endpoint.clone(), connections: Arc::default(), me: "gmktec".into() };
 
-    let (archives, _, silent) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, silent) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
     assert_eq!(archives.iter().map(|a| a.name("gmktec")).collect::<Vec<_>>(), ["trigkey"]);
     assert!(silent.is_empty(), "{silent:?}");
 
     trigkey.endpoint.close().await;
-    let (archives, _, silent) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
+    let (archives, silent) = logbook::archives(&gmktec.paths, &Default::default(), &net).await;
     assert!(archives.is_empty());
     assert_eq!(silent.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["trigkey"], "{silent:?}");
+}
+
+// ---- "do not record" (Board #244) ----
+
+type Transcript = (String, PathBuf);
+
+/// The agents on gmktec, as a test says: those that run, and the transcript
+/// the next new one goes on from.
+#[derive(Clone, Default)]
+struct Agents(Arc<std::sync::Mutex<(Vec<Live>, Option<Transcript>)>>);
+
+impl Agents {
+    /// Process `pid` is agent `id` and the leader of its manymux session
+    /// (`in_session`); no other agent runs.
+    fn run(&self, pid: u32, id: &str, transcript: &Path, from: Option<(&str, &Path)>) {
+        let live =
+            Live { agent: "claude", pid, session_id: id.into(), cwd: "/".into(), status: "busy".into(), transcript: transcript.into() };
+        *self.0.lock().unwrap() = (vec![live], from.map(|(id, path)| (id.into(), path.into())));
+    }
+
+    fn end(&self) {
+        self.0.lock().unwrap().0.clear();
+    }
+
+    fn capture(&self, state: &Path) -> Capture {
+        Capture::new(vec![Box::new(self.clone())], std::env::vars().collect())
+            .remember_in(state.join("rekeyed.json"), state.join("names.json"))
+    }
+}
+
+impl Reader for Agents {
+    fn agent(&self) -> &'static str {
+        "claude"
+    }
+
+    fn live(&mut self) -> Vec<Live> {
+        self.0.lock().unwrap().0.clone()
+    }
+
+    fn resumed(&mut self, _: &str) -> Option<Transcript> {
+        self.0.lock().unwrap().1.clone()
+    }
+}
+
+/// Transcript, manymux session, bytes.
+type Sent = (String, String, Vec<u8>);
+
+/// Stands in for the archive trigkey and keeps all that comes over the wire.
+#[derive(Clone)]
+struct Wire {
+    endpoint: Endpoint,
+    seen: Arc<std::sync::Mutex<Vec<Sent>>>,
+}
+
+impl Wire {
+    async fn start(book: &MemoryLookup) -> Self {
+        let endpoint = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+        book.add_endpoint_info(local_addr(&endpoint));
+        let wire = Self { endpoint, seen: Arc::default() };
+        tokio::spawn({
+            let wire = wire.clone();
+            async move {
+                let mut reached: std::collections::HashMap<String, u64> = Default::default();
+                let conn = wire.endpoint.accept().await.unwrap().await.unwrap();
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let Ok(Some(Request::LogAppend { session_id, meta, offset, bytes })) = read_frame(&mut recv).await else {
+                        panic!("LogAppend")
+                    };
+                    let at = reached.entry(session_id.clone()).or_default();
+                    *at = (*at).max(offset + bytes.len() as u64);
+                    write_frame(&mut send, &Response::LogAck { offset: *at }).await.unwrap();
+                    send.finish().unwrap();
+                    wire.seen.lock().unwrap().push((session_id, meta.mm_session, bytes));
+                }
+            }
+        });
+        wire
+    }
+
+    /// What it answers `LogInfo` with, now.
+    fn list(&self, paused: &[&str]) -> Vec<Archive> {
+        vec![Archive::There {
+            id: self.endpoint.id(),
+            name: "trigkey".into(),
+            paused: paused.iter().map(|p| p.to_string()).collect(),
+            asked: std::time::Instant::now(),
+        }]
+    }
+
+    fn text(&self) -> String {
+        self.seen.lock().unwrap().iter().map(|(_, _, bytes)| String::from_utf8_lossy(bytes).into_owned()).collect()
+    }
+
+    /// The manymux sessions it heard of.
+    fn sessions(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> = self.seen.lock().unwrap().iter().map(|(_, name, _)| name.clone()).collect();
+        names.into_iter().collect()
+    }
+}
+
+async fn gmktec(book: &MemoryLookup) -> Net {
+    let endpoint = Endpoint::builder(presets::Minimal).address_lookup(book.clone()).bind().await.unwrap();
+    Net { endpoint, connections: Arc::default(), me: "gmktec".into() }
+}
+
+const SECRET: &str = "{\"secret\":\"hunter2\"}\n";
+const X: &str = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
+const Y: &str = "fcca3b1b-6946-4e74-98f0-44205e969389";
+
+/// This machine's manymux sessions: one.
+fn in_session(name: &str, leader: u32) -> Vec<(String, u32)> {
+    vec![(name.to_string(), leader)]
+}
+
+/// A conversation of a paused session goes on in another session: with a new
+/// transcript or the same one, nothing of it leaves this machine, and the
+/// other session is not paused with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_conversation_that_goes_on_in_another_session_is_not_sent() {
+    let book = MemoryLookup::new();
+    let (wire, net) = (Wire::start(&book).await, gmktec(&book).await);
+    let dir = tempfile::tempdir().unwrap();
+    let (x, y) = (dir.path().join("x.jsonl"), dir.path().join("y.jsonl"));
+    std::fs::write(&x, SECRET).unwrap();
+    let agents = Agents::default();
+    let mut capture = agents.capture(dir.path());
+
+    agents.run(1, X, &x, None);
+    capture.tick(&in_session("secret", 1), &wire.list(&["secret"]), &net).await;
+    agents.end();
+    capture.tick(&[], &wire.list(&["secret"]), &net).await;
+    assert!(capture.tick(&[], &wire.list(&["secret"]), &net).await.is_empty(), "it is over");
+
+    // `claude --resume X` in `work`: a new transcript, with X's lines.
+    std::fs::write(&y, SECRET).unwrap();
+    agents.run(2, Y, &y, Some((X, &x)));
+    let statuses = capture.tick(&in_session("work", 2), &wire.list(&["secret"]), &net).await;
+    assert!(statuses.iter().all(|s| s.paused), "{statuses:?}");
+    assert_eq!((wire.text().as_str(), wire.sessions()), ("", vec!["secret".to_string()]));
+
+    // The same transcript goes on, and etd restarts.
+    for mut capture in [capture, agents.capture(dir.path())] {
+        agents.run(2, X, &x, None);
+        append(&x, SECRET);
+        capture.tick(&in_session("work", 2), &wire.list(&["secret"]), &net).await;
+        assert_eq!((wire.text().as_str(), wire.sessions()), ("", vec!["secret".to_string()]));
+    }
+
+    // The owner records `secret` again: the new lines go, as `work`'s.
+    append(&x, "{\"open\":1}\n");
+    agents.capture(dir.path()).tick(&in_session("work", 2), &wire.list(&[]), &net).await;
+    assert_eq!(wire.text(), "{\"open\":1}\n");
+    assert!(wire.sessions().contains(&"work".to_string()));
+}
+
+/// Nobody here knows where the earlier transcript ran (it is older than this
+/// etd): it goes only to an archive that records every session of ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_transcript_from_an_unknown_session_is_not_sent_while_one_is_paused() {
+    let book = MemoryLookup::new();
+    let (wire, net) = (Wire::start(&book).await, gmktec(&book).await);
+    let dir = tempfile::tempdir().unwrap();
+    let (x, y) = (dir.path().join("x.jsonl"), dir.path().join("y.jsonl"));
+    std::fs::write(&x, SECRET).unwrap();
+    std::fs::write(&y, "{\"n\":1}\n").unwrap();
+    let agents = Agents::default();
+    agents.run(1, Y, &y, Some((X, &x)));
+    agents.capture(dir.path()).tick(&in_session("work", 1), &wire.list(&["secret"]), &net).await;
+    assert_eq!(wire.text(), "{\"n\":1}\n");
+    assert!(wire.seen.lock().unwrap().iter().all(|(id, ..)| id == Y), "nothing about X");
+}
+
+/// The rename and a restart of etd come before the archive's next list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_session_renamed_before_a_restart_stays_paused() {
+    let book = MemoryLookup::new();
+    let (wire, net) = (Wire::start(&book).await, gmktec(&book).await);
+    let dir = tempfile::tempdir().unwrap();
+    let x = dir.path().join("x.jsonl");
+    std::fs::write(&x, SECRET).unwrap();
+    let agents = Agents::default();
+    agents.run(1, X, &x, None);
+    agents.capture(dir.path()).tick(&in_session("secret", 1), &wire.list(&["secret"]), &net).await;
+
+    append(&x, SECRET);
+    let mut capture = agents.capture(dir.path());
+    let old_list = wire.list(&["secret"]);
+    capture.tick(&in_session("guide", 1), &old_list, &net).await;
+    append(&x, SECRET);
+    let statuses = capture.tick(&in_session("guide", 1), &old_list, &net).await;
+    assert_eq!((wire.text().as_str(), statuses[0].paused), ("", true));
+    assert!(wire.sessions().contains(&"guide".to_string()), "the archive hears the new name, and pauses it");
+}
+
+/// The transcript is away at the tick after the rename: the archive heard
+/// nothing, so a newer list without the new name says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_that_was_not_told_a_new_name_does_not_end_the_pause() {
+    let book = MemoryLookup::new();
+    let (wire, net) = (Wire::start(&book).await, gmktec(&book).await);
+    let dir = tempfile::tempdir().unwrap();
+    let x = dir.path().join("x.jsonl");
+    std::fs::write(&x, SECRET).unwrap();
+    let agents = Agents::default();
+    agents.run(1, X, &x, None);
+    let mut capture = agents.capture(dir.path());
+    capture.tick(&in_session("secret", 1), &wire.list(&["secret"]), &net).await;
+    std::fs::rename(&x, dir.path().join("away")).unwrap();
+    capture.tick(&in_session("guide", 1), &wire.list(&["secret"]), &net).await;
+    std::fs::rename(dir.path().join("away"), &x).unwrap();
+    append(&x, SECRET);
+    capture.tick(&in_session("guide", 1), &wire.list(&["secret"]), &net).await;
+    assert_eq!(wire.text(), "");
+}
+
+/// On the archive itself, a pause and a rename count at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_archives_own_paused_sessions_count_at_once() {
+    let book = MemoryLookup::new();
+    let net = gmktec(&book).await;
+    let dir = tempfile::tempdir().unwrap();
+    let x = dir.path().join("x.jsonl");
+    std::fs::write(&x, "{\"n\":1}\n").unwrap();
+    let store = Arc::new(tokio::sync::Mutex::new(Store::open(&dir.path().join("logbook")).unwrap()));
+    let archives = [Archive::Here { store: store.clone(), appended: Arc::default() }];
+    let agents = Agents::default();
+    agents.run(1, X, &x, None);
+    let mut capture = agents.capture(dir.path());
+    assert!(!capture.tick(&in_session("claude", 1), &archives, &net).await[0].paused);
+
+    // `LogPause`, then a rename.
+    store.lock().await.set_paused("gmktec", "claude", true, 2).unwrap();
+    append(&x, SECRET);
+    for name in ["claude", "guide", "guide"] {
+        assert!(capture.tick(&in_session(name, 1), &archives, &net).await[0].paused, "{name}");
+        append(&x, SECRET);
+    }
+    assert_eq!(store.lock().await.paused_for("gmktec"), ["claude", "guide"]);
+    let text = std::fs::read_to_string(dir.path().join(format!("logbook/gmktec/{X}.jsonl"))).unwrap();
+    assert!(text.starts_with("{\"n\":1}\n") && !text.contains("hunter2"), "{text}");
 }

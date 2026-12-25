@@ -60,6 +60,12 @@ impl Paths {
         self.state.join("logbook-rekeyed.json")
     }
 
+    /// The manymux sessions that each transcript ran in, so that "do not
+    /// record" holds over a restart of etd (logbook/capture.rs).
+    pub fn logbook_names(&self) -> PathBuf {
+        self.state.join("logbook-names.json")
+    }
+
     /// An archive's transcripts, one folder per machine, and `index.json`.
     pub fn logbook(&self) -> PathBuf {
         self.data.join("logbook")

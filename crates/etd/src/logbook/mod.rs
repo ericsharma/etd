@@ -16,7 +16,6 @@ pub mod signals;
 pub mod store;
 pub mod watcher;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -132,25 +131,20 @@ pub async fn append(paths: &Paths, local: &Local, from: &str, session_id: &str, 
     }
 }
 
-/// The archives of the network now, the sessions this machine's own archive
-/// does not record, and the machines that gave no answer, each with the
-/// reason: such a machine can still be an archive.
-pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>, HashSet<String>, Vec<(String, String)>) {
+/// The archives of the network now, and the machines that gave no answer,
+/// each with the reason: such a machine can still be an archive.
+pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>, Vec<(String, String)>) {
     let me = net.endpoint.id();
     let mut found = Vec::new();
-    let mut here_paused = HashSet::new();
     let mut silent = Vec::new();
     if settings(paths).archive {
         match local.get(paths).await {
-            Ok(store) => {
-                here_paused = store.lock().await.paused_for(&net.me).into_iter().collect();
-                found.push(Archive::Here { store, appended: local.appended.clone() });
-            }
+            Ok(store) => found.push(Archive::Here { store, appended: local.appended.clone() }),
             Err(e) => warn!("logbook: this machine's archive: {e:#}"),
         }
     }
     let Ok(Some(signed)) = network::load(paths) else {
-        return (found, here_paused, silent);
+        return (found, silent);
     };
     let mut asks = tokio::task::JoinSet::new();
     // Transcripts never go to an archive on the other side (plans/003, D5).
@@ -183,7 +177,7 @@ pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>,
             Err(no_answer) => silent.push(no_answer),
         }
     }
-    (found, here_paused, silent)
+    (found, silent)
 }
 
 /// The archives to show, and to find the Board by: those that answered, and
@@ -216,8 +210,9 @@ pub async fn run(state: Arc<State>) {
         info!("logbook: no home directory; no capture");
         return;
     };
-    let mut capture = Capture::new(vec![Box::new(claude)], state.env().clone()).remember_in(state.paths().logbook_rekeyed());
-    let (mut archives, mut here_paused) = (Vec::new(), HashSet::new());
+    let mut capture = Capture::new(vec![Box::new(claude)], state.env().clone())
+        .remember_in(state.paths().logbook_rekeyed(), state.paths().logbook_names());
+    let mut archives = Vec::new();
     // From the last run: a restart while the archive is slow keeps the Board.
     let mut names = config::read_json::<Status>(&state.paths().logbook_status()).ok().flatten().unwrap_or_default().archives;
     let mut ticks = 0u32;
@@ -231,7 +226,7 @@ pub async fn run(state: Arc<State>) {
                 let net = Net { endpoint: state.endpoint().clone(), connections: state.connections().clone(), me };
                 if ticks.is_multiple_of(DISCOVER_EVERY) {
                     let no_answer;
-                    (archives, here_paused, no_answer) = self::archives(state.paths(), state.logbook(), &net).await;
+                    (archives, no_answer) = self::archives(state.paths(), state.logbook(), &net).await;
                     let mut silent = Vec::new();
                     for (name, why) in no_answer {
                         // Laptops are asleep most of the time: only an archive is news.
@@ -260,7 +255,7 @@ pub async fn run(state: Arc<State>) {
                     });
                 } else {
                     match mm::sessions(state.env()).await {
-                        Ok(sessions) => status.transcripts = capture.tick(&sessions, &archives, &net, &here_paused).await,
+                        Ok(sessions) => status.transcripts = capture.tick(&sessions, &archives, &net).await,
                         Err(e) => status.note = Some(format!("{e:#}")),
                     }
                 }

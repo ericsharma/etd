@@ -59,12 +59,23 @@ impl Archive {
         }
     }
 
-    fn paused(&self, session: &str, here: &HashSet<String>) -> bool {
+    /// The sessions of this machine that it does not record, and since when
+    /// this is known. This machine's own archive is asked each time.
+    async fn paused(&self, me: &str) -> List {
         match self {
-            Archive::Here { .. } => here.contains(session),
-            Archive::There { paused, .. } => paused.contains(session),
+            Archive::Here { store, .. } => {
+                let paused = store.lock().await.paused_for(me).into_iter().collect();
+                List { paused, asked: Instant::now() }
+            }
+            Archive::There { paused, asked, .. } => List { paused: paused.clone(), asked: *asked },
         }
     }
+}
+
+/// What an archive does not record (`Archive::paused`).
+struct List {
+    paused: HashSet<String>,
+    asked: Instant,
 }
 
 /// How a source reaches the archives on other machines.
@@ -170,54 +181,74 @@ struct Tracked {
     /// By archive name.
     sent: HashMap<String, Sent>,
     gone_since: Option<Instant>,
-    /// The names its manymux session had before a rename, oldest first.
-    before: Vec<String>,
-    /// Per archive on another machine: what it knows of `before`.
-    told: HashMap<String, Told>,
-}
-
-/// An archive learns a new name with the first append under it, and takes
-/// "do not record" along to it; its list says so from the next `LogInfo` on.
-#[derive(Debug, Default)]
-struct Told {
-    /// Its list is newer than the change of this many names.
-    done: usize,
-    /// It was told the name after so many changes, at this time.
-    sent: Option<(usize, Instant)>,
+    /// Per archive: it was told the name with this index in `Names`, then.
+    told: HashMap<String, (usize, Instant)>,
 }
 
 impl Tracked {
     fn new(path: PathBuf, key: String, meta: LogMeta, gone_since: Option<Instant>) -> Self {
-        Self { path, key, retired: None, meta, sent: HashMap::new(), gone_since, before: Vec::new(), told: HashMap::new() }
+        Self { path, key, retired: None, meta, sent: HashMap::new(), gone_since, told: HashMap::new() }
+    }
+}
+
+/// The manymux sessions that one transcript ran in. Kept across restarts
+/// (`Capture::names_file`): "do not record" stays with a conversation when
+/// its session is renamed, and when it goes on in another session
+/// (`claude --resume`), also while etd does not run (Board #164, #244).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Names {
+    /// The transcript. Forgotten when the file is gone.
+    path: PathBuf,
+    /// Oldest first; the last is the present one.
+    names: Vec<Name>,
+    /// The leader's pid of the present session: a rename keeps it.
+    leader: u32,
+    /// By archive: the index of the first name that counts for it. It was
+    /// told that name, and its list is newer.
+    from: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Name {
+    name: String,
+    /// Another session than the one before, not that one renamed.
+    other: bool,
+}
+
+impl Names {
+    /// The transcript runs in this session now. True if anything changed.
+    fn enter(&mut self, name: &str, leader: u32) -> bool {
+        let same_leader = std::mem::replace(&mut self.leader, leader) == leader;
+        if self.names.last().is_some_and(|last| last.name == name) {
+            return !same_leader;
+        }
+        let other = !same_leader && !self.names.is_empty();
+        self.names.push(Name { name: name.into(), other });
+        true
     }
 
-    /// `archive` does not record this session, or did not under a name whose
-    /// change its list does not show yet: until then nothing may leave this
-    /// machine (Board #164).
-    fn paused(&mut self, archive: &Archive, here: &HashSet<String>) -> bool {
-        if archive.paused(&self.meta.mm_session, here) {
-            return true;
+    /// The index of the name to give to `archive`, and whether it may not
+    /// have the transcript's lines, because it does not record one of the
+    /// names that count. An archive takes "do not record" along to the next
+    /// name it hears. So it hears a new name of a paused session, but not the
+    /// other session that a paused conversation went on in: that one is
+    /// recorded.
+    fn for_archive(&self, archive: &str, paused: &HashSet<String>) -> (usize, bool) {
+        let last = self.names.len().saturating_sub(1);
+        let from = self.from.get(archive).copied().unwrap_or(0);
+        match (from..self.names.len()).find(|&i| paused.contains(&self.names[i].name)) {
+            Some(i) => ((i..last).find(|&i| self.names[i + 1].other).unwrap_or(last), true),
+            None => (last, false),
         }
-        let Archive::There { name, paused, asked, .. } = archive else { return false };
-        if self.before.is_empty() {
-            return false;
-        }
-        let told = self.told.entry(name.clone()).or_default();
-        if let Some((names, at)) = told.sent {
-            if *asked > at {
-                *told = Told { done: names, sent: None };
-            }
-        }
-        self.before[told.done..].iter().any(|old| paused.contains(old))
     }
 
-    /// `archive` has the present name.
-    fn told(&mut self, archive: &str) {
-        let names = self.before.len();
-        let told = self.told.entry(archive.to_string()).or_default();
-        if names > told.done && told.sent.is_none_or(|(n, _)| n < names) {
-            told.sent = Some((names, Instant::now()));
-        }
+    /// `archive` was told the name with index `told`, and its list is newer:
+    /// the list shows it if the pause went along. True if this is news.
+    fn listed(&mut self, archive: &str, told: usize) -> bool {
+        let from = self.from.entry(archive.into()).or_insert(0);
+        let news = told > *from;
+        *from = told.max(*from);
+        news
     }
 }
 
@@ -250,6 +281,9 @@ pub struct Capture {
     /// that were replaced; kept in `rekeyed_file` across restarts.
     rekeyed: BTreeMap<String, String>,
     rekeyed_file: Option<PathBuf>,
+    /// By session id, of every transcript seen in a session here.
+    names: BTreeMap<String, Names>,
+    names_file: Option<PathBuf>,
 }
 
 impl Capture {
@@ -264,20 +298,37 @@ impl Capture {
             git: HashMap::new(),
             rekeyed: BTreeMap::new(),
             rekeyed_file: None,
+            names: BTreeMap::new(),
+            names_file: None,
         }
     }
 
-    /// Keeps the keys of replaced transcripts in `file` (and reads them
-    /// now), so a restart sends on under the same key.
-    pub fn remember_in(mut self, file: PathBuf) -> Self {
-        self.rekeyed = config::read_json(&file)
-            .unwrap_or_else(|e| {
-                warn!("logbook: {e:#}");
-                None
-            })
-            .unwrap_or_default();
-        self.rekeyed_file = Some(file);
+    /// Keeps the keys of replaced transcripts in the file `rekeyed`, and the
+    /// sessions of each transcript in `names` (and reads them now), so a
+    /// restart sends on under the same key, and nothing that was paused.
+    pub fn remember_in(mut self, rekeyed: PathBuf, names: PathBuf) -> Self {
+        fn read<T: serde::de::DeserializeOwned + Default>(file: &Path) -> T {
+            config::read_json(file)
+                .unwrap_or_else(|e| {
+                    warn!("logbook: {e:#}");
+                    None
+                })
+                .unwrap_or_default()
+        }
+        self.rekeyed = read(&rekeyed);
+        self.rekeyed_file = Some(rekeyed);
+        self.names = read(&names);
+        self.names.retain(|_, n| n.path.exists() && !n.names.is_empty());
+        self.names_file = Some(names);
         self
+    }
+
+    fn save_names(&self) {
+        if let Some(file) = &self.names_file {
+            if let Err(e) = config::write_json(file, &self.names) {
+                warn!("logbook: {e:#}");
+            }
+        }
     }
 
     fn key_of(&self, id: &str) -> String {
@@ -285,15 +336,8 @@ impl Capture {
     }
 
     /// One round. `sessions`: this machine's manymux sessions (name, leader
-    /// pid). `here_paused`: sessions this machine's own archive does not
-    /// record.
-    pub async fn tick(
-        &mut self,
-        sessions: &[(String, u32)],
-        archives: &[Archive],
-        net: &Net,
-        here_paused: &HashSet<String>,
-    ) -> Vec<TranscriptStatus> {
+    /// pid).
+    pub async fn tick(&mut self, sessions: &[(String, u32)], archives: &[Archive], net: &Net) -> Vec<TranscriptStatus> {
         let leaders: HashMap<u32, String> = sessions.iter().map(|(name, pid)| (*pid, name.clone())).collect();
         let live: Vec<Live> = self.readers.iter_mut().flat_map(|r| r.live()).collect();
         self.owners.retain(|agent, leader| leaders.contains_key(leader) && live.iter().any(|l| l.pid == *agent));
@@ -318,7 +362,7 @@ impl Capture {
             };
             let mm_session = leaders[&leader].clone();
             current.insert(agent.session_id.clone());
-            self.track(agent, mm_session).await;
+            self.track(agent, mm_session, leader).await;
         }
         for (id, tracked) in &mut self.tracked {
             if !current.contains(id) && tracked.gone_since.is_none() {
@@ -326,16 +370,24 @@ impl Capture {
                 tracked.gone_since = Some(Instant::now());
             }
         }
+        let mut lists = Vec::new();
+        for archive in archives {
+            lists.push((archive, archive.paused(&net.me).await));
+        }
         let mut statuses = Vec::new();
         let ids: Vec<String> = self.tracked.keys().cloned().collect();
         for id in ids {
             let mut synced = true;
-            for archive in archives {
-                synced &= self.sync(&id, archive, net, here_paused).await;
+            for (archive, list) in &lists {
+                synced &= self.sync(&id, archive, net, list).await;
             }
             let tracked = self.tracked.get_mut(&id).expect("a tracked id");
             let size = fs::metadata(&tracked.path).map(|m| m.len()).unwrap_or(0);
-            let paused = archives.iter().any(|a| tracked.paused(a, here_paused));
+            let names = self.names.get(&id);
+            let paused = lists.iter().any(|(archive, list)| match names {
+                Some(names) => names.for_archive(archive.name(&net.me), &list.paused).1,
+                None => !list.paused.is_empty(),
+            });
             statuses.push(TranscriptStatus {
                 session_id: id.clone(),
                 mm_session: tracked.meta.mm_session.clone(),
@@ -354,8 +406,25 @@ impl Capture {
         statuses
     }
 
+    /// Notes the session that `agent` runs in now. A transcript not seen
+    /// before that goes on from `earlier` starts with the sessions of that one.
+    fn enter(&mut self, agent: &Live, mm_session: &str, leader: u32, earlier: Option<&str>) {
+        let new = !self.names.contains_key(&agent.session_id);
+        if new {
+            let names = earlier.and_then(|id| self.names.get(id)).cloned().unwrap_or_default();
+            self.names.insert(agent.session_id.clone(), Names { path: agent.transcript.clone(), ..names });
+        }
+        let names = self.names.get_mut(&agent.session_id).expect("just made");
+        if names.enter(mm_session, leader) || new {
+            self.save_names();
+        }
+    }
+
     /// Starts following a transcript, or updates what is known of it.
-    async fn track(&mut self, agent: Live, mm_session: String) {
+    async fn track(&mut self, agent: Live, mm_session: String, leader: u32) {
+        if self.tracked.contains_key(&agent.session_id) {
+            self.enter(&agent, &mm_session, leader, None);
+        }
         if let Some(tracked) = self.tracked.get_mut(&agent.session_id) {
             tracked.meta.status = agent.status;
             tracked.meta.cwd = agent.cwd;
@@ -366,7 +435,6 @@ impl Capture {
                 if self.last.get(&old) == Some(&agent.session_id) {
                     self.last.remove(&old);
                 }
-                tracked.before.push(old);
                 self.last.insert(mm_session, agent.session_id);
             }
             return;
@@ -392,10 +460,14 @@ impl Capture {
         };
         // Back-fill: a resumed agent writes a new transcript, without the
         // one it goes on from. Send that one too, as ended.
-        if let Some((earlier, path)) = self.resumed(&agent).await {
+        // It belongs to the session it ran in, if that is known (`sync`).
+        let resumed = self.resumed(&agent).await;
+        self.enter(&agent, &meta.mm_session, leader, resumed.as_ref().map(|(id, _)| id.as_str()));
+        if let Some((earlier, path)) = resumed {
             if !self.tracked.contains_key(&earlier) {
                 info!("logbook: {} goes on from {earlier}: sending that too", agent.session_id);
-                let meta = LogMeta { status: "gone".into(), ..meta.clone() };
+                let ran_in = self.names.get(&earlier).and_then(|n| n.names.last()).map_or(&meta.mm_session, |n| &n.name);
+                let meta = LogMeta { status: "gone".into(), mm_session: ran_in.clone(), ..meta.clone() };
                 let key = self.key_of(&earlier);
                 self.tracked.insert(earlier.clone(), Tracked::new(path, key, meta, Some(Instant::now())));
             }
@@ -423,16 +495,39 @@ impl Capture {
 
     /// Sends what `archive` does not have of transcript `id`. True when it
     /// has all of it.
-    async fn sync(&mut self, id: &str, archive: &Archive, net: &Net, here_paused: &HashSet<String>) -> bool {
+    async fn sync(&mut self, id: &str, archive: &Archive, net: &Net, list: &List) -> bool {
         let name = archive.name(&net.me).to_string();
         if self.resting.get(&name).is_some_and(|until| Instant::now() < *until) {
             return false;
         }
         let tracked = self.tracked.get_mut(id).expect("a tracked id");
-        let paused = tracked.paused(archive, here_paused);
-        let result = sync_one(tracked, &name, archive, net, paused).await;
-        if matches!(result, Ok(Some(_))) {
-            tracked.told(&name);
+        let mut meta = tracked.meta.clone();
+        if let Some((told, _)) = tracked.told.get(&name).copied().filter(|(_, at)| list.asked > *at) {
+            tracked.told.remove(&name);
+            if self.names.get_mut(id).is_some_and(|names| names.listed(&name, told)) {
+                self.save_names();
+            }
+        }
+        let (index, paused) = match self.names.get(id) {
+            Some(names) => {
+                let (index, paused) = names.for_archive(&name, &list.paused);
+                meta.mm_session = names.names[index].name.clone();
+                (index, paused)
+            }
+            // An earlier transcript that ran before this etd kept names: in
+            // a session of ours that this archive does not record, maybe.
+            None if !list.paused.is_empty() => {
+                debug!("logbook: {id}: not known where it ran, and {name} does not record every session: not sent");
+                return true;
+            }
+            None => (0, false),
+        };
+        let tracked = self.tracked.get_mut(id).expect("a tracked id");
+        let result = sync_one(tracked, &meta, &name, archive, net, paused).await;
+        // Only if it heard the name: a file that is away sends nothing.
+        let heard = tracked.sent.get(&name).and_then(|s| s.meta.as_ref()).is_some_and(|m| m.mm_session == meta.mm_session);
+        if matches!(result, Ok(Some(_))) && heard && tracked.told.get(&name).is_none_or(|(told, _)| *told < index) {
+            tracked.told.insert(name.clone(), (index, Instant::now()));
         }
         match result {
             Ok(Some(done)) => done,
@@ -479,9 +574,16 @@ impl Capture {
     }
 }
 
-/// Sends what `archive` lacks of `tracked`. Some(true) when it has all of
-/// it; None when the archive has more than the file (it was replaced).
-async fn sync_one(tracked: &mut Tracked, name: &str, archive: &Archive, net: &Net, paused: bool) -> anyhow::Result<Option<bool>> {
+/// Sends what `archive` lacks of `tracked`, as `meta`. Some(true) when it has
+/// all of it; None when the archive has more than the file (it was replaced).
+async fn sync_one(
+    tracked: &mut Tracked,
+    meta: &LogMeta,
+    name: &str,
+    archive: &Archive,
+    net: &Net,
+    paused: bool,
+) -> anyhow::Result<Option<bool>> {
     let size = match fs::metadata(&tracked.path) {
         Ok(m) => m.len(),
         // Deleted: nothing more to send.
@@ -492,15 +594,15 @@ async fn sync_one(tracked: &mut Tracked, name: &str, archive: &Archive, net: &Ne
     if let Some(old) = tracked.retired.as_deref().filter(|_| !sent.retired) {
         // Only the status: offset 0 is behind the archive, so nothing is
         // written; `previous: None` keeps the old one's link.
-        let gone = LogMeta { status: "gone".into(), previous: None, ..tracked.meta.clone() };
+        let gone = LogMeta { status: "gone".into(), previous: None, ..meta.clone() };
         append(archive, net, old, &gone, 0, Vec::new()).await?;
         sent.retired = true;
     }
     let mut offset = match sent.offset {
         Some(offset) => offset,
         None => {
-            let reached = append(archive, net, id, &tracked.meta, 0, Vec::new()).await?;
-            sent.meta = Some(tracked.meta.clone());
+            let reached = append(archive, net, id, meta, 0, Vec::new()).await?;
+            sent.meta = Some(meta.clone());
             reached
         }
     };
@@ -511,8 +613,8 @@ async fn sync_one(tracked: &mut Tracked, name: &str, archive: &Archive, net: &Ne
     if paused {
         // Skip to the end of the last whole line: those bytes never leave.
         if offset < size && ends_with_newline(&tracked.path, size) {
-            offset = append(archive, net, id, &tracked.meta, size, Vec::new()).await?;
-            sent.meta = Some(tracked.meta.clone());
+            offset = append(archive, net, id, meta, size, Vec::new()).await?;
+            sent.meta = Some(meta.clone());
         }
     } else {
         while offset < size {
@@ -520,17 +622,17 @@ async fn sync_one(tracked: &mut Tracked, name: &str, archive: &Archive, net: &Ne
             if bytes.is_empty() {
                 break;
             }
-            let reached = append(archive, net, id, &tracked.meta, offset, bytes).await?;
-            sent.meta = Some(tracked.meta.clone());
+            let reached = append(archive, net, id, meta, offset, bytes).await?;
+            sent.meta = Some(meta.clone());
             if reached <= offset {
                 bail!("the archive did not take {id} at {offset}");
             }
             offset = reached;
         }
     }
-    if sent.meta.as_ref() != Some(&tracked.meta) {
-        offset = append(archive, net, id, &tracked.meta, offset, Vec::new()).await?;
-        sent.meta = Some(tracked.meta.clone());
+    if sent.meta.as_ref() != Some(meta) {
+        offset = append(archive, net, id, meta, offset, Vec::new()).await?;
+        sent.meta = Some(meta.clone());
     }
     sent.offset = Some(offset);
     Ok(Some(offset >= size))
@@ -596,33 +698,44 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    fn paused(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
     /// Board #164.
     #[test]
     fn a_renamed_session_stays_paused_until_the_archive_lists_its_new_name() {
-        let meta = LogMeta { mm_session: "claude".into(), ..Default::default() };
-        let mut tracked = Tracked::new("t".into(), "id".into(), meta, None);
-        let start = Instant::now();
-        let list = |names: &[&str], asked: Instant| Archive::There {
-            id: iroh::SecretKey::from_bytes(&[1; 32]).public(),
-            name: "trigkey".into(),
-            paused: names.iter().map(|n| n.to_string()).collect(),
-            asked,
-        };
-        let here = HashSet::new();
-        let old = list(&["claude"], start);
-        assert!(tracked.paused(&old, &here));
-        assert!(!tracked.paused(&list(&[], start), &here));
+        let mut names = Names::default();
+        assert!(names.enter("claude", 1) && !names.enter("claude", 1));
+        assert_eq!(names.for_archive("trigkey", &paused(&["claude"])), (0, true));
+        assert_eq!(names.for_archive("trigkey", &paused(&[])), (0, false));
         // Renamed: the list that the source has knows only the old name.
-        tracked.before.push(std::mem::replace(&mut tracked.meta.mm_session, "guide".into()));
-        assert!(tracked.paused(&old, &here), "not told yet");
-        tracked.told("trigkey");
-        assert!(tracked.paused(&old, &here), "told, but this list is older");
-        // The next list decides: paused under the new name, or not any more.
-        let later = Instant::now() + Duration::from_secs(60);
-        assert!(tracked.paused(&list(&["claude", "guide"], later), &here));
-        assert!(!tracked.paused(&list(&["claude"], later), &here), "the owner records it again");
-        tracked.told("trigkey");
-        assert!(!tracked.paused(&list(&["claude"], later), &here), "and it stays so");
+        assert!(names.enter("guide", 1));
+        assert_eq!(names.for_archive("trigkey", &paused(&["claude"])), (1, true), "it hears the new name");
+        // Told, and its next list decides: paused under the new name, or not any more.
+        assert!(names.listed("trigkey", 1) && !names.listed("trigkey", 1));
+        assert_eq!(names.for_archive("trigkey", &paused(&["claude", "guide"])), (1, true));
+        assert_eq!(names.for_archive("trigkey", &paused(&["claude"])), (1, false), "the owner records it again");
+        assert_eq!(names.for_archive("other", &paused(&["claude"])), (1, true), "each archive has its own list");
+    }
+
+    /// Board #244.
+    #[test]
+    fn a_paused_conversation_in_another_session_goes_by_the_paused_name() {
+        let mut names = Names::default();
+        names.enter("secret", 1);
+        names.enter("hidden", 1);
+        names.enter("work", 2);
+        assert_eq!(names.for_archive("trigkey", &paused(&["secret"])), (1, true), "renamed, then resumed in work");
+        assert_eq!(names.for_archive("trigkey", &paused(&["secret", "hidden"])), (1, true));
+        assert_eq!(names.for_archive("trigkey", &paused(&["work"])), (2, true));
+        assert_eq!(names.for_archive("trigkey", &paused(&["x"])), (2, false));
+        // Heard of as `work`: what `secret` is later does not count.
+        names.listed("trigkey", 2);
+        assert_eq!(names.for_archive("trigkey", &paused(&["secret", "hidden"])), (2, false));
+        // The same name again under a new leader is the same session to an archive.
+        assert!(names.enter("work", 3));
+        assert_eq!(names.names.len(), 3);
     }
 
     #[test]
