@@ -14,8 +14,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context};
+use et_proto::network::{Member, Network};
 use et_proto::{private, read_frame, write_frame, Request, Response};
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointId};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -502,9 +503,18 @@ pub async fn write(env: &Env, paths: &Paths, path: &str, base: &str, content: &s
     }
 }
 
-/// `AgentConfig` over the local socket: this machine's and every other
-/// machine's (one that does not answer has an `error`), in the network's
-/// order.
+/// This machine and the others on its side (`same_side_machines`), in the
+/// network's order: their instruction files belong together. A managed
+/// machine is someone else's (Board #246): its files are no text for the
+/// owner's meta agent, and the owner's rules are not proposed for it.
+pub(crate) fn own_side(network: &Network, me: EndpointId) -> impl Iterator<Item = Member<'_>> {
+    let managed = network.member(&me).is_some_and(|m| m.managed);
+    network.machines().filter(move |m| m.managed == managed)
+}
+
+/// `AgentConfig` over the local socket: the files of this machine and of
+/// each other one on its side (`own_side`; one that does not answer has an
+/// `error`).
 pub async fn everywhere(endpoint: &Endpoint, paths: &Paths, connections: &Connections) -> Vec<Snapshot> {
     everywhere_of(endpoint, paths, connections, None, std::time::Duration::from_secs(15)).await
 }
@@ -521,9 +531,7 @@ pub async fn everywhere_of(
     let Ok(Some(signed)) = network::load(paths) else { return Vec::new() };
     // All at once: a machine that is off costs its time limit once.
     let wanted = |name: &str| only.is_none_or(|o| o.contains(name));
-    // This machine and those it may reach (a managed one: none of the owner's).
-    let reach = |m: &et_proto::network::Member<'_>| m.id == me || signed.network.may_reach(&me, &m.id);
-    let asks = signed.network.machines().filter(|m| wanted(m.name) && reach(m)).map(|m| async move {
+    let asks = own_side(&signed.network, me).filter(|m| wanted(m.name)).map(|m| async move {
         let mut snapshot = if m.id == me {
             match home(&Env::new()) {
                 Ok(home) => tokio::task::spawn_blocking(move || snapshot(&home)).await.unwrap_or_default(),

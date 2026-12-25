@@ -308,13 +308,47 @@ fn fresh_targets_follow_the_files_as_they_are_now() {
     let f = &fresh(run.clone(), &now, &[d("reject", &[])]).findings[0];
     assert!(f.proposals.iter().all(|p| p.targets.is_empty()));
     // A machine that does not answer keeps the run's target.
-    let only_trigkey = vec![now[0].clone()];
-    let f = &fresh(run, &only_trigkey, &[]).findings[0];
+    let off = Snapshot { machine: "mac-mini".into(), error: Some("no answer".into()), ..Default::default() };
+    let f = &fresh(run, &[now[0].clone(), off], &[]).findings[0];
     assert_eq!(f.proposals[1].targets.len(), 2);
     assert_eq!(
         pending_machines(&MetaRun { findings: vec![f.clone()], ..Default::default() }),
         ["mac-mini".to_string(), "trigkey".into()].into()
     );
+}
+
+/// Board #246: a managed machine is on another side. Its files are no text
+/// for the model here, and nothing is written there, also not from a run made
+/// before it was managed.
+#[test]
+fn nothing_is_read_from_or_proposed_for_a_managed_machine() {
+    use et_proto::network::{Kind, Network, State};
+    let [mine, mini, dads] = [1u8, 2, 3].map(|n| iroh::SecretKey::from_bytes(&[n; 32]).public());
+    let mut network = Network::new(&iroh::SecretKey::from_bytes(&[9; 32]), "home", mine, "trigkey");
+    for (id, name) in [(mini, "mac-mini"), (dads, "dad-mac")] {
+        network.set(id, State::Member { name: name.into(), kind: Kind::Machine }, mine);
+    }
+    network.manage(dads, mine).unwrap();
+    let side = |me| agentcfg::own_side(&network, me).map(|m| m.name.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(side(mine), ["mac-mini".to_string(), "trigkey".into()].into());
+    assert_eq!(side(dads), ["dad-mac".to_string()].into());
+
+    let rules = file("~/.claude/CLAUDE.md", "~/.claude/CLAUDE.md", "instructions", "Rules.\n", false);
+    let dad = Snapshot { machine: "dad-mac".into(), files: vec![rules], error: None };
+    let mut all = snapshots();
+    all.push(dad);
+    let signals = vec![signal("interrupt", "trigkey/a", "p1")];
+    let settled = |snapshots: &[Snapshot]| {
+        let a = answer(serde_json::json!({"findings": [{"id": "f", "title": "t", "evidence": [{"key": "trigkey/a", "turn": "p1"}],
+            "proposals": [{"route": "change", "file": "~/.claude/CLAUDE.md", "machines": ["all"], "find": "Rules.", "replace": "Rules!"}]}]}));
+        settle(a, &signals, snapshots, &[], "9".into(), 9)
+    };
+    let before = settled(&all);
+    assert!(pending_machines(&before).contains("dad-mac"));
+    all.retain(|s| side(mine).contains(&s.machine));
+    let ours: BTreeSet<String> = ["mac-mini".into(), "trigkey".into()].into();
+    assert_eq!(pending_machines(&settled(&all)), ours);
+    assert_eq!(pending_machines(&fresh(before, &all, &[])), ours);
 }
 
 /// A file that has the change is not changed again, even when `replace`

@@ -798,7 +798,8 @@ pub fn pending_machines(run: &MetaRun) -> BTreeSet<String> {
 /// The run's proposals against the files as they are now: a machine whose
 /// file has the change goes to `applied`; the others get the file's sha256
 /// now and the new content made from it. A rejected finding and an undone
-/// machine get no targets. A machine that did not answer keeps its target.
+/// machine get no targets. A machine that did not answer keeps its target;
+/// one that was not asked (it is managed now, or left) gets none.
 pub fn fresh(mut run: MetaRun, snapshots: &[Snapshot], decided: &[Decision]) -> MetaRun {
     let run_id = run.id.clone();
     let mut dropped = Vec::new();
@@ -819,12 +820,13 @@ pub fn fresh(mut run: MetaRun, snapshots: &[Snapshot], decided: &[Decision]) -> 
                 if rejected || undone.contains(&t.machine) || p.route == "note" {
                     continue;
                 }
-                let Some(s) = snapshots.iter().find(|s| s.machine == t.machine && s.error.is_none()) else {
+                let Some(s) = snapshots.iter().find(|s| s.machine == t.machine) else { continue };
+                if s.error.is_some() {
                     if !applied.contains(&t.machine) {
                         targets.push(t.clone());
                     }
                     continue;
-                };
+                }
                 let Some((path, base, content)) = locate(s, &p.file) else { continue };
                 let old = content.unwrap_or_default();
                 if let Some(without) = has_change(&old, &find, &replace) {
