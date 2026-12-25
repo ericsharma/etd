@@ -294,7 +294,8 @@ impl Board {
         }
         let mut slots = self.slots(machine);
         let lose_it = live(five) && five.resets.is_some_and(|r| r.saturating_sub(now) < LOSE_IT_SECS) && 100.0 - five.used > LOSE_IT_LEFT;
-        if lose_it {
+        // 0 slots: the owner wants nothing there.
+        if lose_it && slots > 0 {
             slots += 1;
         }
         let running = self.running_on(machine).len() as u32;
@@ -305,12 +306,19 @@ impl Board {
         }
     }
 
-    /// The approval that lets `task` run, or None; `Some(None)`: marked auto.
-    fn allowed(&self, task: &Task, now: u64) -> Option<Option<u32>> {
+    /// What lets `task` run: marked auto (`None`), or each approval that
+    /// matches it, oldest first (they can be for other machines). Empty: nothing.
+    fn allowed(&self, task: &Task, now: u64) -> Vec<Option<u32>> {
         if task.auto {
-            return Some(None);
+            return vec![None];
         }
-        self.autopilot.approvals.iter().find(|a| a.matches(task, now)).map(|a| Some(a.id))
+        self.autopilot.approvals.iter().filter(|a| a.matches(task, now)).map(|a| Some(a.id)).collect()
+    }
+
+    /// The first of them that lets `task` run on `machine`.
+    fn allowed_on(&self, task: &Task, machine: &str, now: u64) -> Option<Option<u32>> {
+        let on = |approval: &Option<u32>| self.machines_for(task, *approval, now).is_none_or(|on| on.iter().any(|m| m == machine));
+        self.allowed(task, now).into_iter().find(on)
     }
 
     /// Tasks Autopilot may start now, in order (D5): open, for anyone (a task
@@ -322,7 +330,7 @@ impl Board {
             .iter()
             .filter(|t| t.status == Status::Open && t.for_ == Who::Anyone)
             .filter(|t| t.after.iter().all(|a| self.tasks.iter().any(|d| d.id == *a && matches!(d.status, Status::Done { .. }))))
-            .filter(|t| self.allowed(t, now).is_some())
+            .filter(|t| !self.allowed(t, now).is_empty())
             .collect();
         tasks.sort_by_key(|t| (!t.priority, t.id));
         tasks
@@ -341,12 +349,15 @@ impl Board {
         (!on.is_empty()).then_some(on)
     }
 
-    /// `project` is checked out on `machine`: its etd lists it, or an agent
-    /// worked in it there.
+    /// `project` is checked out on `machine`: its etd lists it. An older etd
+    /// sends no list: then an agent worked in it there. That is no proof where
+    /// there is a list: the agent ended, and the folder can be gone.
     fn has_project(&self, machine: &str, project: &str) -> bool {
         project.is_empty()
-            || self.autopilot.machines.get(machine).is_some_and(|c| c.projects.iter().any(|p| p == project))
-            || self.agents.values().any(|a| a.machine == machine && a.project == project)
+            || match self.autopilot.machines.get(machine).map(|c| &c.projects) {
+                Some(projects) if !projects.is_empty() => projects.iter().any(|p| p == project),
+                _ => self.agents.values().any(|a| a.machine == machine && a.project == project),
+            }
     }
 
     /// `machine` has every ability `needs` asks for. Empty `needs`: any machine
@@ -355,21 +366,19 @@ impl Board {
         needs.is_empty() || self.autopilot.machines.get(machine).and_then(|c| c.abilities.as_ref()).is_some_and(|a| a.has_all(needs))
     }
 
-    /// Why no machine can run `task` (its `needs` are not met), or None if at
-    /// least one allowed machine with a Claude login has all of them.
+    /// Why no machine can run `task` (its `needs`, or its repository), or None
+    /// if at least one allowed machine with a Claude login has all of them.
     pub fn unfit_reason(&self, task: &Task, now: u64) -> Option<String> {
-        if task.needs.is_empty() {
-            return None;
-        }
-        let approval = self.allowed(task, now).flatten();
-        let only = self.machines_for(task, approval, now);
+        let allowed = |m: &str| self.allowed_on(task, m, now).is_some();
         let has_login = |c: &Capacity| !(c.error == NO_LOGIN && c.five_hour.is_none() && c.weekly.is_none());
-        let fits_autopilot = self
-            .autopilot
-            .machines
-            .iter()
-            .any(|(m, c)| has_login(c) && only.as_ref().is_none_or(|on| on.contains(m)) && self.has_needs(m, &task.needs));
-        if fits_autopilot {
+        let machines = self.autopilot.machines.iter();
+        let fit: Vec<&str> =
+            machines.filter(|(m, c)| has_login(c) && allowed(m) && self.has_needs(m, &task.needs)).map(|(m, _)| m.as_str()).collect();
+        if !fit.is_empty() {
+            let there = fit.iter().any(|m| self.has_project(m, &task.project));
+            return (!there).then(|| format!("there is no repository ~/{} on {}", task.project, fit.join(", ")));
+        }
+        if task.needs.is_empty() {
             return None;
         }
         let missing: Vec<&str> = task
@@ -385,8 +394,7 @@ impl Board {
         if !any_has_all {
             return Some(format!("no machine has {}", task.needs.join(" and ")));
         }
-        let allowed_has_all =
-            self.autopilot.machines.keys().any(|m| only.as_ref().is_none_or(|on| on.contains(m)) && self.has_needs(m, &task.needs));
+        let allowed_has_all = self.autopilot.machines.keys().any(|m| allowed(m) && self.has_needs(m, &task.needs));
         if allowed_has_all {
             Some(format!("no machine with a Claude login has {}", task.needs.join(", ")))
         } else {
@@ -394,7 +402,7 @@ impl Board {
         }
     }
 
-    /// The next eligible task, and why a task waits if no machine fits its `needs`.
+    /// The next eligible task, and why a task waits if no machine can run it.
     pub fn next_task(&self, now: u64) -> (Option<u32>, String) {
         let eligible = self.eligible(now);
         let Some(first) = eligible.first() else {
@@ -457,16 +465,14 @@ impl Board {
                 break;
             }
             let task = self.tasks.iter().find(|t| t.id == id).expect("listed");
-            // An approval's count may have run out in this round.
-            let Some(approval) = self.allowed(task, now) else { continue };
-            let only = self.machines_for(task, approval, now);
             let headroom = |m: &str| self.autopilot.machines.get(m).and_then(|c| c.five_hour.as_ref()).map_or(100.0, |w| w.used);
             // Best machine: allowed, has the repository and required abilities, then the most headroom.
             let Some(machine) = free
                 .iter()
                 .filter(|(m, n)| {
+                    // An approval's count may have run out in this round.
                     **n > 0
-                        && only.as_ref().is_none_or(|on| on.contains(m))
+                        && self.allowed_on(task, m, now).is_some()
                         && self.has_project(m, &task.project)
                         && self.has_needs(m, &task.needs)
                 })
@@ -475,6 +481,8 @@ impl Board {
             else {
                 continue;
             };
+            let approval = self.allowed_on(task, &machine, now).flatten();
+            let resume = task.resume_on(&machine);
             let branch = if self.shared_repo(&machine, &task.project, now) { format!("task-{id}") } else { String::new() };
             let used = headroom(&machine);
             let session = format!("task-{id}");
@@ -487,6 +495,7 @@ impl Board {
             // Claimed for that agent until it reports (its first hook): then doing.
             task.status = Status::Starting { by: agent, since: now, with: vec![] };
             task.budget = Some(Budget::new(now));
+            task.resume = None;
             task.branch = branch.clone();
             task.tree_on(&machine);
             let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
@@ -498,7 +507,7 @@ impl Board {
                 a.starts.push(now);
             }
             *free.get_mut(&machine).expect("free") -= 1;
-            starts.push(Action::Start { id, machine, session, resume: String::new() });
+            starts.push(Action::Start { id, machine, session, resume });
             changed = true;
         }
         (starts, changed)
@@ -964,6 +973,50 @@ mod tests {
         assert_eq!(approvals[0].on, vec!["mac-mini".to_string()]);
     }
 
+    /// Board #267: each approval of the project counts, not only the first.
+    #[test]
+    fn an_approval_for_another_machine_is_used_when_the_first_ones_machine_is_off() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        let allow = |on: &str| Op::Allow { project: "etd".into(), for_: None, per_day: 5, until: None, on: vec![on.into()] };
+        for on in ["mac-mini", "gmktec"] {
+            ask(&mut board, you(), "trigkey", allow(on), NOW);
+        }
+        report(&mut board, "gmktec", 10.0, 10.0, NOW);
+        seen_in(&mut board, "gmktec", "old", "etd", GONE, NOW - 7200);
+        let id = add(&mut board, "Fix it", "etd");
+        assert_eq!(board.next_task(NOW), (Some(id), String::new()));
+        let start = Action::Start { id, machine: "gmktec".into(), session: format!("task-{id}"), resume: String::new() };
+        assert_eq!(board.dispatch(NOW).0, [start]);
+        let used: Vec<usize> = board.autopilot.approvals.iter().map(|a| a.starts.len()).collect();
+        assert_eq!(used, [0, 1], "the approval for that machine");
+    }
+
+    /// Board #267: the machine's own list says which repositories it has, not
+    /// an agent that ended there; a task whose repository is nowhere says so.
+    #[test]
+    fn a_repository_that_is_gone_is_not_there() {
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        seen_in(&mut board, "trigkey", "old", "gone", GONE, NOW - 7200);
+        let op = Op::Capacity {
+            five_hour: Some(Window { used: 10.0, resets: None }),
+            weekly: Some(Window { used: 10.0, resets: None }),
+            error: String::new(),
+            limited_until: 0,
+            projects: vec!["etd".into()],
+            abilities: None,
+        };
+        ask(&mut board, you(), "trigkey", op, NOW);
+        let (gone, there) = (add(&mut board, "In no folder", "gone"), add(&mut board, "In etd", "etd"));
+        for id in [gone, there] {
+            change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        }
+        assert_eq!(board.next_task(NOW), (Some(there), format!("#{gone} waits: there is no repository ~/gone on trigkey")));
+        let start = Action::Start { id: there, machine: "trigkey".into(), session: format!("task-{there}"), resume: String::new() };
+        assert_eq!(board.dispatch(NOW).0, [start]);
+    }
+
     #[test]
     fn use_it_or_lose_it_opens_a_second_slot() {
         let mut board = Board::default();
@@ -982,6 +1035,10 @@ mod tests {
             abilities: None,
         };
         ask(&mut board, you(), "trigkey", op, NOW);
+        // The owner wants nothing there (Board #267).
+        board.autopilot.slots.insert("trigkey".into(), 0);
+        assert_eq!(board.dispatch(NOW).0, []);
+        board.autopilot.slots.clear();
         assert_eq!(board.dispatch(NOW).0.len(), 2, "70 % left, resets in 1 h");
     }
 
@@ -1090,7 +1147,10 @@ mod tests {
         board.tasks[0].branch = "task-1".into();
         change(&mut board, me, "trigkey", id, Change::Deliver { note: "on task-1".into() }, NOW + 1);
         let out = change(&mut board, you(), "trigkey", id, Change::Accept, NOW + 2);
-        assert_eq!(out.action, Some(Action::Merge { id, machine: "trigkey".into(), project: "etd".into(), branch: "task-1".into() }));
+        assert_eq!(
+            out.action,
+            Some(Action::Merge { id, machine: "trigkey".into(), project: "etd".into(), branch: "task-1".into(), at: NOW + 1 })
+        );
         assert_eq!(board.tasks[0].status.word(), "review", "done after the merge");
     }
 
@@ -1118,6 +1178,15 @@ mod tests {
         assert_eq!((board.cleanups(NOW + 31), board.tasks[0].trees.len()), (vec![], 1));
         change(&mut board, you(), "trigkey", id, Change::Done { note: note() }, NOW + 40);
         assert_eq!(board.cleanups(NOW + 41), vec![cleanup.clone()]);
+        // Its machine is off (Board #267): again when that is back, and not at
+        // each of its requests if it still does not answer.
+        assert!(board.cleanup_waits(&cleanup) && !board.cleanup_waits(&cleanup));
+        assert!(!board.waits_for("gmktec", NOW + 42) && !board.waits_for("trigkey", NOW + 900));
+        assert_eq!((board.back("gmktec", NOW + 42), board.cleanups(NOW + 42)), (vec![], vec![]), "it was tried just now");
+        assert!(board.waits_for("gmktec", NOW + 900));
+        board.back("gmktec", NOW + 900);
+        assert_eq!(board.cleanups(NOW + 900), vec![cleanup.clone()]);
+        assert!(!board.waits_for("gmktec", NOW + 9000), "it answered");
         board.cleaned(&cleanup);
         assert!(board.tasks[0].trees.is_empty());
 

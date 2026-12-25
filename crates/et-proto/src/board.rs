@@ -260,6 +260,17 @@ pub struct Task {
     /// As `Note::shell`: a shell added it (Board #300).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub shell: String,
+    /// A revision whose start waited too long for its machine (`waiting.rs`):
+    /// the next start there goes on with that Claude session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
+}
+
+/// A Claude session, on the machine that has its transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    pub machine: String,
+    pub claude_session: String,
 }
 
 /// A task's git worktree on one machine.
@@ -269,6 +280,9 @@ pub struct Tree {
     /// When etd last tried to remove it, since the task was closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tried: Option<u64>,
+    /// The machine was off then: again when it is back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 impl Task {
@@ -277,10 +291,19 @@ impl Task {
         said_by(&self.by, &self.shell)
     }
 
+    /// The Claude session that a new agent on `machine` goes on with, or empty.
+    pub(crate) fn resume_on(&self, machine: &str) -> String {
+        match (&self.status, &self.resume) {
+            (Status::Waiting { machine: on, resume, .. }, _) if on == machine => resume.clone(),
+            (_, Some(resume)) if resume.machine == machine => resume.claude_session.clone(),
+            _ => String::new(),
+        }
+    }
+
     /// An agent of this task starts on `machine`: with a branch, in a worktree.
     pub(crate) fn tree_on(&mut self, machine: &str) {
         if !self.branch.is_empty() && !self.trees.iter().any(|t| t.machine == machine) {
-            self.trees.push(Tree { machine: machine.to_string(), tried: None });
+            self.trees.push(Tree { machine: machine.to_string(), tried: None, off: false });
         }
     }
 }
@@ -778,10 +801,11 @@ pub enum Action {
     /// already claimed for it. On failure etd reopens it. `resume`: the
     /// Claude session to continue (a revision of a delivery), or empty.
     Start { id: u32, machine: String, session: String, resume: String },
-    /// Accept of a task on a worktree branch: merge `branch` into the main
-    /// checkout `~/<project>` on `machine`, then the task is done. On
-    /// failure it goes back to its agent to rebase.
-    Merge { id: u32, machine: String, project: String, branch: String },
+    /// Accept of a task on a worktree branch: merge `branch` into origin's
+    /// main from `~/<project>` on `machine`, then the task is done, if it is
+    /// still in the review of the delivery at `at`. On a conflict it goes
+    /// back to its agent to rebase.
+    Merge { id: u32, machine: String, project: String, branch: String, at: u64 },
     /// End the manymux `session` on `machine`: an Autopilot start that never
     /// reported (it must not wake up later beside the task's next agent).
     End { machine: String, session: String },
@@ -853,6 +877,15 @@ pub fn session_ok(name: &str) -> bool {
     name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The session name of a Claude session that is not in manymux: nothing can
+/// be typed into it, and no `mm` command finds it.
+pub fn outside_name(claude_session: &str) -> String {
+    match claude_session.get(..8) {
+        Some(short) => format!("claude-{short}"),
+        None => "claude".into(),
+    }
 }
 
 /// "#3, #4 and #5".
@@ -1111,6 +1144,7 @@ impl Board {
                     needs,
                     parent: None,
                     shell: self.shell.clone(),
+                    resume: None,
                 });
                 Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
             }
@@ -1176,6 +1210,9 @@ impl Board {
                 let before = (!with.is_empty()).then(|| self.tasks.clone());
                 // The new agent's claim, made now: a second start is refused.
                 // One that waits for a machine starts here instead.
+                let resume = self.task(id)?.resume_on(&machine);
+                // Its prompt has only the revision, not the tasks after it.
+                let resume = if with.is_empty() { resume } else { String::new() };
                 let waited = match self.tasks.iter_mut().find(|t| t.id == id) {
                     Some(t) if matches!(t.status, Status::Waiting { .. }) => Some(std::mem::replace(&mut t.status, Status::Open)),
                     _ => None,
@@ -1219,7 +1256,7 @@ impl Board {
                 }
                 out.pushes.clear();
                 out.reply = Reply::Started { id, machine: machine.clone(), session: session.clone(), with };
-                out.action = Some(Action::Start { id, machine, session, resume: String::new() });
+                out.action = Some(Action::Start { id, machine, session, resume });
                 Ok(out)
             }
             Op::AgentStart { prompt, project, on } => self.start_child(me, caller, machine, (prompt, project, on), now),
@@ -1520,6 +1557,7 @@ impl Board {
                     note(task, &text);
                 }
                 task.status = Status::Doing { by: me.clone(), since: now };
+                task.resume = None;
             }
             Change::Done { note: text } => {
                 if matches!(task.status, Status::Done { .. }) {
@@ -1530,7 +1568,7 @@ impl Board {
                 }
                 note(task, &text);
                 task.status = Status::Done { at: now };
-                if task.by == Who::You && *me != Who::You {
+                if (task.by == Who::You || task.for_ == Who::You) && *me != Who::You {
                     let tail = if text.trim().is_empty() { String::new() } else { format!(" ({})", text.trim()) };
                     pushes.push(Push::new(me, format!("Done #{id}: {}{tail}", task.title), Some(id)));
                 }
@@ -1608,7 +1646,7 @@ impl Board {
                 }
             }
             Change::Accept => {
-                let Status::Review { by, .. } = &task.status else {
+                let Status::Review { by, at, .. } = &task.status else {
                     return Err(format!("#{id} is {}, not waiting for review", task.status.word()));
                 };
                 if task.branch.is_empty() {
@@ -1617,12 +1655,12 @@ impl Board {
                 } else {
                     // Done once the branch is merged (etd, Action::Merge).
                     let machine = by.agent_parts().map(|(m, _)| m.to_string()).ok_or("the delivery has no agent to merge from")?;
-                    action = Some(Action::Merge { id, machine, project: task.project.clone(), branch: task.branch.clone() });
+                    action = Some(Action::Merge { id, machine, project: task.project.clone(), branch: task.branch.clone(), at: *at });
                 }
             }
             Change::Revise { text } => {
                 text_ok("the revision", &text, MAX_TEXT)?;
-                let Some((by, state, claude_session)) = reviewer else {
+                let Some((mut by, state, claude_session)) = reviewer else {
                     return Err(format!("#{id} is {}, not waiting for review", task.status.word()));
                 };
                 note(task, &format!("revise: {}", text.trim()));
@@ -1631,20 +1669,24 @@ impl Board {
                     *budget = Budget { calls: 0, started: now, ..budget.clone() };
                 }
                 if let Some((machine, session)) = by.agent_parts().filter(|(m, s)| session_ok(m) && session_ok(s)) {
-                    let (machine, session) = (machine.to_string(), session.to_string());
+                    let outside = session == outside_name(&claude_session);
+                    let (machine, session) = (machine.to_string(), if outside { format!("task-{id}") } else { session.to_string() });
                     action = match state.as_str() {
-                        s if WAKEABLE.contains(&s) => Some(Action::Wake { machine, session }),
+                        s if WAKEABLE.contains(&s) && !outside => Some(Action::Wake { machine, session }),
                         // Its session ended (Autopilot ends it after a delivery): again, with its context.
                         GONE | "" => {
                             let resume = if session_ok(&claude_session) { claude_session } else { String::new() };
+                            by = Who::Agent(format!("{machine}/{session}"));
                             task.status = Status::Starting { by: by.clone(), since: now, with: vec![] };
                             Some(Action::Start { id, machine, session, resume })
                         }
-                        // Working or at a prompt: it reads the message at its next stop.
+                        // Working, at a prompt, or not in manymux: it reads the
+                        // message at its next stop or prompt.
                         _ => None,
                     };
                 }
-                message = Some((by, text.trim().to_string()));
+                // The owner delivered it: the note says it, and no agent reads it.
+                message = (by != Who::You).then(|| (by, text.trim().to_string()));
             }
             Change::Auto { on } => task.auto = on,
             Change::Priority { on } => task.priority = on,
@@ -1653,7 +1695,7 @@ impl Board {
             if task.trees.is_empty() {
                 started_on.iter().for_each(|machine| task.tree_on(machine));
             }
-            task.trees.iter_mut().for_each(|t| t.tried = None);
+            task.trees.iter_mut().for_each(|t| (t.tried, t.off) = (None, false));
             if task.trees.is_empty() && !task.branch.is_empty() {
                 let text = format!("a worktree of {} may be left: etd does not know on which machine", task.branch);
                 task.notes.push(Note::new(Who::You, now, text));
@@ -1711,6 +1753,14 @@ impl Board {
             }
         }
         out
+    }
+
+    /// The machine of `cleanup` is off: etd tries again when it is back
+    /// (`Board::back`). True the first time.
+    pub fn cleanup_waits(&mut self, cleanup: &Cleanup) -> bool {
+        let task = self.tasks.iter_mut().find(|t| t.id == cleanup.id && t.status.closed());
+        let tree = task.and_then(|t| t.trees.iter_mut().find(|t| t.machine == cleanup.machine));
+        tree.is_some_and(|tree| !std::mem::replace(&mut tree.off, true))
     }
 
     /// etd removed the worktree of `cleanup`, or there was none.
@@ -1797,11 +1847,15 @@ impl Board {
         let Some((machine, session)) = to.agent_parts() else {
             return (None, "only an agent can be woken".into());
         };
-        let state = self.agents.get(&to.to_string()).map(|a| a.state.as_str()).unwrap_or("");
+        let agent = self.agents.get(&to.to_string());
+        let state = agent.map(|a| a.state.as_str()).unwrap_or("");
         if !session_ok(session) {
             return (None, format!("not woken: {session} is not a manymux session name"));
         }
         match state {
+            s if WAKEABLE.contains(&s) && agent.is_some_and(|a| session == outside_name(&a.claude_session)) => {
+                (None, format!("not woken: {to} is not in manymux; it reads the message at its next prompt"))
+            }
             s if WAKEABLE.contains(&s) => {
                 (Some(Action::Wake { machine: machine.to_string(), session: session.to_string() }), String::new())
             }
@@ -2017,6 +2071,66 @@ mod tests {
         let out =
             board.apply(Ask { by: agent("a", ""), op: Op::Change { id: 1, change: Change::Done { note: String::new() } } }, "trigkey", 300);
         assert_eq!(out.pushes[0].body, "Done #1: Release");
+        // Board #267: an agent's task for the owner, done by an agent.
+        add(&mut board, agent("a", ""), "trigkey", "Log in to gh", Some("you"));
+        let done = Op::Change { id: 3, change: Change::Done { note: "it was done".into() } };
+        let out = board.apply(Ask { by: agent("a", ""), op: done }, "trigkey", 400);
+        assert_eq!(out.pushes[0].body, "Done #3: Log in to gh (it was done)");
+        // Between agents: no push.
+        add(&mut board, agent("a", ""), "trigkey", "Tidy up", Some("anyone"));
+        let done = Op::Change { id: 4, change: Change::Done { note: String::new() } };
+        assert_eq!(board.apply(Ask { by: agent("b", ""), op: done }, "trigkey", 500).pushes, []);
+    }
+
+    /// Board #267: nothing can be typed into a Claude session outside
+    /// manymux, which has a name made from its id.
+    #[test]
+    fn a_session_outside_manymux_is_not_woken() {
+        let outside = || Caller::Agent {
+            session: "claude-1234abcd".into(),
+            claude_session: "1234abcd-0000".into(),
+            project: String::new(),
+            cwd: String::new(),
+        };
+        let mut board = Board::default();
+        let seen = |board: &mut Board, state: &str, now| {
+            board.apply(Ask { by: outside(), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        };
+        seen(&mut board, "done", 100);
+        let to = || "trigkey/claude-1234abcd".parse::<Who>().unwrap();
+        let tell = Op::Tell { to: to(), task: None, text: "hi".into(), wake: true };
+        let out = board.apply(Ask { by: you(), op: tell }, "trigkey", 110);
+        let Reply::Told { wake, .. } = out.reply else { panic!() };
+        assert!(out.action.is_none() && wake.contains("is not in manymux"), "{wake}");
+
+        add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
+        let act = |board: &mut Board, by: Caller, change: Change| {
+            board.apply(Ask { by, op: Op::Change { id: 1, change } }, "trigkey", 200).action
+        };
+        act(&mut board, outside(), Change::Claim);
+        act(&mut board, outside(), Change::Deliver { note: "abc".into() });
+        let revise = || Change::Revise { text: "and the test".into() };
+        // At its prompt: it reads the message at its next one.
+        assert_eq!(act(&mut board, you(), revise()), None);
+        assert_eq!(board.tasks[0].status, Status::Doing { by: to(), since: 200 });
+        // Ended: its conversation goes on in the task's own session.
+        act(&mut board, outside(), Change::Deliver { note: "def".into() });
+        seen(&mut board, GONE, 210);
+        let start = Action::Start { id: 1, machine: "trigkey".into(), session: "task-1".into(), resume: "1234abcd-0000".into() };
+        assert_eq!(act(&mut board, you(), revise()), Some(start));
+        assert_eq!(board.messages.last().unwrap().to, "trigkey/task-1".parse().unwrap());
+    }
+
+    /// Board #267: the owner's own delivery has no agent to tell.
+    #[test]
+    fn a_revision_of_your_own_delivery_is_no_message() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
+        change(&mut board, you(), "trigkey", 1, Change::Claim);
+        change(&mut board, you(), "trigkey", 1, Change::Deliver { note: "abc".into() });
+        let Reply::Changed { task } = change(&mut board, you(), "trigkey", 1, Change::Revise { text: "more".into() }) else { panic!() };
+        assert_eq!((task.status.word(), task.notes.last().unwrap().text.as_str()), ("doing", "revise: more"));
+        assert_eq!(board.messages, []);
     }
 
     #[test]

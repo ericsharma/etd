@@ -108,6 +108,23 @@ struct Store {
     /// Machines that sent a request while something waits for them (Board
     /// #122): the dispatcher starts it.
     back: StdMutex<BTreeSet<String>>,
+    /// The tasks whose branch is being merged (`Merging`).
+    merging: StdMutex<BTreeSet<u32>>,
+    /// One for each task: held while its worktree is removed, and while its
+    /// agent starts, which can be in that worktree.
+    trees: StdMutex<HashMap<u32, Arc<Mutex<()>>>>,
+}
+
+/// A merge of task `id`'s branch that runs: one at a time (Board #267).
+struct Merging<'a> {
+    store: &'a Store,
+    id: u32,
+}
+
+impl Drop for Merging<'_> {
+    fn drop(&mut self) {
+        self.store.merging.lock().unwrap().remove(&self.id);
+    }
 }
 
 fn store(paths: &Paths) -> Arc<Store> {
@@ -131,6 +148,8 @@ impl Store {
             changed: tokio::sync::Notify::new(),
             syncs: OnceLock::new(),
             back: StdMutex::default(),
+            merging: StdMutex::default(),
+            trees: StdMutex::default(),
         };
         match store.read() {
             Ok(board) => Store { board: Mutex::new(board), ..store },
@@ -173,6 +192,20 @@ impl Store {
         if let Err(e) = self.mutate(&mut board, |board| ((), change(board))) {
             warn!("board: {e:#}");
         }
+    }
+
+    /// None: a merge of that task runs already.
+    fn merging(&self, id: u32) -> Option<Merging<'_>> {
+        // Not `then_some`: it makes the guard first, and its drop would lock
+        // `merging` again, and end the merge that runs.
+        let free = self.merging.lock().unwrap().insert(id);
+        free.then(|| Merging { store: self, id })
+    }
+
+    /// Task `id`'s lock in `trees`.
+    async fn tree(&self, id: u32) -> tokio::sync::OwnedMutexGuard<()> {
+        let tree = self.trees.lock().unwrap().entry(id).or_default().clone();
+        tree.lock_owned().await
     }
 
     /// Saves `board`, unless the file holds one that was never read.
@@ -378,7 +411,7 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
     push_all(&store, out.pushes);
     match out.action {
         None => out.reply,
-        Some(Action::Merge { id, machine, project, branch }) => merge(here, &store, id, &machine, &project, &branch).await,
+        Some(Action::Merge { id, machine, project, branch, at }) => merge(here, &store, id, &machine, &project, &branch, at).await,
         // Not now: the machine that reported a push does not wait for it.
         Some(Action::Sync { asks }) => {
             if let Some(tx) = store.syncs.get() {
@@ -401,15 +434,29 @@ fn push_all(store: &Store, pushes: Vec<Push>) {
 /// An owner's change made by etd itself (after a start or a merge). Not
 /// saved: not made, and the answer is that error.
 async fn as_owner(here: &Here<'_>, store: &Store, id: u32, change: Change) -> et_proto::board::Outcome {
+    as_owner_if(here, store, id, change, |_| true).await.expect("always")
+}
+
+/// `as_owner`, if the Board is still as `ok` wants it; else None.
+async fn as_owner_if(
+    here: &Here<'_>,
+    store: &Store,
+    id: u32,
+    change: Change,
+    ok: impl Fn(&Board) -> bool,
+) -> Option<et_proto::board::Outcome> {
     let saved = {
         let mut board = store.board.lock().await;
+        if !ok(&board) {
+            return None;
+        }
         store.mutate(&mut board, |board| {
             let out = by_owner(board, here.own, id, change);
             let changed = out.changed;
             (out, changed)
         })
     };
-    match saved {
+    Some(match saved {
         Ok(out) => {
             store.changed.notify_one();
             push_all(store, out.pushes.clone());
@@ -420,7 +467,7 @@ async fn as_owner(here: &Here<'_>, store: &Store, id: u32, change: Change) -> et
             let reply = Reply::Error { error: format!("#{id}: {e:#}") };
             et_proto::board::Outcome { reply, pushes: vec![], changed: false, action: None }
         }
-    }
+    })
 }
 
 fn by_owner(board: &mut Board, own: &str, id: u32, change: Change) -> et_proto::board::Outcome {
@@ -431,9 +478,16 @@ fn by_owner(board: &mut Board, own: &str, id: u32, change: Change) -> et_proto::
 async fn act(here: &Here<'_>, store: &Store, action: Action, reply: Reply) -> Reply {
     match action {
         Action::Wake { machine, session } => {
-            let (wake, _) = wake(here, store, &machine, &session, config::now_secs()).await;
+            let (wake, woke) = wake(here, store, &machine, &session, config::now_secs()).await;
             match reply {
                 Reply::Told { id, to, .. } => Reply::Told { id, to, wake },
+                // A revision: the task says why its agent does not begin now.
+                Reply::Changed { task } if woke != Woke::Typed => {
+                    match as_owner(here, store, task.id, Change::Note { text: wake }).await.reply {
+                        Reply::Changed { task } => Reply::Changed { task },
+                        _ => Reply::Changed { task },
+                    }
+                }
                 other => other,
             }
         }
@@ -514,23 +568,30 @@ async fn end(here: &Here<'_>, store: &Store, machine: &str, session: &str) -> an
     store.mutate(&mut board, |board| ((), board.ended(machine, session)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Woke {
+    Typed,
+    /// The machine is off: when it is back.
+    Waits,
+    No,
+}
+
 /// Types the wake line into `session` on `machine`; if that machine is off,
-/// the wake waits until it is back, from `since`. What it did, in words, and
-/// whether it waits.
-async fn wake(here: &Here<'_>, store: &Store, machine: &str, session: &str, since: u64) -> (String, bool) {
+/// the wake waits until it is back, from `since`. What it did, also in words.
+async fn wake(here: &Here<'_>, store: &Store, machine: &str, session: &str, since: u64) -> (String, Woke) {
     if !et_proto::board::session_ok(machine) || !et_proto::board::session_ok(session) {
-        return (format!("not woken: {machine}/{session}: not a safe machine or session name"), false);
+        return (format!("not woken: {machine}/{session}: not a safe machine or session name"), Woke::No);
     }
     match run_on(here, store, machine, &format!("etd hook wake {session}")).await {
-        Ok(()) => (format!("woken: typed a line into {machine}/{session}"), false),
+        Ok(()) => (format!("woken: typed a line into {machine}/{session}"), Woke::Typed),
         Err(e) if is_off(&e) => {
             let mut board = store.board.lock().await;
             match store.mutate(&mut board, |board| (board.wait_wake(machine, session, since), true)) {
-                Ok(()) => (format!("{machine} is off or asleep: {machine}/{session} is woken when it is back (for 24 h)"), true),
-                Err(e) => (format!("not woken: {machine} is off or asleep, and {e:#}"), false),
+                Ok(()) => (format!("{machine} is off or asleep: {machine}/{session} is woken when it is back (for 24 h)"), Woke::Waits),
+                Err(e) => (format!("not woken: {machine} is off or asleep, and {e:#}"), Woke::No),
             }
         }
-        Err(e) => (format!("not woken: {e:#}"), false),
+        Err(e) => (format!("not woken: {e:#}"), Woke::No),
     }
 }
 
@@ -561,6 +622,8 @@ enum Begun {
 /// answer: it is dropped, and its parent reads why now; blocked when it starts
 /// again for a revision: then its parent is told.
 async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str, by: By) -> Result<Begun, String> {
+    // Not in a worktree that is being removed (`clean`).
+    let _tree = store.tree(id).await;
     let agent = Who::Agent(format!("{machine}/{session}"));
     let claim = claimed(&*store.board.lock().await, id, &agent);
     if claim.is_none() {
@@ -701,7 +764,7 @@ async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, sess
 /// `machine` sent a request, so it is on: the dispatcher looks at what waits
 /// for it (Board #122).
 async fn came_back(store: &Store, machine: &str) {
-    if store.board.lock().await.waits_for(machine) {
+    if store.board.lock().await.waits_for(machine, config::now_secs()) {
         store.back.lock().unwrap().insert(machine.to_string());
         store.changed.notify_one();
     }
@@ -743,9 +806,9 @@ async fn start_waited(here: &Here<'_>, store: &Store, waited: Vec<Waited>) -> BT
                     store.mutate_quietly(waits).await;
                     continue;
                 }
-                let (said, waits) = wake(here, store, &machine, &session, since).await;
+                let (said, woke) = wake(here, store, &machine, &session, since).await;
                 tracing::info!("board: {said}");
-                if waits {
+                if woke == Woke::Waits {
                     off.insert(machine);
                 }
             }
@@ -773,21 +836,26 @@ const STALE: &str = "etd: checkout not updated";
 /// tip. A branch that has all of main goes as it is; one behind main gets a
 /// merge commit, made without a worktree (`git merge-tree`). git's own login
 /// first, else gh's (a machine can have `gh auth login` and no git login).
-/// Nothing changes until origin has the branch; then the worktree, the
-/// branch and the remote's copy go, and `~/<project>` moves up to origin's
-/// main if it can.
+/// If main moved between the fetch and the push, once more from the new main.
+/// Nothing changes until origin has the branch; then the remote's copy goes,
+/// and `~/<project>` moves up to origin's main if it can. The worktree and
+/// the local branch go once the task is done (`clean`), not here: the owner
+/// may revise it during the merge (Board #267).
 fn merge_script(id: u32, project: &str, branch: &str) -> String {
     format!(
         "cd -- ~/{project} || exit 1\n\
          export GIT_TERMINAL_PROMPT=0\n\
          g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
          tip=$(git rev-parse -q --verify 'refs/heads/{branch}^{{commit}}') || {{ echo 'there is no branch {branch} in ~/{project}'; exit 1; }}\n\
+         base= pushed=\n\
+         while :; do\n\
          why=$(g fetch -q origin 2>&1) || {{ echo \"git fetch origin said: $why\"; exit {NOT_PUSHED}; }}\n\
          main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master\n\
+         before=$base\n\
          base=$(git rev-parse -q --verify refs/remotes/origin/$main) || {{ echo 'origin has no main'; exit 1; }}\n\
+         [ -z \"$pushed\" ] || [ \"$base\" != \"$before\" ] || {{ echo \"git push said: $pushed\"; exit {NOT_PUSHED}; }}\n\
          already=\n\
-         if git merge-base --is-ancestor $tip $base; then already=already\n\
-         else\n\
+         if git merge-base --is-ancestor $tip $base; then already=already; break; fi\n\
          if git merge-base --is-ancestor $base $tip; then new=$tip\n\
          else\n\
          tree=$(git merge-tree --write-tree $base $tip 2>/dev/null); rc=$?\n\
@@ -795,14 +863,16 @@ fn merge_script(id: u32, project: &str, branch: &str) -> String {
          [ $rc -eq 0 ] || {{ echo 'git merge-tree failed (it needs git 2.38 or later)'; exit 1; }}\n\
          new=$(git commit-tree $tree -p $base -p $tip -m 'Merge branch {branch} (Board #{id})' 2>&1) || {{ echo \"git commit-tree said: $new\"; exit 1; }}\n\
          fi\n\
-         why=$(g push -q origin $new:refs/heads/$main 2>&1) || {{ echo \"git push said: $why\"; exit {NOT_PUSHED}; }}\n\
+         why=$(g push -q origin $new:refs/heads/$main 2>&1) && break\n\
+         [ -z \"$pushed\" ] || {{ echo \"git push said: $why\"; exit {NOT_PUSHED}; }}\n\
+         pushed=$why; [ -n \"$pushed\" ] || pushed='no reason given'\n\
+         done\n\
+         if [ -z \"$already\" ]; then\n\
          why=$(g fetch -q origin 2>&1) || {{ echo \"the push ended, but then git fetch origin said: $why\"; exit {NOT_PUSHED}; }}\n\
          git merge-base --is-ancestor $tip refs/remotes/origin/$main || {{ echo \"the push ended, but origin's $main does not have $tip\"; exit {NOT_PUSHED}; }}\n\
          fi\n\
          echo \"{MERGED} $(git rev-parse --short $tip) $already\"\n\
          g push -q origin --delete {branch} >/dev/null 2>&1\n\
-         git worktree remove ~/{project}-{branch} >/dev/null 2>&1\n\
-         git branch -D -q -- {branch} >/dev/null 2>&1\n\
          if [ \"$(git symbolic-ref -q --short HEAD)\" = $main ]; then git merge --ff-only -q refs/remotes/origin/$main >/dev/null 2>&1 || echo '{STALE}'; fi\n\
          exit 0"
     )
@@ -826,21 +896,42 @@ fn merged_note(machine: &str, project: &str, branch: &str, output: &str) -> Stri
 /// Accept of a worktree branch (PLAN-autopilot D6): `merge_script` on
 /// `machine`. Done only when origin's main has the branch. On a conflict the
 /// task goes back to its agent to rebase; on any other failure it stays in
-/// review with git's reason, and nothing changed.
-async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: &str, branch: &str) -> Reply {
+/// review with git's reason, and nothing changed. The script takes a while:
+/// its result is only for the review that the owner accepted, of the delivery
+/// at `at` (Board #267).
+async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: &str, branch: &str, at: u64) -> Reply {
     if !et_proto::board::session_ok(project) || !et_proto::board::session_ok(branch) {
         return Reply::Error { error: format!("#{id}: {project} / {branch}: not a safe repository or branch name") };
+    }
+    let Some(merging) = store.merging(id) else {
+        return Reply::Error { error: format!("#{id} is accepted already: {branch} is being merged now") };
+    };
+    let accepted =
+        |board: &Board| board.tasks.iter().any(|t| t.id == id && matches!(&t.status, Status::Review { at: since, .. } if *since == at));
+    let moved_on = |what: String| Reply::Error { error: format!("#{id} changed after you accepted it, so it is not done: {what}") };
+    // An Accept that came just before the first one's merge ended.
+    if !accepted(&*store.board.lock().await) {
+        return moved_on(format!("{branch} was not merged"));
     }
     let why = match exec_on(here, store, machine, &merge_script(id, project, branch), MERGE_TIMEOUT).await {
         Ok((Some(0), output)) => {
             let note = merged_note(machine, project, branch, &output);
-            return as_owner(here, store, id, Change::Done { note }).await.reply;
+            if let Some(out) = as_owner_if(here, store, id, Change::Done { note: note.clone() }, accepted).await {
+                return out.reply;
+            }
+            // Its agent reads there that main has the first part.
+            let text = format!("{note}. The task changed during the merge, so it is not done.");
+            as_owner(here, store, id, Change::Note { text }).await;
+            return moved_on(format!("{branch}, as it was then, is in origin's main"));
         }
         Ok((Some(CONFLICT), _)) => {
             let text = format!(
                 "Accepted, but {branch} and main change the same lines: rebase {branch} on main, fix the conflicts, run the checks again, push {branch}, and deliver again."
             );
-            let out = as_owner(here, store, id, Change::Revise { text }).await;
+            let Some(out) = as_owner_if(here, store, id, Change::Revise { text }, accepted).await else {
+                return moved_on(format!("{branch} was not merged: it and main change the same lines"));
+            };
+            drop(merging);
             return match out.action {
                 Some(action) => act(here, store, action, out.reply).await,
                 None => out.reply,
@@ -856,7 +947,9 @@ async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: 
     let text = format!(
         "Accept: etd does not see {branch} in origin's main. Fix it on {machine}, then Accept again (it sees what origin has). {why}"
     );
-    as_owner(here, store, id, Change::Note { text }).await;
+    if as_owner_if(here, store, id, Change::Note { text }, accepted).await.is_none() {
+        return moved_on(format!("etd does not see {branch} in origin's main ({why})"));
+    }
     Reply::Error { error: format!("#{id} stays in review: etd does not see {branch} in origin's main ({why})") }
 }
 
@@ -898,6 +991,7 @@ fn cleanup_script(id: u32, project: &str) -> String {
          for commit in $tip $head; do\n\
          git merge-base --is-ancestor $commit refs/remotes/origin/$main || kept \"origin's $main does not have its commit $(git rev-parse --short $commit)\"\n\
          done\n\
+         {} && kept 'its session task-{id} runs again'\n\
          if [ -e \"$tree\" ]; then why=$(git worktree remove --force \"$tree\" 2>&1) || kept \"git worktree remove said: $why\"\n\
          else git worktree prune; fi\n\
          if [ -n \"$tip\" ]; then\n\
@@ -905,6 +999,7 @@ fn cleanup_script(id: u32, project: &str) -> String {
          why=$(git branch -d -- task-{id} 2>&1) || kept \"the worktree is gone, but git branch -d said: $why\"\n\
          fi\n\
          echo \"{REMOVED} $(git rev-parse --short ${{tip:-$head}})\"",
+        runs_script(&format!("task-{id}")),
         runs_script(&format!("task-{id}"))
     )
 }
@@ -923,29 +1018,42 @@ fn cleanup_note(cleanup: &Cleanup, ran: anyhow::Result<(Option<i32>, String)>) -
             _ => return (None, true),
         },
         Ok((code, output)) => format!("{}: {output}", code.map_or("a signal".to_string(), |c| format!("exit {c}"))),
+        // The same words each time: the task has them once.
+        Err(e) if is_off(&e) => format!("{machine} is off or asleep; etd looks again when it is back"),
         Err(e) => format!("{e:#}"),
     };
     let why: String = why.trim().chars().take(1000).collect();
     (Some(format!("{place} stays: {why}")), false)
 }
 
-/// Removes a closed task's worktree if nothing is lost; the note says what happened.
+/// Removes a closed task's worktree if nothing is lost; the note says what
+/// happened. If the machine is off, it waits until that is back.
 async fn clean(here: &Here<'_>, store: &Store, cleanup: &Cleanup) {
     let Cleanup { id, machine, project } = cleanup;
+    // Reopened and started meanwhile, its agent waits for this.
+    let _tree = store.tree(*id).await;
     let closed = |board: &Board| board.tasks.iter().any(|t| t.id == *id && t.status.closed());
     if !closed(&*store.board.lock().await) {
         return; // reopened meanwhile
     }
     let ran = exec_on(here, store, machine, &cleanup_script(*id, project), MERGE_TIMEOUT).await;
+    let off = ran.as_ref().is_err_and(is_off);
     let (note, gone) = cleanup_note(cleanup, ran);
-    if gone {
-        let cleaned = |board: &mut Board| {
-            board.cleaned(cleanup);
+    let mut first = true;
+    if gone || off {
+        let told = |t: &Task| t.id == *id && t.notes.iter().any(|n| Some(&n.text) == note.as_ref());
+        let change = |board: &mut Board| {
+            if gone {
+                board.cleaned(cleanup);
+            } else {
+                board.cleanup_waits(cleanup);
+                first = !board.tasks.iter().any(told);
+            }
             true
         };
-        store.mutate_quietly(cleaned).await;
+        store.mutate_quietly(change).await;
     }
-    if let Some(text) = note {
+    if let Some(text) = note.filter(|_| first) {
         tracing::info!("#{id}: {text}");
         as_owner(here, store, *id, Change::Note { text }).await;
     }
@@ -1020,28 +1128,34 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
             store.changed.notify_one();
         }
         tried = again;
-        for action in ends.wakes.into_iter().chain(starts) {
-            match action {
-                Action::Wake { machine, session } => match run_on(&here, &store, &machine, &format!("etd hook wake {session}")).await {
-                    Ok(()) => tracing::info!("child agents: woke the parent {machine}/{session}"),
-                    // It reads the message at its next prompt.
-                    Err(e) => warn!("child agents: the parent {machine}/{session} was not woken: {e:#}"),
-                },
-                Action::End { machine, session } => match end(&here, &store, &machine, &session).await {
-                    Ok(()) => tracing::info!("autopilot: ended {machine}/{session} (it never reported)"),
-                    Err(e) => warn!("autopilot: {machine}/{session} was not ended: {e:#}"),
-                },
-                Action::Start { id, machine, session, resume } => {
-                    match start(&here, &store, id, &machine, &session, &resume, By::Autopilot).await {
-                        Ok(_) => tracing::info!("autopilot: #{id} started on {machine} ({session})"),
-                        Err(e) => warn!("autopilot: #{id}: {e}"),
-                    }
-                }
-                _ => {}
-            }
-        }
+        carry_out(&here, &store, ends.wakes.into_iter().chain(starts)).await;
         for cleanup in &cleanups {
             clean(&here, &store, cleanup).await;
+        }
+    }
+}
+
+/// The wakes, ends and starts that one round decided.
+async fn carry_out(here: &Here<'_>, store: &Store, actions: impl IntoIterator<Item = Action>) {
+    for action in actions {
+        match action {
+            // A parent whose child agent ended. Not woken: it reads the
+            // message at its next prompt, or when its machine is back.
+            Action::Wake { machine, session } => {
+                let (said, _) = wake(here, store, &machine, &session, config::now_secs()).await;
+                tracing::info!("child agents: the parent {machine}/{session}: {said}");
+            }
+            Action::End { machine, session } => match end(here, store, &machine, &session).await {
+                Ok(()) => tracing::info!("autopilot: ended {machine}/{session} (it never reported)"),
+                Err(e) => warn!("autopilot: {machine}/{session} was not ended: {e:#}"),
+            },
+            Action::Start { id, machine, session, resume } => {
+                match start(here, store, id, &machine, &session, &resume, By::Autopilot).await {
+                    Ok(_) => tracing::info!("autopilot: #{id} started on {machine} ({session})"),
+                    Err(e) => warn!("autopilot: #{id}: {e}"),
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1249,10 +1363,7 @@ pub fn caller() -> Caller {
     }
     let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let claude_session = var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
-    let session = var("MM_SESSION").unwrap_or_else(|| match claude_session.get(..8) {
-        Some(short) => format!("claude-{short}"),
-        None => "claude".into(),
-    });
+    let session = var("MM_SESSION").unwrap_or_else(|| et_proto::board::outside_name(&claude_session));
     Caller::Agent { session, claude_session, project, cwd: cwd.display().to_string() }
 }
 
@@ -1698,10 +1809,10 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
     if let Some(repo) = &repo {
         println!("{}", update(repo).await);
     }
-    let dir = match (&repo, task.branch.is_empty()) {
-        (Some(repo), false) => worktree(repo, &task.branch)?,
-        (Some(repo), true) => repo.clone(),
-        (None, _) => home,
+    let (dir, old) = match (&repo, task.branch.is_empty()) {
+        (Some(repo), false) => worktree(repo, &task.branch).await?,
+        (Some(repo), true) => (repo.clone(), None),
+        (None, _) => (home, None),
     };
     if repo.is_some() {
         if let Some(config) = claude_config() {
@@ -1719,13 +1830,20 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
         }
         Some(_) => vec![],
     };
-    let prompt = match resume {
+    let mut prompt = match resume {
         Some(_) => format!(
             "The owner asked for a revision of Board task #{id} (their message is in this session's context, and in `etd task show {id}`). \
              Make it, then deliver again with `etd task deliver {id} -m \"…\"`."
         ),
         None => first_prompt(&task, &with),
     };
+    if let Some(why) = old {
+        println!("{}: origin was not fetched ({why})", dir.display());
+        prompt.push_str(&format!(
+            "\n\netd could not fetch origin ({why}), so this worktree can start from an old main: before you change anything, \
+             `git fetch origin && git rebase origin/main`."
+        ));
+    }
     println!("#{id} {}: claude in {}", task.title, dir.display());
     let mut claude = std::process::Command::new("claude");
     if let Some(session) = resume {
@@ -1885,24 +2003,31 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// refuses a pull that is not a fast-forward or that touches changed files.
 /// Returns a line that says what it did.
 pub(crate) async fn update(repo: &Path) -> String {
-    let pull = tokio::process::Command::new("git")
+    match remote_git(repo, &["pull", "--ff-only", "--quiet"]).await {
+        Ok(()) => format!("{}: up to date with its remote", repo.display()),
+        Err(why) => format!("{}: not updated ({why})", repo.display()),
+    }
+}
+
+/// `git <args>` in `repo`, which asks its remote; else why it failed.
+async fn remote_git(repo: &Path, args: &[&str]) -> Result<(), String> {
+    let git = tokio::process::Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["pull", "--ff-only", "--quiet"])
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
-    let name = repo.display();
-    match tokio::time::timeout(UPDATE_TIMEOUT, pull).await {
-        Ok(Ok(out)) if out.status.success() => format!("{name}: up to date with its remote"),
+    match tokio::time::timeout(UPDATE_TIMEOUT, git).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
         Ok(Ok(out)) => {
             let why = String::from_utf8_lossy(&out.stderr);
-            format!("{name}: not updated ({})", why.lines().last().unwrap_or("git pull failed").trim())
+            Err(why.lines().last().map_or(format!("git {} failed", args[0]), |line| line.trim().to_string()))
         }
-        Ok(Err(e)) => format!("{name}: not updated (git: {e})"),
-        Err(_) => format!("{name}: not updated (git pull took more than 60 s)"),
+        Ok(Err(e)) => Err(format!("git: {e}")),
+        Err(_) => Err(format!("git {} took more than {} s", args[0], UPDATE_TIMEOUT.as_secs())),
     }
 }
 
@@ -1910,13 +2035,16 @@ pub(crate) async fn update(repo: &Path) -> String {
 /// starts from origin's main, not from the checkout's HEAD: a worktree is for
 /// a checkout where another agent works (D6), and that agent's commits that
 /// are not pushed yet would go into this branch, then into main at Accept.
-/// Without an origin it starts from HEAD.
-fn worktree(repo: &Path, branch: &str) -> anyhow::Result<PathBuf> {
+/// Without an origin it starts from HEAD. Origin is fetched first (`update`
+/// pulls the checkout's own branch, which can fail or have another remote);
+/// if that fails, the answer also says why the start can be an old one.
+async fn worktree(repo: &Path, branch: &str) -> anyhow::Result<(PathBuf, Option<String>)> {
     let name = repo.file_name().context("a repository folder")?.to_string_lossy().into_owned();
     let dir = repo.with_file_name(format!("{name}-{branch}"));
     if dir.join(".git").exists() {
-        return Ok(dir);
+        return Ok((dir, None));
     }
+    let mut old = None;
     let git = || {
         let mut git = std::process::Command::new("git");
         git.arg("-C").arg(repo);
@@ -1931,6 +2059,9 @@ fn worktree(repo: &Path, branch: &str) -> anyhow::Result<PathBuf> {
     } else {
         // No upstream: a plain `git push` there must not aim at main.
         add.args(["--no-track", "-b", branch]).arg(&dir);
+        if git().args(["remote", "get-url", "origin"]).output()?.status.success() {
+            old = remote_git(repo, &["fetch", "--quiet", "origin"]).await.err();
+        }
         for start in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
             if has(start)? {
                 add.arg(start);
@@ -1942,7 +2073,7 @@ fn worktree(repo: &Path, branch: &str) -> anyhow::Result<PathBuf> {
     if !out.status.success() {
         bail!("git worktree add {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(dir)
+    Ok((dir, old))
 }
 
 pub(crate) fn ago(at: u64) -> String {
@@ -2577,6 +2708,243 @@ mod tests {
         assert!(matches!(ask(Op::Pending { id: 2 }, false).await, Reply::Changed { task } if task.status.word() == "done"));
     }
 
+    /// The Board's machine `hub`, whose home, programs and data are in `dir`.
+    /// `laptop` is in its network and is off.
+    struct Hub {
+        dir: tempfile::TempDir,
+        paths: Paths,
+        store: Arc<Store>,
+        endpoint: Endpoint,
+        connections: Connections,
+    }
+
+    impl Hub {
+        async fn new() -> Hub {
+            let dir = tempfile::tempdir().unwrap();
+            let (paths, _) = board_file(dir.path());
+            let store = store(&paths);
+            let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+            network::ensure(&paths, endpoint.id(), "hub").unwrap();
+            let laptop = iroh::SecretKey::from_bytes(&[7; 32]).public();
+            network::admit(&paths, endpoint.id(), laptop, "laptop", Kind::Machine).unwrap();
+            let mut env: crate::tmux::Env = std::env::vars().collect();
+            env.insert("HOME".into(), dir.path().to_str().unwrap().into());
+            env.insert("PATH".into(), format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap()));
+            for who in ["AUTHOR", "COMMITTER"] {
+                env.insert(format!("GIT_{who}_NAME"), "t".into());
+                env.insert(format!("GIT_{who}_EMAIL"), "t@t".into());
+            }
+            store.env.set(env).unwrap();
+            std::fs::create_dir(dir.path().join("bin")).unwrap();
+            let hub = Hub { dir, paths, store, endpoint, connections: Connections::default() };
+            // No session runs, and none starts.
+            hub.script("mm", &format!("echo \"$*\" >> {}; [ \"$1\" != new ]", hub.at("mm.log").display()));
+            hub
+        }
+
+        fn at(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn script(&self, name: &str, body: &str) {
+            crate::testing::script(&self.at("bin"), name, body);
+        }
+
+        fn here(&self) -> Here<'_> {
+            Here { endpoint: &self.endpoint, paths: &self.paths, connections: &self.connections, own: "hub" }
+        }
+
+        /// `~/etd`, a clone of `origin` with one commit, and its worktree and
+        /// branch `task-1`, which has one more.
+        fn repository(&self) {
+            let (origin, repo, tree) = (self.at("origin"), self.at("etd"), self.at("etd-task-1"));
+            std::fs::create_dir(&origin).unwrap();
+            git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+            git(self.dir.path(), &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+            git(&repo, &["worktree", "add", "-q", "-b", "task-1", tree.to_str().unwrap()]);
+            git(&tree, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        }
+
+        /// From now on `git … <word> …` touches `<word>.at` and waits for `<word>.go`.
+        fn hold_git(&self, word: &str) {
+            let real = std::env::split_paths(&std::env::var("PATH").unwrap()).map(|d| d.join("git")).find(|g| g.exists()).unwrap();
+            let (at, go) = (self.at(&format!("{word}.at")), self.at(&format!("{word}.go")));
+            let hold = format!("touch {}; while [ ! -e {} ]; do sleep 0.05; done", at.display(), go.display());
+            self.script("git", &format!("case \" $* \" in *' {word} '*) {hold};; esac\nexec {} \"$@\"", real.display()));
+        }
+
+        async fn held(&self, word: &str) {
+            for _ in 0..1000 {
+                if self.at(&format!("{word}.at")).exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            panic!("git {word} did not run");
+        }
+
+        fn go(&self, word: &str) {
+            std::fs::write(self.at(&format!("{word}.go")), "").unwrap();
+        }
+
+        /// The owner in the app asks it.
+        async fn ask(&self, op: Op) -> Reply {
+            gate(&self.here(), Ask { by: owner(), op }, "hub", true).await
+        }
+
+        async fn change(&self, id: u32, change: Change) -> Reply {
+            self.ask(Op::Change { id, change }).await
+        }
+
+        /// Task #1 of `~/etd`, delivered from `machine/task-1` on its branch.
+        async fn delivered(&self, machine: &str) {
+            let mut board = self.store.board.lock().await;
+            let task = NewTask {
+                title: "one".into(),
+                body: String::new(),
+                project: Some("etd".into()),
+                for_: Some(Who::Anyone),
+                after: vec![],
+                refs: vec![],
+                needs: vec![],
+                anyway: false,
+            };
+            board.apply(Ask { by: owner(), op: Op::Add { task } }, "hub", 1);
+            board.tasks[0].branch = "task-1".into();
+            let worker =
+                Caller::Agent { session: "task-1".into(), claude_session: "abc-1".into(), project: "etd".into(), cwd: String::new() };
+            for change in [Change::Claim, Change::Deliver { note: "two".into() }] {
+                board.apply(Ask { by: worker.clone(), op: Op::Change { id: 1, change } }, machine, config::now_secs());
+            }
+            assert_eq!(board.tasks[0].status.word(), "review");
+        }
+
+        async fn task(&self) -> Task {
+            self.store.board.lock().await.tasks[0].clone()
+        }
+    }
+
+    /// Board #267: Accept's merge takes a while. What the owner does to the
+    /// task meanwhile holds, and a second tap merges nothing twice.
+    #[tokio::test]
+    async fn merge_does_not_close_task_revised_mid_merge() {
+        let hub = Hub::new().await;
+        hub.repository();
+        hub.delivered("hub").await;
+        hub.hold_git("push");
+        let meanwhile = async {
+            hub.held("push").await;
+            let Reply::Error { error } = hub.change(1, Change::Accept).await else { panic!("merged twice") };
+            assert!(error.contains("is being merged now"), "{error}");
+            // Its agent reads it at its next stop: it is working, says its last report.
+            hub.store.board.lock().await.agents.get_mut("hub/task-1").unwrap().state = "working".into();
+            let Reply::Changed { task } = hub.change(1, Change::Revise { text: "and the docs".into() }).await else { panic!() };
+            assert_eq!(task.status.word(), "doing");
+            hub.go("push");
+        };
+        let (accepted, ()) = tokio::join!(hub.change(1, Change::Accept), meanwhile);
+        let Reply::Error { error } = accepted else { panic!("{accepted:?}") };
+        assert!(error.contains("changed after you accepted it"), "{error}");
+        let task = hub.task().await;
+        assert_eq!(task.status.word(), "doing", "{:?}", task.notes);
+        assert!(task.notes.last().unwrap().text.contains("is in origin's main"), "its agent reads that: {:?}", task.notes);
+        assert!(hub.at("etd-task-1").exists(), "its agent works there");
+
+        // Delivered again: this Accept is for that.
+        let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-1".into(), project: "etd".into(), cwd: String::new() };
+        let deliver = Op::Change { id: 1, change: Change::Deliver { note: "docs".into() } };
+        gate(&hub.here(), Ask { by: worker, op: deliver }, "hub", false).await;
+        assert!(matches!(hub.change(1, Change::Accept).await, Reply::Changed { task } if task.status.word() == "done"));
+        // Then the dispatcher removes the worktree and the branch.
+        let round = round(&hub.store, config::now_secs()).await.unwrap();
+        clean(&hub.here(), &hub.store, &round.cleanups[0]).await;
+        assert!(!hub.at("etd-task-1").exists(), "{:?}", hub.task().await.notes);
+        assert!(hub.task().await.trees.is_empty());
+    }
+
+    /// Board #267: reopened and started while its worktree is removed, the
+    /// task's agent starts after that, and not in a folder that goes away.
+    #[tokio::test]
+    async fn a_start_waits_for_the_removal_of_its_worktree() {
+        let hub = Hub::new().await;
+        hub.repository();
+        hub.delivered("hub").await;
+        git(&hub.at("etd-task-1"), &["push", "-q", "origin", "HEAD:main"]);
+        hub.change(1, Change::Done { note: String::new() }).await;
+        let round = round(&hub.store, config::now_secs()).await.unwrap();
+        hub.hold_git("fetch");
+        let new = || std::fs::read_to_string(hub.at("mm.log")).unwrap_or_default().contains("new ");
+        let meanwhile = async {
+            hub.held("fetch").await;
+            hub.change(1, Change::Reopen).await;
+            let go = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(!new(), "the worktree is not removed yet");
+                hub.go("fetch");
+            };
+            tokio::join!(hub.ask(Op::Start { id: 1, on: "hub".into(), with: vec![] }), go);
+            assert!(new() && !hub.at("etd-task-1").exists());
+        };
+        let here = hub.here();
+        tokio::join!(clean(&here, &hub.store, &round.cleanups[0]), meanwhile);
+    }
+
+    /// Board #267: a worktree on a machine that is off is removed when that
+    /// machine is back, and the task says once that it waits.
+    #[tokio::test]
+    async fn cleanup_retries_after_machine_was_off() {
+        let hub = Hub::new().await;
+        hub.delivered("laptop").await;
+        hub.change(1, Change::Done { note: String::new() }).await;
+        let mut now = config::now_secs();
+        let notes = hub.task().await.notes.len();
+        for _ in 0..2 {
+            came_back(&hub.store, "laptop").await;
+            let cleanups = round(&hub.store, now).await.unwrap().cleanups;
+            assert_eq!(cleanups.len(), 1);
+            clean(&hub.here(), &hub.store, &cleanups[0]).await;
+            let task = hub.task().await;
+            assert_eq!((task.notes.len(), task.trees[0].off), (notes + 1, true), "{:?}", task.notes);
+            assert!(task.notes.last().unwrap().text.ends_with("stays: laptop is off or asleep; etd looks again when it is back"));
+            assert_eq!(round(&hub.store, now + 1).await.unwrap().cleanups, [], "not before it is back");
+            // Long enough after that: its next request is a reason to look again.
+            now += 3600;
+            hub.store.board.lock().await.tasks[0].trees[0].tried = Some(1);
+        }
+    }
+
+    /// Board #267: what an agent on a machine that is off should read wakes
+    /// it when that machine is back: its child's end, and a revision, whose
+    /// answer says so.
+    #[tokio::test]
+    async fn child_wake_queues_when_parent_machine_is_off() {
+        let hub = Hub::new().await;
+        hub.delivered("hub").await;
+        let parent = || Caller::Agent { session: "work".into(), claude_session: "p-1".into(), project: "etd".into(), cwd: String::new() };
+        let now = config::now_secs();
+        {
+            let mut board = hub.store.board.lock().await;
+            board.apply(Ask { by: parent(), op: Op::Seen { state: "done".into(), messages: false } }, "laptop", now);
+            let by = Who::Agent("laptop/work".into());
+            let parent = et_proto::children::Parent { by, task: None, ended: false, waited: 0, told: false };
+            board.tasks[0].parent = Some(parent);
+        }
+        let ends = round(&hub.store, now).await.unwrap().ends;
+        assert_eq!(ends.wakes.len(), 1);
+        carry_out(&hub.here(), &hub.store, ends.wakes).await;
+        let wake = Action::Wake { machine: "laptop".into(), session: "work".into() };
+        let back = hub.store.board.lock().await.back("laptop", now + 60);
+        assert_eq!(back.into_iter().map(|w| w.action).collect::<Vec<_>>(), [wake]);
+
+        let hub = Hub::new().await;
+        hub.delivered("laptop").await;
+        hub.store.board.lock().await.agents.get_mut("laptop/task-1").unwrap().state = "done".into();
+        let Reply::Changed { task } = hub.change(1, Change::Revise { text: "and the docs".into() }).await else { panic!() };
+        assert!(task.notes.last().unwrap().text.contains("laptop/task-1 is woken when it is back"), "{:?}", task.notes);
+    }
+
     /// Board #220: a failed start opens the tasks it was to do after its own.
     #[tokio::test]
     async fn a_failed_start_opens_its_other_tasks_too() {
@@ -2757,7 +3125,7 @@ mod tests {
         };
         commit(&clone, "a.txt");
         // No origin's main yet: from HEAD.
-        assert!(worktree(&clone, "task-1").unwrap().join("a.txt").exists());
+        assert!(worktree(&clone, "task-1").await.unwrap().0.join("a.txt").exists());
         git(&clone, &["push", "-q", "origin", "HEAD:main"]);
         git(&clone, &["branch", "-q", "--set-upstream-to=origin/main"]);
         // Origin moves on; the agent in the checkout has a commit it did not push.
@@ -2765,17 +3133,21 @@ mod tests {
         commit(&other, "landed.txt");
         git(&other, &["push", "-q", "origin", "HEAD:main"]);
         commit(&clone, "not-pushed.txt");
-        let said = update(&clone).await;
-        assert!(said.contains("not updated"), "{said}");
-        let tree = worktree(&clone, "task-2").unwrap();
+        // Its origin/main is old (`update` failed, Board #267).
+        let (tree, old) = worktree(&clone, "task-2").await.unwrap();
+        assert_eq!(old, None);
         assert!(tree.join("landed.txt").exists(), "it has origin's main");
         assert!(!tree.join("not-pushed.txt").exists(), "not the other agent's commit");
         let upstream = std::process::Command::new("git").arg("-C").arg(&tree).args(["rev-parse", "--abbrev-ref", "@{u}"]).output().unwrap();
         assert!(!upstream.status.success(), "a plain push must not aim at main");
         // Asked for again (a revision): the same worktree, with its work.
         commit(&tree, "work.txt");
-        assert_eq!(worktree(&clone, "task-2").unwrap(), tree);
+        assert_eq!(worktree(&clone, "task-2").await.unwrap(), (tree.clone(), None));
         assert!(tree.join("work.txt").exists());
+        // Origin does not answer: from the main it knows, and it says so.
+        git(&clone, &["remote", "set-url", "origin", dir.path().join("nowhere").to_str().unwrap()]);
+        let (tree, old) = worktree(&clone, "task-3").await.unwrap();
+        assert!(tree.join("landed.txt").exists() && old.is_some(), "{old:?}");
     }
 
     /// Accept's script on real repositories: done only when origin's main
@@ -2844,8 +3216,7 @@ mod tests {
         assert_eq!(note, format!("accepted; task-1 ({}) is in origin's main: gmktec read it back from origin after the push", &tip[..7]));
         assert_eq!(commit(&origin, "main").as_deref(), Some(tip.as_str()));
         assert_eq!(commit(&origin, "task-1"), None, "the remote's branch is gone");
-        assert_eq!(commit(&repo, "task-1"), None);
-        assert!(!home.join("etd-task-1").exists(), "the worktree is gone");
+        assert!(home.join("etd-task-1").exists() && commit(&repo, "task-1").is_some(), "the worktree goes once it is done (`clean`)");
         assert_eq!(commit(&repo, "main"), commit(&origin, "main"), "the checkout moved up");
 
         // Main has moved on, other lines: a merge commit on origin.
@@ -2857,6 +3228,26 @@ mod tests {
         assert!(has(&origin, &tip) && has(&origin, &theirs), "origin's main has both");
         assert_eq!(commit(&origin, "main^2").as_deref(), Some(tip.as_str()));
         assert_eq!(commit(&repo, "main"), commit(&origin, "main"));
+
+        // Another push comes between the fetch and the push (Board #267):
+        // once more, from the new main.
+        work("task-6", "g.txt", "g\n");
+        commit_file(&other, "h.txt", "h\n");
+        let hook = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hook).unwrap();
+        let first = home.join("first");
+        let body = format!(
+            "[ -e {0} ] && exit 0\ntouch {0}\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX\n\
+             git -C {1} pull -q --rebase origin main && git -C {1} push -q origin HEAD:main",
+            first.display(),
+            other.display()
+        );
+        crate::testing::script(&hook, "pre-push", &body);
+        let tip = commit(&repo, "task-6").unwrap();
+        let (code, output) = accept(6, "task-6").await;
+        assert_eq!(code, Some(0), "{output}");
+        assert!(first.exists() && has(&origin, &tip) && has(&origin, &commit(&other, "HEAD").unwrap()), "origin's main has both");
+        std::fs::remove_file(hook.join("pre-push")).unwrap();
 
         // Main changed the same lines: back to the agent, nothing changed.
         work("task-3", "a.txt", "mine\n");

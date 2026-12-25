@@ -128,12 +128,11 @@ async fn answer(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Lef
 }
 
 fn caller(event: &Event) -> Caller {
-    let session = std::env::var("MM_SESSION").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        match event.session_id.get(..8) {
-            Some(short) => format!("claude-{short}"),
-            None => "claude".into(),
-        }
-    });
+    let session = std::env::var("MM_SESSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| et_proto::board::outside_name(&event.session_id));
     let project = board::project_of(std::path::Path::new(&event.cwd));
     Caller::Agent { session, claude_session: event.session_id.clone(), project, cwd: event.cwd.clone() }
 }
@@ -1385,6 +1384,7 @@ mod tests {
             needs: vec![],
             parent: None,
             shell: String::new(),
+            resume: None,
         }
     }
 

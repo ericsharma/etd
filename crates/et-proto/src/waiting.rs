@@ -5,10 +5,14 @@
 //! again, and the owner gets one push (`expire_waits`).
 use serde::{Deserialize, Serialize};
 
-use crate::board::{Action, Board, Note, Push, Status, Task, Who, WAKEABLE};
+use crate::board::{Action, Board, Note, Push, Resume, Status, Task, Tree, Who, WAKEABLE};
 
 /// How long a start or a wake waits for its machine.
 pub const WAIT_MAX: u64 = 24 * 3600;
+
+/// How long after a cleanup that found its machine off the next one may be
+/// tried: a machine can ask and still not answer.
+const CLEAN_AGAIN: u64 = 5 * 60;
 
 /// A wake for an agent on a machine that is off. Its message is on the Board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +38,11 @@ pub struct Waited {
 
 fn fresh(since: u64, now: u64) -> bool {
     now.saturating_sub(since) < WAIT_MAX
+}
+
+/// The cleanup of `tree` waits for `machine`, and may be tried now.
+fn clean_again(tree: &Tree, machine: &str, now: u64) -> bool {
+    tree.off && tree.machine == machine && tree.tried.is_none_or(|at| now.saturating_sub(at) >= CLEAN_AGAIN)
 }
 
 impl Board {
@@ -68,16 +77,23 @@ impl Board {
     }
 
     /// Something waits for `machine`.
-    pub fn waits_for(&self, machine: &str) -> bool {
+    pub fn waits_for(&self, machine: &str, now: u64) -> bool {
         self.wakes.iter().any(|w| w.machine == machine)
-            || self.tasks.iter().any(|t| matches!(&t.status, Status::Waiting { machine: m, .. } if m == machine))
+            || self.tasks.iter().any(|t| match &t.status {
+                Status::Waiting { machine: m, .. } => m == machine,
+                status => status.closed() && t.trees.iter().any(|tree| clean_again(tree, machine, now)),
+            })
     }
 
     /// `machine` is back: what waited for it, to do now. Its tasks are
     /// starting, so a second report at the same time finds nothing. A wake
     /// goes only to an agent still at its prompt with an unread message.
+    /// Worktrees to remove there are in the next `cleanups`.
     pub fn back(&mut self, machine: &str, now: u64) -> Vec<Waited> {
         let mut out = vec![];
+        for tree in self.tasks.iter_mut().flat_map(|t| &mut t.trees).filter(|t| clean_again(t, machine, now)) {
+            (tree.tried, tree.off) = (None, false);
+        }
         for task in &mut self.tasks {
             let Status::Waiting { machine: on, session, since, resume } = &task.status else { continue };
             if on != machine || !fresh(*since, now) {
@@ -108,16 +124,17 @@ impl Board {
         out
     }
 
-    /// Ends what waited for `WAIT_MAX`: a task is open again, a message stays
-    /// unread. One push for each. The Board changed if there is a push, or
+    /// Ends what waited for `WAIT_MAX`: a task is open again (a revision keeps
+    /// its Claude session for the next start there), a message stays unread. One push for each. The Board changed if there is a push, or
     /// if `wakes` got shorter.
     pub fn expire_waits(&mut self, now: u64) -> (Vec<Push>, bool) {
         let mut pushes = vec![];
         for task in &mut self.tasks {
-            let Status::Waiting { machine, since, .. } = &task.status else { continue };
+            let Status::Waiting { machine, since, resume, .. } = &task.status else { continue };
             if fresh(*since, now) {
                 continue;
             }
+            task.resume = (!resume.is_empty()).then(|| Resume { machine: machine.clone(), claude_session: resume.clone() });
             let text = format!("{machine} was off for 24 h: not started, open again");
             pushes.push(Push::new(&Who::You, format!("#{} {}: {text}", task.id, task.title), Some(task.id)));
             task.notes.push(Note::new(Who::You, now, text));
@@ -130,7 +147,7 @@ impl Board {
         for wake in over {
             let agent = wake.agent();
             if self.unread(&agent) {
-                let text = format!("{} was off for 24 h: {agent} was not woken; your message stays unread", wake.machine);
+                let text = format!("{} was off for 24 h: {agent} was not woken; its message stays unread", wake.machine);
                 pushes.push(Push::new(&Who::You, text, None));
             }
         }
@@ -197,7 +214,7 @@ mod tests {
         let mut board = waiting();
         let json = serde_json::to_value(&board.tasks[0].status).unwrap();
         assert_eq!(json, serde_json::json!({"state": "waiting", "machine": "laptop", "session": "task-1", "since": NOW}));
-        assert!(board.waits_for("laptop") && !board.waits_for("trigkey"));
+        assert!(board.waits_for("laptop", NOW) && !board.waits_for("trigkey", NOW));
         assert_eq!(board.back("trigkey", NOW + 50), [], "another machine's report");
         // Two reports together: the second finds nothing.
         assert_eq!(board.back("laptop", NOW + 60), [Waited { action: start_on("laptop"), since: NOW }]);
@@ -233,7 +250,7 @@ mod tests {
         // A start that is refused leaves the queue as it was.
         let mut board = waiting();
         assert_eq!(start(&mut board, "x; rm", NOW + 10), None);
-        assert!(board.waits_for("laptop"));
+        assert!(board.waits_for("laptop", NOW + 10));
         // Cancel.
         assert!(matches!(change(&mut board, you(), Change::Reopen, NOW + 20), Reply::Changed { .. }));
         assert_eq!((board.tasks[0].status.clone(), board.back("laptop", NOW + 30)), (Status::Open, vec![]));
@@ -253,6 +270,32 @@ mod tests {
         assert_eq!(pushes[0].body, "#1 Board tab: laptop was off for 24 h: not started, open again");
         assert_eq!(board.tasks[0].status, Status::Open);
         assert_eq!(board.expire_waits(NOW + WAIT_MAX + 1), (vec![], false));
+    }
+
+    /// Board #267: a revision that waited too long still knows its Claude
+    /// session, on the machine that has the transcript.
+    #[test]
+    fn waiting_expiry_preserves_resume() {
+        let revised = || {
+            let mut board = waiting();
+            let Status::Waiting { resume, .. } = &mut board.tasks[0].status else { panic!() };
+            *resume = "abc-123".into();
+            board
+        };
+        let resumed = |action: Option<Action>| match action {
+            Some(Action::Start { resume, .. }) => resume,
+            other => panic!("{other:?}"),
+        };
+        // Started there again by the owner, before the day is over.
+        assert_eq!(resumed(start(&mut revised(), "laptop", NOW + 5)), "abc-123");
+        let mut board = revised();
+        board.expire_waits(NOW + WAIT_MAX);
+        assert_eq!(board.tasks[0].status, Status::Open);
+        assert_eq!(resumed(start(&mut board.clone(), "gmktec", NOW + WAIT_MAX + 1)), "", "gmktec has no transcript");
+        assert_eq!(resumed(start(&mut board, "laptop", NOW + WAIT_MAX + 1)), "abc-123");
+        // Used once: not for a start after someone else's work.
+        change(&mut board, you(), Change::Reopen, NOW + WAIT_MAX + 2);
+        assert_eq!(resumed(start(&mut board, "laptop", NOW + WAIT_MAX + 3)), "");
     }
 
     #[test]

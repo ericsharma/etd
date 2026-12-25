@@ -641,7 +641,7 @@ async fn autopilot_starts_delivers_and_merges() {
     assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake task-1");
 
     // Rebased (the conflict fixed) and delivered again: Accept merges it into
-    // origin's main, and removes the worktree.
+    // origin's main; then the dispatcher removes the worktree.
     git(&worktree, &["reset", "-q", "--hard", "main"]);
     std::fs::write(worktree.join("b.txt"), "b from main\nb\n").unwrap();
     git(&worktree, &["commit", "-q", "-am", "b"]);
@@ -651,6 +651,19 @@ async fn autopilot_starts_delivers_and_merges() {
     assert!(task.notes.last().unwrap().text.contains("is in origin's main: laptop read it back"), "{:?}", task.notes);
     assert_eq!(git(&origin, &["show", "main:b.txt"]), "b from main\nb\n");
     assert!(repo.join("b.txt").exists() && repo.join("c.txt").exists());
+    // The note about it, after the first `n` ones.
+    let removed = async |n: usize| {
+        for _ in 0..200 {
+            let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
+            if let Some(note) = task.notes.iter().skip(n).find(|note| note.text.starts_with("worktree ")) {
+                assert!(note.text.starts_with("worktree ~/proj-task-1 on laptop removed: origin's main has task-1 ("), "{}", note.text);
+                return task.notes.len();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the worktree is not removed");
+    };
+    let notes = removed(0).await;
     assert!(!worktree.exists(), "the worktree is removed");
     assert!(!git(&repo, &["branch"]).contains("task-1"), "the branch is deleted");
 
@@ -661,16 +674,7 @@ async fn autopilot_starts_delivers_and_merges() {
     app(&hub, &hub_paths, &hub_connections, change(et_proto::board::Change::Reopen)).await.unwrap();
     git(&repo, &["worktree", "add", "-q", "-b", "task-1", worktree.to_str().unwrap()]);
     app(&hub, &hub_paths, &hub_connections, change(et_proto::board::Change::Drop { note: String::new() })).await.unwrap();
-    let mut last = String::new();
-    for _ in 0..200 {
-        let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
-        last = task.notes.last().unwrap().text.clone();
-        if last.starts_with("worktree ") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(last.starts_with("worktree ~/proj-task-1 on laptop removed: origin's main has task-1 ("), "{last}");
+    removed(notes).await;
     assert!(!worktree.exists() && !git(&repo, &["branch"]).contains("task-1"));
 }
 
