@@ -1,5 +1,5 @@
 //! The iroh side: pair devices, accept paired devices, serve et/1 streams.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use et_proto::network::{Kind, Network, Signed};
 use et_proto::udp::UDP_ALPN;
-use et_proto::{read_frame, write_frame, ControlFrame, HostInfo, Request, Response, Target, TmuxStatus, ALPN};
+use et_proto::{read_frame, read_frame_max, write_frame, ControlFrame, HostInfo, Request, Response, Target, TmuxStatus, ALPN};
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::config::{self, Paths, Status};
@@ -29,7 +29,16 @@ const READ_CHUNK: usize = 64 * 1024;
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Time for an unpaired device to send its `Pair` request.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for a peer to take the answer to it.
+const PAIR_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest `Pair` or `Join` frame: a secret and a name.
+const PAIR_FRAME: usize = 4 * 1024;
+/// Peers that are not members, connected at once; more are closed.
+const PAIR_AT_ONCE: usize = 16;
+/// `Pair`/`Join` tries within `PAIR_WINDOW`: of one peer, and of all (a peer
+/// makes itself a new id for nothing).
 const PAIR_TRIES: usize = 5;
+const PAIR_TRIES_ALL: usize = 60;
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 
 /// How often the network document goes to the other machines even when
@@ -47,8 +56,10 @@ pub struct State {
     endpoint: OnceLock<Endpoint>,
     /// Open connections of members, for revokes and `etd status`.
     live: Mutex<HashMap<EndpointId, (String, Vec<Connection>)>>,
-    /// Recent `Pair`/`Join` tries, per device.
-    tries: Mutex<HashMap<EndpointId, Vec<Instant>>>,
+    /// Recent `Pair`/`Join` tries.
+    tries: Mutex<Tries>,
+    /// One permit for each connected peer that is not a member (yet).
+    strangers: Semaphore,
     /// The push command (`$ETD_NOTIFY_COMMAND`), if this machine sends pushes.
     notify: OnceLock<String>,
     /// Until when (Unix seconds) each device said the app is open.
@@ -75,6 +86,25 @@ pub struct State {
     answered: crate::answer::Answered,
 }
 
+/// The `Pair`/`Join` tries of the last `PAIR_WINDOW`, oldest first: at most
+/// `PAIR_TRIES_ALL`, from however many ids.
+#[derive(Debug, Default)]
+struct Tries(VecDeque<(Instant, EndpointId)>);
+
+impl Tries {
+    /// Whether `id` may try now; if so, the try counts.
+    fn may(&mut self, id: EndpointId, now: Instant) -> bool {
+        while self.0.front().is_some_and(|(at, _)| now.duration_since(*at) >= PAIR_WINDOW) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= PAIR_TRIES_ALL || self.0.iter().filter(|(_, by)| *by == id).count() >= PAIR_TRIES {
+            return false;
+        }
+        self.0.push_back((now, id));
+        true
+    }
+}
+
 /// The longest a single `Foreground` holds pushes back.
 const FOREGROUND_MAX: u64 = 120;
 
@@ -88,6 +118,7 @@ impl State {
             endpoint: OnceLock::new(),
             live: Mutex::default(),
             tries: Mutex::default(),
+            strangers: Semaphore::new(PAIR_AT_ONCE),
             notify: OnceLock::new(),
             foreground: Mutex::default(),
             connections,
@@ -235,18 +266,6 @@ impl State {
                 live.remove(&id);
             }
         }
-    }
-
-    /// False after `PAIR_TRIES` tries within `PAIR_WINDOW`.
-    fn may_try_pairing(&self, id: EndpointId) -> bool {
-        let mut tries = self.tries.lock().unwrap();
-        let list = tries.entry(id).or_default();
-        list.retain(|t| t.elapsed() < PAIR_WINDOW);
-        if list.len() >= PAIR_TRIES {
-            return false;
-        }
-        list.push(Instant::now());
-        true
     }
 
     /// Closes connections of members that are no longer in the network, or
@@ -581,12 +600,18 @@ fn kind_word(kind: Kind) -> &'static str {
 
 /// Not a member: the first stream must be `Join` (or `Pair`, a device's join)
 /// with a valid invite secret. Returns the new member's name and kind;
-/// otherwise the connection is closed.
+/// otherwise the connection is closed. Anyone can get this far, so all of it
+/// is bounded: how many at once, the frame's size, the time, and the tries.
 async fn admission(state: &State, conn: &Connection) -> Option<(String, Kind)> {
     let id = conn.remote_id();
+    let Ok(_permit) = state.strangers.try_acquire() else {
+        debug!("refused {}: {PAIR_AT_ONCE} unpaired peers are connected", id.fmt_short());
+        conn.close(1u32.into(), b"busy; try again");
+        return None;
+    };
     let first = tokio::time::timeout(PAIR_TIMEOUT, async {
         let (send, mut recv) = conn.accept_bi().await.ok()?;
-        let request = read_frame::<Request>(&mut recv).await.ok()??;
+        let request = read_frame_max::<Request>(&mut recv, PAIR_FRAME).await.ok()??;
         Some((send, request))
     })
     .await;
@@ -605,7 +630,7 @@ async fn admission(state: &State, conn: &Connection) -> Option<(String, Kind)> {
         }
     };
     let me = state.endpoint().id();
-    let reply = if !state.may_try_pairing(id) {
+    let reply = if !state.tries.lock().unwrap().may(id, Instant::now()) {
         Err("too many tries; wait a minute".to_string())
     } else {
         match pair::redeem(&state.paths, &secret) {
@@ -639,16 +664,21 @@ async fn admission(state: &State, conn: &Connection) -> Option<(String, Kind)> {
                 };
                 Response::Joined { network: signed, network_key }
             };
-            let _ = write_frame(&mut send, &response).await;
+            // A peer that does not read must not keep its permit.
+            let _ = tokio::time::timeout(PAIR_REPLY_TIMEOUT, write_frame(&mut send, &response)).await;
             let _ = send.finish();
             Some((name, kind))
         }
         Err(why) => {
             info!("pairing refused for {}: {why}", id.fmt_short());
-            let _ = write_frame(&mut send, &Response::Rejected(why)).await;
-            let _ = send.finish();
             // Give the reply time to arrive before the close.
-            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                write_frame(&mut send, &Response::Rejected(why)).await?;
+                send.finish()?;
+                send.stopped().await?;
+                anyhow::Ok(())
+            })
+            .await;
             conn.close(1u32.into(), b"pairing refused");
             None
         }
@@ -1224,5 +1254,28 @@ mod tests {
             assert!(!text.contains(S) && !text.contains("171") && !text.is_empty(), "{text}");
         }
         assert_eq!(request_summary(&Request::Ping), "Ping");
+    }
+
+    /// A new id costs a stranger nothing: neither the memory nor the tries
+    /// of all together grow with the number of ids.
+    #[test]
+    fn pairing_tries_are_bounded() {
+        let id = |n: u32| {
+            let mut seed = [1; 32];
+            seed[..4].copy_from_slice(&n.to_le_bytes());
+            SecretKey::from_bytes(&seed).public()
+        };
+        let start = Instant::now();
+        let mut tries = Tries::default();
+        for _ in 0..PAIR_TRIES {
+            assert!(tries.may(id(0), start));
+        }
+        assert!(!tries.may(id(0), start), "one peer");
+        let allowed = (1..=1500).filter(|n| tries.may(id(*n), start)).count();
+        assert_eq!(allowed, PAIR_TRIES_ALL - PAIR_TRIES, "all peers");
+        assert_eq!(tries.0.len(), PAIR_TRIES_ALL);
+        // The window passes: the old ones are gone, and the first peer may try.
+        assert!(tries.may(id(0), start + PAIR_WINDOW));
+        assert_eq!(tries.0.len(), 1);
     }
 }

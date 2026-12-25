@@ -63,7 +63,7 @@ Every dial also carries the relay URLs it knows:
 
 etd reads the peer's `EndpointId` from the connection and looks it up in the network.
 
-- Not a member: the first stream must be `Join` or `Pair` with a valid invite secret. Anything else closes the connection with the reason `not paired`. 5 tries per minute per peer.
+- Not a member: the first stream must be `Join` or `Pair` with a valid invite secret. Anything else closes the connection with the reason `not paired`. The frame may have at most 4 KiB. 5 tries per minute per peer, 60 for all peers together. At most 16 peers that are not members are connected at once; one more is closed with `busy; try again`.
 - Removed (`etd revoke` on any machine): every machine closes its open connections, with the reason `revoked`, within seconds of getting the document.
 - Managed (`etd manage <who>…` on a machine with the key; plans/003): the member reaches only managed members (`Network::may_reach`). A machine that is not managed answers a managed member's request with `Error`, except `Ping` and `Network`, and closes its UDP connections; its open connections close with the reason `revoked`. The others reach a managed member as before. A managed machine holds no network key: when the key changes, a machine with the key sends it `NetworkMoved { chain }` (the key changes, no secret) in place of `NetworkRotate`; it checks the chain from its own key, takes the last document, and deletes its old key. With no key it merges nothing: from a `NetworkUpdate` it keeps the newer document. It sends no document pushes, and its `hosts.toml` lists only managed machines. The owner's machines send it no notes, questions or Logbook transcripts, and ask it for no archive. Revoking a managed machine does not change the key. A managed device's app lists only the members it may reach.
 
@@ -146,7 +146,7 @@ Any request can get `Error(message)` instead.
 
 ### Joining (`Join`, `Pair`)
 
-`Join` redeems an invite secret for a member of `kind`. The invite's kind must match: a device invite cannot make a machine. A machine name must be unique in the network (manymux and `etd-ssh` address machines by name); a device with a taken name gets " 2", " 3"… `Joined` carries the signed document and, for a machine only, the network key. `Pair` is the app's form of `Join` with `kind: Device`; it answers `Paired`. The connection continues as a member.
+`Join` redeems an invite secret for a member of `kind`. The invite's kind must match: a device invite cannot make a machine. A machine name must be unique in the network (manymux and `etd-ssh` address machines by name); a device with a taken name gets " 2", " 3"… A name has at most 64 characters: a device's longer name is cut, a machine's is refused. `Joined` carries the signed document and, for a machine only, the network key. `Pair` is the app's form of `Join` with `kind: Device`; it answers `Paired`. The connection continues as a member.
 
 ### tmux (`Control`)
 

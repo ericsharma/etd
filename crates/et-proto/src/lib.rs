@@ -14,6 +14,7 @@ use anyhow::{bail, Context};
 use iroh::endpoint::{RecvStream, SendStream};
 use iroh::EndpointAddr;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub mod abilities;
 pub mod agents;
@@ -563,6 +564,12 @@ pub async fn write_frame<T: Serialize>(send: &mut SendStream, value: &T) -> anyh
 
 /// Reads one frame. `Ok(None)`: the stream finished cleanly before a frame.
 pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> anyhow::Result<Option<T>> {
+    read_frame_max(recv, MAX_FRAME).await
+}
+
+/// `read_frame` with a lower limit than `MAX_FRAME`: for a peer that is not
+/// known yet. A longer frame is refused at its length, before its body.
+pub async fn read_frame_max<T: DeserializeOwned>(recv: &mut RecvStream, max: usize) -> anyhow::Result<Option<T>> {
     let mut len = [0u8; 4];
     match recv.read_exact(&mut len).await {
         Ok(()) => {}
@@ -570,12 +577,29 @@ pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> anyhow::R
         Err(e) => return Err(e).context("read frame length"),
     }
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > max.min(MAX_FRAME) {
         bail!("frame too large: {len} bytes");
     }
-    let mut body = vec![0u8; len];
-    recv.read_exact(&mut body).await.context("read frame body")?;
+    let body = read_body(recv, len).await.context("read frame body")?;
     Ok(Some(postcard::from_bytes(&body).context("decode frame")?))
+}
+
+/// The first allocation for a frame's body.
+const BODY_START: usize = 64 * 1024;
+
+/// Reads `len` bytes. The buffer grows with what has arrived (at most twice
+/// that, from `BODY_START`): a peer that sends only a large length costs no
+/// large allocation.
+pub async fn read_body<R: AsyncRead + Unpin>(recv: &mut R, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while body.len() < len {
+        let have = body.len();
+        let next = len.min((2 * have).max(BODY_START));
+        body.reserve_exact(next - have);
+        body.resize(next, 0);
+        recv.read_exact(&mut body[have..]).await?;
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -589,6 +613,43 @@ mod tests {
         assert_eq!(u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize, bytes.len() - 4);
         let back: ControlFrame = postcard::from_bytes(&bytes[4..]).unwrap();
         assert_eq!(back, frame);
+    }
+
+    /// Gives out `sent` bytes and records the largest buffer it was asked to fill.
+    struct Peer {
+        sent: usize,
+        asked: usize,
+    }
+
+    impl AsyncRead for Peer {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.asked = self.asked.max(buf.remaining());
+            // Small pieces, as from the network; at `sent` the stream ends.
+            let n = self.sent.min(buf.remaining()).min(1200);
+            buf.put_slice(&[7; 1200][..n]);
+            self.sent -= n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A large length alone costs one small buffer, not `len` bytes.
+    #[tokio::test]
+    async fn a_body_is_allocated_as_it_arrives() {
+        let mut stalls = Peer { sent: 0, asked: 0 };
+        read_body(&mut stalls, MAX_FRAME).await.unwrap_err();
+        assert_eq!(stalls.asked, BODY_START);
+        let mut stops = Peer { sent: BODY_START + 1, asked: 0 };
+        read_body(&mut stops, MAX_FRAME).await.unwrap_err();
+        assert_eq!(stops.asked, BODY_START, "twice what arrived");
+        for len in [0, 1, BODY_START, BODY_START + 1, 1_000_000] {
+            let body = read_body(&mut Peer { sent: len, asked: 0 }, len).await.unwrap();
+            assert_eq!((body.len(), body.capacity()), (len, len));
+            assert!(body.iter().all(|b| *b == 7));
+        }
     }
 
     #[test]

@@ -116,10 +116,21 @@ pub fn set_own_relays(paths: &Paths, me: EndpointId, relays: &[RelayUrl]) -> any
     Ok(true)
 }
 
+/// The longest name of a member, in characters: every member keeps the names
+/// of all in its document.
+const MAX_NAME: usize = 64;
+
 /// A name for a new member: machines need a unique name (`etd-ssh` and
 /// manymux address them by it); a device with a taken name gets " 2", " 3"…
+/// A device's long name is cut; a machine must be given a shorter one.
 pub fn unique_name(network: &Network, wanted: &str, kind: Kind) -> anyhow::Result<String> {
-    let wanted = wanted.trim();
+    let mut wanted = wanted.trim();
+    if let Some((end, _)) = wanted.char_indices().nth(MAX_NAME) {
+        if kind == Kind::Machine {
+            bail!("a machine name may have at most {MAX_NAME} characters; give this machine another name (etd join --name …)");
+        }
+        wanted = wanted[..end].trim_end();
+    }
     let taken = |name: &str| network.members().any(|m| m.name == name);
     if wanted.is_empty() {
         bail!("a member needs a name");
@@ -610,6 +621,11 @@ mod tests {
         assert_eq!(signed.network.member(&p2).unwrap().name, "iPhone 2");
         let m = SecretKey::generate().public();
         assert!(admit(&paths, me, m, "trigkey", Kind::Machine).is_err(), "machine names are unique");
+        assert!(admit(&paths, me, m, &"m".repeat(MAX_NAME + 1), Kind::Machine).is_err(), "too long");
+        // A device's long name is cut, also inside another alphabet.
+        let p3 = SecretKey::generate().public();
+        let signed = admit(&paths, me, p3, &"é".repeat(5000), Kind::Device).unwrap();
+        assert_eq!(signed.network.member(&p3).unwrap().name, "é".repeat(MAX_NAME));
         assert!(revoke(&paths, me, "trigkey").is_err(), "not this machine");
         assert_eq!(revoke(&paths, me, "iPhone 2").unwrap().len(), 1);
         assert!(load(&paths).unwrap().unwrap().network.member(&p2).is_none());

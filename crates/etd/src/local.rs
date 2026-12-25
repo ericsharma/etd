@@ -53,8 +53,7 @@ pub async fn receive<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> an
     if len > MAX_FRAME {
         bail!("frame too large: {len} bytes");
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
+    let body = et_proto::read_body(r, len).await?;
     Ok(Some(postcard::from_bytes(&body)?))
 }
 

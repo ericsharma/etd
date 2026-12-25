@@ -355,3 +355,55 @@ async fn a_managed_machine_holds_no_key_and_reaches_only_managed_members() {
     network::revoke(&a.paths, a_id, "dads-mac").unwrap();
     assert_eq!(a.network().key, new_key);
 }
+
+/// Peers that are not members cost little (Board #239): a frame larger than
+/// a `Pair` is refused at its length, and only so many are connected at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_are_bounded() {
+    let book = MemoryLookup::new();
+    let a = Machine::start("trigkey", &book).await;
+    let member = phone(&book).await;
+    network::admit(&a.paths, a.endpoint.id(), member.id(), "iPhone", Kind::Device).unwrap();
+    let stranger = phone(&book).await;
+    let connect = || {
+        let (stranger, to) = (stranger.clone(), a.endpoint.id());
+        async move { stranger.connect(to, ALPN).await.unwrap() }
+    };
+    let closed = |conn: Connection| async move { tokio::time::timeout(Duration::from_secs(5), conn.closed()).await };
+
+    // The largest frame's length, and nothing after it: closed at once, not
+    // after the time to pair (10 s).
+    let conn = connect().await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(&(et_proto::MAX_FRAME as u32).to_be_bytes()).await.unwrap();
+    let why = closed(conn).await.expect("refused at its length");
+    assert!(format!("{why}").contains("not paired"), "{why}");
+
+    // Sixteen that say nothing: the next one is closed at once.
+    let mut silent = tokio::task::JoinSet::new();
+    (0..16).for_each(|_| _ = silent.spawn(connect()));
+    let silent = silent.join_all().await;
+    let why = closed(connect().await).await.expect("one too many");
+    assert!(format!("{why}").contains("busy"), "{why}");
+    // A member is served meanwhile.
+    let conn = member.connect(a.endpoint.id(), ALPN).await.unwrap();
+    assert!(matches!(call(&conn, Request::Ping).await.unwrap(), Response::Pong));
+
+    // They go: a phone can pair again.
+    for conn in &silent {
+        conn.close(0u32.into(), b"");
+    }
+    let secret = et_proto::Ticket::from_url(&a.invite(Kind::Device)).unwrap().secret;
+    let mut paired = false;
+    for _ in 0..50 {
+        let conn = connect().await;
+        // Closed as `busy` until the sixteen are gone.
+        if let Ok(reply) = call(&conn, Request::Pair { secret, device_name: "iPad".into() }).await {
+            assert!(matches!(reply, Response::Paired { .. }), "{reply:?}");
+            paired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(paired);
+}
