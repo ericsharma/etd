@@ -530,6 +530,7 @@ pub enum Op {
     /// The owner only: a standing approval (§3.2).
     Allow {
         project: String,
+        /// None or `anyone`: Autopilot takes no other tasks (Board #257).
         #[serde(default, rename = "for")]
         for_: Option<Who>,
         per_day: u32,
@@ -1295,15 +1296,18 @@ impl Board {
                 if project.is_empty() {
                     return Err("which project? (a repository folder name)".into());
                 }
+                if !project_ok(&project) {
+                    return Err(format!("{project}: a project is the name of a folder in the home directory, not a path"));
+                }
                 if per_day == 0 {
                     return Err("per_day must be at least 1".into());
                 }
                 if until.is_some_and(|u| u <= now) {
                     return Err("that end date has passed".into());
                 }
-                let for_ = for_.map(|w| self.resolve(w, me, now)).transpose()?;
-                if for_ == Some(Who::You) {
-                    return Err("tasks for you are yours, not Autopilot's".into());
+                // D5: a task for a named agent waits for it (`eligible`).
+                if for_.is_some_and(|w| w != Who::Anyone) {
+                    return Err("Autopilot takes only tasks for anyone: a standing approval has no --for".into());
                 }
                 let on: Vec<String> = on.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
                 if let Some(bad) = on.iter().find(|m| !session_ok(m)) {
@@ -1315,7 +1319,7 @@ impl Board {
                 self.autopilot.approvals.push(crate::autopilot::Approval {
                     id,
                     project,
-                    for_,
+                    for_: None,
                     per_day,
                     until,
                     created: now,

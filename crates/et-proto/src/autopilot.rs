@@ -88,7 +88,8 @@ fn is_false(b: &bool) -> bool {
 pub struct Approval {
     pub id: u32,
     pub project: String,
-    /// None: tasks for anyone.
+    /// None: tasks for anyone. Only one made before Board #257 has a name
+    /// here, and it matches no task.
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub for_: Option<Who>,
     pub per_day: u32,
@@ -1206,6 +1207,36 @@ mod tests {
         let (actions, _) = board.dispatch(NOW + START_GRACE);
         assert!(matches!(&board.tasks[1].status, Status::Blocked { why } if why.contains("did not start")));
         assert_eq!(actions, vec![Action::End { machine: "trigkey".into(), session: format!("task-{b}") }], "it must not wake up later");
+    }
+
+    /// Board #257: Autopilot takes only tasks for anyone (D5), so an approval
+    /// for one agent's tasks would never start any.
+    #[test]
+    fn allow_rejects_named_agent_for_and_invalid_project() {
+        let mut board = Board::default();
+        let allow = |board: &mut Board, project: &str, for_| {
+            let op = Op::Allow { project: project.into(), for_, per_day: 3, until: None, on: vec![] };
+            ask(board, you(), "trigkey", op, NOW).reply
+        };
+        for (project, for_, says) in [
+            ("etd", Some(Who::Agent("trigkey/etd".into())), "only tasks for anyone"),
+            ("etd", Some(Who::You), "only tasks for anyone"),
+            ("../etd", None, "not a path"),
+            ("src/etd", None, "not a path"),
+            ("..", None, "not a path"),
+            (" ", None, "which project?"),
+        ] {
+            let Reply::Error { error } = allow(&mut board, project, for_) else { panic!("{project:?} is allowed") };
+            assert!(error.contains(says), "{project:?}: {error}");
+        }
+        assert!(board.autopilot.approvals.is_empty());
+        // For anyone, said or not: the same approval, and it starts a task.
+        for for_ in [None, Some(Who::Anyone)] {
+            assert!(matches!(allow(&mut board, "etd", for_), Reply::Added { .. }));
+        }
+        assert!(board.autopilot.approvals.iter().all(|a| a.for_.is_none()));
+        let id = add(&mut board, "Fix it", "etd");
+        assert_eq!(board.eligible(NOW).iter().map(|t| t.id).collect::<Vec<_>>(), [id]);
     }
 
     /// Board #254: a revision reaches an agent at work at its next stop, and

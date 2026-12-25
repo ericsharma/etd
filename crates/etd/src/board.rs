@@ -1414,7 +1414,7 @@ pub const USAGE: &str = "\
   etd machines [--json]        one line for each machine: OS, CPU, cores, memory, Xcode, GPU,
                                Docker/Podman, Nix
   etd autopilot on|off         (you)
-  etd autopilot allow <project> [--per-day N] [--until YYYY-MM-DD] [--on m1,m2] [--for <agent>]
+  etd autopilot allow <project> [--per-day N] [--until YYYY-MM-DD] [--on m1,m2]
                                (you) a standing approval: tasks for anyone in <project> may run
                                on their own (default 3 a day, no end); --on: only on those
                                machines (a project that needs a Mac: --on mac-mini)
@@ -1455,6 +1455,10 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         ("autopilot" | "machines", []) => Op::Autopilot,
         ("autopilot", ["on"]) => Op::AutopilotSet { on: true },
         ("autopilot", ["off"]) => Op::AutopilotSet { on: false },
+        // Said here, before a push asks the owner to confirm it.
+        ("autopilot", ["allow", _]) if args.for_.as_ref().is_some_and(|w| *w != Who::Anyone) => {
+            bail!("Autopilot takes only tasks for anyone: a standing approval has no --for")
+        }
         ("autopilot", ["allow", project]) => Op::Allow {
             project: project.to_string(),
             for_: args.for_.clone(),
