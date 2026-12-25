@@ -42,8 +42,16 @@ fn write_with(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
         }
         fs::rename(&tmp, path)
     })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+    match &written {
+        Err(_) => drop(fs::remove_file(&tmp)),
+        // The new name too, else a power loss brings the old file back. The
+        // file is the new one by now, so a failure here is not the write's.
+        Ok(()) if sync => {
+            if let Some(dir) = path.parent() {
+                let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
+            }
+        }
+        Ok(()) => {}
     }
     written
 }

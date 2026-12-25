@@ -11,6 +11,7 @@
 //! takes an agent's machine from the connection.
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -89,9 +90,12 @@ impl BoardPush {
 struct Store {
     file: PathBuf,
     board: Mutex<Board>,
-    /// Why the saved Board could not be read: `board` is empty then, and is
-    /// not saved over the file (Board #149).
+    /// Why the saved Board could not be read, or whose it is: `board` is
+    /// empty then, and is not saved over the file (Board #149, #255).
     unread: StdMutex<Option<String>>,
+    /// Held while this etd has the Board: another one with the same data
+    /// folder would write over its changes.
+    lock: StdMutex<Option<config::FileLock>>,
     pushes: OnceLock<mpsc::UnboundedSender<BoardPush>>,
     /// Live Activity pushes (T6): only with `$ETD_ACTIVITY_COMMAND`.
     activities: OnceLock<mpsc::UnboundedSender<ActivityEvent>>,
@@ -111,32 +115,66 @@ fn store(paths: &Paths) -> Arc<Store> {
     static STORES: OnceLock<StdMutex<HashMap<PathBuf, Arc<Store>>>> = OnceLock::new();
     let file = paths.board();
     let mut stores = STORES.get_or_init(Default::default).lock().unwrap();
-    stores
-        .entry(file.clone())
-        .or_insert_with(|| {
-            let (board, unread) = match load(&file) {
-                Ok(board) => (board, None),
-                Err(e) => {
-                    warn!("board: {e:#}; nothing is saved until it can be read");
-                    (Board::default(), Some(format!("{e:#}")))
-                }
-            };
-            Arc::new(Store {
-                board: Mutex::new(board),
-                unread: StdMutex::new(unread),
-                file,
-                pushes: OnceLock::new(),
-                activities: OnceLock::new(),
-                env: OnceLock::new(),
-                changed: tokio::sync::Notify::new(),
-                syncs: OnceLock::new(),
-                back: StdMutex::default(),
-            })
-        })
-        .clone()
+    stores.entry(file.clone()).or_insert_with(|| Arc::new(Store::open(file))).clone()
 }
 
 impl Store {
+    fn open(file: PathBuf) -> Store {
+        let store = Store {
+            file,
+            board: Mutex::default(),
+            unread: StdMutex::default(),
+            lock: StdMutex::default(),
+            pushes: OnceLock::new(),
+            activities: OnceLock::new(),
+            env: OnceLock::new(),
+            changed: tokio::sync::Notify::new(),
+            syncs: OnceLock::new(),
+            back: StdMutex::default(),
+        };
+        match store.read() {
+            Ok(board) => Store { board: Mutex::new(board), ..store },
+            Err(e) => {
+                warn!("board: {e:#}; nothing is saved until it can be read");
+                Store { unread: StdMutex::new(Some(format!("{e:#}"))), ..store }
+            }
+        }
+    }
+
+    /// The saved Board, once this etd has the lock on it.
+    fn read(&self) -> anyhow::Result<Board> {
+        let mut lock = self.lock.lock().unwrap();
+        if lock.is_none() {
+            let taken = config::FileLock::try_take(&self.file)?;
+            *lock = Some(taken.with_context(|| format!("another etd has the Board ({})", self.file.display()))?);
+        }
+        load(&self.file)
+    }
+
+    /// Changes the Board and saves it, or does neither (Board #255): `change`
+    /// works on a copy, which takes the Board's place once it is in the file.
+    /// It returns its answer, and whether it changed the Board; if not,
+    /// nothing is saved. What it asks for outside the Board (a push, a start)
+    /// is done after this is `Ok`, and never on an error.
+    fn mutate<T>(&self, board: &mut Board, change: impl FnOnce(&mut Board) -> (T, bool)) -> anyhow::Result<T> {
+        let mut next = board.clone();
+        let (out, changed) = change(&mut next);
+        if changed {
+            self.write(&next).context("the Board was not saved")?;
+            *board = next;
+        }
+        Ok(out)
+    }
+
+    /// `mutate` for a change that nobody waits for: a failure goes to the
+    /// log. The dispatcher is not woken.
+    async fn mutate_quietly(&self, change: impl FnOnce(&mut Board) -> bool) {
+        let mut board = self.board.lock().await;
+        if let Err(e) = self.mutate(&mut board, |board| ((), change(board))) {
+            warn!("board: {e:#}");
+        }
+    }
+
     /// Saves `board`, unless the file holds one that was never read.
     fn write(&self, board: &Board) -> anyhow::Result<()> {
         if let Some(why) = &*self.unread.lock().unwrap() {
@@ -151,7 +189,7 @@ impl Store {
         if self.unread.lock().unwrap().is_none() {
             return Ok(());
         }
-        *board = load(&self.file)?;
+        *board = self.read()?;
         *self.unread.lock().unwrap() = None;
         warn!("board: {} is read now", self.file.display());
         Ok(())
@@ -173,12 +211,21 @@ fn load(file: &Path) -> anyhow::Result<Board> {
             board
         }
         Err(e) => {
-            let aside = file.with_extension(format!("json.bad-{}", config::now_secs()));
+            let aside = aside(file);
+            // Not moved: it is still the only copy, so nothing is saved over it.
+            std::fs::rename(file, &aside).with_context(|| {
+                format!("the Board does not parse ({e}), and {} cannot be moved to {}", file.display(), aside.display())
+            })?;
             warn!("board: {} does not parse ({e}); moved to {}", file.display(), aside.display());
-            let _ = std::fs::rename(file, &aside);
             Board::default()
         }
     })
+}
+
+/// Where a Board that does not parse goes: each to its own name.
+fn aside(file: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    file.with_extension(format!("json.bad-{}-{}-{}", config::now_secs(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
 fn write_atomic(path: &Path, board: &Board) -> anyhow::Result<()> {
@@ -195,25 +242,37 @@ pub fn set_activities(paths: &Paths, tx: mpsc::UnboundedSender<ActivityEvent>) {
     let _ = store(paths).activities.set(tx);
 }
 
-/// Sends the Live Activity pushes the Board now asks for, in order (the
-/// caller holds the lock). True if the Board changed.
-fn live(store: &Store, board: &mut Board, now: u64) -> bool {
-    let Some(tx) = store.activities.get() else { return false };
-    let events = board.live_events(now);
-    for event in &events {
-        let _ = tx.send(event.clone());
+/// The Live Activity pushes the Board now asks for: `send_live` sends them
+/// once the Board is saved. If there are any, the Board changed.
+fn live(store: &Store, board: &mut Board, now: u64) -> Vec<ActivityEvent> {
+    if store.activities.get().is_some() {
+        board.live_events(now)
+    } else {
+        vec![]
     }
-    !events.is_empty()
+}
+
+/// In order: the caller still holds the Board's lock.
+fn send_live(store: &Store, events: Vec<ActivityEvent>) {
+    if let Some(tx) = store.activities.get() {
+        for event in events {
+            let _ = tx.send(event);
+        }
+    }
 }
 
 /// Once a minute: ends the Live Activities of agents done for a while.
 pub async fn live_tick(paths: &Paths) {
     let store = store(paths);
     let mut board = store.board.lock().await;
-    if live(&store, &mut board, config::now_secs()) {
-        if let Err(e) = store.write(&board) {
-            warn!("board: not saved: {e:#}");
-        }
+    let saved = store.mutate(&mut board, |board| {
+        let events = live(&store, board, config::now_secs());
+        let changed = !events.is_empty();
+        (events, changed)
+    });
+    match saved {
+        Ok(events) => send_live(&store, events),
+        Err(e) => warn!("board: {e:#}"),
     }
 }
 
@@ -232,13 +291,6 @@ fn note(push: Push) -> BoardPush {
         category: push.category,
         confirm: push.confirm,
     }
-}
-
-/// Saves the Board; the dispatcher looks again.
-fn save(store: &Store, board: &Board) -> anyhow::Result<()> {
-    store.write(board)?;
-    store.changed.notify_one();
-    Ok(())
 }
 
 /// What `apply` needs to act outside the Board (T4).
@@ -268,16 +320,16 @@ async fn confirm(here: &Here<'_>, id: u32, yes: bool) -> Reply {
     let now = config::now_secs();
     let held = {
         let mut board = store.board.lock().await;
-        let before = board.confirms.clone();
-        let held = board.answer(id, yes, now);
-        if held.is_ok() {
-            if let Err(e) = save(&store, &board) {
-                // Not made: after a restart, a second Confirm would make it again.
-                board.confirms = before;
-                return Reply::Error { error: format!("the Board was not saved: {e:#}; nothing changed") };
-            }
+        let saved = store.mutate(&mut board, |board| {
+            let held = board.answer(id, yes, now);
+            let answered = held.is_ok();
+            (held, answered)
+        });
+        match saved {
+            Ok(held) => held,
+            // Not made: after a restart, a second Confirm would make it again.
+            Err(e) => return Reply::Error { error: format!("{e:#}; nothing changed") },
         }
-        held
     };
     match held {
         Err(error) => Reply::Error { error },
@@ -285,6 +337,7 @@ async fn confirm(here: &Here<'_>, id: u32, yes: bool) -> Reply {
         Ok(Some((ask, machine))) => {
             let reply = apply(here, ask, &machine, true).await;
             let mut board = store.board.lock().await;
+            // The change is made, saved here or not: the shell hears it.
             board.answered(id, reply.clone(), config::now_secs());
             if let Err(e) = store.write(&board) {
                 warn!("board: not saved: {e:#}");
@@ -302,15 +355,25 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
     let out = {
         let mut board = store.board.lock().await;
         let now = config::now_secs();
-        let mut out = board.request(ask, machine, app, now);
-        out.changed |= live(&store, &mut board, now);
-        if out.changed {
-            if let Err(e) = save(&store, &board) {
-                warn!("board: not saved: {e:#}");
-                return Reply::Error { error: format!("the Board was not saved: {e:#}") };
+        let saved = store.mutate(&mut board, |board| {
+            let out = board.request(ask, machine, app, now);
+            let events = live(&store, board, now);
+            let changed = out.changed || !events.is_empty();
+            ((out, events, changed), changed)
+        });
+        match saved {
+            Ok((out, events, changed)) => {
+                send_live(&store, events);
+                if changed {
+                    store.changed.notify_one(); // the dispatcher looks again
+                }
+                out
+            }
+            Err(e) => {
+                warn!("board: {e:#}");
+                return Reply::Error { error: format!("{e:#}") };
             }
         }
-        out
     };
     push_all(&store, out.pushes);
     match out.action {
@@ -335,16 +398,29 @@ fn push_all(store: &Store, pushes: Vec<Push>) {
     }
 }
 
-/// An owner's change made by etd itself (after a start or a merge).
+/// An owner's change made by etd itself (after a start or a merge). Not
+/// saved: not made, and the answer is that error.
 async fn as_owner(here: &Here<'_>, store: &Store, id: u32, change: Change) -> et_proto::board::Outcome {
-    let mut board = store.board.lock().await;
-    let out = by_owner(&mut board, here.own, id, change);
-    if let Err(e) = save(store, &board) {
-        warn!("board: not saved: {e:#}");
+    let saved = {
+        let mut board = store.board.lock().await;
+        store.mutate(&mut board, |board| {
+            let out = by_owner(board, here.own, id, change);
+            let changed = out.changed;
+            (out, changed)
+        })
+    };
+    match saved {
+        Ok(out) => {
+            store.changed.notify_one();
+            push_all(store, out.pushes.clone());
+            out
+        }
+        Err(e) => {
+            warn!("board: #{id}: {e:#}");
+            let reply = Reply::Error { error: format!("#{id}: {e:#}") };
+            et_proto::board::Outcome { reply, pushes: vec![], changed: false, action: None }
+        }
     }
-    drop(board);
-    push_all(store, out.pushes.clone());
-    out
 }
 
 fn by_owner(board: &mut Board, own: &str, id: u32, change: Change) -> et_proto::board::Outcome {
@@ -435,10 +511,7 @@ async fn end(here: &Here<'_>, store: &Store, machine: &str, session: &str) -> an
     }
     output_on(here, store, machine, &end_script(session), START_TIMEOUT).await?;
     let mut board = store.board.lock().await;
-    if board.ended(machine, session) {
-        store.write(&board)?;
-    }
-    Ok(())
+    store.mutate(&mut board, |board| ((), board.ended(machine, session)))
 }
 
 /// Types the wake line into `session` on `machine`; if that machine is off,
@@ -452,9 +525,10 @@ async fn wake(here: &Here<'_>, store: &Store, machine: &str, session: &str, sinc
         Ok(()) => (format!("woken: typed a line into {machine}/{session}"), false),
         Err(e) if is_off(&e) => {
             let mut board = store.board.lock().await;
-            board.wait_wake(machine, session, since);
-            save_quietly(store, &board);
-            (format!("{machine} is off or asleep: {machine}/{session} is woken when it is back (for 24 h)"), true)
+            match store.mutate(&mut board, |board| (board.wait_wake(machine, session, since), true)) {
+                Ok(()) => (format!("{machine} is off or asleep: {machine}/{session} is woken when it is back (for 24 h)"), true),
+                Err(e) => (format!("not woken: {machine} is off or asleep, and {e:#}"), false),
+            }
         }
         Err(e) => (format!("not woken: {e:#}"), false),
     }
@@ -508,8 +582,12 @@ async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: 
     // open again with `id`'s reason.
     let with = with_of(&board, id, &agent);
     if failed.off && !child && !matches!(by, By::Autopilot) && with.is_empty() {
-        if let Some(task) = board.wait_start(id, machine, session, resume, since, config::now_secs()) {
-            store.write(&board).map_err(|e| format!("the Board was not saved: {e:#}"))?;
+        let waits = store.mutate(&mut board, |board| {
+            let task = board.wait_start(id, machine, session, resume, since, config::now_secs());
+            let changed = task.is_some();
+            (task, changed)
+        });
+        if let Some(task) = waits.map_err(|e| format!("{}; {e:#}", failed.why))? {
             return Ok(Begun::Waits(Box::new(task)));
         }
     }
@@ -522,22 +600,25 @@ async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: 
         vec![Change::Note { text: why.clone() }, Change::Reopen]
     };
     // Under the same lock as the look above.
-    let mut pushes = vec![];
-    for change in changes {
-        pushes.extend(by_owner(&mut board, here.own, id, change).pushes);
-    }
-    for w in with {
-        for change in [Change::Note { text: why.clone() }, Change::Reopen] {
-            pushes.extend(by_owner(&mut board, here.own, w, change).pushes);
+    let saved = store.mutate(&mut board, |board| {
+        let mut pushes = vec![];
+        for change in changes {
+            pushes.extend(by_owner(board, here.own, id, change).pushes);
         }
-    }
-    if child && resume.is_empty() {
-        board.child_told(id);
-    }
-    if let Err(e) = save(store, &board) {
-        warn!("board: not saved: {e:#}");
-    }
+        for w in with {
+            for change in [Change::Note { text: why.clone() }, Change::Reopen] {
+                pushes.extend(by_owner(board, here.own, w, change).pushes);
+            }
+        }
+        if child && resume.is_empty() {
+            board.child_told(id);
+        }
+        (pushes, true)
+    });
     drop(board);
+    // Not saved: it is still starting, and `tidy` blocks it in `START_GRACE`.
+    let mut pushes = saved.map_err(|e| format!("{why}; {e:#}"))?;
+    store.changed.notify_one();
     if since.is_some() {
         // Nobody looks at the answer of a start asked for hours ago.
         pushes.push(Push::new(&Who::You, format!("#{id} is open again: {why}"), Some(id)));
@@ -594,9 +675,9 @@ async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, sess
     let before = {
         let mut board = store.board.lock().await;
         let before = board.agents.get(&agent).map(|a| a.state.clone());
-        if earlier.iter().any(|(m, s)| m == machine && board.ended(m, s)) {
-            let _ = store.write(&board);
-        }
+        store
+            .mutate(&mut board, |board| ((), earlier.iter().any(|(m, s)| m == machine && board.ended(m, s))))
+            .map_err(|e| NotStarted { why: format!("not started: {e:#}"), off: false })?;
         before
     };
     // A login shell finds etd and claude; `local`: this machine's node.
@@ -611,9 +692,8 @@ async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, sess
     let off = is_off(&e);
     if let (true, Some(state)) = (off, before) {
         // Nothing ended there: a start on another machine must still see it.
-        if let Some(a) = store.board.lock().await.agents.get_mut(&agent) {
-            a.state = state;
-        }
+        let restore = |board: &mut Board| board.agents.get_mut(&agent).map(|a| a.state = state).is_some();
+        store.mutate_quietly(restore).await;
     }
     Err(NotStarted { why: format!("start on {machine} failed: {e:#}"), off })
 }
@@ -636,9 +716,9 @@ async fn start_waited(here: &Here<'_>, store: &Store, waited: Vec<Waited>) -> BT
             Action::Start { id, machine, session, resume } => {
                 if off.contains(&machine) {
                     // Not another 15 s for a machine that just did not answer.
-                    let mut board = store.board.lock().await;
-                    board.wait_start(id, &machine, &session, &resume, Some(since), config::now_secs());
-                    save_quietly(store, &board);
+                    let now = config::now_secs();
+                    let waits = |board: &mut Board| board.wait_start(id, &machine, &session, &resume, Some(since), now).is_some();
+                    store.mutate_quietly(waits).await;
                     continue;
                 }
                 match start(here, store, id, &machine, &session, &resume, By::Queue { since }).await {
@@ -656,9 +736,11 @@ async fn start_waited(here: &Here<'_>, store: &Store, waited: Vec<Waited>) -> BT
             }
             Action::Wake { machine, session } => {
                 if off.contains(&machine) {
-                    let mut board = store.board.lock().await;
-                    board.wait_wake(&machine, &session, since);
-                    save_quietly(store, &board);
+                    let waits = |board: &mut Board| {
+                        board.wait_wake(&machine, &session, since);
+                        true
+                    };
+                    store.mutate_quietly(waits).await;
                     continue;
                 }
                 let (said, waits) = wake(here, store, &machine, &session, since).await;
@@ -671,13 +753,6 @@ async fn start_waited(here: &Here<'_>, store: &Store, waited: Vec<Waited>) -> BT
         }
     }
     off
-}
-
-/// Saves the Board without waking the dispatcher; a failure goes to the log.
-fn save_quietly(store: &Store, board: &Board) {
-    if let Err(e) = store.write(board) {
-        warn!("board: not saved: {e:#}");
-    }
 }
 
 /// Exit code of the merge script when the branch and main change the same lines.
@@ -864,16 +939,44 @@ async fn clean(here: &Here<'_>, store: &Store, cleanup: &Cleanup) {
     let ran = exec_on(here, store, machine, &cleanup_script(*id, project), MERGE_TIMEOUT).await;
     let (note, gone) = cleanup_note(cleanup, ran);
     if gone {
-        let mut board = store.board.lock().await;
-        board.cleaned(cleanup);
-        if let Err(e) = store.write(&board) {
-            warn!("board: not saved: {e:#}");
-        }
+        let cleaned = |board: &mut Board| {
+            board.cleaned(cleanup);
+            true
+        };
+        store.mutate_quietly(cleaned).await;
     }
     if let Some(text) = note {
         tracing::info!("#{id}: {text}");
         as_owner(here, store, *id, Change::Note { text }).await;
     }
+}
+
+/// What one round of the dispatcher does outside the Board.
+struct Round {
+    pushes: Vec<Push>,
+    waited: Vec<Waited>,
+    starts: Vec<Action>,
+    ends: et_proto::children::Ends,
+    cleanups: Vec<Cleanup>,
+}
+
+/// Decides one round of the dispatcher, and saves the Board. Not saved:
+/// nothing changed, and the next round decides all of it again.
+async fn round(store: &Store, now: u64) -> anyhow::Result<Round> {
+    let mut board = store.board.lock().await;
+    let back = store.back.lock().unwrap().clone();
+    let round = store.mutate(&mut board, |board| {
+        let (pushes, expired) = board.expire_waits(now);
+        let waited: Vec<Waited> = back.iter().flat_map(|machine| board.back(machine, now)).collect();
+        let (starts, changed) = board.dispatch(now);
+        // Child agents that ended, or whose parent did (Board #119).
+        let ends = board.children(now);
+        let cleanups = board.cleanups(now);
+        let changed = changed || ends.changed || expired || !back.is_empty() || !cleanups.is_empty();
+        (Round { pushes, waited, starts, ends, cleanups }, changed)
+    })?;
+    store.back.lock().unwrap().retain(|machine| !back.contains(machine));
+    Ok(round)
 }
 
 /// The Autopilot dispatcher (PLAN-autopilot §3.3), on the Board's machine:
@@ -894,26 +997,18 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
             continue;
         }
         let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: &own };
-        let (waited, starts, cleanups, ends) = {
-            let mut board = store.board.lock().await;
-            let now = config::now_secs();
-            let (pushes, expired) = board.expire_waits(now);
-            let back = std::mem::take(&mut *store.back.lock().unwrap());
-            let waited: Vec<Waited> = back.iter().flat_map(|machine| board.back(machine, now)).collect();
-            let (starts, changed) = board.dispatch(now);
-            // Child agents that ended, or whose parent did (Board #119).
-            let ends = board.children(now);
-            let cleanups = board.cleanups(now);
-            if changed || ends.changed || expired || !back.is_empty() || !cleanups.is_empty() {
-                // Not `save`: that would wake this loop again.
-                if let Err(e) = store.write(&board) {
-                    warn!("autopilot: the Board was not saved: {e:#}");
-                    continue;
-                }
+        // It could not be read at the start: again, also when nobody asks.
+        if store.ready().await.is_err() {
+            continue;
+        }
+        let Round { pushes, waited, starts, ends, cleanups } = match round(&store, config::now_secs()).await {
+            Ok(round) => round,
+            Err(e) => {
+                warn!("autopilot: {e:#}");
+                continue;
             }
-            push_all(&store, pushes);
-            (waited, starts, cleanups, ends)
         };
+        push_all(&store, pushes);
         push_all(&store, ends.pushes);
         // One more try soon for a machine that sent a request but did not
         // answer (a dead connection from before its sleep); then it waits for
@@ -1097,13 +1192,15 @@ async fn from_device(endpoint: &Endpoint, paths: &Paths, signed: &SignedAsk, thr
     let store = store(paths);
     store.ready().await?;
     let mut board = store.board.lock().await;
-    if !board.first_use(signed, now) {
-        bail!("this request was here before: nothing changed");
-    }
     // Whatever the app's word decides, now or once the task is in review:
     // saved first, so a copy sent after a restart is refused too.
-    if ask.op.owner_only() || matches!(ask.op, Op::Confirm { .. } | Op::Change { .. } | Op::Tell { .. }) {
-        store.write(&board).context("the Board was not saved")?;
+    let saved = ask.op.owner_only() || matches!(ask.op, Op::Confirm { .. } | Op::Change { .. } | Op::Tell { .. });
+    let first = |board: &mut Board| {
+        let first = board.first_use(signed, now);
+        (first, first)
+    };
+    if !(if saved { store.mutate(&mut board, first)? } else { first(&mut board).0 }) {
+        bail!("this request was here before: nothing changed");
     }
     Ok(ask)
 }
@@ -2222,6 +2319,128 @@ mod tests {
             assert_eq!(end, delivered, "turn {turn}: {reply:?}");
             assert_eq!(end == "review", matches!(reply, Reply::Pending { .. }), "turn {turn}: {reply:?}");
         }
+    }
+
+    /// Board #255: what is not saved is not there, and asks for nothing: no
+    /// push, no start. Once it can be saved, all of it happens.
+    #[tokio::test]
+    async fn failed_write_rolls_back_in_memory_state_in_apply_gate_and_autopilot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, file) = board_file(dir.path());
+        let store = store(&paths);
+        let (tx, mut pushes) = mpsc::unbounded_channel();
+        assert!(store.pushes.set(tx).is_ok());
+        let (tx, mut activities) = mpsc::unbounded_channel();
+        assert!(store.activities.set(tx).is_ok());
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let connections = Connections::default();
+        let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: "hub" };
+        let now = config::now_secs();
+        let worker = || Caller::Agent { session: "a".into(), claude_session: "u1".into(), project: String::new(), cwd: "/p".into() };
+        let add = |title: &str, for_| {
+            let title = title.into();
+            Op::Add {
+                task: NewTask {
+                    title,
+                    body: String::new(),
+                    project: None,
+                    for_: Some(for_),
+                    after: vec![],
+                    refs: vec![],
+                    needs: vec![],
+                    anyway: true,
+                },
+            }
+        };
+        // #1: for Autopilot, by an approval. #2: waits for the laptop.
+        {
+            let mut board = store.board.lock().await;
+            let mut ask = |by, op| board.apply(Ask { by, op }, "hub", now);
+            ask(owner(), add("one", Who::Anyone));
+            ask(owner(), add("two", Who::You));
+            ask(owner(), Op::AutopilotSet { on: true });
+            ask(owner(), Op::Allow { project: "p".into(), for_: None, per_day: 1, until: None, on: vec![] });
+            let window = |used| Some(et_proto::autopilot::Window { used, resets: None });
+            let (error, projects) = (String::new(), vec!["p".to_string()]);
+            ask(owner(), Op::Capacity { five_hour: window(1.0), weekly: window(1.0), error, limited_until: 0, projects, abilities: None });
+            board.tasks[0].project = "p".into();
+            board.tasks[1].status =
+                Status::Waiting { machine: "laptop".into(), session: "task-2".into(), since: now, resume: String::new() };
+            store.write(&board).unwrap();
+        }
+        store.back.lock().unwrap().insert("laptop".into());
+        let before = store.board.lock().await.clone();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        // apply: an agent asks (it would be seen, and push); gate: a shell's start.
+        // Not `working`: a typed prompt would keep Autopilot off this machine.
+        let seen = || Op::Seen { state: "needs-you".into(), messages: false };
+        for (by, op) in
+            [(worker(), add("for you", Who::You)), (worker(), seen()), (owner(), Op::Start { id: 1, on: "hub".into(), with: vec![] })]
+        {
+            let Reply::Error { error } = gate(&here, Ask { by, op }, "hub", false).await else { panic!("it was saved") };
+            assert!(error.contains("not saved"), "{error}");
+            assert_eq!(*store.board.lock().await, before);
+        }
+        // The dispatcher.
+        assert!(round(&store, now).await.is_err());
+        assert_eq!(*store.board.lock().await, before);
+        assert_eq!(store.back.lock().unwrap().iter().collect::<Vec<_>>(), ["laptop"]);
+        // etd's own changes.
+        let out = as_owner(&here, &store, 2, Change::Done { note: String::new() }).await;
+        assert!(matches!(out.reply, Reply::Error { .. }), "{:?}", out.reply);
+        live_tick(&paths).await;
+        assert_eq!(*store.board.lock().await, before);
+        assert!(pushes.try_recv().is_err() && activities.try_recv().is_err(), "nothing was sent");
+
+        std::fs::remove_dir(&file).unwrap();
+        gate(&here, Ask { by: worker(), op: seen() }, "hub", false).await;
+        assert_eq!(activities.try_recv().unwrap().event, "start");
+        let round = round(&store, now).await.unwrap();
+        assert_eq!((round.starts.len(), round.waited.len()), (1, 1));
+        assert!(store.back.lock().unwrap().is_empty());
+        let board = store.board.lock().await;
+        assert_eq!(board.autopilot.approvals[0].starts.len(), 1, "one start of the day's one");
+        assert_eq!(load(&file).unwrap(), *board, "the file has what is in memory");
+    }
+
+    /// Board #255: a second etd with the same data folder saves nothing; when
+    /// the first one ends, it has the Board as that left it.
+    #[tokio::test]
+    async fn one_etd_at_a_time_has_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, file) = board_file(dir.path());
+        let (first, second) = (Store::open(file.clone()), Store::open(file.clone()));
+        first.mutate(&mut *first.board.lock().await, |board| (board.next_task = 7, true)).unwrap();
+        let error = format!("{:#}", second.ready().await.unwrap_err());
+        assert!(error.contains("another etd has the Board"), "{error}");
+        assert!(second.write(&Board::default()).is_err());
+        drop(first);
+        // A process that another test forks holds the lock until it execs.
+        for _ in 0..50 {
+            if second.ready().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(second.board.lock().await.next_task, 7);
+        second.write(&Board::default()).unwrap();
+    }
+
+    /// Board #255: files that do not parse are all kept, also two in one second.
+    #[test]
+    fn each_board_that_does_not_parse_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, file) = board_file(dir.path());
+        for text in ["{one", "{two"] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(load(&file).unwrap(), Board::default());
+        }
+        let kept = |e: std::io::Result<std::fs::DirEntry>| std::fs::read_to_string(e.unwrap().path()).unwrap();
+        let mut kept: Vec<String> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(kept).collect();
+        kept.sort();
+        assert_eq!(kept, ["{one", "{two"]);
     }
 
     /// Board #150: a start that fails after its task moved on leaves it alone.
