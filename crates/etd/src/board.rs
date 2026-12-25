@@ -1481,8 +1481,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
         };
         for row in crate::plans::rows(&md).into_iter().filter(|r| r.is_todo()) {
             let reference = crate::plans::row_ref(&rel, &row.id);
-            let on_board =
-                known.iter().find(|t| t.refs.contains(&reference) || (t.refs.contains(&rel) && t.title.contains(&format!("{}:", row.id))));
+            let on_board = known.iter().find(|t| crate::plans::is_task_of(&t.title, &t.refs, &rel, &stem, &row.id));
             if let Some(t) = on_board {
                 println!("  on the Board as #{}: {stem} {}", t.id, row.id);
                 skipped += 1;
@@ -1493,7 +1492,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
                 let linked = file.parent().unwrap_or(&root).join(link);
                 refs.push(linked.strip_prefix(&root).unwrap_or(&linked).display().to_string());
             }
-            let title: String = format!("{stem} {}: {}", row.id, row.work).chars().take(et_proto::board::MAX_TITLE).collect();
+            let title: String = crate::plans::title(&stem, &row).chars().take(et_proto::board::MAX_TITLE).collect();
             let task = NewTask {
                 title: title.clone(),
                 body: format!("From {rel}, row {}. `etd task done` writes DONE back into the row.", row.id),
@@ -1523,17 +1522,8 @@ fn write_back(task: &Task) {
         Some(note) => format!("DONE {} (Board #{}: {note})", crate::plans::today(), task.id),
         None => format!("DONE {} (Board #{})", crate::plans::today(), task.id),
     };
-    for reference in &task.refs {
-        let Some((rel, id)) = reference.rsplit_once('#') else { continue };
-        let file = root.join(rel);
-        let Ok(md) = std::fs::read_to_string(&file) else { continue };
-        match crate::plans::set_status(&md, id, &status) {
-            Some(out) if out != md => match std::fs::write(&file, out) {
-                Ok(()) => println!("{rel} ({id}): {status}; commit it with your work"),
-                Err(e) => println!("{rel}: not written: {e}"),
-            },
-            _ => {}
-        }
+    for line in crate::plans::write_back(&root, &task.refs, &status) {
+        println!("{line}");
     }
 }
 
