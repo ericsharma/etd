@@ -137,15 +137,22 @@ impl Connections {
                 return Ok(conn.clone());
             }
         }
-        let mut dial = {
+        let (tx, new) = watch::channel(None);
+        let running = {
             let mut dials = self.dials.lock().unwrap();
-            match dials.get(&id) {
-                Some(dial) => dial.clone(),
-                None => {
-                    let dial = self.dial(endpoint, id)?;
-                    dials.insert(id, dial.clone());
-                    dial
-                }
+            let running = dials.get(&id).cloned();
+            if running.is_none() {
+                dials.insert(id, new.clone());
+            }
+            running
+        };
+        let mut dial = match running {
+            Some(dial) => dial,
+            None => {
+                // Not under the lock: when etd stops, tokio drops a new task
+                // at once, and `Dialing` takes the lock then.
+                self.dial(endpoint, id, tx, Dialing { dials: self.dials.clone(), id })?;
+                new
             }
         };
         // An error: its task ended without a result.
@@ -160,15 +167,14 @@ impl Connections {
     /// Dials `id` in a task of its own: a caller that gives up does not end
     /// it for the others. Nor under a lock: a machine that is off would hold
     /// up the others.
-    fn dial(&self, endpoint: &Endpoint, id: EndpointId) -> anyhow::Result<watch::Receiver<Option<Dialed>>> {
+    fn dial(&self, endpoint: &Endpoint, id: EndpointId, tx: watch::Sender<Option<Dialed>>, dialing: Dialing) -> anyhow::Result<()> {
         let transport = QuicTransportConfig::builder()
             .keep_alive_interval(crate::server::KEEP_ALIVE)
             .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
             .build();
         let options = ConnectOptions::new().with_transport_config(transport);
-        let (tx, rx) = watch::channel(None);
         let (endpoint, addr, hints) = (endpoint.clone(), self.addr_of(id), self.hints.get().cloned());
-        let (open, dialing) = (self.open.clone(), Dialing { dials: self.dials.clone(), id });
+        let open = self.open.clone();
         tokio::spawn(async move {
             // One that ended just before this one began.
             let there = open.lock().await.by_id.get(&id).filter(|c| c.close_reason().is_none()).cloned();
@@ -194,11 +200,12 @@ impl Connections {
             drop(dialing);
             let _ = tx.send(Some(dialed));
         });
-        Ok(rx)
+        Ok(())
     }
 }
 
-/// `id` is in `dials` for as long as this lives.
+/// `id` is in `dials` for as long as this lives. Its end takes the lock on
+/// `dials`: nobody holds that where a task with it can end.
 struct Dialing {
     dials: Arc<std::sync::Mutex<HashMap<EndpointId, watch::Receiver<Option<Dialed>>>>>,
     id: EndpointId,
@@ -649,5 +656,25 @@ mod tests {
         assert!(shared_everywhere(&me, &paths, &Connections::default(), wait).await.is_empty());
         let took = start.elapsed();
         assert!(took >= wait && took < wait * 3, "{took:?}");
+    }
+    /// etd stops while a request comes in: tokio drops a task that starts then
+    /// at once, on the thread that starts it.
+    #[test]
+    fn a_dial_while_etd_stops_ends_and_holds_nothing_up() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let me = runtime.block_on(async { Endpoint::builder(presets::Minimal).bind().await.unwrap() });
+        let (started, starts) = std::sync::mpsc::channel();
+        let (dialed, ended) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            started.send(()).unwrap();
+            // No await: this task runs on while the runtime stops.
+            std::thread::sleep(Duration::from_millis(300));
+            let connections = Connections::default();
+            let result = connections.to(&me, iroh::SecretKey::generate().public()).await;
+            let _ = dialed.send((result.is_err(), connections.dials.lock().unwrap().is_empty()));
+        });
+        starts.recv().unwrap();
+        runtime.shutdown_background();
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok((true, true)));
     }
 }
