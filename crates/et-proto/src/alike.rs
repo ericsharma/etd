@@ -7,10 +7,11 @@
 //! owner's adds, `etd task import` and `etd agent start` are never stopped.
 //!
 //! Plain word overlap. A word counts 1, a `#N` 2, a commit hash or a test
-//! name (`a::b`, by its last part; also from the bodies) 3. Two tasks look
-//! the same when they share two words or more, and what they share weighs 3
-//! or more and at least 60% of the shorter title's words. Words in a quarter
-//! of all titles (on a Board of 20 tasks or more: `etd` itself) do not count.
+//! name (`tests::b`, by its last part; also from the bodies) 3. Two tasks look
+//! the same when what they share weighs 3 or more with at least two words, or
+//! 5 or more without (`#41 5d1df19`), and at least 60% of the shorter title's
+//! words. Words in a quarter of all titles (on a Board of 20 tasks or more:
+//! `etd` itself) do not count.
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::board::{Board, Status, Task};
@@ -38,18 +39,36 @@ const STOP: &[&str] = &[
 /// The same work in other words.
 fn same(stem: &str) -> &str {
     match stem {
-        "install" | "reinstall" | "upgrade" | "upgrad" | "updat" | "rebuild" | "switch" => "update",
+        "instal" | "reinstal" | "upgrad" | "updat" | "rebuild" | "switch" => "update",
         other => other,
     }
 }
 
+/// `word` without its ending, the same for all its forms: `fix` for fixes and
+/// fixed, `clos` for close and closing. Not always a word.
 fn stem(word: &str) -> String {
-    for suffix in ["ing", "ed", "es", "s"] {
-        if word.len() > suffix.len() + 3 && word.ends_with(suffix) && !word.ends_with("ss") {
-            return same(&word[..word.len() - suffix.len()]).to_string();
-        }
+    let vowel = |s: &str| s.contains(['a', 'e', 'i', 'o', 'u', 'y']);
+    // `rest` of a word that ends in `suffix`, long enough to be one.
+    let cut = |w: &str, suffix: &str| w.strip_suffix(suffix).filter(|r| r.len() >= 3).map(String::from);
+    let mut w = word.to_string();
+    if let Some(rest) = cut(&w, "ies") {
+        w = rest + "y";
+    } else if let Some(rest) = cut(&w, "es").filter(|r| ["s", "x", "z", "ch", "sh"].iter().any(|end| r.ends_with(end))) {
+        w = rest;
+    } else if !["ss", "us", "is"].iter().any(|end| w.ends_with(end)) {
+        w = cut(&w, "s").unwrap_or(w);
     }
-    same(word).to_string()
+    if let Some(rest) = cut(&w, "ied") {
+        w = rest + "y";
+    } else if let Some(rest) = cut(&w, "ing").or_else(|| cut(&w, "ed").filter(|r| !r.ends_with('e'))).filter(|r| vowel(r)) {
+        w = rest;
+    }
+    // stopp(ed) and stop, call and call(ing), cache and cach(ing).
+    let end: Vec<char> = w.chars().rev().take(2).collect();
+    if w.len() >= 3 && (end[0] == end[1] && !vowel(&w[w.len() - 1..]) || end[0] == 'e' && w.len() > 3 && end[1] != 'e') {
+        w.pop();
+    }
+    same(&w).to_string()
 }
 
 /// A token and its weight, by kind.
@@ -60,10 +79,12 @@ fn put(tokens: &mut Tokens, token: String, weight: u32) {
     *w = (*w).max(weight);
 }
 
-/// `name.ext`: a file.
+/// `name.ext`: a file. Not `e.g` or `i.e`.
 fn file(s: &str) -> bool {
     let Some((name, ext)) = s.rsplit_once('.') else { return false };
-    (1..=5).contains(&ext.len())
+    let letters = s.split('.').all(|p| p.len() == 1) && !matches!(ext, "c" | "h");
+    !letters
+        && (1..=5).contains(&ext.len())
         && ext.bytes().all(|b| b.is_ascii_lowercase())
         && name.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -85,16 +106,20 @@ fn hash(s: &str) -> bool {
 /// A title's tokens, and the test names in `body`.
 fn tokens(title: &str, body: &str) -> Tokens {
     let mut out = Tokens::new();
-    let trim = |chunk: &str| chunk.trim_matches(|c: char| "()[]{},;:'\"`!?.<>".contains(c)).to_lowercase();
-    for chunk in body.split_whitespace().map(trim).filter(|c| c.contains("::")) {
-        test_name(&mut out, &chunk);
+    let trim = |chunk: &'_ str| chunk.trim_matches(|c: char| "()[]{},;:'\"`!?.<>".contains(c)).to_string();
+    for name in body.split_whitespace().map(trim).filter_map(|c| test_name(&c)) {
+        put(&mut out, name, STRONG);
     }
     for chunk in title.split_whitespace().map(trim).filter(|c| !c.is_empty()) {
+        let test = test_name(&chunk);
+        let chunk = chunk.to_lowercase();
         let name = chunk.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
         if let Some(n) = chunk.strip_prefix('#').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
             put(&mut out, format!("#{n}"), REF);
+        } else if let Some(test) = test {
+            put(&mut out, test, STRONG);
         } else if chunk.contains("::") {
-            test_name(&mut out, &chunk);
+            put(&mut out, chunk, WORD);
         } else if hash(&chunk) {
             put(&mut out, chunk[..7].to_string(), STRONG);
         } else if version(&chunk) {
@@ -113,12 +138,21 @@ fn tokens(title: &str, body: &str) -> Tokens {
     out
 }
 
-/// `proxy::tests::opens_only_local_names_directly()`: by its last part.
-fn test_name(out: &mut Tokens, chunk: &str) {
-    let last = chunk.trim_end_matches("()").rsplit("::").next().unwrap_or_default();
-    if last.len() >= 3 {
-        put(out, last.to_string(), STRONG);
+/// The last part of a test's path: `proxy::tests::opens_only_local_names()`,
+/// also without `tests` when it reads like one (three words or more, or
+/// `test_…`). None for a path that much code has: `Status::Open`, `Vec::new`,
+/// `Path::to_path_buf`, `std::fs::read_to_string` (Board #269).
+fn test_name(path: &str) -> Option<String> {
+    let (before, last) = path.trim_end_matches("()").rsplit_once("::")?;
+    if last.len() < 3 || !last.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return None;
     }
+    let tests = before.split("::").any(|p| p == "tests" || p.ends_with("_tests"));
+    let library = ["std", "core", "alloc", "tokio", "serde_json", "libc"].contains(&before.split("::").next().unwrap_or_default());
+    // A type before it: a method.
+    let method = before.rsplit("::").next().is_some_and(|p| p.starts_with(|c: char| c.is_ascii_uppercase()));
+    let reads_like_one = last.starts_with("test_") || last.matches('_').count() >= 2;
+    (tests || reads_like_one && !library && !method).then(|| last.to_string())
 }
 
 /// How much of the shorter title `old` shares with `new`, or None: not enough.
@@ -133,7 +167,7 @@ fn score(new: &Tokens, old: &Tokens, common: &BTreeSet<String>) -> Option<f64> {
     }
     let size = |tokens: &Tokens| tokens.iter().filter(|(t, w)| **w == WORD && counts(t)).count() as u32;
     let shorter = size(new).min(size(old)).max(1);
-    (words >= 2 && shared >= 3 && shared * 10 >= shorter * 6).then(|| f64::from(shared) / f64::from(shorter))
+    (((words >= 2 && shared >= 3) || shared >= REF + STRONG) && shared * 10 >= shorter * 6).then(|| f64::from(shared) / f64::from(shorter))
 }
 
 impl Board {
@@ -292,6 +326,85 @@ mod tests {
         // etd, proxy and lookup are shared, but etd does not count: too little.
         assert!(ids(&board, "etd proxy lookup errors").is_empty());
         assert_eq!(ids(&board, "etd proxy lookup timeout too short"), [21]);
+    }
+
+    /// Board #269: paths that much Rust code has in it name no work.
+    #[test]
+    fn common_rust_paths_in_bodies_do_not_cause_false_duplicates() {
+        let paths = [
+            "Status::Open",
+            "Option::None",
+            "String::from",
+            "Vec::new()",
+            "Board::default()",
+            "Result::Ok(())",
+            "Error::other",
+            "Path::display",
+            "std::process::Command",
+            "Op::Add",
+            "tokio::time::timeout",
+            "HashMap",
+            "serde_json::Value",
+            "Self::helper",
+            "crate::board::caller",
+        ];
+        for path in paths {
+            let mut board = Board::default();
+            let one = format!("the push goes out twice, see `{path}`");
+            add_as(&mut board, agent("claude", "etd"), "etd: the relay forgets a phone after sleep", &one, false);
+            let two = format!("{path} is wrong when the disk is full");
+            let title = "etd: the relay page shows no disk size";
+            assert!(board.alike(title, &two, NOW).is_empty(), "{path}");
+        }
+        // The name of a test is the same work, also when it is one word.
+        for path in ["proxy::tests::a_lost_answer", "relay::tests::reconnects()", "tests::opens_local_names", "board::opens_local_names"] {
+            let mut board = Board::default();
+            add_as(&mut board, agent("claude", "etd"), "etd: the relay forgets a phone after sleep", path, false);
+            let two = format!("cargo test says that {path} failed");
+            assert_eq!(board.alike("etd: the relay test fails", &two, NOW).len(), 1, "{path}");
+        }
+    }
+
+    /// Board #269: a title can be all numbers.
+    #[test]
+    fn duplicate_with_only_ref_and_hash_matches() {
+        let mut board = Board::default();
+        assert_eq!(add(&mut board, "#41 5d1df19"), Reply::Added { id: 1 });
+        assert_eq!(ids(&board, "#41 5d1df19"), [1]);
+        assert_eq!(ids(&board, "Reopen #41, 5d1df19abc did not help"), [1]);
+        // Only one of them: other work on the same thing.
+        assert!(ids(&board, "#41 326964d").is_empty());
+        assert!(ids(&board, "#48 5d1df19").is_empty());
+        // Two refs that long titles share say little.
+        let mut board = Board::default();
+        add(&mut board, "Write the release notes for the phone app, with #41 and #47 in the list of known problems");
+        assert!(ids(&board, "Measure how long pairing takes on a slow relay (needs #41, #47) and draw a chart").is_empty());
+    }
+
+    /// Board #269.
+    #[test]
+    fn words_match_in_their_other_forms() {
+        for (a, b) in [
+            ("fixes", "fix"),
+            ("running", "run"),
+            ("stopping", "stop"),
+            ("stopped", "stops"),
+            ("updates", "updating"),
+            ("closes", "closing"),
+            ("retries", "retry"),
+            ("caches", "cache"),
+            ("pushes", "push"),
+            ("fails", "failing"),
+            ("calling", "call"),
+            ("missed", "missing"),
+        ] {
+            assert_eq!(stem(a), stem(b), "{a} {b}");
+        }
+        for (a, b) in [("process", "proceed"), ("string", "strip"), ("does", "doing"), ("address", "add")] {
+            assert_ne!(stem(a), stem(b), "{a} {b}");
+        }
+        assert_eq!(tokens("e.g. the page, i.e the list", "").keys().collect::<Vec<_>>(), ["list", "pag"]);
+        assert!(file("proxy.rs") && file("a.c") && file("board.json") && !file("e.g") && !file("i.e"));
     }
 
     #[test]
