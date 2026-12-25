@@ -46,6 +46,9 @@ const TOOL_ERRORS: usize = 40;
 const FILES_BUDGET: usize = 80_000;
 const FINDINGS: usize = 8;
 const PROPOSALS: usize = 3;
+/// The owner's answers that are kept, and the characters of a note in one.
+const DECISIONS: usize = 2000;
+const NOTE: usize = 2000;
 /// Time limit for each machine when the app reads the last run.
 const FRESH_LIMIT: Duration = Duration::from_secs(5);
 
@@ -157,21 +160,26 @@ pub struct Target {
 /// the same time before and after.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Followup {
+    /// The run of the finding: another run can use its name for another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
     pub finding: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<String>,
     pub title: String,
-    /// Unix seconds: the first `applied` decision.
+    /// Unix seconds: when the first of `machines` got it (after an undo:
+    /// got it again).
     pub applied: u64,
     /// Empty: all machines.
     pub machines: Vec<String>,
     pub kinds: Vec<String>,
     /// Seconds in each window: `[applied - span, applied)` and
-    /// `[applied, applied + span)`; at most 30 days.
+    /// `[applied, applied + span)`; at most 30 days. A machine that got it
+    /// later is counted from then.
     pub span: u64,
     pub before: u32,
     pub after: u32,
-    /// An `undo` came after it.
+    /// An `undo` came after it, on one of the machines.
     pub undone: bool,
 }
 
@@ -536,14 +544,23 @@ fn locate(snapshot: &Snapshot, id: &str) -> Option<(String, String, Option<Strin
 /// Checks the model's answer and makes the run: evidence must be signals,
 /// a change must apply on each machine, no secrets, no rejected finding.
 fn settle(answer: Answer, signals: &[Signal], snapshots: &[Snapshot], decided: &[Decision], id: String, taken: u64) -> MetaRun {
-    let by_turn: HashMap<(&str, &str), &Signal> = signals.iter().map(|s| ((s.key.as_str(), s.turn.as_str()), s)).collect();
+    // A turn can have more than one: a tool that failed, then an interrupt.
+    let mut by_turn: HashMap<(&str, &str), Vec<&Signal>> = HashMap::new();
+    for s in signals {
+        by_turn.entry((&s.key, &s.turn)).or_default().push(s);
+    }
     let rejected: BTreeSet<&str> = decided.iter().filter(|d| d.decision == "reject").map(|d| d.finding.as_str()).collect();
     let answered: Vec<&Snapshot> = snapshots.iter().filter(|s| s.error.is_none()).collect();
     let mut dropped: Vec<String> =
         snapshots.iter().filter_map(|s| Some(format!("{}: no instruction files ({})", s.machine, s.error.as_ref()?))).collect();
     let mut findings = Vec::new();
     let mut seen_ids = BTreeSet::new();
+    let secret_in = |texts: &[&String]| texts.iter().find_map(|t| has_secret(t));
     for f in answer.findings.into_iter().take(FINDINGS) {
+        if let Some(secret) = secret_in(&[&f.id, &f.title, &f.kind, &f.why]) {
+            dropped.push(format!("a finding: secret-like text ({secret}…)"));
+            continue;
+        }
         let fid = slug(&f.id);
         if rejected.contains(fid.as_str()) || !seen_ids.insert(fid.clone()) {
             dropped.push(format!("finding {fid}: rejected before, or twice"));
@@ -552,8 +569,9 @@ fn settle(answer: Answer, signals: &[Signal], snapshots: &[Snapshot], decided: &
         let mut evidence = Vec::new();
         let mut used = BTreeSet::new();
         for e in &f.evidence {
-            if let Some(s) = by_turn.get(&(e.key.as_str(), e.turn.as_str())) {
-                if used.insert((s.key.clone(), s.turn.clone(), s.kind.clone())) {
+            if let Some(all) = by_turn.get(&(e.key.as_str(), e.turn.as_str())) {
+                let s = all.iter().find(|s| s.kind == f.kind).unwrap_or(&all[0]);
+                if used.insert((&e.key, &e.turn)) {
                     evidence.push(Evidence { key: s.key.clone(), turn: s.turn.clone(), kind: s.kind.clone(), excerpt: s.excerpt.clone() });
                 }
             }
@@ -566,8 +584,12 @@ fn settle(answer: Answer, signals: &[Signal], snapshots: &[Snapshot], decided: &
         for (n, p) in f.proposals.into_iter().take(PROPOSALS).enumerate() {
             let pid = format!("p{}", n + 1);
             let label = format!("finding {fid} {pid}");
-            if let Some(secret) = has_secret(&p.replace).or_else(|| has_secret(&p.find)) {
+            if let Some(secret) = secret_in(&[&p.replace, &p.find, &p.file, &p.why, &p.expect]) {
                 dropped.push(format!("{label}: secret-like text ({secret}…)"));
+                continue;
+            }
+            if p.replace.trim().is_empty() {
+                dropped.push(format!("{label}: no new text"));
                 continue;
             }
             if p.route == "note" || p.file.is_empty() {
@@ -586,10 +608,6 @@ fn settle(answer: Answer, signals: &[Signal], snapshots: &[Snapshot], decided: &
                 });
                 continue;
             }
-            if p.replace.trim().is_empty() {
-                dropped.push(format!("{label}: no new text"));
-                continue;
-            }
             let all = p.machines.is_empty() || p.machines.iter().any(|m| m == "all");
             let mut targets = Vec::new();
             let mut agent = true;
@@ -604,6 +622,12 @@ fn settle(answer: Answer, signals: &[Signal], snapshots: &[Snapshot], decided: &
                     continue;
                 };
                 if new == old {
+                    continue;
+                }
+                // `ConfigWrite` refuses it, and an agent that is sent the
+                // finding must not do it either.
+                if let Some(bad) = agentcfg::new_bad_import(&path, &old, &new) {
+                    dropped.push(format!("{label}: imports {bad}, which is not an agent instruction file"));
                     continue;
                 }
                 let route = route_of(s, &p.file);
@@ -728,6 +752,16 @@ fn change(old: &str, find: &str, replace: &str) -> Option<String> {
     }
 }
 
+/// How often the lines of `replace` are in `text`, as whole lines.
+fn times(text: &str, replace: &str) -> usize {
+    let (block, lines): (Vec<&str>, Vec<&str>) = (replace.trim().lines().collect(), text.lines().collect());
+    if block.is_empty() {
+        0
+    } else {
+        lines.windows(block.len()).filter(|w| *w == block.as_slice()).count()
+    }
+}
+
 /// Whether `now` already has the change `find` → `replace`: Some(the file
 /// without it, for Undo; None when that is not known), else None.
 ///
@@ -736,13 +770,14 @@ fn change(old: &str, find: &str, replace: &str) -> Option<String> {
 /// for unchanged would apply the change again on every read.
 fn has_change(now: &str, find: &str, replace: &str) -> Option<Option<String>> {
     if find.is_empty() {
-        // Added at the end: its lines are in the file, as whole lines.
+        // Added at the end: its lines are in the file, as whole lines. The
+        // last ones: the same line can be in a section above.
         let block: Vec<&str> = replace.trim().lines().collect();
         let lines: Vec<&str> = now.lines().collect();
         if block.is_empty() || block.len() > lines.len() {
             return None;
         }
-        let at = lines.windows(block.len()).position(|w| w == block.as_slice())?;
+        let at = lines.windows(block.len()).rposition(|w| w == block.as_slice())?;
         let mut kept: Vec<&str> = lines[..at].to_vec();
         // `change` put a blank line before a block that starts with one.
         if replace.trim_start_matches([' ', '\t']).starts_with('\n') && kept.last().is_some_and(|l| l.trim().is_empty()) {
@@ -795,6 +830,37 @@ pub fn pending_machines(run: &MetaRun) -> BTreeSet<String> {
         .collect()
 }
 
+/// What the owner said about one proposal of a run, their last word on each
+/// thing: `decided` is in the order they said it.
+#[derive(Debug, Default)]
+struct Said {
+    rejected: bool,
+    /// Machine → applied there, or undone.
+    machines: BTreeMap<String, bool>,
+}
+
+fn said(decided: &[Decision], run: &str, finding: &str, proposal: &str) -> Said {
+    let mut said = Said::default();
+    for d in decided.iter().filter(|d| d.finding == finding) {
+        if d.decision == "reject" {
+            said.rejected = true;
+        }
+        if d.proposal.as_deref() != Some(proposal) || d.run.as_deref().is_some_and(|r| r != run) {
+            continue;
+        }
+        match d.decision.as_str() {
+            "accept" => said.rejected = false,
+            "applied" => {
+                said.rejected = false;
+                said.machines.extend(d.machines.iter().map(|m| (m.clone(), true)));
+            }
+            "undo" => said.machines.extend(d.machines.iter().map(|m| (m.clone(), false))),
+            _ => {}
+        }
+    }
+    said
+}
+
 /// The run's proposals against the files as they are now: a machine whose
 /// file has the change goes to `applied`; the others get the file's sha256
 /// now and the new content made from it. A rejected finding and an undone
@@ -804,15 +870,11 @@ pub fn fresh(mut run: MetaRun, snapshots: &[Snapshot], decided: &[Decision]) -> 
     let run_id = run.id.clone();
     let mut dropped = Vec::new();
     for f in &mut run.findings {
-        let rejected = decided.iter().any(|d| d.decision == "reject" && d.finding == f.id);
         for p in &mut f.proposals {
-            let about = |d: &&Decision| {
-                d.finding == f.id && d.proposal.as_deref() == Some(p.id.as_str()) && d.run.as_deref().is_none_or(|r| r == run_id)
-            };
-            let mut applied: BTreeSet<String> =
-                decided.iter().filter(about).filter(|d| d.decision == "applied").flat_map(|d| d.machines.clone()).collect();
-            let undone: BTreeSet<String> =
-                decided.iter().filter(about).filter(|d| d.decision == "undo").flat_map(|d| d.machines.clone()).collect();
+            let Said { rejected, machines } = said(decided, &run_id, &f.id, &p.id);
+            let (applied, undone): (Vec<_>, Vec<_>) = machines.into_iter().partition(|(_, applied)| *applied);
+            let mut applied: BTreeSet<String> = applied.into_iter().map(|(m, _)| m).collect();
+            let undone: BTreeSet<String> = undone.into_iter().map(|(m, _)| m).collect();
             let (find, replace) = find_replace(p);
             let mut targets = Vec::new();
             let mut undo = Vec::new();
@@ -830,11 +892,17 @@ pub fn fresh(mut run: MetaRun, snapshots: &[Snapshot], decided: &[Decision]) -> 
                 let Some((path, base, content)) = locate(s, &p.file) else { continue };
                 let old = content.unwrap_or_default();
                 if let Some(without) = has_change(&old, &find, &replace) {
-                    applied.insert(t.machine.clone());
-                    if let Some(content) = without {
-                        undo.push(Undo { machine: t.machine.clone(), path, base, content });
+                    // A line to add can have been in the file before the run.
+                    let added = !find.is_empty() || times(&old, &replace) > times(&t.old, &replace);
+                    if added || applied.contains(&t.machine) {
+                        applied.insert(t.machine.clone());
+                        // Not added, and applied: one of the two is gone
+                        // since, and this can be the other one.
+                        if let Some(content) = without.filter(|_| added) {
+                            undo.push(Undo { machine: t.machine.clone(), path, base, content });
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 applied.remove(&t.machine);
                 let Some(content) = change(&old, &find, &replace) else {
@@ -848,6 +916,11 @@ pub fn fresh(mut run: MetaRun, snapshots: &[Snapshot], decided: &[Decision]) -> 
                 applied.remove(t);
             }
             undo.retain(|u| applied.contains(&u.machine));
+            // Of the machines that are left; an older run did not keep theirs.
+            if let (false, "agent" | "write") = (targets.is_empty(), p.route.as_str()) {
+                let agent = targets.iter().all(|t| if t.route.is_empty() { p.route == "agent" } else { t.route == "agent" });
+                p.route = if agent { "agent" } else { "write" }.into();
+            }
             p.targets = targets;
             p.applied = applied.into_iter().collect();
             p.undo = undo;
@@ -874,50 +947,74 @@ fn finding_of(logbook: &Path, run: Option<&str>, id: &str) -> Option<Finding> {
 }
 
 /// Each applied proposal: its finding's signal kinds on its machines, in
-/// the same time before and after it was applied.
+/// the same time before and after it was applied there.
 pub fn followup(logbook: &Path, decided: &[Decision], signals: &[Signal], now: u64) -> Vec<Followup> {
-    let mut out: Vec<Followup> = Vec::new();
-    for d in decided.iter().filter(|d| d.decision == "applied") {
-        if let Some(f) = out.iter_mut().find(|f| f.finding == d.finding && f.proposal == d.proposal) {
-            // Applied on more machines later: one row.
-            f.machines.extend(d.machines.iter().cloned());
-            f.machines.sort();
-            f.machines.dedup();
+    /// Machine (empty: all) → when it got the change, and if that was undone.
+    type Machines = BTreeMap<String, (u64, bool)>;
+    let mut rows: Vec<(Followup, Machines)> = Vec::new();
+    for d in decided.iter().filter(|d| d.decision == "applied" || d.decision == "undo") {
+        // An older app's decision has no run.
+        let same_run = |run: &Option<String>| run.is_none() || d.run.is_none() || *run == d.run;
+        let row = rows.iter_mut().find(|(f, _)| f.finding == d.finding && f.proposal == d.proposal && same_run(&f.run));
+        if d.decision == "undo" {
+            let on = |m: &String| m.is_empty() || d.machines.is_empty() || d.machines.contains(m);
+            for (_, (_, undone)) in row.into_iter().flat_map(|(_, machines)| machines.iter_mut().filter(|(m, _)| on(m))) {
+                *undone = true;
+            }
             continue;
         }
-        let Some(finding) = finding_of(logbook, d.run.as_deref(), &d.finding) else { continue };
-        let kinds: BTreeSet<String> = finding.evidence.iter().map(|e| e.kind.clone()).collect();
-        let mut machines = d.machines.clone();
-        machines.sort();
-        out.push(Followup {
-            finding: d.finding.clone(),
-            proposal: d.proposal.clone(),
-            title: finding.title,
-            applied: d.at,
-            machines,
-            kinds: kinds.into_iter().collect(),
-            span: 0,
-            before: 0,
-            after: 0,
-            undone: false,
-        });
-    }
-    for f in &mut out {
-        f.undone = decided.iter().any(|d| d.decision == "undo" && d.finding == f.finding && d.proposal == f.proposal && d.at >= f.applied);
-        f.span = now.saturating_sub(f.applied).min(WINDOW);
-        let counted = signals.iter().filter(|s| {
-            let machine = s.key.split('/').next().unwrap_or_default();
-            s.time > 0 && f.kinds.contains(&s.kind) && (f.machines.is_empty() || f.machines.iter().any(|m| m == machine))
-        });
-        for s in counted {
-            if s.time < f.applied && s.time >= f.applied - f.span.min(f.applied) {
-                f.before += 1;
-            } else if s.time >= f.applied && s.time < f.applied + f.span.max(1) {
-                f.after += 1;
+        let machines = match row {
+            // Applied on more machines later: one row.
+            Some((_, machines)) => machines,
+            None => {
+                let Some(finding) = finding_of(logbook, d.run.as_deref(), &d.finding) else { continue };
+                let kinds: BTreeSet<String> = finding.evidence.iter().map(|e| e.kind.clone()).collect();
+                let row = Followup {
+                    run: d.run.clone(),
+                    finding: d.finding.clone(),
+                    proposal: d.proposal.clone(),
+                    title: finding.title,
+                    applied: d.at,
+                    machines: Vec::new(),
+                    kinds: kinds.into_iter().collect(),
+                    span: 0,
+                    before: 0,
+                    after: 0,
+                    undone: false,
+                };
+                rows.push((row, Machines::new()));
+                &mut rows.last_mut().expect("pushed").1
+            }
+        };
+        let all = [String::new()];
+        for m in if d.machines.is_empty() { &all[..] } else { &d.machines } {
+            // The first time counts, until an undo.
+            let got = machines.entry(m.clone()).or_insert((d.at, false));
+            if got.1 {
+                *got = (d.at, false);
             }
         }
     }
-    out
+    let count = |(mut f, machines): (Followup, Machines)| {
+        let span = |applied: u64| now.saturating_sub(applied).min(WINDOW);
+        f.applied = machines.values().map(|(at, _)| *at).min().unwrap_or(f.applied);
+        f.span = span(f.applied);
+        f.undone = machines.values().any(|(_, undone)| *undone);
+        for s in signals.iter().filter(|s| s.time > 0 && f.kinds.contains(&s.kind)) {
+            let machine = s.key.split('/').next().unwrap_or_default();
+            let Some(&(applied, _)) = machines.get(machine).or_else(|| machines.get("")) else { continue };
+            if s.time < applied && s.time >= applied.saturating_sub(span(applied)) {
+                f.before += 1;
+            } else if s.time >= applied && s.time < applied + span(applied).max(1) {
+                f.after += 1;
+            }
+        }
+        if !machines.contains_key("") {
+            f.machines = machines.into_keys().collect();
+        }
+        f
+    };
+    rows.into_iter().map(count).collect()
 }
 
 /// The run with its follow-up counted now.
@@ -1033,18 +1130,36 @@ pub async fn serve(state: &State, refresh: bool, mut send: SendStream) -> anyhow
     Ok(())
 }
 
-fn record(logbook: &Path, json: &str, now: u64) -> anyhow::Result<()> {
+/// Checks the owner's answer, and keeps it. It comes from a paired app: what
+/// it names is one short line each, and the file does not grow without end.
+fn record(logbook: &Path, json: &str, now: u64) -> anyhow::Result<Decision> {
     let mut d: Decision = serde_json::from_str(json).context("not a decision")?;
     if !["accept", "reject", "applied", "undo"].contains(&d.decision.as_str()) {
         bail!("decision must be accept, reject, applied or undo, not {:?}", d.decision);
+    }
+    let names = [&d.finding].into_iter().chain(&d.proposal).chain(&d.machines);
+    if names.clone().any(|n| n.trim().is_empty() || n.chars().count() > 200 || n.contains(char::is_control)) || names.count() > 200 {
+        bail!("a decision names its finding, proposal and machines in one short line each");
+    }
+    if d.note.as_ref().is_some_and(|n| n.chars().count() > NOTE) {
+        bail!("the note is longer than {NOTE} characters");
+    }
+    if let Some(run) = d.run.as_ref().filter(|r| !valid_id(r)) {
+        bail!("no meta run {run:?}");
     }
     d.finding = slug(&d.finding);
     d.at = now;
     static FILES: OnceLock<Mutex<()>> = OnceLock::new();
     let _one = FILES.get_or_init(Default::default).lock().unwrap();
     let mut all = decisions(logbook)?;
-    all.push(d);
-    config::write_json(&decisions_path(logbook), &all)
+    all.push(d.clone());
+    while all.len() > DECISIONS {
+        // A rejected finding must not come back: the others go first.
+        let oldest = all.iter().position(|d| d.decision != "reject").unwrap_or(0);
+        all.remove(oldest);
+    }
+    config::write_json(&decisions_path(logbook), &all)?;
+    Ok(d)
 }
 
 /// `MetaDecision`: `Pong`.
@@ -1053,8 +1168,9 @@ pub async fn decision(state: &State, json: &str) -> Response {
         return not_archive();
     }
     match record(&state.paths().logbook(), json, config::now_secs()) {
-        Ok(()) => {
-            info!("meta: decision {json}");
+        Ok(d) => {
+            // Not the note: it is the owner's text.
+            info!("meta: {} {} {} on {}", d.decision, d.finding, d.proposal.unwrap_or_default(), d.machines.join(", "));
             Response::Pong
         }
         Err(e) => Response::Error(format!("{e:#}")),

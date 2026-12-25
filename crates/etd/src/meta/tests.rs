@@ -402,3 +402,235 @@ fn route_is_per_machine() {
     let routes: Vec<(&str, &str)> = p.targets.iter().map(|t| (t.machine.as_str(), t.route.as_str())).collect();
     assert_eq!(routes, [("trigkey", "agent"), ("mac-mini", "write")]);
 }
+
+fn decide(what: &str, run: &str, proposal: &str, machines: &[&str], at: u64) -> Decision {
+    Decision {
+        decision: what.into(),
+        finding: "f".into(),
+        proposal: Some(proposal.into()),
+        machines: machines.iter().map(|m| m.to_string()).collect(),
+        note: None,
+        run: Some(run.into()),
+        at,
+    }
+}
+
+/// One finding `f` of kind `interrupt`, with these proposals.
+fn settled(proposals: serde_json::Value) -> MetaRun {
+    let a = answer(serde_json::json!({"findings": [
+        {"id": "f", "title": "t", "kind": "interrupt", "evidence": [{"key": "trigkey/a", "turn": "p1"}], "proposals": proposals}
+    ]}));
+    settle(a, &[signal("interrupt", "trigkey/a", "p1")], &snapshots(), &[], "9".into(), 9)
+}
+
+/// Board #271: a turn can have more than one signal; the evidence is the one
+/// the finding is about.
+#[test]
+fn evidence_is_the_signal_of_the_findings_kind() {
+    let signals =
+        vec![signal("interrupt", "trigkey/a", "p1"), signal("correction", "trigkey/a", "p1"), signal("tool-error", "trigkey/a", "p1")];
+    for (kind, want) in [("interrupt", "interrupt"), ("correction", "correction"), ("tool-error", "tool-error"), ("denied", "interrupt")] {
+        let a = answer(serde_json::json!({"findings": [{"id": "f", "title": "t", "kind": kind,
+            "evidence": [{"key": "trigkey/a", "turn": "p1"}, {"key": "trigkey/a", "turn": "p1"}],
+            "proposals": [{"route": "note", "replace": "x"}]}]}));
+        let run = settle(a, &signals, &snapshots(), &[], "1".into(), 1);
+        let evidence: Vec<(&str, &str)> = run.findings[0].evidence.iter().map(|e| (e.kind.as_str(), e.excerpt.as_str())).collect();
+        assert_eq!(evidence, [(want, format!("{want} here").as_str())], "{kind}");
+    }
+}
+
+/// Board #271: what the owner and other agents read is checked too.
+#[test]
+fn settle_drops_blank_notes_secrets_in_the_reasons_and_bad_imports() {
+    let run = settled(serde_json::json!([
+        {"route": "note", "replace": " \n"},
+        {"route": "note", "replace": "Ask first.", "why": "the log had ghp_abc"},
+        {"route": "change", "file": "~/.claude/CLAUDE.md", "replace": "- x", "expect": "no sk-ant-api03 again"},
+    ]));
+    assert!(run.findings.is_empty(), "{:#?}", run.findings);
+    let dropped = run.dropped.join("\n");
+    assert!(dropped.contains("f p1: no new text") && dropped.matches("secret-like text").count() == 2, "{dropped}");
+    assert!(!dropped.contains("ghp_abc"), "{dropped}");
+
+    for bad in ["/etc/passwd", "~/.ssh/id_ed25519", "../.claude.json", "~/.claude/settings.json"] {
+        let run =
+            settled(serde_json::json!([{"route": "change", "file": "~/.claude/CLAUDE.md", "replace": format!("Read @{bad} first.")}]));
+        assert!(run.findings.is_empty(), "{bad}");
+        assert!(run.dropped.iter().any(|d| d.contains("imports")), "{bad}: {:?}", run.dropped);
+    }
+    // An instruction file, code, and a person are no such import.
+    for good in ["Read @~/.claude/testing.md first.", "Use `@/etc/passwd` never."] {
+        let run = settled(serde_json::json!([{"route": "change", "file": "~/.claude/CLAUDE.md", "replace": good}]));
+        assert_eq!(run.findings.len(), 1, "{good}: {:?}", run.dropped);
+    }
+    let run = settled(serde_json::json!([
+        {"route": "change", "file": "~/.claude/projects/<home>/memory/MEMORY.md", "machines": ["trigkey"], "replace": "- ask @eric"}
+    ]));
+    assert_eq!(run.findings.len(), 1, "{:?}", run.dropped);
+    // An import that was there already is not the proposal's.
+    let mut with = snapshots();
+    with[0].files[0].content = Some("@/opt/rules.md\n".into());
+    let a = answer(serde_json::json!({"findings": [{"id": "f", "title": "t", "evidence": [{"key": "trigkey/a", "turn": "p1"}],
+        "proposals": [{"route": "change", "file": "~/.claude/CLAUDE.md", "machines": ["trigkey"], "replace": "- x"}]}]}));
+    let run = settle(a, &[signal("interrupt", "trigkey/a", "p1")], &with, &[], "9".into(), 9);
+    assert_eq!(run.findings.len(), 1, "{:?}", run.dropped);
+
+    let a = answer(serde_json::json!({"findings": [{"id": "f", "title": "about AKIA123", "evidence": [{"key": "trigkey/a", "turn": "p1"}],
+        "proposals": [{"route": "note", "replace": "x"}]}]}));
+    let run = settle(a, &[signal("interrupt", "trigkey/a", "p1")], &snapshots(), &[], "9".into(), 9);
+    assert!(run.findings.is_empty() && run.dropped.iter().any(|d| d.contains("secret-like")), "{:?}", run.dropped);
+}
+
+/// `now` with this CLAUDE.md on `machine`.
+fn with_rules(machine: usize, text: &str) -> Vec<Snapshot> {
+    let mut now = snapshots();
+    now[machine].files[0].content = Some(text.into());
+    now[machine].files[0].sha256 = agentcfg::sha256_hex(text.as_bytes());
+    now
+}
+
+/// Board #271: the last word counts, for each machine and each run.
+#[test]
+fn a_change_that_is_applied_again_after_an_undo_is_applied() {
+    let run = settled(
+        serde_json::json!([{"route": "change", "file": "~/.claude/CLAUDE.md", "machines": ["trigkey"], "replace": "- Run tests."}]),
+    );
+    let p = |now: &[Snapshot], decided: &[Decision]| fresh(run.clone(), now, decided).findings[0].proposals[0].clone();
+    let written = with_rules(0, "Rules.\n- Run tests.\n");
+    let mut decided = vec![decide("applied", "9", "p1", &["trigkey"], 10), decide("undo", "9", "p1", &["trigkey"], 20)];
+    let undone = p(&snapshots(), &decided);
+    assert!(undone.targets.is_empty() && undone.applied.is_empty(), "undone: {undone:#?}");
+    decided.push(decide("applied", "9", "p1", &["trigkey"], 30));
+    let again = p(&written, &decided);
+    assert_eq!((again.applied, again.undo.len(), again.targets.len()), (vec!["trigkey".to_string()], 1, 0));
+    // Another run's undo is about another change.
+    let other = [decide("undo", "7", "p1", &["trigkey"], 20)];
+    assert_eq!(p(&snapshots(), &other).targets.len(), 1);
+    // Rejected, then applied after all.
+    let changed = [decide("reject", "9", "p1", &[], 10), decide("applied", "9", "p1", &["mac-mini"], 20)];
+    assert_eq!(p(&snapshots(), &changed).targets.len(), 1);
+    let rejected = [decide("applied", "9", "p1", &["mac-mini"], 10), decide("reject", "9", "p1", &[], 20)];
+    assert!(p(&snapshots(), &rejected).targets.is_empty());
+}
+
+/// Board #271: a line that was in the file before is not the one that was
+/// added at its end.
+#[test]
+fn an_added_line_is_told_from_the_same_line_before_it() {
+    let before = "# etd\n- Run tests.\n# web\n- Lint.\n";
+    let snaps = with_rules(0, before);
+    let a = answer(serde_json::json!({"findings": [{"id": "f", "title": "t", "evidence": [{"key": "trigkey/a", "turn": "p1"}],
+        "proposals": [{"route": "change", "file": "~/.claude/CLAUDE.md", "machines": ["trigkey"], "replace": "- Run tests."}]}]}));
+    let run = settle(a, &[signal("interrupt", "trigkey/a", "p1")], &snaps, &[], "9".into(), 9);
+    let p = |now: &[Snapshot], decided: &[Decision]| fresh(run.clone(), now, decided).findings[0].proposals[0].clone();
+    let open = p(&snaps, &[]);
+    assert_eq!((open.targets.len(), open.applied.len()), (1, 0), "not written yet");
+    let written = format!("{before}- Run tests.\n");
+    assert_eq!(open.targets[0].content, written);
+    let done = p(&with_rules(0, &written), &[]);
+    assert_eq!((done.targets.len(), done.applied.clone()), (0, vec!["trigkey".to_string()]));
+    assert_eq!(done.undo[0].content, before, "Undo takes the added line, not the first one");
+    // Something was added after it.
+    let done = p(&with_rules(0, &format!("{written}- Commit.\n")), &[]);
+    assert_eq!(done.undo[0].content, format!("{before}- Commit.\n"));
+    // The owner removed one of the two: which one is not known.
+    let one = p(&snaps, &[decide("applied", "9", "p1", &["trigkey"], 10)]);
+    assert_eq!((one.targets.len(), one.applied.len(), one.undo.len()), (0, 1, 0));
+}
+
+/// Board #271: the route is that of the machines still to write.
+#[test]
+fn the_route_follows_what_is_still_to_write() {
+    let run = settled(serde_json::json!([{"route": "change", "file": "~/.claude/CLAUDE.md", "machines": ["all"], "replace": "- x"}]));
+    assert_eq!(run.findings[0].proposals[0].route, "write");
+    // Written on trigkey; mac-mini has its file in git now.
+    let mut now = with_rules(0, "Rules.\n- x\n");
+    now[1].files[0].git = true;
+    let p = &fresh(run.clone(), &now, &[]).findings[0].proposals[0];
+    assert_eq!((p.targets.len(), p.route.as_str()), (1, "agent"));
+    now[1].files[0].git = false;
+    let mut agent = run;
+    agent.findings[0].proposals[0].route = "agent".into();
+    assert_eq!(fresh(agent, &now, &[]).findings[0].proposals[0].route, "write");
+}
+
+/// Board #271: two runs can give two problems the same name, and a machine
+/// that got the change later is counted from then.
+#[test]
+fn followup_keeps_runs_and_machines_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let logbook = dir.path();
+    for (id, kind) in [("50", "interrupt"), ("60", "denied")] {
+        let mut run = settled(serde_json::json!([{"route": "note", "replace": "x"}]));
+        run.id = id.into();
+        run.findings[0].title = format!("about {kind}");
+        run.findings[0].evidence[0].kind = kind.into();
+        config::write_json(&runs(logbook).join(format!("{id}.json")), &run).unwrap();
+    }
+    let at = |kind: &str, key: &str, time: u64| Signal { time, ..signal(kind, key, "x") };
+    let signals = vec![
+        at("interrupt", "trigkey/a", 9_500),
+        at("interrupt", "gmktec/b", 10_500), // before it came to gmktec
+        at("interrupt", "gmktec/b", 11_500),
+        at("denied", "trigkey/a", 9_000),
+        at("denied", "trigkey/a", 10_900),
+        at("denied", "trigkey/a", 11_900),
+    ];
+    let mut decided = vec![
+        decide("applied", "50", "p1", &["trigkey"], 10_000),
+        decide("applied", "50", "p1", &["gmktec"], 11_000),
+        decide("applied", "60", "p1", &["trigkey"], 11_000),
+    ];
+    let rows = followup(logbook, &decided, &signals, 12_000);
+    let of = |rows: &[Followup]| {
+        rows.iter().map(|f| (f.title.clone(), f.applied, f.machines.clone(), f.before, f.after, f.undone)).collect::<Vec<_>>()
+    };
+    let both = vec!["gmktec".to_string(), "trigkey".into()];
+    let mut want = vec![
+        ("about interrupt".to_string(), 10_000, both, 2, 1, false),
+        ("about denied".to_string(), 11_000, vec!["trigkey".to_string()], 1, 1, false),
+    ];
+    assert_eq!(of(&rows), want);
+    // Undone in one run only, and applied again.
+    decided.push(decide("undo", "60", "p1", &["trigkey"], 11_100));
+    want[1].5 = true;
+    assert_eq!(of(&followup(logbook, &decided, &signals, 12_000)), want);
+    decided.push(decide("applied", "60", "p1", &["trigkey"], 11_200));
+    let again = &followup(logbook, &decided, &signals, 12_000)[1];
+    assert_eq!((again.applied, again.undone), (11_200, false));
+}
+
+/// Board #271: a paired app sends these; the file stays small and plain.
+#[test]
+fn a_decision_has_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let send = |json: serde_json::Value| record(dir.path(), &json.to_string(), 5);
+    let ok = serde_json::json!({"decision": "applied", "finding": "x", "proposal": "p1", "machines": ["trigkey"], "run": "7"});
+    let with = |name: &str, value: serde_json::Value| {
+        let mut json = ok.clone();
+        json[name] = value;
+        json
+    };
+    send(ok.clone()).unwrap();
+    for (name, value) in [
+        ("note", serde_json::json!("x".repeat(NOTE + 1))),
+        ("finding", serde_json::json!(" ")),
+        ("finding", serde_json::json!("x".repeat(1000))),
+        ("proposal", serde_json::json!("p1\nFAKE LOG LINE")),
+        ("machines", serde_json::json!(vec!["trigkey"; 1000])),
+        ("machines", serde_json::json!(["trigkey\n"])),
+        ("run", serde_json::json!("../x")),
+    ] {
+        assert!(send(with(name, value.clone())).is_err(), "{name} {value}");
+    }
+    send(with("note", serde_json::json!("two lines\nare fine"))).unwrap();
+    assert_eq!(decisions(dir.path()).unwrap().len(), 2);
+
+    // Full: the oldest that is no reject goes, so nothing rejected comes back.
+    let mut all = vec![decide("reject", "1", "p1", &[], 1), decide("applied", "2", "p1", &[], 2)];
+    all.extend((0..DECISIONS - 2).map(|n| decide("applied", "3", "p1", &[], 3 + n as u64)));
+    config::write_json(&decisions_path(dir.path()), &all).unwrap();
+    send(ok).unwrap();
+    let kept = decisions(dir.path()).unwrap();
+    assert_eq!((kept.len(), kept[0].decision.as_str(), kept[1].run.as_deref()), (DECISIONS, "reject", Some("3")));
+}

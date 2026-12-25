@@ -173,6 +173,10 @@ fn imports(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
 /// Elsewhere it can be a person or a package (`@eric`, `@types/node`), so a
 /// bare word counts only if there is such a file.
 fn bad_import(home: &Path, file: &Path, text: &str) -> Option<PathBuf> {
+    bad_imports(home, file, text).into_iter().next()
+}
+
+fn bad_imports(home: &Path, file: &Path, text: &str) -> Vec<PathBuf> {
     let strict = file == home.join(".claude/CLAUDE.md");
     let counts = |word: &str| {
         let path = word.starts_with(['/', '~', '.']) || word.contains("..") || word.contains('\\');
@@ -185,7 +189,19 @@ fn bad_import(home: &Path, file: &Path, text: &str) -> Option<PathBuf> {
         .flat_map(|(_, word)| [word, word.split(|c: char| "()[]<>'\"`*|".contains(c)).next().unwrap_or(word)])
         .filter(|word| counts(word))
         .map(|word| target(home, file, word))
-        .find(|path| !import_allowed(home, path))
+        .filter(|path| !import_allowed(home, path))
+        .collect()
+}
+
+/// The first `@` import that `new` has and `old` has not, of the file `path`
+/// (`~/…`) on some machine, and that `write_file` refuses on each: by the text
+/// alone, as the files of that machine are not here.
+pub(crate) fn new_bad_import(path: &str, old: &str, new: &str) -> Option<String> {
+    // No such folder: nothing on this machine's disk counts.
+    let home = Path::new("/no-home");
+    let file = home.join(path.strip_prefix("~/").unwrap_or(path));
+    let before = bad_imports(home, &file, old);
+    bad_imports(home, &file, new).into_iter().find(|bad| !before.contains(bad)).map(|bad| tilde(home, &bad))
 }
 
 /// Whether `write_file` may accept an `@` import of `path` (Board #154):
