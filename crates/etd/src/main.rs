@@ -545,10 +545,11 @@ async fn main() -> anyhow::Result<()> {
         // Run by Claude Code: never an error, whatever happens.
         ["hook", "claude"] => {
             etd::hook::claude(&paths).await;
-            Ok(())
+            // Now: a file or a git that does not answer must not hold claude.
+            std::process::exit(0)
         }
         ["hook", "wake", session] => etd::hook::wake(session).await,
-        ["hook", "end", session] => etd::hook::end(session).await,
+        ["hook", "end", session, above] => etd::hook::end(session, above).await,
         ["hook", "install"] => etd::hook::install(true),
         ["hook", "uninstall"] => etd::hook::install(false),
         ["status", "--json"] => {

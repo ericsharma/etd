@@ -511,7 +511,9 @@ pub enum Op {
         peek: bool,
     },
     /// An agent's state from its hooks (T2); with `messages`, its unread
-    /// messages too (marked read): one round trip per hook.
+    /// messages too (marked read): one round trip per hook. `working` with
+    /// `messages` is a typed prompt, and Autopilot leaves the machine to the
+    /// owner for a while (`OWNER_QUIET`).
     Seen {
         #[serde(default)]
         state: String,
@@ -1220,8 +1222,9 @@ impl Board {
                     return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
                 }
                 if let Some(agent) = self.agents.get_mut(name) {
-                    // Only `UserPromptSubmit` reports working: a typed prompt.
-                    if state == "working" {
+                    // Working, and it takes its messages: `UserPromptSubmit`,
+                    // a typed prompt. Without them: a stop that etd blocked.
+                    if state == "working" && messages {
                         agent.prompted = now;
                     }
                     agent.state = state;
@@ -2244,6 +2247,12 @@ mod tests {
         let a = stop(&mut board, 300);
         assert_eq!((a.state.as_str(), a.prompted), ("working", 0), "blocked, and nobody typed");
         assert_eq!(stop(&mut board, 400).state, "done");
+        // Blocked for another reason: the hook says so itself (Board #266).
+        let works = |messages| Op::Seen { state: "working".into(), messages };
+        board.apply(Ask { by: agent("a", "etd"), op: works(false) }, "trigkey", 500);
+        assert_eq!((board.agents["trigkey/a"].state.as_str(), board.agents["trigkey/a"].prompted), ("working", 0));
+        board.apply(Ask { by: agent("a", "etd"), op: works(true) }, "trigkey", 600);
+        assert_eq!(board.agents["trigkey/a"].prompted, 600, "a prompt");
     }
 
     /// Board #250: a name in a shell script is never a flag, `.` or `..`.

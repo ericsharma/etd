@@ -729,8 +729,9 @@ mod tests {
     }
 
     /// An agent seen in `project` on `machine`: the repository is there.
+    /// As the hooks report it: a prompt (working) takes the messages too.
     fn seen_in(board: &mut Board, machine: &str, session: &str, project: &str, state: &str, now: u64) {
-        ask(board, agent(session, project), machine, Op::Seen { state: state.into(), messages: false }, now);
+        ask(board, agent(session, project), machine, Op::Seen { state: state.into(), messages: state == "working" }, now);
     }
 
     fn change(board: &mut Board, by: Caller, machine: &str, id: u32, change: Change, now: u64) -> Outcome {

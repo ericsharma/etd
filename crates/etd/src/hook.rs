@@ -25,15 +25,18 @@
 //! keeps everything else there; `etd hook uninstall` takes them out.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::board::{Caller, Change, Message, Op, Reply, Status, Who};
+use et_proto::board::{Caller, Change, Message, Op, Reply, Status, Task, Who};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
 use crate::board;
 use crate::config::{self, Paths};
+use crate::group::run_with_group_timeout;
 
 const LIMIT: Duration = Duration::from_secs(3);
 const STOP_BLOCKS: usize = 3;
@@ -44,7 +47,8 @@ const COMMAND: &str = "command -v etd >/dev/null 2>&1 && etd hook claude || true
 /// After each tool call, only in an Autopilot session: a shell test, no etd
 /// process, for every other agent.
 const AUTOPILOT_COMMAND: &str = "[ -n \"$ETD_AUTOPILOT\" ] && command -v etd >/dev/null 2>&1 && etd hook claude || true";
-const MARK: &str = "etd hook claude";
+/// Longest `git status` for a folder that others are in too.
+const GIT_LIMIT: Duration = Duration::from_millis(800);
 
 /// The fields of Claude Code's hook input that matter here.
 #[derive(Debug, Default, Deserialize)]
@@ -78,20 +82,42 @@ pub async fn claude(paths: &Paths) {
         return;
     }
     let Ok(event) = serde_json::from_str::<Event>(&input) else { return };
-    if let Some(out) = answer(paths, &event, LIMIT).await {
+    let left = Left::default();
+    if let Some(out) = answer(paths, &event, Autopilot::from_env().as_ref(), &left, LIMIT).await {
         println!("{out}");
+    }
+    if left.end.load(Ordering::Relaxed) {
+        end_later(session_of(&caller(&event))).await;
+    }
+}
+
+/// What a hook leaves behind, also when its time limit cuts it off.
+#[derive(Default)]
+struct Left {
+    /// The context so far.
+    text: std::sync::Mutex<String>,
+    /// This session ends (`end_later`).
+    end: AtomicBool,
+}
+
+impl Left {
+    fn keep(&self, text: String) {
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    }
+
+    fn end(&self) {
+        self.end.store(true, Ordering::Relaxed);
     }
 }
 
 /// What the hook prints. The Board counts messages as read once it gave them,
-/// so when the rest fails or takes too long, what came so far is printed all
-/// the same (Board #153).
-async fn answer(paths: &Paths, event: &Event, limit: Duration) -> Option<String> {
-    let so_far = std::sync::Mutex::new(String::new());
-    if let Ok(Ok(out)) = tokio::time::timeout(limit, run(paths, event, &so_far)).await {
-        return out;
+/// so when the rest fails, has no answer or takes too long, what came so far
+/// is printed all the same (Board #153).
+async fn answer(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left, limit: Duration) -> Option<String> {
+    if let Ok(Ok(Some(out))) = tokio::time::timeout(limit, run(paths, event, ap, left)).await {
+        return Some(out);
     }
-    let text = so_far.into_inner().unwrap_or_default();
+    let text = std::mem::take(&mut *left.text.lock().unwrap_or_else(|e| e.into_inner()));
     (!text.is_empty()).then(|| context(&event.hook_event_name, text))
 }
 
@@ -131,12 +157,35 @@ fn messages_text(messages: &[Message]) -> String {
     out
 }
 
-async fn run(paths: &Paths, event: &Event, so_far: &std::sync::Mutex<String>) -> anyhow::Result<Option<String>> {
+async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) -> anyhow::Result<Option<String>> {
     let by = caller(event);
-    let keep = |text: String| *so_far.lock().unwrap() = text;
     let unread = |messages: &[Message]| if messages.is_empty() { String::new() } else { messages_text(messages) };
     match event.hook_event_name.as_str() {
         "SessionStart" => {
+            // An Autopilot session first learns if its task is its own: one
+            // that must not work must not take the messages from the agent
+            // by its name that does (Board #266).
+            let (mut overview, mut task) = (None, None);
+            if let Some(ap) = ap {
+                let seen_now = board::ask_as(paths, by.clone(), Op::Overview).await?;
+                if let Ok(Reply::Task { task: shown, .. }) = board::ask_as(paths, by.clone(), Op::Show { id: ap.task }).await {
+                    // A new claude process for the task: the Board must show the
+                    // task as this agent's (its first request just made it doing).
+                    let fresh = matches!(event.source.as_str(), "startup" | "resume");
+                    let why = match &seen_now {
+                        Reply::Overview { me, .. } => not_mine(&shown, me, fresh),
+                        _ => None,
+                    };
+                    if let Some(why) = why {
+                        mark_stale(paths, &event.session_id);
+                        left.end();
+                        let _ = seen(paths, &by, "idle", false).await;
+                        return Ok(Some(context("SessionStart", stop_text(ap.task, &why))));
+                    }
+                    task = Some(shown);
+                }
+                overview = Some(seen_now);
+            }
             // After a compaction it goes on as before, often in the middle of
             // a turn: its state stays (Board #160).
             let messages = match event.source.as_str() {
@@ -146,10 +195,12 @@ async fn run(paths: &Paths, event: &Event, so_far: &std::sync::Mutex<String>) ->
                 },
                 _ => seen(paths, &by, "idle", true).await?,
             };
-            keep(unread(&messages));
-            let Reply::Overview { me, for_you, mine, agents, .. } = board::ask_as(paths, by.clone(), Op::Overview).await? else {
-                return Ok(None);
+            left.keep(unread(&messages));
+            let overview = match overview {
+                Some(overview) => overview,
+                None => board::ask_as(paths, by.clone(), Op::Overview).await?,
             };
+            let Reply::Overview { me, for_you, mine, agents, .. } = overview else { return Ok(None) };
             let mut text = format!(
                 "The Board (etd) is one task list and message line for the owner and every AI agent of their network. You are {me}.\n\
                  - A thing only the owner can do (log in, approve, test hardware, run a denied deploy): `etd task add \"<short title>\" --for you -m \"<steps>\"`, as well as saying it in your reply.\n\
@@ -161,7 +212,7 @@ async fn run(paths: &Paths, event: &Event, so_far: &std::sync::Mutex<String>) ->
                  - Plan tables with a Status column: `etd task import` puts new `todo` rows on the Board; `etd task done` writes DONE back into the row (commit it).\n\
                  - `etd task help` for the rest.\n"
             );
-            keep(text.clone() + &unread(&messages));
+            left.keep(text.clone() + &unread(&messages));
             let project = by.project();
             let others: Vec<String> = agents
                 .iter()
@@ -178,8 +229,11 @@ async fn run(paths: &Paths, event: &Event, so_far: &std::sync::Mutex<String>) ->
             if !others.is_empty() {
                 text.push_str(&format!("Other agents in {project} now: {}. Do not do the same work.\n", others.join("; ")));
             }
-            if Autopilot::from_env().is_none() {
-                let shared = (!others.is_empty()).then(|| Shared::find(&event.cwd, &me, &agents, event.source == "startup")).flatten();
+            if ap.is_none() {
+                let shared = match others.is_empty() {
+                    true => None,
+                    false => Shared::find(&event.cwd, &me, &agents, event.source == "startup").await,
+                };
                 note_told(paths, &event.session_id, shared.as_ref().is_some_and(|s| !s.here.is_empty()));
                 if event.source == "startup" && !shared.as_ref().is_some_and(|s| !s.here.is_empty()) {
                     // A big repository must not cost the agent the rest of this text.
@@ -210,48 +264,32 @@ async fn run(paths: &Paths, event: &Event, so_far: &std::sync::Mutex<String>) ->
                 text.push_str(&format!("{} task(s) wait on the owner (`etd board`).\n", for_you.len()));
             }
             text.push_str(&unread(&messages));
-            if let Some(ap) = Autopilot::from_env() {
-                let mut rules = autopilot_rules(ap.task, &ap.branch);
-                // A new claude process for the task: the Board must show the
-                // task as this agent's (its first report just made it doing).
-                let fresh = matches!(event.source.as_str(), "startup" | "resume");
-                if let Ok(Reply::Task { task, .. }) = board::ask_as(paths, by.clone(), Op::Show { id: ap.task }).await {
-                    if let Some(why) = not_mine(&task, &me, fresh) {
-                        mark_stale(paths, &event.session_id);
-                        end_later(session_of(&by));
-                        return Ok(Some(context("SessionStart", stop_text(ap.task, &why))));
-                    }
-                    rules = self::rules(&task);
-                }
-                text.push_str(&rules);
-                // Its budget runs from its first prompt; a resumed session keeps its count.
-                let mut budget = Spent::load(paths, ap.task);
-                if budget.started == 0 {
-                    budget.started = config::now_secs();
-                    budget.save(paths, ap.task);
-                }
+            if let Some(ap) = ap {
+                text.push_str(&task.as_ref().map_or_else(|| autopilot_rules(ap.task, &ap.branch), rules));
+                Spent::begin(paths, ap.task, task.as_ref());
             }
             Ok(Some(context("SessionStart", text)))
         }
         "UserPromptSubmit" => {
-            if let Some(ap) = Autopilot::from_env() {
-                // One agent at a time: no work on a task that is not this one's.
-                if let Some(why) = refused(paths, &by, &event.session_id, ap.task).await {
-                    end_later(session_of(&by));
-                    return Ok(Some(serde_json::json!({ "decision": "block", "reason": stop_text(ap.task, &why) }).to_string()));
+            if let Some(ap) = ap {
+                match own_task(paths, &by, &event.session_id, ap.task).await {
+                    Ok(task) => Spent::begin(paths, ap.task, task.as_ref()),
+                    // One agent at a time: no work on a task that is not this one's.
+                    Err(why) => {
+                        left.end();
+                        return Ok(Some(serde_json::json!({ "decision": "block", "reason": stop_text(ap.task, &why) }).to_string()));
+                    }
                 }
-                // A new prompt (the task, or a revision): a new budget.
-                Spent { started: config::now_secs(), ..Spent::default() }.save(paths, ap.task);
             }
             let messages = seen(paths, &by, "working", true).await?;
             let mut text = unread(&messages);
-            keep(text.clone());
+            left.keep(text.clone());
             // Two agents were at their prompts in one folder, and one began to
             // work: asked after this one's own report, so one of two that
             // begin at the same time always sees the other.
-            if Autopilot::from_env().is_none() && !by.project().is_empty() && !was_told(paths, &event.session_id) {
+            if ap.is_none() && !by.project().is_empty() && !was_told(paths, &event.session_id) {
                 if let Ok(Reply::Overview { me, agents, .. }) = board::ask_as(paths, by.clone(), Op::Overview).await {
-                    if let Some(shared) = Shared::find(&event.cwd, &me, &agents, false).filter(|s| !s.here.is_empty()) {
+                    if let Some(shared) = Shared::find(&event.cwd, &me, &agents, false).await.filter(|s| !s.here.is_empty()) {
                         note_told(paths, &event.session_id, true);
                         text.push_str(&shared.rules());
                     }
@@ -259,23 +297,28 @@ async fn run(paths: &Paths, event: &Event, so_far: &std::sync::Mutex<String>) ->
             }
             Ok((!text.is_empty()).then(|| context("UserPromptSubmit", text)))
         }
-        "PostToolUse" => match Autopilot::from_env() {
-            Some(ap) => Ok(budget(paths, &by, &ap).await),
+        "PostToolUse" => match ap {
+            Some(ap) => Ok(budget(paths, &by, ap).await),
             None => Ok(None),
         },
         "Stop" => {
-            let may_block = !event.stop_hook_active && stop_allowed(paths, &event.session_id);
+            // A stale session's messages are for the agent that has the task.
+            let stale = ap.is_some() && is_stale(paths, &event.session_id);
+            let may_block = !event.stop_hook_active && !stale && stop_allowed(paths, &event.session_id);
             let messages = seen(paths, &by, "done", may_block).await?;
             if !messages.is_empty() {
                 note_stop(paths, &event.session_id);
                 return Ok(Some(serde_json::json!({ "decision": "block", "reason": messages_text(&messages) }).to_string()));
             }
-            match Autopilot::from_env() {
+            match ap {
                 Some(ap) => {
-                    let out = autopilot_stop(paths, &by, event, &ap).await?;
-                    if out.is_some() {
-                        // Blocked: it works on (Board #160).
-                        let _ = seen(paths, &by, "working", false).await;
+                    let out = autopilot_stop(paths, &by, event, ap, left).await?;
+                    match &out {
+                        // Blocked: it works on (Board #160). Without its
+                        // messages, so the Board takes it for no prompt.
+                        Some(_) => drop(seen(paths, &by, "working", false).await),
+                        None if !stale => Spent::waits(paths, ap.task),
+                        None => {}
                     }
                     Ok(out)
                 }
@@ -317,9 +360,15 @@ impl Shared {
     /// None: no git checkout, or one without an origin. Changes in the
     /// folder of a `new` agent are another's: that one counts as at work,
     /// also when it is at its prompt.
-    fn find(cwd: &str, me: &Who, agents: &[et_proto::board::AgentView], new: bool) -> Option<Shared> {
-        let checkout = board::checkout_of(Path::new(cwd))?.to_path_buf();
-        let base = board::lands_on(&checkout)?;
+    async fn find(cwd: &str, me: &Who, agents: &[et_proto::board::AgentView], new: bool) -> Option<Shared> {
+        let dir = PathBuf::from(cwd);
+        let (checkout, base) = tokio::task::spawn_blocking(move || {
+            let checkout = board::checkout_of(&dir)?.to_path_buf();
+            let base = board::lands_on(&checkout)?;
+            Some((checkout, base))
+        })
+        .await
+        .ok()??;
         let me = me.to_string();
         let machine = me.split('/').next().unwrap_or_default();
         let here = agents
@@ -327,7 +376,7 @@ impl Shared {
             .map(|a| &a.agent)
             .filter(|a| a.name != me && a.machine == machine && board::checkout_of(Path::new(&a.cwd)) == Some(checkout.as_path()));
         let mut here: Vec<_> = here.collect();
-        if !(new && !here.is_empty() && has_changes(&checkout)) {
+        if !(new && !here.is_empty() && has_changes(&checkout, GIT_LIMIT).await) {
             here.retain(|a| matches!(a.state.as_str(), "working" | "needs-you"));
         }
         Some(Shared { here: here.into_iter().map(|a| a.name.clone()).collect(), checkout, base, new })
@@ -364,15 +413,21 @@ impl Shared {
     }
 }
 
-/// Tracked files with changes in `checkout`.
-fn has_changes(checkout: &Path) -> bool {
-    let status = std::process::Command::new("git")
-        .arg("-C")
+/// Tracked files with changes in `checkout`. Not known in `limit` (a big
+/// repository): yes, the careful answer.
+async fn has_changes(checkout: &Path, limit: Duration) -> bool {
+    let mut git = tokio::process::Command::new("git");
+    git.arg("-C")
         .arg(checkout)
         .args(["status", "--porcelain", "--untracked-files=no"])
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output();
-    status.is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    match run_with_group_timeout(&mut git, limit, Duration::from_millis(200)).await {
+        Ok(out) => out.status.success() && !out.stdout.is_empty(),
+        Err(e) => e.kind() == std::io::ErrorKind::TimedOut,
+    }
 }
 
 /// Per session: it knows that another agent works in its folder.
@@ -407,17 +462,20 @@ fn not_mine(task: &et_proto::board::Task, me: &Who, strict: bool) -> Option<Stri
     }
 }
 
-/// `UserPromptSubmit` in an Autopilot session: why the prompt must not run,
-/// or None. A session that `SessionStart` found stale stays so; else only
-/// another agent holding the task stops it (blocked and waiting for the
-/// owner's answer, it goes on).
-async fn refused(paths: &Paths, by: &Caller, session_id: &str, id: u32) -> Option<String> {
+/// `UserPromptSubmit` in an Autopilot session: its task (None: the Board
+/// gives no answer), or why the prompt must not run. A session that
+/// `SessionStart` found stale stays so; else only another agent holding the
+/// task stops it (blocked and waiting for the owner's answer, it goes on).
+async fn own_task(paths: &Paths, by: &Caller, session_id: &str, id: u32) -> Result<Option<Task>, String> {
     if is_stale(paths, session_id) {
-        return Some("this session was not started for its current run".into());
+        return Err("this session was not started for its current run".into());
     }
-    let Ok(Reply::Overview { me, .. }) = board::ask_as(paths, by.clone(), Op::Overview).await else { return None };
-    let Ok(Reply::Task { task, .. }) = board::ask_as(paths, by.clone(), Op::Show { id }).await else { return None };
-    not_mine(&task, &me, false)
+    let Ok(Reply::Overview { me, .. }) = board::ask_as(paths, by.clone(), Op::Overview).await else { return Ok(None) };
+    let Ok(Reply::Task { task, .. }) = board::ask_as(paths, by.clone(), Op::Show { id }).await else { return Ok(None) };
+    match not_mine(&task, &me, false) {
+        Some(why) => Err(why),
+        None => Ok(Some(task)),
+    }
 }
 
 fn session_of(by: &Caller) -> &str {
@@ -522,7 +580,8 @@ fn child_rules(id: u32, branch: &str, parent: &Who) -> String {
 
 /// An Autopilot session's spending, kept on its machine (a Board round trip
 /// per tool call would be too slow); the Board gets the count every 10 calls.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Spent {
     calls: u32,
     started: u64,
@@ -532,6 +591,11 @@ struct Spent {
     spent_at: u32,
     /// The "finish" nudge at a stop was given.
     nudged: bool,
+    /// Which run of the task this counts: the Board's `Budget::started`,
+    /// new when the owner starts or revises the task.
+    run: u64,
+    /// Since when it waits at its prompt (0: it works).
+    waits: u64,
 }
 
 impl Spent {
@@ -540,15 +604,46 @@ impl Spent {
     }
 
     fn load(paths: &Paths, task: u32) -> Spent {
-        std::fs::read(Self::file(paths, task)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        config::read_json(&Self::file(paths, task)).ok().flatten().unwrap_or_default()
     }
 
-    fn save(&self, paths: &Paths, task: u32) {
+    /// Reads, changes and writes it, one hook at a time: claude runs several
+    /// tools at once, and each has its own `PostToolUse` process.
+    fn change<T>(paths: &Paths, task: u32, change: impl FnOnce(&mut Spent) -> T) -> T {
         let file = Self::file(paths, task);
-        if let (Some(dir), Ok(bytes)) = (file.parent(), serde_json::to_vec(self)) {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(file, bytes);
+        let _one = config::FileLock::take(&file);
+        let mut spent = Self::load(paths, task);
+        let out = change(&mut spent);
+        let _ = config::write_status_json(&file, &spent);
+        out
+    }
+
+    /// Its agent is at a prompt or starts. A run of the task that is not
+    /// counted yet (the owner started or revised it) gets a new budget. Each
+    /// other prompt (an answer, a message, the end of a child agent) goes on
+    /// with the old one, without the time it waited for that prompt.
+    fn begin(paths: &Paths, id: u32, task: Option<&Task>) {
+        let run = task.and_then(|t| t.budget.as_ref()).map(|b| b.started);
+        let now = config::now_secs();
+        Self::change(paths, id, |spent| {
+            if spent.started == 0 || run.is_some_and(|run| run != spent.run) {
+                *spent = Spent { started: now, run: run.unwrap_or(0), ..Spent::default() };
+            }
+            spent.goes_on(now);
+        });
+    }
+
+    /// It works again: the time it waited is not spent.
+    fn goes_on(&mut self, now: u64) {
+        if self.waits > 0 {
+            self.started = (self.started + now.saturating_sub(self.waits)).min(now);
+            self.waits = 0;
         }
+    }
+
+    /// Its agent stopped, and waits.
+    fn waits(paths: &Paths, id: u32) {
+        Self::change(paths, id, |spent| spent.waits = config::now_secs());
     }
 }
 
@@ -556,48 +651,57 @@ impl Spent {
 /// half the budget, the handoff when it is spent (again every 10 calls).
 async fn budget(paths: &Paths, by: &Caller, ap: &Autopilot) -> Option<String> {
     let now = config::now_secs();
-    let mut spent = Spent::load(paths, ap.task);
-    if spent.started == 0 {
-        spent.started = now;
-    }
-    spent.calls += 1;
-    let elapsed = now.saturating_sub(spent.started);
-    let used = format!("{} of {} tool calls, {} of {} min", spent.calls, ap.calls, elapsed / 60, ap.secs / 60);
-    let out = if ap.calls == 0 {
-        None // no limit: a child agent (Board #119)
-    } else if spent.calls >= ap.calls || elapsed >= ap.secs {
-        (spent.spent_at == 0 || spent.calls >= spent.spent_at + 10).then(|| {
-            spent.spent_at = spent.calls;
-            let id = ap.task;
-            let reason = format!(
-                "Autopilot budget spent ({used}). Stop the work now and write the handoff: `etd task deliver {id} -m \"<what is done, how it was checked, what remains>\"`, or `etd task block {id} -m \"<why, what remains>\"`. Then stop."
-            );
-            serde_json::json!({ "decision": "block", "reason": reason }).to_string()
-        })
-    } else if !spent.cued && (spent.calls * 2 >= ap.calls || elapsed * 2 >= ap.secs) {
-        spent.cued = true;
-        let text = format!("Autopilot budget: half used ({used}). Plan to finish: deliver, ask, or block (your rule 4).");
-        Some(context("PostToolUse", text))
-    } else {
-        None
-    };
-    spent.save(paths, ap.task);
-    if spent.calls.is_multiple_of(10) {
-        let _ = board::ask_as(paths, by.clone(), Op::Budget { calls: spent.calls }).await;
+    let (calls, out) = Spent::change(paths, ap.task, |spent| {
+        if spent.started == 0 {
+            spent.started = now;
+        }
+        spent.goes_on(now);
+        spent.calls += 1;
+        (spent.calls, spent.notice(ap, now))
+    });
+    if calls.is_multiple_of(10) {
+        let _ = board::ask_as(paths, by.clone(), Op::Budget { calls }).await;
     }
     out
 }
 
+impl Spent {
+    /// What the agent hears after this call, if anything.
+    fn notice(&mut self, ap: &Autopilot, now: u64) -> Option<String> {
+        if ap.calls == 0 {
+            return None; // no limit: a child agent (Board #119)
+        }
+        let elapsed = now.saturating_sub(self.started);
+        let used = format!("{} of {} tool calls, {} of {} min", self.calls, ap.calls, elapsed / 60, ap.secs / 60);
+        if self.calls >= ap.calls || elapsed >= ap.secs {
+            if self.spent_at > 0 && self.calls < self.spent_at + 10 {
+                return None;
+            }
+            self.spent_at = self.calls;
+            let id = ap.task;
+            let reason = format!(
+                "Autopilot budget spent ({used}). Stop the work now and write the handoff: `etd task deliver {id} -m \"<what is done, how it was checked, what remains>\"`, or `etd task block {id} -m \"<why, what remains>\"`. Then stop."
+            );
+            return Some(serde_json::json!({ "decision": "block", "reason": reason }).to_string());
+        }
+        if self.cued || (self.calls * 2 < ap.calls && elapsed * 2 < ap.secs) {
+            return None;
+        }
+        self.cued = true;
+        let text = format!("Autopilot budget: half used ({used}). Plan to finish: deliver, ask, or block (your rule 4).");
+        Some(context("PostToolUse", text))
+    }
+}
+
 /// `Stop` in an Autopilot session (§3.4).
-async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilot) -> anyhow::Result<Option<String>> {
+async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilot, left: &Left) -> anyhow::Result<Option<String>> {
     let id = ap.task;
+    let Reply::Overview { me, .. } = board::ask_as(paths, by.clone(), Op::Overview).await? else { return Ok(None) };
     let Reply::Task { task, children, .. } = board::ask_as(paths, by.clone(), Op::Show { id }).await? else { return Ok(None) };
-    let session = match by {
-        Caller::Agent { session, .. } => session.clone(),
-        Caller::You { .. } => return Ok(None),
-    };
-    let mine = |who: &Who| who.agent_parts().is_some_and(|(_, s)| s == session);
-    let (last, error) = last_message(&event.transcript_path);
+    // The machine too: another one can have a session by the same name.
+    let mine = |who: &Who| *who == me;
+    let transcript = event.transcript_path.clone();
+    let (last, error) = tokio::task::spawn_blocking(move || last_message(&transcript)).await?;
     let closed = matches!(&task.status, Status::Review { .. } | Status::Done { .. } | Status::Dropped { .. });
     // A usage limit: it cannot answer a nudge. Nothing starts on this machine
     // for an hour (the reset time is not in a form to read), and the owner sees why.
@@ -610,7 +714,7 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
             let why = "Autopilot: a usage limit was hit mid-task; the session waits (after the reset: `etd tell <agent> \"go on\" --wake`)";
             let _ = board::ask_as(paths, by.clone(), Op::Change { id, change: Change::Block { why: why.into() } }).await;
             if task.parent_waits() {
-                end_later(&session); // its parent has the reason, and answers no question here
+                left.end(); // its parent has the reason, and answers no question here
             }
         }
         if !closed {
@@ -620,12 +724,12 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
     match &task.status {
         // Delivered or closed: the session ends, the slot frees.
         _ if closed => {
-            end_later(&session);
+            left.end();
             Ok(None)
         }
         // A blocked child agent: its parent has the reason (Board #119).
         Status::Blocked { .. } if task.parent_waits() => {
-            end_later(&session);
+            left.end();
             Ok(None)
         }
         // Blocked (a question waits on the owner, or it cannot go on): it waits
@@ -646,10 +750,7 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
                     return Ok(None);
                 }
             }
-            let mut spent = Spent::load(paths, id);
-            if !spent.nudged {
-                spent.nudged = true;
-                spent.save(paths, id);
+            if !Spent::change(paths, id, |spent| std::mem::replace(&mut spent.nudged, true)) {
                 // Child agents that ended, and whose end it has not taken.
                 let ended: Vec<String> = children
                     .iter()
@@ -677,12 +778,12 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
                 format!("Autopilot: the agent stopped twice without delivering. Its last words: {}", words.trim())
             };
             let _ = board::ask_as(paths, by.clone(), Op::Change { id, change: Change::Block { why } }).await;
-            end_later(&session);
+            left.end();
             Ok(None)
         }
         // Open again, or someone else's now.
         _ => {
-            end_later(&session);
+            left.end();
             Ok(None)
         }
     }
@@ -731,28 +832,48 @@ fn hit_limit(last: &str) -> bool {
 }
 
 /// Ends this machine's manymux `session` in a few seconds (`etd hook end`),
-/// after the hook has answered and claude is at its prompt again.
-fn end_later(session: &str) {
+/// after the hook has answered and claude is at its prompt again. It gets
+/// the processes this hook runs in: they are of the session that ends.
+async fn end_later(session: &str) {
     let Ok(exe) = std::env::current_exe() else { return };
+    let above = processes_above().await.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let mut command = std::process::Command::new(exe);
-    command
-        .args(["hook", "end", session])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    command.args(["hook", "end", session, &above]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let _ = command.spawn();
 }
 
-/// `etd hook end <session>`: types `/exit` into this machine's manymux
-/// session, so an Autopilot agent that delivered ends (§3.4).
-pub async fn end(session: &str) -> anyhow::Result<()> {
+/// This process's parent, its parent and so on, up to the session's first.
+async fn processes_above() -> Vec<u32> {
+    let env = std::env::vars().collect();
+    let parents = match tokio::time::timeout(Duration::from_secs(1), crate::logbook::capture::parents(&env)).await {
+        Ok(Ok(parents)) => parents,
+        _ => return vec![],
+    };
+    std::iter::successors(Some(std::os::unix::process::parent_id()), |pid| parents.get(pid).copied().filter(|p| *p > 1)).take(64).collect()
+}
+
+/// `etd hook end <session> <processes>`: types `/exit` into this machine's
+/// manymux session, so an Autopilot agent that delivered ends (§3.4). Only
+/// while it is the same session: a task that was started again meanwhile has
+/// a new one by the same name (Board #266).
+pub async fn end(session: &str, above: &str) -> anyhow::Result<()> {
     if !et_proto::board::session_ok(session) {
         bail!("{session}: not a session name");
     }
+    let above: Vec<u32> = above.split(',').filter_map(|pid| pid.parse().ok()).collect();
     tokio::time::sleep(Duration::from_secs(3)).await;
     let env = crate::tmux::login_env().await;
-    crate::mm::submit(&env, session, "/exit").await
+    end_now(&env, session, &above).await
+}
+
+pub async fn end_now(env: &crate::tmux::Env, session: &str, above: &[u32]) -> anyhow::Result<()> {
+    let sessions = crate::mm::sessions(env).await?;
+    let leader = sessions.iter().find(|(name, _)| name == session).map(|(_, pid)| *pid).with_context(|| format!("{session} has ended"))?;
+    if !above.contains(&leader) {
+        bail!("{session} is a new session now: not ended");
+    }
+    crate::mm::submit(env, session, "/exit").await
 }
 
 /// `etd hook wake <session>` (run by the Board's machine, T4): types the
@@ -786,12 +907,11 @@ fn stop_allowed(paths: &Paths, session: &str) -> bool {
 }
 
 fn note_stop(paths: &Paths, session: &str) {
+    let file = stops_file(paths);
+    let _one = config::FileLock::take(&file);
     let mut all = stops(paths);
     all.entry(session.to_string()).or_default().push(config::now_secs());
-    if let Ok(bytes) = serde_json::to_vec(&all) {
-        let _ = std::fs::create_dir_all(&paths.state);
-        let _ = std::fs::write(stops_file(paths), bytes);
-    }
+    let _ = config::write_status_json(&file, &all);
 }
 
 /// Claude Code's user settings: `$CLAUDE_CONFIG_DIR/settings.json`, else
@@ -804,6 +924,14 @@ fn settings_file() -> anyhow::Result<PathBuf> {
     Ok(dir.join("settings.json"))
 }
 
+/// A command `etd hook install` wrote (no version wrote another one), or
+/// `etd hook claude` alone. Not one of the owner's that has it inside.
+fn is_ours(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let plain = matches!(words[..], [etd, "hook", "claude"] if Path::new(etd).file_name().is_some_and(|name| name == "etd"));
+    plain || [COMMAND, AUTOPILOT_COMMAND].contains(&command.trim())
+}
+
 /// `settings` with etd's hooks added (`add`) or taken out, all else kept.
 pub fn edit(mut settings: serde_json::Value, add: bool) -> anyhow::Result<serde_json::Value> {
     let Some(root) = settings.as_object_mut() else { bail!("settings.json is not a JSON object") };
@@ -812,10 +940,10 @@ pub fn edit(mut settings: serde_json::Value, add: bool) -> anyhow::Result<serde_
     for event in EVENTS {
         let list = hooks.entry(event).or_insert_with(|| serde_json::json!([]));
         let Some(list) = list.as_array_mut() else { bail!("settings.json: hooks.{event} is not a list") };
-        // Ours: a group whose commands are all etd's.
+        // Ours: a group whose commands are all etd's own.
         list.retain(|group| {
             let commands: Vec<&str> = group["hooks"].as_array().into_iter().flatten().filter_map(|h| h["command"].as_str()).collect();
-            commands.is_empty() || !commands.iter().all(|c| c.contains(MARK))
+            commands.is_empty() || !commands.iter().all(|c| is_ours(c))
         });
         if add {
             let command = if event == "PostToolUse" { AUTOPILOT_COMMAND } else { COMMAND };
@@ -833,8 +961,11 @@ pub fn edit(mut settings: serde_json::Value, add: bool) -> anyhow::Result<serde_
 
 /// `etd hook install` / `etd hook uninstall`.
 pub fn install(add: bool) -> anyhow::Result<()> {
-    let file = settings_file()?;
-    let before: serde_json::Value = match std::fs::read(&file) {
+    install_in(&settings_file()?, add)
+}
+
+fn install_in(file: &Path, add: bool) -> anyhow::Result<()> {
+    let before: serde_json::Value = match std::fs::read(file) {
         Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("{} is not JSON", file.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
@@ -846,7 +977,7 @@ pub fn install(add: bool) -> anyhow::Result<()> {
     }
     if file.exists() {
         let backup = file.with_extension(format!("json.etd-backup-{}", config::now_secs()));
-        std::fs::copy(&file, &backup).with_context(|| format!("back up {}", file.display()))?;
+        std::fs::copy(file, &backup).with_context(|| format!("back up {}", file.display()))?;
         println!("backup: {}", backup.display());
     }
     if let Some(dir) = file.parent() {
@@ -855,10 +986,10 @@ pub fn install(add: bool) -> anyhow::Result<()> {
     let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
     et_proto::private::write(&tmp, (serde_json::to_string_pretty(&after)? + "\n").as_bytes())?;
     // The file keeps its mode; a new one is the owner's only.
-    if let Ok(meta) = std::fs::metadata(&file) {
+    if let Ok(meta) = std::fs::metadata(file) {
         std::fs::set_permissions(&tmp, meta.permissions())?;
     }
-    std::fs::rename(&tmp, &file)?;
+    std::fs::rename(&tmp, file)?;
     if add {
         println!("{}: etd's Board hooks on {} (new Claude Code sessions)", file.display(), EVENTS.join(", "));
     } else {
@@ -903,10 +1034,6 @@ mod tests {
         let spent: serde_json::Value = serde_json::from_str(outs[19].as_ref().unwrap()).unwrap();
         assert_eq!(spent["decision"], "block");
         assert!(spent["reason"].as_str().unwrap().contains("etd task deliver 9"));
-        // A new prompt (a revision): a new budget.
-        Spent { started: config::now_secs(), ..Spent::default() }.save(&paths, 9);
-        assert_eq!(budget(&paths, &by, &ap).await, None);
-        assert_eq!(Spent::load(&paths, 9).calls, 1);
         // A child agent (Board #119) has no limit: counted, never stopped.
         let ap = Autopilot { task: 10, branch: String::new(), calls: 0, secs: 0 };
         for _ in 0..200 {
@@ -928,7 +1055,10 @@ mod tests {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let Ok(Some(et_proto::Request::Board { json })) = crate::local::receive(&mut stream).await else { continue };
-                if json.contains(r#""op":"seen""#) || json.contains(r#""op":"inbox""#) {
+                if json.contains("no overview") && json.contains(r#""op":"overview""#) {
+                    let json = serde_json::to_string(&Reply::Ok).unwrap();
+                    crate::local::send(&mut stream, &et_proto::Response::Board { json }).await.unwrap();
+                } else if json.contains(r#""op":"seen""#) || json.contains(r#""op":"inbox""#) {
                     let message = Message {
                         id: 1,
                         from: Who::You,
@@ -946,12 +1076,224 @@ mod tests {
                 }
             }
         });
-        for source in ["startup", "compact"] {
-            let event = serde_json::json!({ "hook_event_name": "SessionStart", "session_id": "0123456789", "cwd": "/", "source": source });
+        // The last one: an answer that is no overview.
+        for (source, id) in [("startup", "0123456789"), ("compact", "0123456789"), ("startup", "no overview")] {
+            let event = serde_json::json!({ "hook_event_name": "SessionStart", "session_id": id, "cwd": "/", "source": source });
             let event: Event = serde_json::from_value(event).unwrap();
-            let out = answer(&paths, &event, Duration::from_millis(500)).await.expect("the message is printed");
+            let out = answer(&paths, &event, None, &Left::default(), Duration::from_millis(500)).await.expect("the message is printed");
             assert!(out.contains("rebase first") && out.contains("SessionStart"), "{out}");
         }
+    }
+
+    type SharedBoard = std::sync::Arc<std::sync::Mutex<et_proto::board::Board>>;
+
+    /// An Autopilot session on `trigkey` with task 7, and the Board behind
+    /// its etd's socket.
+    struct Session {
+        _dir: tempfile::TempDir,
+        paths: Paths,
+        ap: Autopilot,
+        board: SharedBoard,
+        /// Its name without the machine.
+        name: String,
+    }
+
+    impl Session {
+        /// Task 7 is done by this session's name on `machine`.
+        fn new(machine: &str) -> Session {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::at(dir.path().into());
+            let name = session_of(&caller(&Self::event("Stop", ""))).to_string();
+            let mut board = et_proto::board::Board::default();
+            let doer = Who::Agent(format!("{machine}/{name}"));
+            board.tasks.push(Task {
+                status: Status::Doing { by: doer, since: 1 },
+                budget: Some(et_proto::autopilot::Budget::new(50)),
+                ..task(7)
+            });
+            let socket = crate::local::socket_path(&paths);
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let board = SharedBoard::new(board.into());
+            let shared = board.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let Ok(Some(et_proto::Request::Board { json })) = crate::local::receive(&mut stream).await else { continue };
+                    let ask = serde_json::from_str(&json).unwrap();
+                    let reply = shared.lock().unwrap().apply(ask, "trigkey", config::now_secs()).reply;
+                    let json = serde_json::to_string(&reply).unwrap();
+                    crate::local::send(&mut stream, &et_proto::Response::Board { json }).await.unwrap();
+                }
+            });
+            let ap = Autopilot { task: 7, branch: String::new(), calls: 100, secs: 7200 };
+            Session { _dir: dir, paths, ap, board, name }
+        }
+
+        fn event(name: &str, source: &str) -> Event {
+            let event = serde_json::json!({ "hook_event_name": name, "session_id": "0123456789", "cwd": "/", "source": source });
+            serde_json::from_value(event).unwrap()
+        }
+
+        /// What the hook prints, and whether the session ends.
+        async fn hook(&self, name: &str, source: &str) -> (String, bool) {
+            let left = Left::default();
+            let out = answer(&self.paths, &Self::event(name, source), Some(&self.ap), &left, Duration::from_secs(20)).await;
+            (out.unwrap_or_default(), left.end.into_inner())
+        }
+
+        /// A question for the owner after task 7, by this name on `machine`.
+        fn asks(&self, machine: &str) {
+            let mut board = self.board.lock().unwrap();
+            let id = 8 + board.tasks.len() as u32;
+            let by = Who::Agent(format!("{machine}/{}", self.name));
+            board.tasks.push(Task { for_: Who::You, by, after: vec![7], ..task(id) });
+        }
+
+        fn spent(&self) -> Spent {
+            Spent::load(&self.paths, 7)
+        }
+    }
+
+    #[tokio::test]
+    async fn mine_checks_machine_and_session() {
+        let session = Session::new("trigkey");
+        // Another machine's task-7 asked something once: not this one's.
+        session.asks("mac-mini");
+        let (out, end) = session.hook("Stop", "").await;
+        assert!(out.contains("finish with exactly one of"), "{out}");
+        assert!(!end);
+        // Its own question: it waits.
+        session.asks("trigkey");
+        assert_eq!(session.hook("Stop", "").await, (String::new(), false));
+        // The task is another machine's now: this session ends.
+        let session = Session::new("mac-mini");
+        assert_eq!(session.hook("Stop", "").await, (String::new(), true));
+    }
+
+    #[tokio::test]
+    async fn blocked_stop_does_not_bump_prompted() {
+        let session = Session::new("trigkey");
+        let agent = || session.board.lock().unwrap().agents[&format!("trigkey/{}", session.name)].clone();
+        assert!(session.hook("Stop", "").await.0.contains("block"));
+        assert_eq!((agent().state.as_str(), agent().prompted), ("working", 0), "it works on, and nobody typed");
+        session.hook("UserPromptSubmit", "").await;
+        assert!(agent().prompted > 0, "a prompt");
+    }
+
+    #[tokio::test]
+    async fn child_wake_does_not_reset_budget() {
+        let session = Session::new("trigkey");
+        session.hook("SessionStart", "startup").await;
+        session.hook("UserPromptSubmit", "").await;
+        for _ in 0..5 {
+            session.hook("PostToolUse", "").await;
+        }
+        // It waits (here on a question), and is woken: the same count, and
+        // the hour it waited is not of its budget.
+        session.asks("trigkey");
+        session.hook("Stop", "").await;
+        assert!(session.spent().waits > 0);
+        Spent::change(&session.paths, 7, |s| {
+            s.nudged = true;
+            s.started -= 4000;
+            s.waits -= 3600;
+        });
+        let before = session.spent();
+        session.hook("UserPromptSubmit", "").await;
+        let after = session.spent();
+        assert_eq!((after.calls, after.nudged, after.waits), (5, true, 0));
+        let waited = after.started - before.started;
+        assert!((3600..3700).contains(&waited), "{waited}");
+        session.hook("UserPromptSubmit", "").await;
+        assert_eq!(session.spent(), after, "and again");
+        // The owner revised the task: a new budget.
+        session.board.lock().unwrap().tasks[0].budget.as_mut().unwrap().started = 60;
+        session.hook("UserPromptSubmit", "").await;
+        let new = session.spent();
+        assert_eq!((new.calls, new.nudged, new.run), (0, false, 60));
+        assert!(new.started > after.started);
+    }
+
+    #[tokio::test]
+    async fn stale_session_start_does_not_mark_messages_read() {
+        let session = Session::new("mac-mini");
+        let message = |to: &str| Message {
+            id: 1,
+            from: Who::You,
+            to: Who::Agent(format!("{to}/{}", session.name)),
+            task: Some(7),
+            text: "rebase first".into(),
+            at: 1,
+            read: None,
+            shell: String::new(),
+        };
+        session.board.lock().unwrap().messages.push(message("trigkey"));
+        let unread = || session.board.lock().unwrap().messages[0].read.is_none();
+        let (out, end) = session.hook("SessionStart", "startup").await;
+        assert!(out.contains("STOP.") && !out.contains("rebase first"), "{out}");
+        assert!(end && unread());
+        // Nor its prompt, nor its stop.
+        let (out, end) = session.hook("UserPromptSubmit", "").await;
+        assert!(out.contains("STOP.") && end && unread(), "{out}");
+        session.hook("Stop", "").await;
+        assert!(unread());
+        assert_eq!(session.spent(), Spent::default(), "the count is the other session's");
+        // The task's own agent gets it.
+        let by = Who::Agent(format!("trigkey/{}", session.name));
+        session.board.lock().unwrap().tasks[0].status = Status::Doing { by, since: 1 };
+        let _ = std::fs::remove_file(stale_file(&session.paths, "0123456789").unwrap());
+        let (out, end) = session.hook("SessionStart", "resume").await;
+        assert!(out.contains("rebase first") && out.contains("Autopilot rules") && !end && !unread(), "{out}");
+    }
+
+    /// Claude runs tools at the same time, each with its own hook process.
+    #[test]
+    fn hooks_at_the_same_time_lose_no_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let paths = &paths;
+                s.spawn(move || {
+                    for _ in 0..25 {
+                        Spent::change(paths, 7, |spent| spent.calls += 1);
+                        assert!(Spent::load(paths, 7).calls > 0, "never half a file");
+                    }
+                    note_stop(paths, &format!("session-{n}"));
+                });
+            }
+        });
+        assert_eq!(Spent::load(&paths, 7).calls, 200);
+        assert_eq!(stops(&paths).len(), 8);
+    }
+
+    #[test]
+    fn install_keeps_the_files_mode_and_a_wrapper_of_the_owners() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let wrapper = serde_json::json!({ "hooks": [{ "type": "command", "command": "my-log start; etd hook claude | my-log" }] });
+        let plain = serde_json::json!({ "hooks": [{ "type": "command", "command": "/usr/local/bin/etd hook claude" }] });
+        std::fs::write(&file, serde_json::json!({ "hooks": { "Stop": [wrapper, plain] } }).to_string()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let stop = || {
+            let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            settings["hooks"]["Stop"].as_array().unwrap().clone()
+        };
+        install_in(&file, true).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(stop().len(), 2, "etd's own by hand is replaced: {:?}", stop());
+        assert_eq!((&stop()[0], &stop()[1]["hooks"][0]["command"]), (&wrapper, &COMMAND.into()));
+        install_in(&file, false).unwrap();
+        assert_eq!(stop(), [wrapper]);
+    }
+
+    #[tokio::test]
+    async fn a_slow_git_status_counts_as_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_changes(dir.path(), Duration::from_secs(20)).await, "no repository");
+        assert!(has_changes(dir.path(), Duration::ZERO).await, "not known in time");
     }
 
     /// Board #236: a text with a `- from you` line of its own is one message.
@@ -1015,17 +1357,14 @@ mod tests {
         assert_eq!(board::project_of(&sub), "x");
     }
 
-    #[test]
-    fn an_autopilot_session_works_only_on_its_own_task() {
-        let me = Who::Agent("gmktec/task-7".into());
-        let other = Who::Agent("mac-mini/task-7".into());
-        let mut task = et_proto::board::Task {
-            id: 7,
+    fn task(id: u32) -> Task {
+        Task {
+            id,
             title: "t".into(),
             body: String::new(),
             project: String::new(),
             for_: Who::Anyone,
-            status: Status::Doing { by: me.clone(), since: 1 },
+            status: Status::Open,
             by: Who::You,
             created: 1,
             updated: 1,
@@ -1039,7 +1378,14 @@ mod tests {
             budget: None,
             needs: vec![],
             parent: None,
-        };
+        }
+    }
+
+    #[test]
+    fn an_autopilot_session_works_only_on_its_own_task() {
+        let me = Who::Agent("gmktec/task-7".into());
+        let other = Who::Agent("mac-mini/task-7".into());
+        let mut task = Task { status: Status::Doing { by: me.clone(), since: 1 }, ..task(7) };
         assert_eq!(not_mine(&task, &me, true), None);
         task.status = Status::Starting { by: other.clone(), since: 1, with: vec![] };
         assert!(not_mine(&task, &me, false).unwrap().contains("mac-mini/task-7"), "another agent has it");

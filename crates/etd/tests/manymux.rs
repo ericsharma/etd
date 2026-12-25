@@ -352,3 +352,42 @@ async fn sessions_can_be_listed_again_and_again() {
     assert!(etd::mm::sessions(&env).await.is_err());
     assert!(!node.dir.path().join("none.sock").exists());
 }
+
+/// Board #266: `/exit` is only for the session whose hook asked for it, not
+/// for a new one by the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_same_session_is_ended() {
+    let Some(real) = real_mm() else {
+        eprintln!("skipped: no `mm` on PATH");
+        return;
+    };
+    let node = Node::start(&real);
+    let mut env: etd::tmux::Env = std::env::vars().filter(|(k, _)| k != "TMUX" && k != "TMUX_PANE").collect();
+    env.insert("PATH".into(), format!("{}:{}", node.bin().display(), env["PATH"]));
+    env.insert("MM_CONFIG_DIR".into(), node.config().display().to_string());
+    env.insert("ETD_MM_SOCKET".into(), node.dir.path().join("mm.sock").display().to_string());
+    let typed = node.dir.path().join("typed");
+    let new = Command::new(node.bin().join("mm"))
+        .args(["new", "-d", "-n", "task-1", "sh", "-c", &format!("read line; echo \"$line\" > '{}'; sleep 30", typed.display())])
+        .envs(env.iter())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(new.status.success(), "mm new: {}", String::from_utf8_lossy(&new.stderr));
+    let leader = etd::mm::sessions(&env).await.unwrap()[0].1;
+    // Asked from an earlier session's processes, or from nobody knows where.
+    for above in [&[leader + 1, 2][..], &[]] {
+        let e = etd::hook::end_now(&env, "task-1", above).await.unwrap_err();
+        assert!(e.to_string().contains("is a new session now"), "{e:#}");
+    }
+    assert!(etd::hook::end_now(&env, "task-2", &[leader]).await.is_err(), "no such session");
+    assert!(!typed.exists());
+    etd::hook::end_now(&env, "task-1", &[leader + 1, leader]).await.unwrap();
+    for _ in 0..100 {
+        if typed.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&typed).unwrap(), "/exit\n");
+}
