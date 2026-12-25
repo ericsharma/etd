@@ -25,9 +25,11 @@ The relay tests (`crates/etd/tests/relays.rs`, `crates/et-link/tests/relays.rs`)
 
 ## CI
 
-`.github/workflows/ci.yml` runs `cargo fmt --check`, clippy (warnings are errors) and all tests on Linux and macOS, at each push to main and on pull requests. Its job `pins, shellcheck, iOS` checks that every place names the same manymux commit and Rust version (`scripts/check-pins.sh`), the shell scripts, and that et-link compiles for iOS (`scripts/check-ios.sh`, on Linux too). A newer push stops the older run, so a commit can be without a result: use a later one.
+`.github/workflows/ci.yml` runs on Linux at each push to main and on pull requests: `cargo fmt --check`, clippy (warnings are errors), all tests, and the job `pins, shellcheck, iOS`: every place names the same manymux commit and Rust version (`scripts/check-pins.sh`), the shell scripts, and et-link compiles for iOS (`scripts/check-ios.sh`). The tests on macOS run every night and for each release, not at each push: GitHub is short of macOS runners.
 
-- Before you bump etd in nixos-config, check that CI is green for that commit on both platforms: `gh run list --workflow ci.yml --commit <full hash>`.
+- **Do not wait for CI after a normal commit.** Push and go on; a red run is the next thing to fix.
+- A newer push stops the older run, so a commit can be without a result: use a later one.
+- Before you bump etd in nixos-config, check that CI is green for that commit (Linux is enough): `gh run list --workflow ci.yml --commit <full hash>`. For a Mac, use a release: its macOS tests ran.
 - Bump etd in nixos-config only for a release, a fix needed live now, or a test on real machines; else leave a note on the task: "on main, goes with the next bump".
 
 ## Releases
@@ -41,8 +43,10 @@ git tag -a v0.0.45 -m "etd 0.0.45"
 git push --atomic origin HEAD:main v0.0.45
 ```
 
-`release.yml` builds while `ci.yml` tests the commit on main, and publishes when both are green: about as long as CI alone. When main has no green run of the commit, it runs the checks itself. It publishes nothing when a check fails, when the tag is not the version in `Cargo.toml`, or when the built `etd --version` prints another version. Then fix it on main and release the next version.
+`release.yml` tests the tag on Linux and macOS and builds it, all at the same time. It publishes when the tests and the builds for Linux and Apple silicon are green. The build for Intel Macs is slower and follows some minutes later; until then `install.sh` cannot install that version on an Intel Mac.
+
+It publishes nothing when a check fails, when the tag is not the version in `Cargo.toml`, or when a built `etd --version` prints another version. Then fix it on main and release the next version.
 
 A release has `etd-<version>-<target>.tar.gz` (with `.sha256`) for aarch64 and x86_64, macOS and Linux. `install.sh` finds the newest release by itself. Each file has a signed statement that this workflow built it: `gh attestation verify <file> --repo ericsharma/etd`.
 
-GitHub often has no free macOS runner. A job that got none ends after 15 minutes ("not acquired by Runner"): `gh run rerun <run id> --failed`.
+A macOS job that got no runner ends after 15 minutes ("not acquired by Runner"): `gh run rerun <run id> --failed`.

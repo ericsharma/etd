@@ -1,24 +1,33 @@
-# Format, clippy and all tests on Linux and macOS, and the checks that need no
-# Mac. release.yml waits for this run, or calls this file for the tag.
+# Format, clippy, all tests and the other checks, on Linux, at each push. Nobody
+# waits for it. On macOS only every night and for a release (release.yml calls
+# this file): GitHub is short of macOS runners, and no push may wait for one.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 8 * * *" # the macOS tests; also keeps their cache for a release
   workflow_call:
+    inputs:
+      macos:
+        description: Only the tests, on macOS
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# A newer push to the same branch stops the older run.
+# A newer push to the same branch stops the older run, but not the nightly one,
+# and a release's Linux and macOS runs do not stop each other.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.macos }}
   cancel-in-progress: true
 
 env:
   # The version in the flake's nixpkgs (`nix develop -c cargo --version`): a
-  # newer clippy has new lints, so change both together, and release.yml.
+  # newer clippy has new lints, so change both together, and build.yml.
   RUSTUP_TOOLCHAIN: "1.99.0"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
@@ -26,12 +35,8 @@ env:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: test (${{ (inputs.macos || github.event_name == 'schedule') && 'macOS' || 'Linux' }})
+    runs-on: ${{ (inputs.macos || github.event_name == 'schedule') && 'macos-15' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,9 +72,9 @@ jobs:
       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: env -u TMUX cargo test --workspace --locked --no-fail-fast
 
-  # On Linux: macOS runners are scarce, and these need none.
   checks:
     name: pins, shellcheck, iOS
+    if: ${{ !inputs.macos && github.event_name != 'schedule' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The manymux commit is written in three places and its version in three more,
-# and the Rust version in both workflows. A bump that misses one gives etd, the
+# and the Rust version in two workflows. A bump that misses one gives etd, the
 # app and the installed `mm` different protocols. CI runs this; it needs jq.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,5 +28,5 @@ same "manymux version" "flake.nix (input)" "$tag" flake.lock "$(jq -r .nodes.man
 same "manymux version" "flake.nix (input)" "$tag" "flake.nix (outputHashes)" \
   "$(sed -n 's/.*outputHashes\."manymux-\([^"]*\)".*/v\1/p' flake.nix)"
 
-same "Rust" ci.yml "$(rust ci.yml)" release.yml "$(rust release.yml)"
+same "Rust" ci.yml "$(rust ci.yml)" build.yml "$(rust build.yml)"
 exit "$bad"
