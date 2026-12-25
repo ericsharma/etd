@@ -435,7 +435,7 @@ async fn start_and_wake_run_on_the_agents_machine() {
     assert_eq!(started, Reply::Started { id: 1, machine: "laptop".into(), session: "task-1".into(), with: vec![] });
     let log = std::fs::read_to_string(&mm_log).unwrap();
     assert!(
-        log.starts_with("kill task-1\nls local\nnew -d -n task-1 local /bin/sh -lc etd task work 1"),
+        log.starts_with("kill -- task-1\nls local\nnew -d -n task-1 local /bin/sh -lc etd task work 1"),
         "a leftover session first: {log}"
     );
     let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };

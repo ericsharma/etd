@@ -794,9 +794,12 @@ pub const WAKEABLE: [&str; 2] = ["done", "idle"];
 pub const WAKE_LINE: &str =
     "A new Board message is for you (in the context of this prompt, or run `etd inbox`). Act on it if it needs action.";
 
-/// A safe manymux session name: it goes into a shell script.
+/// A safe manymux session name: it goes into a shell script, and into paths.
+/// It starts with a letter, a digit or `_`: never a flag, `.` or `..` (Board #250).
 pub fn session_ok(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// "#3, #4 and #5".
@@ -2089,6 +2092,14 @@ mod tests {
         let a = stop(&mut board, 300);
         assert_eq!((a.state.as_str(), a.prompted), ("working", 0), "blocked, and nobody typed");
         assert_eq!(stop(&mut board, 400).state, "done");
+    }
+
+    /// Board #250: a name in a shell script is never a flag, `.` or `..`.
+    #[test]
+    fn a_session_name_is_no_flag_and_no_dot_folder() {
+        let ok = ["task-7", "mac-mini", "a.b", "_internal", "etd", "4f1c2a9e-0b3d-4e5f-8a7b-1c2d3e4f5a6b"];
+        assert!(ok.iter().all(|s| session_ok(s)), "{ok:?}");
+        assert!(!["", ".", "..", "-x", "--help", ".hidden", "a b", "a/b", "a;b"].iter().any(|s| session_ok(s)));
     }
 
     #[test]

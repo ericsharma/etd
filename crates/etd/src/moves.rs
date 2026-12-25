@@ -776,7 +776,10 @@ async fn out(paths: &Paths, session: &str, to: &str, id: &str) -> anyhow::Result
 /// Starts the worker in its own session and environment: ending the manymux
 /// session it was asked from must not end it.
 async fn start(paths: &Paths, session: &str, to: &str) -> anyhow::Result<Progress> {
-    ensure!(session_ok(session), "{session}: not a session name etd can move (letters, digits, - _ .)");
+    ensure!(
+        session_ok(session),
+        "{session}: not a session name etd can move (letters, digits, - _ ., and it starts with a letter, a digit or _)"
+    );
     let file = progress_file(paths, session);
     std::fs::create_dir_all(file.parent().context("no folder")?)?;
     let lock = config::FileLock::take(&file.with_extension("lock"))?;

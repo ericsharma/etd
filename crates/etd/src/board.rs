@@ -409,7 +409,7 @@ pub async fn syncs(endpoint: Endpoint, paths: Paths, connections: Arc<Connection
         tokio::spawn(async move {
             let Ok(own) = own_name(&paths, endpoint.id()) else { return };
             let here = Here { endpoint: &endpoint, paths: &paths, connections: &connections, own: &own };
-            let said = exec_on(&here, &store, &machine, &format!("etd repos sync {name}"), SYNC_TIMEOUT).await;
+            let said = exec_on(&here, &store, &machine, &format!("etd repos sync '{name}'"), SYNC_TIMEOUT).await;
             tracing::debug!("repos: asked {machine} to fetch {name}: {said:?}");
         });
     }
@@ -419,7 +419,7 @@ pub async fn syncs(endpoint: Endpoint, paths: Paths, connections: Arc<Connection
 /// its processes) and waits until it is gone. No such session: done.
 pub(crate) fn end_script(session: &str) -> String {
     format!(
-        "if mm kill {session} >/dev/null 2>&1; then\n\
+        "if mm kill -- {session} >/dev/null 2>&1; then\n\
          i=0\n\
          while {}; do\n\
          i=$((i + 1)); [ $i -ge 20 ] && {{ echo '{session} still runs 10 s after SIGHUP'; exit 1; }}\n\
@@ -430,9 +430,10 @@ pub(crate) fn end_script(session: &str) -> String {
     )
 }
 
-/// A shell test: this machine's manymux has `session`.
+/// A shell test: this machine's manymux has `session` (the name as it is,
+/// not a pattern).
 fn runs_script(session: &str) -> String {
-    format!("mm ls local 2>/dev/null | awk 'NR > 1 {{ print $1 }}' | grep -qx {session}")
+    format!("mm ls local 2>/dev/null | awk 'NR > 1 {{ print $1 }}' | grep -Fqx -- {session}")
 }
 
 /// Ends `session` on `machine`; its agent is gone on the Board.
@@ -452,6 +453,9 @@ async fn end(here: &Here<'_>, store: &Store, machine: &str, session: &str) -> an
 /// the wake waits until it is back, from `since`. What it did, in words, and
 /// whether it waits.
 async fn wake(here: &Here<'_>, store: &Store, machine: &str, session: &str, since: u64) -> (String, bool) {
+    if !et_proto::board::session_ok(machine) || !et_proto::board::session_ok(session) {
+        return (format!("not woken: {machine}/{session}: not a safe machine or session name"), false);
+    }
     match run_on(here, store, machine, &format!("etd hook wake {session}")).await {
         Ok(()) => (format!("woken: typed a line into {machine}/{session}"), false),
         Err(e) if is_off(&e) => {
@@ -581,6 +585,12 @@ struct NotStarted {
 }
 
 async fn start_once(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: &str, resume: &str) -> Result<(), NotStarted> {
+    // They go into the script below (Board #250).
+    let safe = |name: &str| et_proto::board::session_ok(name);
+    if !safe(machine) || !safe(session) || !(resume.is_empty() || safe(resume)) {
+        let why = format!("{machine}/{session}: not a safe machine or session name, or Claude session id {resume:?}");
+        return Err(NotStarted { why, off: false });
+    }
     let earlier = store.board.lock().await.earlier_sessions(id);
     for (m, s) in earlier.iter().filter(|(m, _)| m != machine) {
         let why = |e| format!("an earlier session of #{id}, {m}/{s}, was not ended: {e:#}");
@@ -700,7 +710,7 @@ const STALE: &str = "etd: checkout not updated";
 /// main if it can.
 fn merge_script(id: u32, project: &str, branch: &str) -> String {
     format!(
-        "cd ~/{project} || exit 1\n\
+        "cd -- ~/{project} || exit 1\n\
          export GIT_TERMINAL_PROMPT=0\n\
          g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
          tip=$(git rev-parse -q --verify 'refs/heads/{branch}^{{commit}}') || {{ echo 'there is no branch {branch} in ~/{project}'; exit 1; }}\n\
@@ -724,7 +734,7 @@ fn merge_script(id: u32, project: &str, branch: &str) -> String {
          echo \"{MERGED} $(git rev-parse --short $tip) $already\"\n\
          g push -q origin --delete {branch} >/dev/null 2>&1\n\
          git worktree remove ~/{project}-{branch} >/dev/null 2>&1\n\
-         git branch -D -q {branch} >/dev/null 2>&1\n\
+         git branch -D -q -- {branch} >/dev/null 2>&1\n\
          if [ \"$(git symbolic-ref -q --short HEAD)\" = $main ]; then git merge --ff-only -q refs/remotes/origin/$main >/dev/null 2>&1 || echo '{STALE}'; fi\n\
          exit 0"
     )
@@ -797,14 +807,14 @@ const REMOVED: &str = "etd: removed:";
 fn cleanup_script(id: u32, project: &str) -> String {
     format!(
         "kept() {{ echo \"{KEPT} $*\"; exit 0; }}\n\
-         cd ~/{project} 2>/dev/null || exit 0\n\
+         cd -- ~/{project} 2>/dev/null || exit 0\n\
          export GIT_TERMINAL_PROMPT=0\n\
          g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
          tree=~/{project}-task-{id}\n\
          tip=$(git rev-parse -q --verify 'refs/heads/task-{id}^{{commit}}')\n\
          [ -e \"$tree\" ] || [ -n \"$tip\" ] || exit 0\n\
          i=0\n\
-         while mm ls local 2>/dev/null | awk 'NR > 1 {{ print $1 }}' | grep -qx task-{id}; do\n\
+         while {}; do\n\
          i=$((i + 1)); [ $i -ge 10 ] && kept 'its session task-{id} still runs (etd looks again when that ends)'\n\
          sleep 0.5\n\
          done\n\
@@ -824,9 +834,10 @@ fn cleanup_script(id: u32, project: &str) -> String {
          else git worktree prune; fi\n\
          if [ -n \"$tip\" ]; then\n\
          git branch -q --set-upstream-to=origin/$main task-{id} >/dev/null 2>&1\n\
-         why=$(git branch -d task-{id} 2>&1) || kept \"the worktree is gone, but git branch -d said: $why\"\n\
+         why=$(git branch -d -- task-{id} 2>&1) || kept \"the worktree is gone, but git branch -d said: $why\"\n\
          fi\n\
-         echo \"{REMOVED} $(git rev-parse --short ${{tip:-$head}})\""
+         echo \"{REMOVED} $(git rev-parse --short ${{tip:-$head}})\"",
+        runs_script(&format!("task-{id}"))
     )
 }
 
@@ -2202,6 +2213,22 @@ mod tests {
         };
         assert!(runs("task-7"));
         assert!(!runs("task-70") && !runs("task"));
+    }
+
+    /// Board #250: `.` in a name is a dot, not any character, and the name
+    /// comes after `--`.
+    #[test]
+    fn end_script_ends_only_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("kill");
+        let mm = format!("case $1 in kill) echo \"$*\" > {}; exit 0;; ls) printf 'TARGET TITLE\\naxb x\\n';; esac", log.display());
+        crate::testing::script(dir.path(), "mm", &mm);
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+        let started = std::time::Instant::now();
+        let out = std::process::Command::new("/bin/sh").args(["-c", &end_script("a.b")]).env("PATH", path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited for axb");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "kill -- a.b");
     }
 
     #[test]
