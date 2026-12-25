@@ -103,6 +103,10 @@ pub enum Status {
     Starting {
         by: Who,
         since: u64,
+        /// `Start`'s `with`: what the same agent does after this task, in
+        /// order. Only on the task its session is named after.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<u32>,
     },
     /// The owner started it on a machine that is off: its agent starts there
     /// when that machine is back (`waiting.rs`, Board #122). Nobody else
@@ -162,6 +166,14 @@ impl Status {
         match self {
             Status::Starting { by, .. } | Status::Doing { by, .. } => Some(by),
             _ => None,
+        }
+    }
+
+    /// The tasks that the agent now starting does after this one, in order.
+    pub fn with(&self) -> &[u32] {
+        match self {
+            Status::Starting { with, .. } => with,
+            _ => &[],
         }
     }
 
@@ -944,7 +956,7 @@ impl Board {
             // by the same name, ended for this start (`Op::Seen` drops it).
             let gone = matches!(&ask.op, Op::Seen { state, .. } if state == GONE);
             for task in self.tasks.iter_mut().filter(|_| !gone) {
-                if let Status::Starting { by, since } = &task.status {
+                if let Status::Starting { by, since, .. } = &task.status {
                     if *by == me {
                         task.status = Status::Doing { by: me.clone(), since: *since };
                         task.updated = now;
@@ -1122,6 +1134,12 @@ impl Board {
                 if let Some(w) = with.iter().enumerate().find(|(i, w)| **w == id || with[..*i].contains(w)).map(|(_, w)| w) {
                     return Err(format!("#{w} is twice in the list"));
                 }
+                // A child agent answers its parent with one delivery, and its
+                // session ends then: nothing comes after it.
+                let children = |i: &u32| self.tasks.iter().any(|t| t.id == *i && t.parent.is_some());
+                if let Some(child) = std::iter::once(&id).chain(&with).find(|i| !with.is_empty() && children(i)) {
+                    return Err(format!("#{child} is a child agent's: start it alone"));
+                }
                 // All or none: a task of `with` that cannot be claimed puts
                 // every task back as it was.
                 let before = (!with.is_empty()).then(|| self.tasks.clone());
@@ -1136,19 +1154,34 @@ impl Board {
                     t.status = status;
                 }
                 let mut out = claimed?;
-                for w in &with {
-                    if let Err(e) = self.change(&agent, *w, Change::Claim, now) {
+                let order: Vec<u32> = std::iter::once(id).chain(with.iter().copied()).collect();
+                for (i, w) in with.iter().enumerate() {
+                    if let Err(e) = self.change_after(&agent, *w, Change::Claim, &order[..=i], now) {
                         self.tasks = before.expect("kept for a list");
                         return Err(e);
                     }
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == *w) {
                         // Its first request makes them all `doing`.
-                        task.status = Status::Starting { by: agent.clone(), since: now };
+                        task.status = Status::Starting { by: agent.clone(), since: now, with: vec![] };
                         task.notes.push(Note::new(Who::You, now, format!("started on {machine} ({session}), after #{id}")));
                     }
                 }
+                for task in &mut self.tasks {
+                    if order.contains(&task.id) {
+                        // The owner's start, not Autopilot's, which may have had
+                        // the task before (Board #252). A child agent's budget
+                        // only counts.
+                        task.budget = task.budget.take().filter(|_| task.parent.is_some());
+                    } else if matches!(&task.status, Status::Starting { by, .. } if by.agent_parts().is_some_and(|(_, s)| s == session)) {
+                        // An earlier start of `id` had it, and its agent never
+                        // reported: this one would not hear of it.
+                        task.status = Status::Open;
+                        task.notes.push(Note::new(Who::You, now, format!("open again: #{id} was started again without it")));
+                        task.updated = now;
+                    }
+                }
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-                    task.status = Status::Starting { by: agent, since: now };
+                    task.status = Status::Starting { by: agent, since: now, with: with.clone() };
                     task.tree_on(&machine);
                     let also = if with.is_empty() { String::new() } else { format!(", then {}", ids_text(&with)) };
                     task.notes.push(Note::new(Who::You, now, format!("started on {machine} ({session}){also}")));
@@ -1316,13 +1349,19 @@ impl Board {
     }
 
     pub(crate) fn change(&mut self, me: &Who, id: u32, change: Change, now: u64) -> Result<Outcome, String> {
+        self.change_after(me, id, change, &[], now)
+    }
+
+    /// `change`, by an agent that does the tasks `before` first: `id` may
+    /// come after them.
+    fn change_after(&mut self, me: &Who, id: u32, change: Change, before: &[u32], now: u64) -> Result<Outcome, String> {
         // Checks that need the whole Board, before the task is borrowed.
         let unfinished: Vec<u32> = self
             .task(id)?
             .after
             .iter()
             .copied()
-            .filter(|a| self.tasks.iter().any(|t| t.id == *a && !matches!(t.status, Status::Done { .. })))
+            .filter(|a| !before.contains(a) && self.tasks.iter().any(|t| t.id == *a && !matches!(t.status, Status::Done { .. })))
             .collect();
         let to = match &change {
             Change::Give { to } => Some(self.resolve(to.clone(), me, now)?),
@@ -1379,7 +1418,7 @@ impl Board {
         // first: its claim counts from then). The owner's claim never does.
         let lapsed = match &self.task(id)?.status {
             // Not reported yet: an agent by that name is an earlier session.
-            Status::Starting { by, since } if by != me => now.saturating_sub(*since) >= AGENT_FRESH,
+            Status::Starting { by, since, .. } if by != me => now.saturating_sub(*since) >= AGENT_FRESH,
             Status::Doing { by: by @ Who::Agent(name), since } if by != me => match self.agents.get(name) {
                 Some(a) => a.state == GONE || now.saturating_sub(a.seen) >= AGENT_FRESH,
                 None => now.saturating_sub(*since) >= AGENT_FRESH,
@@ -1423,7 +1462,7 @@ impl Board {
                     return Err(format!("#{id} is {}; reopen it first", task.status.word()));
                 }
                 match &task.status {
-                    Status::Starting { by, since } if by != me && !lapsed => {
+                    Status::Starting { by, since, .. } if by != me && !lapsed => {
                         return Err(format!("#{id} is starting for {by} (since {since})"));
                     }
                     Status::Doing { by, since } if by != me && !lapsed => {
@@ -1563,7 +1602,7 @@ impl Board {
                         // Its session ended (Autopilot ends it after a delivery): again, with its context.
                         GONE | "" => {
                             let resume = if session_ok(&claude_session) { claude_session } else { String::new() };
-                            task.status = Status::Starting { by: by.clone(), since: now };
+                            task.status = Status::Starting { by: by.clone(), since: now, with: vec![] };
                             Some(Action::Start { id, machine, session, resume })
                         }
                         // Working or at a prompt: it reads the message at its next stop.
@@ -2049,7 +2088,7 @@ mod tests {
         let out = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "mac-mini".into(), with: vec![] } }, "trigkey", 100);
         assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into(), with: vec![] });
         assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
-        assert_eq!(board.tasks[0].status, Status::Starting { by: Who::Agent("mac-mini/task-1".into()), since: 100 });
+        assert_eq!(board.tasks[0].status, Status::Starting { by: Who::Agent("mac-mini/task-1".into()), since: 100, with: vec![] });
         let Reply::Error { error } =
             board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "gmktec".into(), with: vec![] } }, "trigkey", 110).reply
         else {
@@ -2092,13 +2131,74 @@ mod tests {
         let out = board.apply(Ask { by: you(), op: start(vec![3, 2]) }, "trigkey", 100);
         assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into(), with: vec![3, 2] });
         assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
-        assert!(board.tasks[..3].iter().all(|t| t.status == Status::Starting { by: a.clone(), since: 100 }));
+        assert!(board.tasks[..3].iter().all(|t| matches!(&t.status, Status::Starting { by, since: 100, .. } if *by == a)));
         assert_eq!(board.tasks[0].notes.last().unwrap().text, "started on mac-mini (task-1), then #3 and #2");
         assert_eq!(board.tasks[1].notes.last().unwrap().text, "started on mac-mini (task-1), after #1");
         // Its first request makes them all its own.
         let caller = Caller::Agent { session: "task-1".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
         board.apply(Ask { by: caller, op: Op::Overview }, "mac-mini", 110);
         assert!(board.tasks[..3].iter().all(|t| t.status == Status::Doing { by: a.clone(), since: 100 }));
+    }
+
+    /// Board #252: the caller's order; a task may come after one that the
+    /// same agent does before it.
+    #[test]
+    fn start_with_preserves_order_and_allows_chained_after() {
+        let mut board = Board::default();
+        for (title, after) in [("Lead", vec![]), ("Second", vec![3]), ("Third", vec![1]), ("Fourth", vec![5]), ("Not in it", vec![])] {
+            add(&mut board, you(), "trigkey", title, Some("anyone"));
+            board.tasks.last_mut().unwrap().after = after;
+        }
+        let start = |with: Vec<u32>| Op::Start { id: 1, on: "mac-mini".into(), with };
+        for (with, says) in [(vec![2, 3], "#2 comes after #3"), (vec![3, 4], "#4 comes after #5")] {
+            let Reply::Error { error } = board.apply(Ask { by: you(), op: start(with) }, "trigkey", 100).reply else { panic!() };
+            assert!(error.contains(says), "{error}");
+            assert!(board.tasks.iter().all(|t| t.status == Status::Open));
+        }
+        let out = board.apply(Ask { by: you(), op: start(vec![3, 2]) }, "trigkey", 100);
+        assert!(matches!(&out.reply, Reply::Started { with, .. } if *with == [3, 2]), "{:?}", out.reply);
+        assert_eq!(board.tasks[0].status.with(), [3, 2]);
+        // The lead has the list; the others and a start of one task have none.
+        let json = |id: usize| serde_json::to_value(&board.tasks[id - 1].status).unwrap();
+        assert_eq!(json(1), serde_json::json!({"state": "starting", "by": "mac-mini/task-1", "since": 100, "with": [3, 2]}));
+        assert_eq!(json(3), serde_json::json!({"state": "starting", "by": "mac-mini/task-1", "since": 100}));
+
+        // The lead starts again without #2, before its agent reported: #2 is
+        // not that agent's, which would never hear of it.
+        board.apply(Ask { by: you(), op: Op::Change { id: 1, change: Change::Reopen } }, "trigkey", 110);
+        board.apply(Ask { by: you(), op: Op::Change { id: 3, change: Change::Reopen } }, "trigkey", 110);
+        board.apply(Ask { by: you(), op: start(vec![3]) }, "trigkey", 120);
+        assert_eq!((board.tasks[1].status.word(), board.tasks[2].status.word()), ("open", "starting"));
+        assert_eq!(board.tasks[1].notes.last().unwrap().text, "open again: #1 was started again without it");
+    }
+
+    /// Board #252: a task that Autopilot had is the owner's start now: no
+    /// budget, so no Autopilot rules, no slot, and no end after the first task.
+    #[test]
+    fn manual_start_of_reopened_autopilot_task_with_others_handles_budget() {
+        let mut board = Board::default();
+        for title in ["Lead", "Second", "Child"] {
+            add(&mut board, you(), "trigkey", title, Some("anyone"));
+        }
+        board.tasks[0].budget = Some(Budget::new(50));
+        board.tasks[1].budget = Some(Budget::new(50));
+        let start = |id, with: Vec<u32>| Op::Start { id, on: "mac-mini".into(), with };
+        board.apply(Ask { by: you(), op: start(1, vec![2]) }, "trigkey", 100);
+        assert_eq!((&board.tasks[0].budget, &board.tasks[1].budget), (&None, &None));
+        assert!(board.running_on("mac-mini").is_empty(), "no Autopilot slot");
+
+        // A child agent's stays one (its budget only counts), and does one task.
+        let parent = Parent { by: Who::Agent("trigkey/a".into()), task: None, ended: true, waited: 0, told: false };
+        board.tasks[2].parent = Some(parent);
+        board.tasks[2].budget = Some(Budget::unlimited(50));
+        board.apply(Ask { by: you(), op: Op::Change { id: 2, change: Change::Reopen } }, "trigkey", 110);
+        for op in [start(3, vec![2]), start(2, vec![3])] {
+            let Reply::Error { error } = board.apply(Ask { by: you(), op }, "trigkey", 120).reply else { panic!() };
+            assert!(error.contains("#3 is a child agent's"), "{error}");
+        }
+        assert_eq!((board.tasks[1].status.word(), board.tasks[2].status.word()), ("open", "open"));
+        board.apply(Ask { by: you(), op: start(3, vec![]) }, "trigkey", 130);
+        assert!(board.tasks[2].budget.is_some() && board.tasks[2].status.word() == "starting", "{:?}", board.tasks[2]);
     }
 
     #[test]

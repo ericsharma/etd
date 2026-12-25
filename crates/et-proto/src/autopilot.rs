@@ -484,7 +484,7 @@ impl Board {
             };
             let task = self.tasks.iter_mut().find(|t| t.id == id).expect("listed");
             // Claimed for that agent until it reports (its first hook): then doing.
-            task.status = Status::Starting { by: agent, since: now };
+            task.status = Status::Starting { by: agent, since: now, with: vec![] };
             task.budget = Some(Budget::new(now));
             task.branch = branch.clone();
             task.tree_on(&machine);
@@ -513,7 +513,7 @@ impl Board {
         let mut ends = vec![];
         for t in &self.tasks {
             let why = match &t.status {
-                Status::Starting { by, since } if now.saturating_sub(*since) >= START_GRACE => {
+                Status::Starting { by, since, .. } if now.saturating_sub(*since) >= START_GRACE => {
                     let end = by
                         .agent_parts()
                         .filter(|(m, s)| session_ok(m) && session_ok(s))
@@ -747,7 +747,7 @@ mod tests {
         assert!(changed);
         assert_eq!(starts, vec![Action::Start { id, machine: "trigkey".into(), session: format!("task-{id}"), resume: String::new() }]);
         let task = &board.tasks[0];
-        assert_eq!(task.status, Status::Starting { by: Who::Agent(format!("trigkey/task-{id}")), since: NOW });
+        assert_eq!(task.status, Status::Starting { by: Who::Agent(format!("trigkey/task-{id}")), since: NOW, with: vec![] });
         assert_eq!(task.budget, Some(Budget::new(NOW)));
         assert_eq!(task.branch, format!("task-{id}"), "D6: the agent x is live in et-ios on trigkey");
         assert!(task.notes[0].text.contains("Autopilot started it on trigkey (marked auto; 5h: 10 % used"), "{}", task.notes[0].text);
@@ -1191,7 +1191,7 @@ mod tests {
         let (starts, _) = board.dispatch(NOW);
         assert!(matches!(&starts[..], [Action::Start { machine, .. }] if machine == "trigkey"), "{starts:?}");
         let holder = Who::Agent(format!("trigkey/task-{id}"));
-        assert_eq!(board.tasks[0].status, Status::Starting { by: holder.clone(), since: NOW });
+        assert_eq!(board.tasks[0].status, Status::Starting { by: holder.clone(), since: NOW, with: vec![] });
         assert_eq!(board.dispatch(NOW + 5).0, vec![], "starting: no second start, on any machine");
         // While it starts, no other agent takes it, or takes it away.
         let other = agent("claude", "");

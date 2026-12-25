@@ -149,7 +149,7 @@ impl Board {
         let task = self.tasks.iter_mut().find(|t| t.id == id).expect("added");
         // For its own agent: nobody else takes it, also when it is open again.
         task.for_ = agent.clone();
-        task.status = Status::Starting { by: agent, since: now };
+        task.status = Status::Starting { by: agent, since: now, with: vec![] };
         task.budget = Some(Budget::unlimited(now));
         task.branch = session.clone();
         task.tree_on(&on);

@@ -352,7 +352,7 @@ mod tests {
             ]
         };
         for status in [
-            Status::Starting { by: agent.clone(), since: 100 },
+            Status::Starting { by: agent.clone(), since: 100, with: vec![] },
             Status::Doing { by: agent.clone(), since: 100 },
             Status::Waiting { machine: "gmktec".into(), session: "task-1".into(), since: 100, resume: String::new() },
         ] {

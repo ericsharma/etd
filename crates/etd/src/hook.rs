@@ -1041,7 +1041,7 @@ mod tests {
             parent: None,
         };
         assert_eq!(not_mine(&task, &me, true), None);
-        task.status = Status::Starting { by: other.clone(), since: 1 };
+        task.status = Status::Starting { by: other.clone(), since: 1, with: vec![] };
         assert!(not_mine(&task, &me, false).unwrap().contains("mac-mini/task-7"), "another agent has it");
         // Blocked: a new process for it is stale (its start timed out); a
         // prompt in a waiting session (the owner's answer) goes on.

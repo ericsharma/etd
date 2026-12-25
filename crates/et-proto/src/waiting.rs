@@ -80,7 +80,7 @@ impl Board {
             }
             let action = Action::Start { id: task.id, machine: on.clone(), session: session.clone(), resume: resume.clone() };
             out.push(Waited { action, since: *since });
-            task.status = Status::Starting { by: Who::Agent(format!("{on}/{session}")), since: now };
+            task.status = Status::Starting { by: Who::Agent(format!("{on}/{session}")), since: now, with: vec![] };
             task.updated = now;
         }
         let (due, rest) = std::mem::take(&mut self.wakes).into_iter().partition(|w| w.machine == machine && fresh(w.since, now));
@@ -189,7 +189,7 @@ mod tests {
         // Two reports together: the second finds nothing.
         assert_eq!(board.back("laptop", NOW + 60), [Waited { action: start_on("laptop"), since: NOW }]);
         assert_eq!(board.back("laptop", NOW + 60), []);
-        assert_eq!(board.tasks[0].status, Status::Starting { by: Who::Agent("laptop/task-1".into()), since: NOW + 60 });
+        assert_eq!(board.tasks[0].status, Status::Starting { by: Who::Agent("laptop/task-1".into()), since: NOW + 60, with: vec![] });
         // Off again before it started: it waits on, from the first time, with no second note.
         let notes = board.tasks[0].notes.len();
         board.wait_start(1, "laptop", "task-1", "", Some(NOW), NOW + 80).unwrap();
