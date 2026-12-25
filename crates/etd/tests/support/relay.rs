@@ -4,7 +4,7 @@
 //! The relay serves plain HTTP on localhost (iroh speaks `ws://` to an
 //! `http://` relay URL): no certificates, no QUIC address discovery.
 #![allow(dead_code)]
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
@@ -12,32 +12,44 @@ use iroh::endpoint::Builder;
 use iroh::RelayUrl;
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use n0_future::boxed::BoxFuture;
+use tokio::net::TcpSocket;
 
 /// A relay on localhost, until dropped.
 pub struct Relay {
     pub url: RelayUrl,
-    addr: std::net::SocketAddr,
+    /// Bound to the relay's port and never listening: while the relay is
+    /// stopped, a connection is refused, and no other program gets the port.
+    port: TcpSocket,
     server: Option<Server>,
 }
 
-async fn spawn(addr: std::net::SocketAddr) -> Server {
+fn bound(addr: SocketAddr) -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    // The relay and `Relay::port` share the port.
+    socket.set_reuseport(true).unwrap();
+    socket.bind(addr).unwrap();
+    socket
+}
+
+async fn spawn(addr: SocketAddr) -> Server {
+    let listener = bound(addr).listen(1024).unwrap().into_std().unwrap();
     let mut config = ServerConfig::default();
-    config.relay = Some(RelayConfig::new(addr));
+    config.relay = Some(RelayConfig::from_http_listener(listener).unwrap());
     Server::spawn(config).await.unwrap()
 }
 
 impl Relay {
     pub async fn start() -> Self {
-        let server = spawn((Ipv4Addr::LOCALHOST, 0).into()).await;
-        let addr = server.http_addr().unwrap();
+        let port = bound((Ipv4Addr::LOCALHOST, 0).into());
+        let addr = port.local_addr().unwrap();
         let url = format!("http://{addr}").parse().unwrap();
-        Self { url, addr, server: Some(server) }
+        Self { url, port, server: Some(spawn(addr).await) }
     }
 
     /// Starts it again at the same URL after `stop`.
     pub async fn restart(&mut self) {
         if self.server.is_none() {
-            self.server = Some(spawn(self.addr).await);
+            self.server = Some(spawn(self.port.local_addr().unwrap()).await);
         }
     }
 

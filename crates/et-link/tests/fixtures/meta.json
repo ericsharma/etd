@@ -1,0 +1,88 @@
+{
+  "id": "m-1",
+  "taken": 1766650000,
+  "findings": [
+    {
+      "id": "f1",
+      "title": "cargo is not on PATH",
+      "kind": "tool-error",
+      "why": "Three sessions tried it.",
+      "count": 4,
+      "sessions": 3,
+      "evidence": [
+        {
+          "key": "hub/s-1",
+          "turn": "u1",
+          "kind": "tool-error",
+          "excerpt": "cargo: command not found"
+        }
+      ],
+      "proposals": [
+        {
+          "id": "p1",
+          "route": "global",
+          "file": "~/.claude/CLAUDE.md",
+          "targets": [
+            {
+              "machine": "hub",
+              "path": "~/.claude/CLAUDE.md",
+              "base": "abababababababababababababababababababababababababababababababab",
+              "content": "Be brief.\nUse nix.\n",
+              "old": "Be brief.\n",
+              "after": "Use nix.",
+              "route": "machine"
+            }
+          ],
+          "patch": "+Use nix.",
+          "why": "It says how.",
+          "expect": "No more failed calls",
+          "find": "Be brief.",
+          "replace": "Be brief.\nUse nix.",
+          "applied": [
+            "hub"
+          ],
+          "undo": [
+            {
+              "machine": "hub",
+              "path": "~/.claude/CLAUDE.md",
+              "base": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "content": "Be brief.\n"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "drift": [
+    {
+      "id": "~/.claude/CLAUDE.md",
+      "kind": "instructions",
+      "machines": {
+        "hub": "abababababababababababababababababababababababababababababababab",
+        "laptop": null
+      }
+    }
+  ],
+  "followup": [
+    {
+      "run": "m-0",
+      "finding": "f0",
+      "proposal": "p0",
+      "title": "Too long",
+      "applied": 1766563600,
+      "machines": [
+        "hub"
+      ],
+      "kinds": [
+        "correction"
+      ],
+      "span": 86400,
+      "before": 5,
+      "after": 1,
+      "undone": false
+    }
+  ],
+  "dropped": [
+    "f9: no evidence"
+  ]
+}

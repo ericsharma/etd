@@ -201,7 +201,9 @@ async fn no_relays_set_is_n0_as_before() {
     let me = m.endpoint.id();
     // The watch loop runs (status.json), and leaves the record alone.
     eventually("status.json", || m.paths.status().exists()).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let updated = || etd::config::running_status(&m.paths).unwrap().map(|status| status.updated);
+    let first = updated();
+    eventually("it went round once more", || updated() > first).await;
     assert!(matches!(m.network().records[&me].state, Record::Member { .. }));
     assert!(m.network().relays().is_empty());
     let status = etd::config::running_status(&m.paths).unwrap().unwrap();

@@ -1,0 +1,437 @@
+//! What each call of the app asks a machine, and what the app gets of the
+//! answer: every field, against a machine that this test plays.
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+use et_link::{
+    ControlEvent, ControlTarget, LanBookmark, LinkError, LogKey, LogSelection, MmEventKind, MmOutput, PathKind, ReportProgress,
+    SendProgress,
+};
+use et_proto::network::{Kind, Network};
+use et_proto::{logbook, write_frame, ControlFrame, Request, Response, Target};
+use iroh::SecretKey;
+use manymux::proto::{self as mp, tag};
+
+#[path = "support/played.rs"]
+mod played;
+use played::{soon, Pair};
+
+#[derive(Default)]
+struct Seen(Mutex<Vec<(String, u64, u64)>>);
+
+impl SendProgress for Seen {
+    fn on_progress(&self, done: u64, total: u64) {
+        self.0.lock().unwrap().push((String::new(), done, total));
+    }
+}
+
+impl ReportProgress for Seen {
+    fn on_progress(&self, stage: String, done: u32, total: u32) {
+        self.0.lock().unwrap().push((stage, done.into(), total.into()));
+    }
+}
+
+impl Seen {
+    fn all(&self) -> Vec<(String, u64, u64)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+fn json() -> String {
+    r#"{"a":1}"#.into()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_and_its_sessions() {
+    let pair = Pair::new().await;
+    let host = &pair.host;
+    let info =
+        |tmux| Response::HostInfo(et_proto::HostInfo { host_name: "hub".into(), os: "linux".into(), etd_version: "1.2".into(), tmux });
+
+    let found = et_proto::TmuxInstall { path: "/bin/tmux".into(), version: "3.5a".into(), tmpdir: Some("/run".into()) };
+    let (asked, got) = pair.asked(host.hello("E.T.".into()), &[info(et_proto::TmuxStatus::Found(found))]).await;
+    assert_eq!(asked, Request::Hello { app: "E.T.".into() });
+    let got = got.unwrap();
+    assert_eq!((got.host_name.as_str(), got.os.as_str(), got.etd_version.as_str()), ("hub", "linux", "1.2"));
+    let tmux = got.tmux.unwrap();
+    assert_eq!((tmux.path.as_str(), tmux.version.as_str(), tmux.tmpdir.as_deref()), ("/bin/tmux", "3.5a", Some("/run")));
+    assert_eq!(got.tmux_error, None);
+    let (_, got) = pair.asked(host.hello("E.T.".into()), &[info(et_proto::TmuxStatus::NotFound("not in PATH".into()))]).await;
+    let got = got.unwrap();
+    assert_eq!((got.tmux, got.tmux_error.as_deref()), (None, Some("not in PATH")));
+
+    let list = vec![et_proto::SessionInfo { id: "$1".into(), name: "work".into(), windows: 2, attached: 1 }];
+    let (asked, got) = pair.asked(host.list_sessions(), &[Response::Sessions(list)]).await;
+    assert_eq!(asked, Request::ListSessions);
+    let got = got.unwrap();
+    assert_eq!((got[0].id.as_str(), got[0].name.as_str(), got[0].windows, got[0].attached), ("$1", "work", 2, 1));
+
+    for (target, wanted) in [
+        (ControlTarget::Attach { name: "a".into() }, Target::Attach("a".into())),
+        (ControlTarget::AttachOrCreate { name: "b".into() }, Target::AttachOrCreate("b".into())),
+    ] {
+        let (asked, _) = pair.asked(host.open_control(target), &[Response::ControlStarted]).await;
+        assert_eq!(asked, Request::Control { target: wanted });
+    }
+    let (control, mut down, mut up) = pair.control().await;
+    for frame in [ControlFrame::Stdout(b"%begin".to_vec()), ControlFrame::Stderr("lost".into()), ControlFrame::Exit(None)] {
+        write_frame(&mut down, &frame).await.unwrap();
+    }
+    assert_eq!(control.next().await.unwrap(), ControlEvent::Stdout { bytes: b"%begin".to_vec() });
+    assert_eq!(control.next().await.unwrap(), ControlEvent::Stderr { line: "lost".into() });
+    assert_eq!(control.next().await.unwrap(), ControlEvent::Exit { code: None });
+    control.write(b"detach\n".to_vec()).await.unwrap();
+    control.finish().await;
+    assert_eq!(soon("what was typed", up.read_to_end(100)).await.unwrap(), b"detach\n");
+    assert!(matches!(control.write(b"x".to_vec()).await, Err(LinkError::Closed { .. })));
+
+    assert_eq!(host.path().kind, PathKind::Direct);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lan_page_a_question_and_the_board() {
+    let pair = Pair::new().await;
+    let host = &pair.host;
+
+    let marks = vec![et_proto::LanBookmark { name: "NAS".into(), url: "http://nas.local".into() }];
+    let (asked, got) = pair.asked(host.lan_bookmarks(), &[Response::LanBookmarks(marks)]).await;
+    assert_eq!(asked, Request::LanBookmarks);
+    assert_eq!(got.unwrap(), [LanBookmark { name: "NAS".into(), url: "http://nas.local".into() }]);
+
+    let machine = async {
+        let (asked, mut send, mut recv) = pair.stream().await;
+        write_frame(&mut send, &Response::Connected).await.unwrap();
+        send.write_all(b"200 OK").await.unwrap();
+        send.finish().unwrap();
+        (asked, recv.read_to_end(100).await.unwrap())
+    };
+    let app = async {
+        let lan = host.connect_lan("nas.local".into(), 80).await.unwrap();
+        lan.write(b"GET /".to_vec()).await.unwrap();
+        lan.finish().await;
+        assert!(matches!(lan.write(b"x".to_vec()).await, Err(LinkError::Closed { .. })));
+        let mut page = Vec::new();
+        loop {
+            match lan.read().await.unwrap() {
+                part if part.is_empty() => return page,
+                part => page.extend(part),
+            }
+        }
+    };
+    let ((asked, sent), page) = soon("the page", async { tokio::join!(machine, app) }).await;
+    assert_eq!(asked, Request::Connect { host: "nas.local".into(), port: 80 });
+    assert_eq!((sent.as_slice(), page.as_slice()), (&b"GET /"[..], &b"200 OK"[..]));
+
+    for typed in [true, false] {
+        let answer = host.answer("work".into(), "id-1".into(), "Yes".into());
+        let (asked, got) = pair.asked(answer, &[Response::Answered { typed }]).await;
+        assert_eq!(asked, Request::Answer { session: "work".into(), ask_id: "id-1".into(), text: "Yes".into() });
+        assert_eq!(got.unwrap(), typed);
+    }
+
+    // The Board's request is signed by this device, for this machine.
+    let ask = r#"{"by":{"kind":"you"},"op":{"op":"overview"}}"#;
+    let (asked, got) = pair.asked(host.board(ask.into()), &[Response::Board { json: json() }]).await;
+    assert_eq!(got.unwrap(), json());
+    let Request::Board { json } = asked else { panic!("{asked:?}") };
+    let routed: et_proto::confirm::Routed = serde_json::from_str(&json).unwrap();
+    let signed = serde_json::to_value(routed.signed.expect("signed")).unwrap();
+    assert_eq!((signed["ask"].as_str(), signed["device"].as_str()), (Some(ask), Some(pair.link.endpoint_id().as_str())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_and_their_files() {
+    let profiles = et_link::agent_profiles();
+    let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["claude", "codex", "gemini", "grok", "antigravity"]);
+    assert!(profiles.iter().all(|p| !p.launch.is_empty() && !p.keys.is_empty() && p.mark.chars().count() == 1), "{profiles:?}");
+
+    let pair = Pair::new().await;
+    let host = &pair.host;
+    let agents = r#"{"agents":[{"id":"claude","version":"2.1","path":"/bin/claude","transcript":true,"state":"own","alerts":true},
+        {"id":"grok","transcript":false,"state":"none","alerts":false,"setup_hint":"install it"}]}"#;
+    let (asked, got) = pair.asked(host.agents(), &[Response::Agents { json: agents.into() }]).await;
+    assert_eq!(asked, Request::Agents);
+    let got = got.unwrap();
+    assert_eq!((got[0].version.as_deref(), got[0].path.as_deref()), (Some("2.1"), Some("/bin/claude")));
+    assert!(got[0].transcript && got[0].alerts && got[0].state == "own" && got[0].setup_hint.is_none());
+    assert_eq!((got[1].version.as_deref(), got[1].setup_hint.as_deref()), (None, Some("install it")));
+    let (_, got) = pair.asked(host.agents(), &[Response::Agents { json: "[".into() }]).await;
+    assert!(matches!(got, Err(LinkError::Protocol { .. })), "{got:?}");
+
+    let (asked, got) = pair.asked(host.agent_config(), &[Response::AgentConfig { json: json() }]).await;
+    assert_eq!((asked, got.unwrap()), (Request::AgentConfig, json()));
+    let write = host.config_write("~/.claude/CLAUDE.md".into(), "sha".into(), "Be brief.".into());
+    let (asked, got) = pair.asked(write, &[Response::ConfigWritten { backup: "/b/1".into() }]).await;
+    let wanted = Request::ConfigWrite { path: "~/.claude/CLAUDE.md".into(), base: "sha".into(), content: "Be brief.".into() };
+    assert_eq!((asked, got.unwrap().as_str()), (wanted, "/b/1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_logbook() {
+    let pair = Pair::new().await;
+    let host = &pair.host;
+    let meta = logbook::LogMeta {
+        agent: "claude".into(),
+        mm_session: "work".into(),
+        cwd: "/home/u/etd".into(),
+        repo: Some("github.com/x/etd".into()),
+        branch: Some("main".into()),
+        status: "idle".into(),
+        previous: Some("s0".into()),
+    };
+    let title = Some("Fix it".to_string());
+    let entry =
+        logbook::LogEntry { machine: "hub".into(), session_id: "s1".into(), meta, bytes: 30, first: 10, last: 20, paused: true, title };
+    let (asked, got) = pair.asked(host.logbook_sessions(7), &[Response::LogList(vec![entry])]).await;
+    assert_eq!(asked, Request::LogSessions { since: 7 });
+    let key = LogKey { machine: "hub".into(), session_id: "s1".into() };
+    let wanted = et_link::LogEntry {
+        key: key.clone(),
+        mm_session: "work".into(),
+        cwd: "/home/u/etd".into(),
+        repo: Some("github.com/x/etd".into()),
+        branch: Some("main".into()),
+        status: "idle".into(),
+        first: 10,
+        last: 20,
+        bytes: 30,
+        previous: Some("s0".into()),
+        paused: true,
+        title: Some("Fix it".into()),
+    };
+    assert_eq!(got.unwrap(), [wanted]);
+
+    let (stream, request) = tokio::join!(host.logbook_follow(key.clone(), 12), pair.stream());
+    let (stream, (asked, mut send, _recv)) = (stream.unwrap(), request);
+    assert_eq!(asked, Request::LogRead { machine: "hub".into(), session_id: "s1".into(), from: 12 });
+    for chunk in [
+        Response::LogChunk { offset: 20, bytes: b"{\"a\":1}\n".to_vec(), live: false },
+        Response::LogChunk { offset: 20, bytes: Vec::new(), live: true },
+        Response::Error("no such transcript".into()),
+    ] {
+        write_frame(&mut send, &chunk).await.unwrap();
+    }
+    let chunk = soon("a chunk", stream.next()).await.unwrap();
+    assert_eq!((chunk.offset, chunk.lines, chunk.live), (20, vec![r#"{"a":1}"#.to_string()], false));
+    let chunk = soon("the live chunk", stream.next()).await.unwrap();
+    assert!(chunk.lines.is_empty() && chunk.live);
+    assert!(matches!(soon("the error", stream.next()).await, Err(LinkError::Remote { .. })));
+
+    let (asked, got) = pair.asked(host.logbook_pause("hub".into(), "work".into(), true), &[Response::Pong]).await;
+    assert_eq!(asked, Request::LogPause { machine: "hub".into(), mm_session: "work".into(), paused: true });
+    got.unwrap();
+    let (asked, got) = pair.asked(host.logbook_overview(5), &[Response::Overview { json: json() }]).await;
+    assert_eq!((asked, got.unwrap()), (Request::LogOverview { since: 5 }, json()));
+    let (asked, got) = pair.asked(host.logbook_signals(6), &[Response::Signals { json: json() }]).await;
+    assert_eq!((asked, got.unwrap()), (Request::LogSignals { since: 6 }, json()));
+    let (asked, got) = pair.asked(host.grouping(json()), &[Response::Pong]).await;
+    assert_eq!(asked, Request::Grouping { change_json: json() });
+    got.unwrap();
+    let (asked, got) = pair.asked(host.meta_decision(json()), &[Response::Pong]).await;
+    assert_eq!(asked, Request::MetaDecision { json: json() });
+    got.unwrap();
+
+    // The two that take minutes tell how far they are.
+    let step = |stage: &str| Response::ReportProgress { stage: stage.into(), done: 1, total: 4 };
+    let seen = Arc::new(Seen::default());
+    let (asked, got) =
+        pair.asked(host.report(true, seen.clone()), &[step("Digests"), step("Report"), Response::Report { json: json() }]).await;
+    assert_eq!((asked, got.unwrap()), (Request::Report { refresh: true }, json()));
+    let (asked, got) = pair.asked(host.meta(true, seen.clone()), &[step("Findings"), Response::Meta { json: json() }]).await;
+    assert_eq!((asked, got.unwrap()), (Request::Meta { refresh: true }, json()));
+    assert_eq!(seen.all(), ["Digests", "Report", "Findings"].map(|stage| (stage.to_string(), 1, 4)));
+
+    let turn_ids = vec!["t1".to_string()];
+    for (selection, wanted) in [
+        (
+            LogSelection::Turns { key, turn_ids: turn_ids.clone() },
+            logbook::LogSelection::Turns { machine: "hub".into(), session_id: "s1".into(), turn_ids },
+        ),
+        (
+            LogSelection::ReportSection { report_id: "9".into(), project_id: "etd".into() },
+            logbook::LogSelection::ReportSection { report_id: "9".into(), project_id: "etd".into() },
+        ),
+        (
+            LogSelection::Finding { run_id: "8".into(), finding_id: "f1".into() },
+            logbook::LogSelection::Finding { run_id: "8".into(), finding_id: "f1".into() },
+        ),
+    ] {
+        let seen = Arc::new(Seen::default());
+        let answers = [Response::Progress { done: 3, total: 9 }, Response::Delivered { paths: vec!["/d/a.md".into()], typed: true }];
+        let (asked, got) = pair.asked(host.logbook_send(selection, "gmktec".into(), "work".into(), seen.clone()), &answers).await;
+        assert_eq!(asked, Request::LogSend { selection: wanted, to: "gmktec".into(), session: "work".into() });
+        let got = got.unwrap();
+        assert_eq!((got.paths, got.typed), (vec!["/d/a.md".to_string()], true));
+        assert_eq!(seen.all(), [(String::new(), 3, 9)]);
+    }
+}
+
+/// `Error` is `Remote` with the machine's words, from every call.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_machine_refuses_is_remote() {
+    let pair = Pair::new().await;
+    let host = &pair.host;
+    macro_rules! refused {
+        ($($call:expr),* $(,)?) => {$(
+            let (_, got) = pair.asked(async { $call.await.map(|_| ()) }, &[Response::Error("no: because".into())]).await;
+            assert!(matches!(&got, Err(LinkError::Remote { message }) if message == "no: because"), "{}: {got:?}", stringify!($call));
+        )*};
+    }
+    let quiet = || Arc::new(Seen::default());
+    let key = || LogKey { machine: "hub".into(), session_id: "s".into() };
+    refused!(
+        host.hello(String::new()),
+        host.list_sessions(),
+        host.exec("true".into()),
+        host.exec_on("hub".into(), "true".into()),
+        host.machines(),
+        host.open_control(ControlTarget::Attach { name: "a".into() }),
+        host.connect_lan("nas".into(), 80),
+        host.lan_bookmarks(),
+        host.board(r#"{"by":{"kind":"you"},"op":{"op":"overview"}}"#.into()),
+        host.answer("a".into(), "b".into(), "c".into()),
+        host.agents(),
+        host.agent_config(),
+        host.config_write("~/x".into(), String::new(), String::new()),
+        host.network(),
+        host.invite(false),
+        host.foreground(20),
+        host.shared_files(),
+        host.unshare_file("x".into()),
+        host.logbook_sessions(0),
+        host.logbook_pause("hub".into(), "s".into(), true),
+        host.logbook_overview(0),
+        host.logbook_signals(0),
+        host.report(false, quiet()),
+        host.meta(false, quiet()),
+        host.meta_decision(json()),
+        host.grouping(json()),
+        host.logbook_send(LogSelection::Turns { key: key(), turn_ids: vec![] }, "hub".into(), String::new(), quiet()),
+    );
+}
+
+/// The network document: the archives come with it, and a managed device
+/// sees only the managed members (docs/SECURITY.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_managed_device_sees_only_managed_members() {
+    let pair = Pair::new().await;
+    let (key, hub) = (SecretKey::generate(), pair.machine.id());
+    let app = pair.link.endpoint_id().parse().unwrap();
+    let mut network = Network::new(&key, "home", hub, "hub");
+    network.set(app, et_proto::network::State::member("iPhone".into(), Kind::Device, vec![]), hub);
+    let relay = "https://relay.example/".parse().unwrap();
+    let mac = SecretKey::generate().public();
+    network.set(mac, et_proto::network::State::member("dads-mac".into(), Kind::Machine, vec![relay]), hub);
+    network.manage(mac, hub).unwrap();
+
+    // `network()` asks for the document, then for the archives.
+    let read = |network: Network| {
+        let doc = network.sign(&key).unwrap();
+        let pair = &pair;
+        async move {
+            let machine = async {
+                for answer in [Response::NetworkDoc(doc), Response::Machines(vec!["hub".into()])] {
+                    let (_, mut send, _recv) = pair.stream().await;
+                    write_frame(&mut send, &answer).await.unwrap();
+                    send.finish().unwrap();
+                }
+            };
+            let (got, ()) = tokio::join!(soon("the network", pair.host.network()), machine);
+            got.unwrap()
+        }
+    };
+    let names = |n: &et_link::NetworkInfo| n.members.iter().map(|m| (m.name.clone(), m.is_machine)).collect::<BTreeSet<_>>();
+    let all = read(network.clone()).await;
+    assert_eq!(
+        (all.name.as_str(), all.key.as_str(), all.archive.as_slice()),
+        ("home", key.public().to_string().as_str(), &["hub".to_string()][..])
+    );
+    assert_eq!(names(&all), [("hub".into(), true), ("iPhone".into(), false), ("dads-mac".into(), true)].into());
+    let mac_row = all.members.iter().find(|m| m.name == "dads-mac").unwrap();
+    assert_eq!(
+        (mac_row.endpoint_id.as_str(), mac_row.relay_urls.as_slice()),
+        (mac.to_string().as_str(), &["https://relay.example/".to_string()][..])
+    );
+
+    network.manage(app, hub).unwrap();
+    assert_eq!(names(&read(network.clone()).await), [("iPhone".into(), false), ("dads-mac".into(), true)].into());
+
+    // A document that the network key did not sign is not shown.
+    let mut forged = network.sign(&key).unwrap();
+    forged.network.name = "other".into();
+    let (_, got) = pair.asked(pair.host.network(), &[Response::NetworkDoc(forged)]).await;
+    assert!(matches!(got, Err(LinkError::Protocol { .. })), "{got:?}");
+}
+
+/// What the app asks of an attached session, and each thing that can come.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attached_session() {
+    let pair = Pair::new().await;
+    let (session, mut node) = pair.attach().await;
+    assert_eq!((session.cols(), session.rows(), session.read_only()), (80, 24, false));
+
+    session.resize(120, 40).await.unwrap();
+    session.rename("new name".into()).await.unwrap();
+    session.resync().await.unwrap();
+    let frame = node.next().await;
+    assert_eq!(frame.tag, tag::RESIZE);
+    let size: mp::Size = mp::decode(&frame.body).unwrap();
+    assert_eq!((size.cols, size.rows), (120, 40));
+    let frame = node.next().await;
+    assert_eq!((frame.tag, mp::decode::<String>(&frame.body).unwrap().as_str()), (tag::RENAME, "new name"));
+    assert_eq!(node.next().await.tag, tag::RESYNC);
+
+    let event = |kind| mp::HostedEvent {
+        host: "hub".into(),
+        event: mp::SessionEvent { session: "other".into(), title: "T".into(), kind, attached: 2, host_attached: 2 },
+    };
+    node.down(tag::HISTORY, b"old").await;
+    node.down(tag::RESYNC, b"screen").await;
+    node.down(tag::SIZE, &mp::encode(&mp::Size::new(100, 30)).unwrap()).await;
+    node.down(tag::RENAME, &mp::encode(&mp::Renamed::Name("new-name".into())).unwrap()).await;
+    node.down(tag::RENAME, &mp::encode(&mp::Renamed::Refused("taken".into())).unwrap()).await;
+    // A tag from a newer node is skipped.
+    node.down(0x7f, b"?").await;
+    let kinds = [
+        (mp::EventKind::Bell, MmEventKind::Bell),
+        (mp::EventKind::Notify { title: "t".into(), body: "b".into() }, MmEventKind::Notify { title: "t".into(), body: "b".into() }),
+        (mp::EventKind::TitleChanged("vim".into()), MmEventKind::TitleChanged { title: "vim".into() }),
+        (mp::EventKind::Exited(3), MmEventKind::Exited { code: 3 }),
+        (mp::EventKind::Started, MmEventKind::Started),
+    ];
+    for (kind, _) in &kinds {
+        node.down(tag::EVENT, &mp::encode(&event(kind.clone())).unwrap()).await;
+    }
+    node.down(tag::EXIT, &mp::encode(&7i32).unwrap()).await;
+
+    let mut got = Vec::new();
+    while !matches!(got.last(), Some(MmOutput::Exit { .. })) {
+        got.push(soon("the next output", session.next()).await.unwrap());
+    }
+    assert_eq!(
+        got[..5],
+        [
+            MmOutput::History { bytes: b"old".to_vec() },
+            MmOutput::Resync { bytes: b"screen".to_vec() },
+            MmOutput::Size { cols: 100, rows: 30 },
+            MmOutput::Renamed { name: Some("new-name".into()), refused: None },
+            MmOutput::Renamed { name: None, refused: Some("taken".into()) },
+        ]
+    );
+    let events: Vec<_> = got[5..10]
+        .iter()
+        .map(|o| match o {
+            MmOutput::Event { event } => {
+                assert_eq!(
+                    (event.machine.as_str(), event.session.as_str(), event.title.as_str(), event.attached),
+                    ("hub", "other", "T", 2)
+                );
+                event.kind.clone()
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(events, kinds.map(|(_, kind)| kind));
+    assert_eq!(got[10..], [MmOutput::Exit { code: 7 }]);
+}

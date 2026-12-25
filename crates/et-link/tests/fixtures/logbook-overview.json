@@ -1,0 +1,25 @@
+{
+  "sessions": [
+    {
+      "key": "hub/s-1",
+      "agent": "claude",
+      "machine": "hub",
+      "mm": "task-7",
+      "headline": "Fix the build",
+      "headline_from": "title",
+      "asked": "Fix the build",
+      "said": "Fixed.",
+      "ask": "Push it?",
+      "ask_id": "q1",
+      "ask_yes": true,
+      "state": "needs-you",
+      "prompts": 3,
+      "trivial": false,
+      "friction": {
+        "correction": 1
+      },
+      "first": 1766650000,
+      "last": 1766650600
+    }
+  ]
+}

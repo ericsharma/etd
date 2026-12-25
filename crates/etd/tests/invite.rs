@@ -9,6 +9,7 @@ use etd::config::{self, Paths, Status};
 use etd::{network, pair};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 fn write_status(paths: &Paths, addr: EndpointAddr) {
     let status = Status {
@@ -58,16 +59,21 @@ async fn invite_waits_for_the_relay() {
     let paths = Paths::at(dir.path().into());
     let addr = id();
     write_status(&paths, addr.clone());
-    let child = invite(&dir);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut child = invite(&dir);
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut stderr = String::new();
+    while !stderr.contains("waiting for etd") {
+        stderr += &lines.next_line().await.unwrap().unwrap_or_else(|| panic!("it did not wait: {stderr}"));
+    }
     write_status(&paths, addr.with_relay_url(relay()));
     let out = child.wait_with_output().await.unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    while let Some(line) = lines.next_line().await.unwrap() {
+        stderr += &line;
+    }
     assert!(out.status.success(), "{stderr}");
     let stdout = String::from_utf8(out.stdout).unwrap();
     let ticket = Ticket::from_url(stdout.trim()).unwrap();
     assert_eq!(ticket.addr.relay_urls().collect::<Vec<_>>(), vec![&relay()], "a link without an address");
-    assert!(stderr.contains("waiting for etd"), "{stderr}");
 }
 
 /// A direct address alone does not end the wait early: the relay, which

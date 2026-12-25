@@ -22,6 +22,9 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 
 #[path = "../../etd/src/testing.rs"]
 mod testing;
+#[path = "../../etd/tests/support/wait.rs"]
+mod wait;
+use wait::until as until_true;
 
 fn real_mm() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -186,10 +189,12 @@ async fn manymux_through_et_link() {
     // The same node through the network, as "fakehost".
     host.mm_spawn(Some("fakehost".into()), spawn("printf '\\a'; echo peekme; sleep 30", "t2")).await.unwrap();
     assert!(names(&host, Some("fakehost".into())).await.contains(&"t2".to_string()));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let peeks = host.mm_peek(None, vec!["t2".into()]).await.unwrap();
-    assert_eq!(peeks.len(), 1);
-    assert!(peeks[0].screen.contains("peekme"), "{:?}", peeks[0].screen);
+    until_true("t2 shows its text", async || {
+        let peeks = host.mm_peek(None, vec!["t2".into()]).await.unwrap();
+        assert_eq!(peeks.len(), 1);
+        peeks[0].screen.contains("peekme")
+    })
+    .await;
 
     let mut kinds = Vec::new();
     while !(kinds.iter().any(|k| matches!(k, MmEventKind::Started)) && kinds.iter().any(|k| matches!(k, MmEventKind::Bell))) {
@@ -210,13 +215,7 @@ async fn manymux_through_et_link() {
     host.mm_rename(None, "t2".into(), "renamed".into()).await.unwrap();
     assert!(names(&host, None).await.contains(&"renamed".to_string()));
     host.mm_kill(None, "renamed".into()).await.unwrap();
-    for _ in 0..50 {
-        if !names(&host, None).await.contains(&"renamed".to_string()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!names(&host, None).await.contains(&"renamed".to_string()));
+    until_true("the session is gone", async || !names(&host, None).await.contains(&"renamed".to_string())).await;
 
     // Errors from the node arrive as Remote.
     assert!(matches!(host.mm_attach(None, "nope".into(), 80, 24, 0, false).await, Err(et_link::LinkError::Remote { .. })));

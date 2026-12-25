@@ -21,6 +21,9 @@ use iroh::{Endpoint, EndpointAddr};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/wait.rs"]
+mod wait;
+use wait::until;
 
 /// A manymux node on its own socket, with `bin/mm` always passing it.
 struct Node {
@@ -155,7 +158,7 @@ async fn the_question_is_pushed_and_answered_once() {
     let phone = Member::start("phone", &book, vec![]).await;
     network::admit(&gmktec.paths, gmktec.endpoint.id(), phone.endpoint.id(), "phone", Kind::Device).unwrap();
     let follower = tokio::spawn(events::follow(gmktec.state.clone()));
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    until("gmktec follows its node", async || gmktec.state.follows()).await;
 
     // The agent: `cat` keeps what is typed. The bell rings after 2 s.
     let typed = gmktec.dir.path().join("typed");

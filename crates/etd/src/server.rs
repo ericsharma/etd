@@ -1,6 +1,7 @@
 //! The iroh side: pair devices, accept paired devices, serve et/1 streams.
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,17 @@ pub struct State {
     proxy: OnceLock<Arc<crate::proxy::Proxy>>,
     /// Agents' questions answered from the app.
     answered: crate::answer::Answered,
+    /// The event feed of this machine's manymux node is open (events.rs).
+    follows: AtomicBool,
+}
+
+/// While it lives, `State::follows` is true.
+pub(crate) struct Following<'a>(&'a AtomicBool);
+
+impl Drop for Following<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The `Pair`/`Join` tries of the last `PAIR_WINDOW`, oldest first: at most
@@ -143,6 +155,7 @@ impl State {
             hints: OnceLock::new(),
             proxy: OnceLock::new(),
             answered: Default::default(),
+            follows: AtomicBool::new(false),
         })
     }
 
@@ -210,6 +223,17 @@ impl State {
             }
         }
         addr
+    }
+
+    /// For as long as the event feed is open.
+    pub(crate) fn following(&self) -> Following<'_> {
+        self.follows.store(true, Ordering::Relaxed);
+        Following(&self.follows)
+    }
+
+    /// Whether etd hears this machine's manymux sessions now.
+    pub fn follows(&self) -> bool {
+        self.follows.load(Ordering::Relaxed)
     }
 
     /// This machine sends pushes with `command`.

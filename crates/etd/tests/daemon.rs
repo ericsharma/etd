@@ -11,6 +11,10 @@ use etd::{pair, server, tmux};
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 
+#[path = "support/wait.rs"]
+mod wait;
+use wait::until;
+
 /// A tmux server under its own TMUX_TMPDIR, killed on drop.
 ///
 /// Every tmux command here names the socket with `-S` and removes `$TMUX`.
@@ -212,9 +216,8 @@ async fn daemon_end_to_end() {
     assert!(matches!(upload("~/out/escape", b"x").await, Response::Error(_)));
 
     // Status file lists the connected device.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let status: config::Status = config::read_json(&daemon.paths.status()).unwrap().unwrap();
-    assert_eq!(status.connected, ["phone"]);
+    let connected = || config::read_json::<config::Status>(&daemon.paths.status()).unwrap().map(|status| status.connected);
+    until("status.json lists the phone", async || connected().is_some_and(|names| names == ["phone"])).await;
 
     // Revoke closes the open connection.
     assert_eq!(etd::network::revoke(&daemon.paths, daemon.endpoint.id(), "phone").unwrap().len(), 1);

@@ -19,6 +19,9 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/wait.rs"]
+mod wait;
+use wait::until;
 
 fn real_mm() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -67,6 +70,20 @@ impl Node {
 
     fn ring(&self, name: &str) {
         self.run(name, "sleep 1; printf '\\a'; sleep 3");
+    }
+
+    /// `ring(name)` is over: its session ended, 3 s after the bell.
+    fn rang(&self, name: &str) -> bool {
+        let out = Command::new(self.dir.path().join("bin/mm"))
+            .arg("ls")
+            .envs(Self::env_of(self.dir.path()))
+            .env("MM_SSH", "false")
+            .env_remove("TMUX")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mm ls: {}", String::from_utf8_lossy(&out.stderr));
+        !String::from_utf8_lossy(&out.stdout).contains(name)
     }
 
     fn run(&self, name: &str, script: &str) {
@@ -145,7 +162,7 @@ async fn a_bell_on_one_machine_is_pushed_by_another() {
     let url = pair::invite_url(&hub.paths, &local_addr(&hub.endpoint), "trigkey", Kind::Machine).unwrap();
     network::join(&gmktec.endpoint, &gmktec.paths, &url, "gmktec").await.unwrap();
     let follower = tokio::spawn(events::follow(gmktec.state.clone()));
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    until("gmktec follows its node", async || gmktec.state.follows()).await;
 
     // gmktec's bell reaches trigkey's push command, under the network name.
     node.ring("first");
@@ -161,8 +178,16 @@ async fn a_bell_on_one_machine_is_pushed_by_another() {
     send.finish().unwrap();
     assert_eq!(read_frame::<Response>(&mut recv).await.unwrap(), Some(Response::Pong));
     node.ring("second");
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let after = std::fs::read_to_string(&notes).unwrap_or_default();
+    // Its bell is over when the one after it is pushed: the app is closed then.
+    until("the second bell rang", async || node.rang("second")).await;
+    let conn = phone.connect(hub.endpoint.id(), ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Foreground { until: 0 }).await.unwrap();
+    send.finish().unwrap();
+    assert_eq!(read_frame::<Response>(&mut recv).await.unwrap(), Some(Response::Pong));
+    node.ring("third");
+    let after = wait_for(&notes, "bell|gmktec|third").await;
+    assert!(after.contains("third"), "notes: {after:?}");
     assert!(!after.contains("second"), "pushed while the app was open: {after:?}");
 
     follower.abort();
@@ -187,7 +212,7 @@ async fn a_storm_of_bells_is_few_pushes_and_a_slow_command_holds_up_nobody() {
     let url = pair::invite_url(&hub.paths, &local_addr(&hub.endpoint), "trigkey", Kind::Machine).unwrap();
     network::join(&gmktec.endpoint, &gmktec.paths, &url, "gmktec").await.unwrap();
     let follower = tokio::spawn(events::follow(gmktec.state.clone()));
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    until("gmktec follows its node", async || gmktec.state.follows()).await;
 
     // 30 notes in some 3 s, each with its number.
     node.run("storm", "sleep 1; for i in $(seq 1 30); do printf '\\033]9;note %s\\007' $i; sleep 0.1; done; sleep 20");

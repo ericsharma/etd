@@ -739,11 +739,11 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
             .env_remove("ETD_BOARD")
             .output()
     };
-    let confirm_push = |pushes: &mut tokio::sync::mpsc::UnboundedReceiver<board::BoardPush>| {
-        let push = pushes.try_recv().expect("a confirm push");
+    async fn confirm_push(pushes: &mut tokio::sync::mpsc::UnboundedReceiver<board::BoardPush>) -> board::BoardPush {
+        let push = tokio::time::timeout(Duration::from_secs(20), pushes.recv()).await.expect("a confirm push").unwrap();
         assert_eq!(push.category, "confirm");
         push
-    };
+    }
     let wait_pending = || async {
         for _ in 0..100 {
             let Reply::Overview { confirms, .. } = board::ask_as(&hub_paths, owner(), Op::Overview).await.unwrap() else { panic!() };
@@ -758,8 +758,7 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     // (through the laptop, which sends it on) makes it, and the shell says so.
     let cli = tokio::spawn(shell(&["task", "auto", "1"], "30"));
     wait_pending().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let push = confirm_push(&mut pushes);
+    let push = confirm_push(&mut pushes).await;
     assert_eq!(push.note.body, "Confirm: Auto on for #1 Ship it (from a shell on laptop)?");
     assert_eq!(
         push.extra(),
@@ -790,7 +789,7 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     refused(laptop_says(forged.into()).await, "only the app");
     let on = laptop_says(r#"{"by":{"kind":"you"},"op":{"op":"autopilot_set","on":true},"app":true}"#.into()).await;
     assert_eq!(on, Reply::Pending { id: 2, what: "Autopilot on (from a shell on laptop)".into(), running: false });
-    confirm_push(&mut pushes);
+    confirm_push(&mut pushes).await;
     assert!(!autopilot_on().await);
     assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 2, yes: false }).await.unwrap(), Reply::Ok);
     // Its own signature is not a device's, and the phone's is only for the
@@ -1353,7 +1352,7 @@ async fn a_start_waits_for_a_machine_that_is_off() {
         board::handle(&hub, &hub_paths, &hub_connections, from(), &json),
         board::handle(&hub, &hub_paths, &hub_connections, from(), &json),
     );
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    tokio::time::sleep(board::BURST + Duration::from_secs(2)).await;
 
     // It is back.
     let laptop = bind(Some(key)).await.unwrap();
@@ -1371,8 +1370,9 @@ async fn a_start_waits_for_a_machine_that_is_off() {
     // Its own reports, two together: nothing starts again.
     let send = || etd_reports(&laptop, &laptop_paths, &laptop_connections, report());
     tokio::join!(send(), send());
-    // Longer than the dispatcher waits after a change (5 s).
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    // Nothing may happen, so there is nothing to wait for but the time in
+    // which it would.
+    tokio::time::sleep(board::BURST + Duration::from_secs(2)).await;
     let log = read(&mm_log);
     assert_eq!(log.matches("new -d -n task-1 local").count(), 1, "started once: {log}");
     assert_eq!(read(&etd_log).trim(), "hook wake work", "woken once");

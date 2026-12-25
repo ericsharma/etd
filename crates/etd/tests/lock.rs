@@ -123,7 +123,9 @@ async fn the_second_run_waits_and_gets_the_lock_when_the_first_session_ends() {
     let b_script = format!("touch '{}'", b_ran.display());
     let mut b = etd(hub_files.path(), "b", &["lock", "run", "mac-mini/xcode", "--", "sh", "-c", &b_script]).spawn().unwrap();
     until("b is in line", async || locks(&hub_paths).await[0].waiting.iter().any(|w| w.by == Who::Agent("hub/b".into()))).await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    let seen = async || locks(&hub_paths).await[0].waiting[0].seen;
+    let first = seen().await;
+    until("b asks again, twice", async || seen().await > first + 2).await;
     assert!(!b_ran.exists() && b.try_wait().unwrap().is_none(), "b waits while a holds the lock");
     let overview = etd(hub_files.path(), "b", &["board"]).output().await.unwrap();
     let overview = String::from_utf8_lossy(&overview.stdout);

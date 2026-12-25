@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use et_proto::files::{check_names, enough_space, Files, GC_EVERY, PROGRESS_EVERY};
+use et_proto::files::{check_names, enough_space, Files, PROGRESS_EVERY};
 use et_proto::{write_frame, Request};
 use iroh_blobs::api::blobs::{ExportMode, ExportOptions};
 use iroh_blobs::api::remote::GetProgressItem;
@@ -199,22 +199,8 @@ pub async fn fetch_into(
     Ok(top.display().to_string())
 }
 
-/// The store `fetch_file` writes into, apart from the send store. That one
-/// holds references to files elsewhere; once such a file is moved or deleted
-/// (iOS deletes a picked photo's copy), its reference would stand in for the
-/// same bytes fetched back, and the copy out failed (`Error::Io`, or "local
-/// failure"). This store only ever holds bytes it owns.
-static FETCHED: tokio::sync::OnceCell<Arc<Files>> = tokio::sync::OnceCell::const_new();
-
-pub async fn fetched() -> Result<Arc<Files>, LinkError> {
-    FETCHED
-        .get_or_try_init(|| async { open(&std::env::temp_dir().join("et-link-fetched"), GC_EVERY).await })
-        .await
-        .cloned()
-        .map_err(|e| LinkError::Invalid { message: format!("fetch store: {e:#}") })
-}
-
-async fn open(dir: &Path, gc: Duration) -> anyhow::Result<Arc<Files>> {
+/// Opens the store in `dir` (stores.rs).
+pub async fn open(dir: &Path, gc: Duration) -> anyhow::Result<Arc<Files>> {
     let files = Files::open(dir, gc).await?;
     // Apps before Board #258 named a tag here, and a cancelled fetch left it.
     files.store().tags().delete_prefix("fetch/").await?;

@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use et_proto::files::{Files, GC_EVERY};
 use et_proto::relays;
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, Ticket, ALPN};
 use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, WriteError};
@@ -23,6 +22,7 @@ mod agents;
 mod fetch;
 mod logbook;
 mod mm;
+mod stores;
 pub use agents::*;
 pub use logbook::*;
 pub use mm::*;
@@ -182,6 +182,7 @@ struct Shared {
     failover: std::sync::Mutex<Option<relays::Failover>>,
     /// Each member's relays, from the last network document.
     members: std::sync::Mutex<HashMap<EndpointId, Vec<RelayUrl>>>,
+    stores: stores::Stores,
 }
 
 impl Shared {
@@ -192,6 +193,7 @@ impl Shared {
             relays: tokio::sync::Mutex::new(relays),
             failover: std::sync::Mutex::new(failover),
             members: Default::default(),
+            stores: Default::default(),
         })
     }
 
@@ -270,19 +272,8 @@ impl Link {
     /// n0's address lookup finds members that are still on n0's.
     #[uniffi::constructor]
     pub async fn start(secret_key: Vec<u8>, relays: Vec<String>) -> Result<Arc<Self>, LinkError> {
-        let bytes: [u8; 32] = secret_key.try_into().map_err(|_| invalid("the device key must be 32 bytes"))?;
         let relays = parse_relays(relays)?;
-        let transport = QuicTransportConfig::builder()
-            .keep_alive_interval(KEEP_ALIVE)
-            .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(invalid)?))
-            .build();
-        let endpoint = relays::builder(&relays)
-            .secret_key(SecretKey::from_bytes(&bytes))
-            .transport_config(transport)
-            .bind()
-            .await
-            .map_err(|e| LinkError::Unreachable { message: format!("start iroh: {e:#}") })?;
-        Ok(Arc::new(Self { shared: Shared::new(endpoint.clone(), relays), endpoint, hints: Default::default() }))
+        Self::start_with(relays::builder(&relays), secret_key, relays).await
     }
 
     /// The relays the link uses now; empty: n0's. They follow the paired
@@ -346,6 +337,15 @@ impl Link {
         Ok(())
     }
 
+    /// The folder for the bytes of files that `send_files` and `fetch_file`
+    /// work on: a cut transfer goes on from there, and they are removed some
+    /// minutes after. A folder for this alone, in the app's Caches, say. Call
+    /// it before the first of them; without it, one in the temporary folder
+    /// that only this user can read.
+    pub fn set_store_dir(&self, path: String) {
+        self.shared.stores.set_dir(path.into());
+    }
+
     /// Closes all connections.
     pub async fn shutdown(&self) {
         self.endpoint.close().await;
@@ -359,6 +359,24 @@ impl Link {
             hints.watch(conn.clone());
         }
         Ok(RemoteHost { conn, shared: self.shared.clone() })
+    }
+
+    /// `start`, on an endpoint that the caller has set up for `relays`: the
+    /// tests use their own DNS, and nothing outside.
+    #[doc(hidden)]
+    pub async fn start_with(builder: iroh::endpoint::Builder, secret_key: Vec<u8>, relays: Vec<RelayUrl>) -> Result<Arc<Self>, LinkError> {
+        let bytes: [u8; 32] = secret_key.try_into().map_err(|_| invalid("the device key must be 32 bytes"))?;
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(KEEP_ALIVE)
+            .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(invalid)?))
+            .build();
+        let endpoint = builder
+            .secret_key(SecretKey::from_bytes(&bytes))
+            .transport_config(transport)
+            .bind()
+            .await
+            .map_err(|e| LinkError::Unreachable { message: format!("start iroh: {e:#}") })?;
+        Ok(Arc::new(Self { shared: Shared::new(endpoint.clone(), relays), endpoint, hints: Default::default() }))
     }
 
     /// For tests: a link on an endpoint made by the caller (n0 mode until
@@ -494,18 +512,6 @@ pub struct SharedFile {
     pub received: u64,
     /// The session it was typed into, if any.
     pub session: Option<String>,
-}
-
-/// The app's blob store for sending, in its temporary directory: it holds
-/// only references to the files being sent.
-static FILES: tokio::sync::OnceCell<Arc<Files>> = tokio::sync::OnceCell::const_new();
-
-async fn files() -> Result<Arc<Files>, LinkError> {
-    FILES
-        .get_or_try_init(|| async { Files::open(&std::env::temp_dir().join("et-link-files"), GC_EVERY).await })
-        .await
-        .cloned()
-        .map_err(|e| LinkError::Invalid { message: format!("file store: {e:#}") })
 }
 
 /// One connection to one machine's etd.
@@ -707,7 +713,7 @@ impl RemoteHost {
         session: Option<String>,
         progress: Arc<dyn SendProgress>,
     ) -> Result<Delivered, LinkError> {
-        let files = files().await?;
+        let files = self.shared.stores.sending().await?;
         let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
         let outgoing = files.import(&paths).await.map_err(|e| invalid(format!("{e:#}")))?;
         progress.on_progress(0, outgoing.total);
@@ -750,7 +756,8 @@ impl RemoteHost {
         };
         progress.on_progress(0, total);
         let dir = std::path::PathBuf::from(into).join(&hash.to_hex()[..16]);
-        let fetched = fetch::fetch_into(fetch::fetched().await?.as_ref(), &self.conn, hash, &dir, total, progress.as_ref()).await;
+        let fetched =
+            fetch::fetch_into(self.shared.stores.fetched().await?.as_ref(), &self.conn, hash, &dir, total, progress.as_ref()).await;
         let _ = offer_up.finish();
         fetched
     }
@@ -979,12 +986,16 @@ mod tests {
     async fn only_usable_relays_are_adopted() {
         let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
         let link = Link::from_endpoint(endpoint);
+        // n0's relays as a fallback: only next to relays of our own.
+        let watched = || link.shared.failover.lock().unwrap().is_some();
+        assert!(!watched());
         let urls = |list: &[&str]| list.iter().map(|u| u.parse().unwrap()).collect::<Vec<RelayUrl>>();
         let n0 = relays::n0_relays()[0].to_string();
         link.shared.adopt(urls(&["ftp://relay.example", "file:///etc", &n0])).await;
         assert!(link.relays().await.is_empty());
         link.shared.adopt(urls(&["ftp://relay.example", "https://relay.example", &n0, "https://relay.example"])).await;
         assert_eq!(link.relays().await, ["https://relay.example/"]);
+        assert!(watched());
         parse_relays(link.relays().await).unwrap();
     }
 }

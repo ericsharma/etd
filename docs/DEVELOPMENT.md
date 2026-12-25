@@ -23,6 +23,10 @@ nix build --no-link .#checks.x86_64-linux.module
 | `crates/etd` | The daemon and its CLI, `etd-ssh` (manymux's `MM_SSH`), and `etd-probe` (a test client) |
 | `crates/et-link` | The app's side, for Swift through UniFFI |
 
+A test waits for a thing to happen, not for a time to pass: `until` in `crates/etd/tests/support/wait.rs`. A fixed `sleep` is only for what must *not* happen, or for an order that a slow machine cannot break.
+
+`crates/et-link/tests/fixtures/*.json` has an example of each JSON that etd sends to the app, with every field. `tests/contract.rs` there checks that etd's types read and write exactly that, and the Swift tests read the same files. A new field, or a new kind of Board reply, goes into them too.
+
 ## The app's library
 
 `scripts/build-ios.sh`, on a Mac with Xcode and rustup, builds et-link for the iPhone, the simulator and macOS, writes the Swift API, and puts both into the Swift package `apple/EtLink` (neither is in git). The old library stays until the new one is built. Then it links the package for iOS and runs its tests on the Mac.

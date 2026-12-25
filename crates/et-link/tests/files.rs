@@ -13,6 +13,10 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 
+#[path = "../../etd/tests/support/wait.rs"]
+mod wait;
+use wait::until;
+
 #[derive(Default)]
 struct Seen {
     done: AtomicU64,
@@ -43,6 +47,8 @@ async fn send_files_to_a_machine() {
 
     let phone = Endpoint::builder(presets::Minimal).secret_key(SecretKey::generate()).bind().await.unwrap();
     let link = Link::from_endpoint(phone);
+    let stores = tempfile::tempdir().unwrap();
+    link.set_store_dir(stores.path().display().to_string());
     let paired = link.pair(url, "test phone".into()).await.unwrap();
     let host = link.connect(paired.endpoint_id, None).await.unwrap();
 
@@ -68,9 +74,6 @@ async fn send_files_to_a_machine() {
         }
     }
     drop(first);
-    // etd notices at its next progress write, and always before it writes.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    assert!(!d.exists() || std::fs::read_dir(&d).unwrap().next().is_none(), "a cancelled send wrote files");
 
     let seen = Arc::new(Seen::default());
     let delivered = host.send_files(sent, None, seen.clone()).await.unwrap();
@@ -79,6 +82,11 @@ async fn send_files_to_a_machine() {
     assert_eq!(seen.done.load(Ordering::Relaxed), seen.total.load(Ordering::Relaxed));
     assert_eq!(std::fs::read(d.join("clip.mov")).unwrap(), big);
     assert_eq!(std::fs::read(d.join("shots/a.png")).unwrap(), b"png");
+    // etd noticed the cancel before it wrote: nothing is there twice.
+    let mut there: Vec<_> = std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    there.retain(|name| !name.starts_with('.'));
+    there.sort();
+    assert_eq!(there, ["clip.mov", "shots"], "a cancelled send wrote files");
 
     let missing = host.send_files(vec!["/no/such/file".into()], None, Arc::new(Seen::default())).await;
     assert!(matches!(missing, Err(LinkError::Invalid { .. })), "{missing:?}");
@@ -120,7 +128,6 @@ async fn send_files_to_a_machine() {
         }
     }
     drop(first);
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let local = host.fetch_file(clip.path.clone(), cut_dir.clone(), Arc::new(Seen::default())).await.unwrap();
     assert!(std::fs::read(&local).unwrap() == big, "a cut-off file came back as the whole one");
     // One left cut off by an app from before this check, and a hidden file
@@ -131,7 +138,10 @@ async fn send_files_to_a_machine() {
     std::fs::write(cut.path().join(".et-parts/.0-1.et-part"), b"left").unwrap();
     let local = host.fetch_file(clip.path.clone(), cut_dir, Arc::new(Seen::default())).await.unwrap();
     assert!(std::fs::read(&local).unwrap() == big, "a cut-off file was not replaced");
-    assert_eq!(files_under(cut.path()), [(local.into(), big.len() as u64)], "a temporary file was left");
+    // The cancelled one can still write for a moment.
+    let whole = [(local.into(), big.len() as u64)];
+    until("no temporary file is left", async || files_under(cut.path()) == whole).await;
+    assert!(stores.path().join("sending").is_dir() && stores.path().join("fetched").is_dir(), "the app chose the folder");
 
     let shots = list.iter().find(|f| f.name == "shots").unwrap();
     let local = host.fetch_file(shots.path.clone(), cache.path().display().to_string(), Arc::new(Seen::default())).await.unwrap();

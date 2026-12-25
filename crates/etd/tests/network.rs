@@ -444,10 +444,22 @@ async fn a_machine_that_is_off_brings_the_others_no_resends() {
         }
     });
     network::admit(&a.paths, a.endpoint.id(), up.id(), "gmktec", Kind::Machine).unwrap();
-    network::admit(&a.paths, a.endpoint.id(), SecretKey::generate().public(), "off", Kind::Machine).unwrap();
+    // One that is there and lets nobody in, so that each try is seen.
+    let off = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&off));
+    network::admit(&a.paths, a.endpoint.id(), off.id(), "off", Kind::Machine).unwrap();
+    let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (endpoint, counted) = (off.clone(), tries.clone());
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            incoming.refuse();
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
     let doc = network::load(&a.paths).unwrap().unwrap();
     eventually("gmktec has the document", &[&a], |_| got.lock().unwrap().contains(&doc)).await;
     // The first retry to `off` is after 10 s.
-    tokio::time::sleep(Duration::from_secs(13)).await;
+    let before = tries.load(std::sync::atomic::Ordering::SeqCst);
+    eventually("off is tried again", &[&a], |_| tries.load(std::sync::atomic::Ordering::SeqCst) > before.max(1)).await;
     assert_eq!(got.lock().unwrap().iter().filter(|d| **d == doc).count(), 1);
 }

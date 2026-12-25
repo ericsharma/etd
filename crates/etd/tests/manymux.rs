@@ -19,6 +19,9 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/wait.rs"]
+mod wait;
+use wait::until;
 
 fn real_mm() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -215,8 +218,8 @@ async fn bells_run_the_notify_command() {
     let state = server::State::new(paths, env.clone());
     state.set_notify_command(command);
     let _router = server::serve(endpoint, state.clone());
-    let follower = tokio::spawn(etd::events::follow(state));
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    let follower = tokio::spawn(etd::events::follow(state.clone()));
+    until("etd follows its node", async || state.follows()).await;
 
     // Nobody attached: the bell is worth a note.
     let new = Command::new(node.bin().join("mm"))

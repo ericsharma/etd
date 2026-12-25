@@ -1,0 +1,678 @@
+[
+  {
+    "reply": "overview",
+    "me": "you",
+    "for_you": [
+      {
+        "id": 1,
+        "title": "Log in to the store",
+        "for": "you",
+        "status": {
+          "state": "open"
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      }
+    ],
+    "mine": [
+      {
+        "id": 7,
+        "title": "Fix the build",
+        "for": "anyone",
+        "status": {
+          "state": "doing",
+          "by": "hub/task-7",
+          "since": 1766650005
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060,
+        "body": "It fails on **main**.",
+        "project": "etd",
+        "after": [
+          3
+        ],
+        "refs": [
+          "docs/PLAN.md#M1"
+        ],
+        "notes": [
+          {
+            "by": "hub/task-7",
+            "at": 1766650009,
+            "text": "Found it.",
+            "shell": "laptop"
+          }
+        ],
+        "auto": true,
+        "priority": true,
+        "branch": "task/7",
+        "trees": [
+          {
+            "machine": "hub",
+            "tried": 1766650008,
+            "off": true
+          }
+        ],
+        "budget": {
+          "calls": 12,
+          "limit_calls": 400,
+          "limit_secs": 10800,
+          "started": 1766650005,
+          "claude_session": "s-1"
+        },
+        "needs": [
+          "macos",
+          "xcode"
+        ],
+        "parent": {
+          "by": "hub/main",
+          "task": 3,
+          "ended": true,
+          "waited": 1766650007,
+          "told": true
+        },
+        "shell": "laptop",
+        "resume": {
+          "machine": "hub",
+          "claude_session": "s-1"
+        }
+      }
+    ],
+    "agents": [
+      {
+        "name": "hub/task-7",
+        "machine": "hub",
+        "claude_session": "s-1",
+        "project": "etd",
+        "cwd": "/home/me/etd",
+        "seen": 1766650000,
+        "state": "working",
+        "prompted": 1766650000,
+        "doing": [
+          [
+            7,
+            "Fix the build"
+          ]
+        ]
+      }
+    ],
+    "open": 5,
+    "unread": 2,
+    "review": [
+      {
+        "id": 2,
+        "title": "A new icon",
+        "for": "anyone",
+        "status": {
+          "state": "review",
+          "by": "hub/task-7",
+          "at": 1766650000,
+          "delivery": "Branch task/7, tests pass."
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      }
+    ],
+    "autopilot": {
+      "on": true,
+      "running": 1,
+      "free": 2
+    },
+    "confirms": [
+      {
+        "id": 1,
+        "what": "Autopilot on (from a shell on laptop)",
+        "text": "Every line of it.",
+        "asked": 1766650000
+      }
+    ],
+    "locks": [
+      {
+        "name": "mac-mini/xcode",
+        "held": {
+          "by": "hub/task-7",
+          "machine": "hub",
+          "token": "t1",
+          "since": 1766650000,
+          "expiry": 1766650090,
+          "label": "xcodebuild"
+        },
+        "waiting": [
+          {
+            "by": "laptop/a",
+            "machine": "laptop",
+            "token": "t2",
+            "since": 1766650000,
+            "seen": 1766650002
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "reply": "autopilot",
+    "on": true,
+    "machines": [
+      {
+        "machine": "hub",
+        "slots": 2,
+        "running": [
+          7
+        ],
+        "five_hour": {
+          "used": 41.5,
+          "resets": 1766653600
+        },
+        "weekly": {
+          "used": 80.0,
+          "resets": 1766653600
+        },
+        "paused_until": 1766653600,
+        "why": "weekly limit",
+        "abilities": {
+          "os": "macos",
+          "cpu": "arm64",
+          "cores": 10,
+          "memory_mb": 32768,
+          "xcode": "26.6",
+          "ios_simulator": true,
+          "gpu": [
+            {
+              "name": "M4",
+              "memory_mb": 32768
+            }
+          ],
+          "docker": true,
+          "podman": true,
+          "nix": true,
+          "checked": 1766650000
+        },
+        "abilities_text": "macOS, arm64"
+      }
+    ],
+    "approvals": [
+      {
+        "id": 3,
+        "project": "etd",
+        "for": "anyone",
+        "per_day": 4,
+        "until": 1766736400,
+        "used_today": 1,
+        "on": [
+          "hub"
+        ]
+      }
+    ],
+    "next": 8,
+    "next_why": "#8 needs xcode"
+  },
+  {
+    "reply": "tasks",
+    "tasks": [
+      {
+        "id": 10,
+        "title": "A task that is open",
+        "for": "anyone",
+        "status": {
+          "state": "open"
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      },
+      {
+        "id": 11,
+        "title": "A task that is starting",
+        "for": "anyone",
+        "status": {
+          "state": "starting",
+          "by": "hub/task-7",
+          "since": 1766650000,
+          "with": [
+            8,
+            9
+          ]
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      },
+      {
+        "id": 12,
+        "title": "A task that is waiting",
+        "for": "anyone",
+        "status": {
+          "state": "waiting",
+          "machine": "laptop",
+          "session": "task-7",
+          "since": 1766650000,
+          "resume": "s-1"
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      },
+      {
+        "id": 13,
+        "title": "A task that is doing",
+        "for": "anyone",
+        "status": {
+          "state": "doing",
+          "by": "hub/task-7",
+          "since": 1766650000
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      },
+      {
+        "id": 14,
+        "title": "A task that is review",
+        "for": "anyone",
+        "status": {
+          "state": "review",
+          "by": "hub/task-7",
+          "at": 1766650000,
+          "delivery": "Branch task/7, tests pass."
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      },
+      {
+        "id": 15,
+        "title": "A task that is blocked",
+        "for": "anyone",
+        "status": {
+          "state": "blocked",
+          "why": "needs a login"
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      },
+      {
+        "id": 16,
+        "title": "A task that is done",
+        "for": "anyone",
+        "status": {
+          "state": "done",
+          "at": 1766650000
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      },
+      {
+        "id": 17,
+        "title": "A task that is dropped",
+        "for": "anyone",
+        "status": {
+          "state": "dropped",
+          "at": 1766650000
+        },
+        "by": "you",
+        "created": 1766650000,
+        "updated": 1766650060
+      }
+    ]
+  },
+  {
+    "reply": "task",
+    "task": {
+      "id": 7,
+      "title": "Fix the build",
+      "for": "anyone",
+      "status": {
+        "state": "doing",
+        "by": "hub/task-7",
+        "since": 1766650005
+      },
+      "by": "you",
+      "created": 1766650000,
+      "updated": 1766650060,
+      "body": "It fails on **main**.",
+      "project": "etd",
+      "after": [
+        3
+      ],
+      "refs": [
+        "docs/PLAN.md#M1"
+      ],
+      "notes": [
+        {
+          "by": "hub/task-7",
+          "at": 1766650009,
+          "text": "Found it.",
+          "shell": "laptop"
+        }
+      ],
+      "auto": true,
+      "priority": true,
+      "branch": "task/7",
+      "trees": [
+        {
+          "machine": "hub",
+          "tried": 1766650008,
+          "off": true
+        }
+      ],
+      "budget": {
+        "calls": 12,
+        "limit_calls": 400,
+        "limit_secs": 10800,
+        "started": 1766650005,
+        "claude_session": "s-1"
+      },
+      "needs": [
+        "macos",
+        "xcode"
+      ],
+      "parent": {
+        "by": "hub/main",
+        "task": 3,
+        "ended": true,
+        "waited": 1766650007,
+        "told": true
+      },
+      "shell": "laptop",
+      "resume": {
+        "machine": "hub",
+        "claude_session": "s-1"
+      }
+    },
+    "messages": [
+      {
+        "id": 4,
+        "from": "you",
+        "to": "hub/task-7",
+        "task": 7,
+        "text": "Use Rust 1.99.",
+        "at": 1766650000,
+        "read": 1766650001,
+        "shell": "laptop"
+      }
+    ],
+    "children": [
+      {
+        "id": 9,
+        "title": "Look at the log",
+        "state": "working"
+      }
+    ]
+  },
+  {
+    "reply": "answer",
+    "id": 9,
+    "state": "delivered",
+    "text": "It is the linker.",
+    "by": "hub/task-9",
+    "branch": "task/9"
+  },
+  {
+    "reply": "added",
+    "id": 11
+  },
+  {
+    "reply": "changed",
+    "task": {
+      "id": 7,
+      "title": "Fix the build",
+      "for": "anyone",
+      "status": {
+        "state": "doing",
+        "by": "hub/task-7",
+        "since": 1766650005
+      },
+      "by": "you",
+      "created": 1766650000,
+      "updated": 1766650060,
+      "body": "It fails on **main**.",
+      "project": "etd",
+      "after": [
+        3
+      ],
+      "refs": [
+        "docs/PLAN.md#M1"
+      ],
+      "notes": [
+        {
+          "by": "hub/task-7",
+          "at": 1766650009,
+          "text": "Found it.",
+          "shell": "laptop"
+        }
+      ],
+      "auto": true,
+      "priority": true,
+      "branch": "task/7",
+      "trees": [
+        {
+          "machine": "hub",
+          "tried": 1766650008,
+          "off": true
+        }
+      ],
+      "budget": {
+        "calls": 12,
+        "limit_calls": 400,
+        "limit_secs": 10800,
+        "started": 1766650005,
+        "claude_session": "s-1"
+      },
+      "needs": [
+        "macos",
+        "xcode"
+      ],
+      "parent": {
+        "by": "hub/main",
+        "task": 3,
+        "ended": true,
+        "waited": 1766650007,
+        "told": true
+      },
+      "shell": "laptop",
+      "resume": {
+        "machine": "hub",
+        "claude_session": "s-1"
+      }
+    }
+  },
+  {
+    "reply": "told",
+    "id": 4,
+    "to": "hub/task-7",
+    "wake": "typed into hub/task-7"
+  },
+  {
+    "reply": "started",
+    "id": 7,
+    "machine": "hub",
+    "session": "task-7",
+    "with": [
+      8,
+      9
+    ]
+  },
+  {
+    "reply": "inbox",
+    "messages": [
+      {
+        "id": 4,
+        "from": "you",
+        "to": "hub/task-7",
+        "task": 7,
+        "text": "Use Rust 1.99.",
+        "at": 1766650000,
+        "read": 1766650001,
+        "shell": "laptop"
+      }
+    ]
+  },
+  {
+    "reply": "repos",
+    "repos": [
+      {
+        "name": "etd",
+        "origin": "github.com/me/etd",
+        "checkouts": [
+          {
+            "machine": "hub",
+            "name": "etd",
+            "branch": "main",
+            "state": "split",
+            "text": "what it is",
+            "why": "why not",
+            "seen": 1766650000,
+            "since": 1766649940,
+            "agents": [
+              "hub/task-7"
+            ],
+            "task": 7,
+            "fix": true
+          },
+          {
+            "machine": "hub",
+            "name": "etd",
+            "branch": "main",
+            "state": "unpushed",
+            "text": "what it is",
+            "why": "why not",
+            "seen": 1766650000,
+            "since": 1766649940,
+            "agents": [
+              "hub/task-7"
+            ],
+            "task": 7,
+            "fix": true
+          },
+          {
+            "machine": "hub",
+            "name": "etd",
+            "branch": "main",
+            "state": "changed",
+            "text": "what it is",
+            "why": "why not",
+            "seen": 1766650000,
+            "since": 1766649940,
+            "agents": [
+              "hub/task-7"
+            ],
+            "task": 7,
+            "fix": true
+          },
+          {
+            "machine": "hub",
+            "name": "etd",
+            "branch": "main",
+            "state": "off_origin",
+            "text": "what it is",
+            "why": "why not",
+            "seen": 1766650000,
+            "since": 1766649940,
+            "agents": [
+              "hub/task-7"
+            ],
+            "task": 7,
+            "fix": true
+          },
+          {
+            "machine": "hub",
+            "name": "etd",
+            "branch": "main",
+            "state": "blind",
+            "text": "what it is",
+            "why": "why not",
+            "seen": 1766650000,
+            "since": 1766649940,
+            "agents": [
+              "hub/task-7"
+            ],
+            "task": 7,
+            "fix": true
+          },
+          {
+            "machine": "hub",
+            "name": "etd",
+            "branch": "main",
+            "state": "behind",
+            "text": "what it is",
+            "why": "why not",
+            "seen": 1766650000,
+            "since": 1766649940,
+            "agents": [
+              "hub/task-7"
+            ],
+            "task": 7,
+            "fix": true
+          },
+          {
+            "machine": "hub",
+            "name": "etd",
+            "branch": "main",
+            "state": "level",
+            "text": "what it is",
+            "why": "why not",
+            "seen": 1766650000,
+            "since": 1766649940,
+            "agents": [
+              "hub/task-7"
+            ],
+            "task": 7,
+            "fix": true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "reply": "repos_seen",
+    "shared": [
+      "github.com/me/etd"
+    ],
+    "busy": {
+      "etd": [
+        "hub/task-7"
+      ]
+    }
+  },
+  {
+    "reply": "pending",
+    "id": 1,
+    "what": "Autopilot on (from a shell on laptop)",
+    "running": true
+  },
+  {
+    "reply": "lock",
+    "held": true,
+    "lock": {
+      "name": "mac-mini/xcode",
+      "held": {
+        "by": "hub/task-7",
+        "machine": "hub",
+        "token": "t1",
+        "since": 1766650000,
+        "expiry": 1766650090,
+        "label": "xcodebuild"
+      },
+      "waiting": [
+        {
+          "by": "laptop/a",
+          "machine": "laptop",
+          "token": "t2",
+          "since": 1766650000,
+          "seen": 1766650002
+        }
+      ]
+    }
+  },
+  {
+    "reply": "ok"
+  },
+  {
+    "reply": "error",
+    "error": "no task #99"
+  }
+]

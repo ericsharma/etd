@@ -1,0 +1,12 @@
+{
+  "signals": [
+    {
+      "kind": "correction",
+      "key": "hub/s-1",
+      "turn": "u1",
+      "uuid": "u2",
+      "time": 1766650000,
+      "excerpt": "No, that is wrong"
+    }
+  ]
+}

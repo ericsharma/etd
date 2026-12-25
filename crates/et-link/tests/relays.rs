@@ -85,6 +85,36 @@ async fn first_pairing_moves_the_link_to_the_machines_relay() {
     assert!(host.ping().await.unwrap() >= 0.0);
 }
 
+/// The app's start itself: with the device key and the relays it saved, it is
+/// the same device, on those relays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_with_the_saved_key_and_relays() {
+    let relay = Relay::start().await;
+    let relays = vec![relay.url.clone()];
+    let dns = Dns::default();
+    let dir = tempfile::tempdir().unwrap();
+    let m = Machine::start("trigkey", &dir, SecretKey::generate(), &relays, &dns).await;
+    let key = et_link::generate_secret_key();
+    let start = || Link::start_with(builder(&relays, &dns), key.clone(), relays.clone());
+    let link = start().await.unwrap();
+    let paired = link.pair(m.invite(Kind::Device), "iPhone".into()).await.unwrap();
+    let (id, saved) = (link.endpoint_id(), link.relays().await);
+    assert_eq!(saved, [relay.url.to_string()]);
+    link.shutdown().await;
+
+    // The next launch: no new pairing.
+    let link = start().await.unwrap();
+    assert_eq!((link.endpoint_id(), link.relays().await), (id, saved));
+    let host = link.connect(paired.endpoint_id, paired.relay_url).await.unwrap();
+    assert!(host.ping().await.unwrap() >= 0.0);
+
+    // What `start` does not take, before it binds anything.
+    for (key, relays) in [(vec![1; 31], vec![]), (key.clone(), vec!["not a url".to_string()]), (key, vec!["ftp://relay.example".into()])] {
+        let refused = Link::start(key, relays).await.map(|_| ());
+        assert!(matches!(refused, Err(LinkError::Invalid { .. })), "{refused:?}");
+    }
+}
+
 /// A link that is scanned but does not pair changes nothing: the app saves
 /// `relays()`, so a bad one would cut it off from its own network (Board #260).
 #[tokio::test(flavor = "multi_thread")]

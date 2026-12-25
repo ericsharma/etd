@@ -27,10 +27,10 @@ serde_json = "1"
 manymux = { git = "https://github.com/rayfish/manymux", rev = "ee00f0786ea67ad65e780a9b47e554461f009c50", default-features = false }
 iroh-blobs.workspace = true
 n0-future = "0.3"
+libc = "0.2"
 
 [dev-dependencies]
 etd = { path = "../etd" }
-libc = "0.2"
 tempfile = "3"
 n0-future = "0.3"
 # A relay in the tests (tests/support/relay.rs).

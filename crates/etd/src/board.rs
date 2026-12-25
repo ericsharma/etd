@@ -1109,6 +1109,9 @@ async fn round(store: &Store, now: u64) -> anyhow::Result<Round> {
     Ok(round)
 }
 
+/// How long after a Board change the dispatcher looks.
+pub const BURST: Duration = Duration::from_secs(5);
+
 /// The Autopilot dispatcher (PLAN-autopilot §3.3), on the Board's machine:
 /// every 2 minutes and soon after each Board change.
 pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connections>) {
@@ -1119,7 +1122,7 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
             _ = tokio::time::sleep(Duration::from_secs(120)) => {}
             _ = store.changed.notified() => {
                 // Changes come in bursts (a hook, then a claim): one look after.
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(BURST).await;
             }
         }
         let Ok(own) = own_name(&paths, endpoint.id()) else { continue };

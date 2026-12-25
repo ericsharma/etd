@@ -1,0 +1,29 @@
+{
+  "machine": "hub",
+  "files": [
+    {
+      "id": "~/.claude/CLAUDE.md",
+      "path": "~/.claude/CLAUDE.md",
+      "kind": "instructions",
+      "agent": "claude",
+      "sha256": "abababababababababababababababababababababababababababababababab",
+      "size": 10,
+      "mtime": 1766650000,
+      "git": true,
+      "link": "/home/me/dotfiles/CLAUDE.md",
+      "content": "Be brief.\n"
+    },
+    {
+      "id": "~/.claude/big.md",
+      "path": "~/.claude/big.md",
+      "kind": "instructions",
+      "agent": "claude",
+      "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "size": 9999999,
+      "mtime": 1766650000,
+      "git": false,
+      "too_big": true
+    }
+  ],
+  "error": "one folder could not be read"
+}

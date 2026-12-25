@@ -1,0 +1,22 @@
+{
+  "agents": [
+    {
+      "id": "claude",
+      "version": "2.1.0",
+      "path": "/usr/bin/claude",
+      "transcript": true,
+      "state": "own",
+      "alerts": true,
+      "setup_hint": null
+    },
+    {
+      "id": "codex",
+      "version": null,
+      "path": null,
+      "transcript": false,
+      "state": "none",
+      "alerts": false,
+      "setup_hint": "Install Codex"
+    }
+  ]
+}

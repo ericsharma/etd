@@ -296,6 +296,7 @@ async fn follow_once(state: &Arc<State>, pushes: &Pushes) -> anyhow::Result<()> 
         other => bail!("events refused: {other:?}"),
     }
     info!("following manymux events");
+    let _following = state.following();
     // As the node names it: `mac`, where gethostname can say `mac.local`.
     let host_name = manymux::hosts::this_machine();
     let me = state.endpoint().id();

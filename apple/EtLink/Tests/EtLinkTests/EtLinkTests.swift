@@ -8,6 +8,42 @@ final class EtLinkTests: XCTestCase {
         XCTAssertThrowsError(try parseTicket(url: "https://example.com"))
     }
 
+    /// The files that the Rust tests read too (crates/et-link/tests/contract.rs).
+    private func fixture(_ name: String) throws -> Data {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        return try Data(contentsOf: root.appendingPathComponent("crates/et-link/tests/fixtures/\(name)"))
+    }
+
+    func testTicketIsTheFixture() throws {
+        struct Expected: Decodable {
+            var url, host_name, endpoint_id, relay_url: String
+            var expires: UInt64
+        }
+        let expected = try JSONDecoder().decode(Expected.self, from: fixture("ticket.json"))
+        let info = try parseTicket(url: expected.url)
+        XCTAssertEqual(info.hostName, expected.host_name)
+        XCTAssertEqual(info.endpointId, expected.endpoint_id)
+        XCTAssertEqual(info.relayUrl, expected.relay_url)
+        XCTAssertEqual(info.expires, expected.expires)
+    }
+
+    func testAgentProfilesAreTheFixture() throws {
+        struct Expected: Decodable {
+            var id, name, mark, accent, multiline: String
+            var launch, processes, version_args, keys, headless: [String]
+            var mention, reply_marker: String?
+        }
+        let expected = try JSONDecoder().decode([Expected].self, from: fixture("agent-profiles.json"))
+        XCTAssertEqual(agentProfiles(), expected.map {
+            AgentProfile(
+                id: $0.id, name: $0.name, mark: $0.mark, accent: $0.accent, launch: $0.launch,
+                processes: $0.processes, versionArgs: $0.version_args, keys: $0.keys, multiline: $0.multiline,
+                mention: $0.mention, replyMarker: $0.reply_marker, headless: $0.headless
+            )
+        })
+    }
+
     func testLinkStarts() async throws {
         let start = Date()
         let link = try await Link.start(secretKey: generateSecretKey(), relays: [])

@@ -1,0 +1,36 @@
+{
+  "id": "r-1",
+  "taken": 1766650000,
+  "projects": [
+    {
+      "id": "etd",
+      "name": "etd",
+      "goal": "Terminals from the phone",
+      "status": "active",
+      "sessions": [
+        {
+          "key": "hub/s-1",
+          "role": "the build"
+        }
+      ],
+      "progress": "The build works.",
+      "next": [
+        "Release"
+      ],
+      "done": [
+        "Fixed the build"
+      ],
+      "now": "Waits for a push"
+    }
+  ],
+  "unassigned": [
+    "hub/s-2"
+  ],
+  "proposals": [
+    {
+      "kind": "merge",
+      "detail": "etd + et-link",
+      "why": "one repository"
+    }
+  ]
+}

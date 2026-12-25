@@ -16,6 +16,9 @@ use iroh::{Endpoint, EndpointAddr};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/wait.rs"]
+mod wait;
+use wait::until;
 
 const ETD: &str = env!("CARGO_BIN_EXE_etd");
 
@@ -235,7 +238,8 @@ async fn etd_send_types_the_paths_into_a_session() {
     let script = format!("stty -icanon -echo; head -c {} > '{}'; sleep 30", expected.len(), typed.display());
     let new = node.mm().args(["new", "-d", "-n", "claude", "sh", "-c", &script]).output().unwrap();
     assert!(new.status.success(), "mm new: {}", String::from_utf8_lossy(&new.stderr));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The shell makes the file after `stty`.
+    until("the session is ready", async || typed.exists()).await;
     let before = node.size("claude").await;
 
     let sent = etd_send(hub.dir.path(), &socket, &[&file.display().to_string(), "gmktec:claude"]);

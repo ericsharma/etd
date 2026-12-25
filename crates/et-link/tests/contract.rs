@@ -1,0 +1,81 @@
+//! `tests/fixtures/*.json`: the JSON that etd sends to the app, one example of
+//! each kind with every field in it. The Rust types read and write exactly
+//! that here, and the apps' own types read the same files in their tests
+//! (`apple/EtLink/Tests`, and et-ios through its `Vendor/etd`). A field that
+//! is renamed or removed here fails here, not on a phone.
+use std::path::Path;
+
+use et_proto::agents::AgentsInfo;
+use et_proto::board::Reply;
+use etd::agentcfg::Snapshot;
+use etd::logbook::{overview::Overview, signals::Signals, watcher::Report};
+use etd::meta::MetaRun;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
+
+fn file(name: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
+}
+
+/// Reads the file as a `T`, and checks that nothing is lost or added when it
+/// is written again.
+fn same<T: DeserializeOwned + Serialize>(name: &str) -> T {
+    let text = file(name);
+    let value: T = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let (written, read) = (serde_json::to_value(&value).unwrap(), serde_json::from_str::<Value>(&text).unwrap());
+    assert_eq!(written, read, "{name}");
+    value
+}
+
+#[test]
+fn etds_types_read_and_write_the_fixtures() {
+    same::<AgentsInfo>("agents.json");
+    same::<Snapshot>("agent-config.json");
+    same::<Overview>("logbook-overview.json");
+    same::<Signals>("logbook-signals.json");
+    same::<Report>("report.json");
+    same::<MetaRun>("meta.json");
+}
+
+#[test]
+fn every_board_reply_is_in_the_fixture() {
+    let replies: Vec<Reply> = same("board.json");
+    // A new kind of reply does not compile here: add it to the file too.
+    let place = |reply: &Reply| match reply {
+        Reply::Overview { .. } => 0,
+        Reply::Autopilot { .. } => 1,
+        Reply::Tasks { .. } => 2,
+        Reply::Task { .. } => 3,
+        Reply::Answer { .. } => 4,
+        Reply::Added { .. } => 5,
+        Reply::Changed { .. } => 6,
+        Reply::Told { .. } => 7,
+        Reply::Started { .. } => 8,
+        Reply::Inbox { .. } => 9,
+        Reply::Repos { .. } => 10,
+        Reply::ReposSeen { .. } => 11,
+        Reply::Pending { .. } => 12,
+        Reply::Lock { .. } => 13,
+        Reply::Ok => 14,
+        Reply::Error { .. } => 15,
+    };
+    assert_eq!(replies.iter().map(place).collect::<Vec<_>>(), (0..16).collect::<Vec<_>>());
+}
+
+/// The built-in profiles, as the app gets them from the library.
+#[test]
+fn the_agent_profiles_are_the_fixture() {
+    let builtin = serde_json::to_value(et_proto::agents::builtin()).unwrap();
+    assert_eq!(builtin, serde_json::from_str::<Value>(&file("agent-profiles.json")).unwrap(), "now: {builtin:#}");
+}
+
+/// A pairing link, and what the app shows of it.
+#[test]
+fn the_ticket_reads_as_the_fixture_says() {
+    let ticket: Value = serde_json::from_str(&file("ticket.json")).unwrap();
+    let info = et_link::parse_ticket(ticket["url"].as_str().unwrap().into()).unwrap();
+    assert_eq!(Some(info.host_name.as_str()), ticket["host_name"].as_str());
+    assert_eq!(Some(info.endpoint_id.as_str()), ticket["endpoint_id"].as_str());
+    assert_eq!(info.relay_url.as_deref(), ticket["relay_url"].as_str());
+    assert_eq!(Some(info.expires), ticket["expires"].as_u64());
+}

@@ -3,115 +3,17 @@
 //! plays itself, so it can revoke, stall, or send junk at the moment it wants
 //! to. No `mm`, no etd.
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use et_link::{
-    ControlStream, ControlTarget, Link, LinkError, LogKey, LogSelection, LogStream, MmAttachment, MmOutput, RemoteHost, ReportProgress,
-    SendProgress,
-};
-use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, ALPN};
-use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr};
-use manymux::proto::{self as mp, tag, FrameReader};
+use et_link::{ControlTarget, LinkError, LogSelection, MmAttachment, MmOutput, RemoteHost, ReportProgress, SendProgress};
+use et_proto::{write_frame, ControlFrame, Response};
+use manymux::proto::{self as mp, tag};
 
-/// The answer must come now, not at a timeout of the connection (30 s).
-async fn soon<T>(what: &str, f: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(5), f).await.unwrap_or_else(|_| panic!("too slow: {what}"))
-}
-
-/// The app's connection to a machine, and that machine's side of it.
-struct Pair {
-    host: Arc<RemoteHost>,
-    conn: Connection,
-    _ends: (Arc<Link>, Endpoint),
-}
-
-impl Pair {
-    async fn new() -> Self {
-        let machine = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
-        let port = machine.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
-        let book = MemoryLookup::new();
-        book.add_endpoint_info(EndpointAddr::new(machine.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
-        let link = Link::from_endpoint(Endpoint::builder(presets::Minimal).address_lookup(book).bind().await.unwrap());
-        let accept = async { machine.accept().await.unwrap().await.unwrap() };
-        let (host, conn) = soon("connect", async { tokio::join!(link.connect(machine.id().to_string(), None), accept) }).await;
-        Self { host: host.unwrap(), conn, _ends: (link, machine) }
-    }
-
-    /// The next stream the app opens, and its request.
-    async fn stream(&self) -> (Request, SendStream, RecvStream) {
-        soon("a stream", async {
-            let (send, mut recv) = self.conn.accept_bi().await.unwrap();
-            let request = read_frame::<Request>(&mut recv).await.unwrap().unwrap();
-            (request, send, recv)
-        })
-        .await
-    }
-
-    /// Takes an `Agent` stream and answers its first manymux request.
-    async fn agent(&self, answer: mp::Response) -> Node {
-        let (request, mut send, recv) = self.stream().await;
-        assert!(matches!(request, Request::Agent { .. }), "{request:?}");
-        write_frame(&mut send, &Response::AgentStarted).await.unwrap();
-        let mut node = Node { send, up: FrameReader::new(recv) };
-        assert_eq!(node.next().await.tag, tag::REQUEST);
-        node.down(tag::RESPONSE, &mp::encode(&answer).unwrap()).await;
-        node
-    }
-
-    async fn attach(&self) -> (Arc<MmAttachment>, Node) {
-        let size = mp::Size::new(80, 24);
-        let answer = mp::Response::Attached { size, paste: true, scroll: true, rename: true, events: true, read_only: true, reuse: true };
-        let attach = self.host.mm_attach(None, "t".into(), 80, 24, 0, false);
-        let (attachment, node) = tokio::join!(attach, self.agent(answer));
-        (attachment.unwrap(), node)
-    }
-
-    async fn control(&self) -> (Arc<ControlStream>, SendStream, RecvStream) {
-        let target = ControlTarget::Attach { name: "t".into() };
-        let machine = async {
-            let (request, mut send, recv) = self.stream().await;
-            assert!(matches!(request, Request::Control { .. }), "{request:?}");
-            write_frame(&mut send, &Response::ControlStarted).await.unwrap();
-            (send, recv)
-        };
-        let (control, (send, recv)) = tokio::join!(self.host.open_control(target), machine);
-        (control.unwrap(), send, recv)
-    }
-
-    async fn follow(&self) -> (Arc<LogStream>, SendStream, RecvStream) {
-        let key = LogKey { machine: "trigkey".into(), session_id: "s".into() };
-        let (stream, (request, send, recv)) = tokio::join!(self.host.logbook_follow(key, 0), self.stream());
-        assert!(matches!(request, Request::LogRead { .. }), "{request:?}");
-        (stream.unwrap(), send, recv)
-    }
-
-    fn revoke(&self) {
-        self.conn.close(2u32.into(), b"revoked");
-    }
-}
-
-/// `mm agent` at the end of a stream.
-struct Node {
-    send: SendStream,
-    up: FrameReader<RecvStream>,
-}
-
-impl Node {
-    async fn down(&mut self, tag: u8, body: &[u8]) {
-        let mut bytes = Vec::new();
-        mp::write_frame(&mut bytes, tag, body).await.unwrap();
-        write_frame(&mut self.send, &ControlFrame::Stdout(bytes)).await.unwrap();
-    }
-
-    async fn next(&mut self) -> mp::Frame {
-        soon("a frame from the app", self.up.next()).await.unwrap().expect("the app's side is open")
-    }
-}
+#[path = "support/played.rs"]
+mod played;
+use played::{soon, Pair};
 
 async fn next(attachment: &MmAttachment) -> Result<MmOutput, LinkError> {
     soon("the next output", attachment.next()).await

@@ -1,0 +1,178 @@
+[
+  {
+    "id": "claude",
+    "name": "Claude Code",
+    "mark": "C",
+    "accent": "peach",
+    "launch": [
+      "claude"
+    ],
+    "processes": [
+      "claude"
+    ],
+    "version_args": [
+      "--version"
+    ],
+    "keys": [
+      "esc",
+      "⇧tab",
+      "1",
+      "2",
+      "3",
+      "↑",
+      "↓",
+      "enter",
+      "^C"
+    ],
+    "multiline": "bracketed-paste",
+    "mention": "@",
+    "reply_marker": "⏺",
+    "headless": [
+      "claude",
+      "-p",
+      "--output-format",
+      "json"
+    ]
+  },
+  {
+    "id": "codex",
+    "name": "Codex",
+    "mark": "X",
+    "accent": "green",
+    "launch": [
+      "codex"
+    ],
+    "processes": [
+      "codex"
+    ],
+    "version_args": [
+      "--version"
+    ],
+    "keys": [
+      "esc",
+      "⇧tab",
+      "1",
+      "2",
+      "3",
+      "↑",
+      "↓",
+      "enter",
+      "^C"
+    ],
+    "multiline": "bracketed-paste",
+    "mention": "@",
+    "reply_marker": null,
+    "headless": [
+      "codex",
+      "exec"
+    ]
+  },
+  {
+    "id": "gemini",
+    "name": "Gemini CLI",
+    "mark": "G",
+    "accent": "blue",
+    "launch": [
+      "gemini"
+    ],
+    "processes": [
+      "gemini"
+    ],
+    "version_args": [
+      "--version"
+    ],
+    "keys": [
+      "esc",
+      "⇧tab",
+      "1",
+      "2",
+      "3",
+      "↑",
+      "↓",
+      "enter",
+      "^C"
+    ],
+    "multiline": "bracketed-paste",
+    "mention": "@",
+    "reply_marker": null,
+    "headless": [
+      "gemini",
+      "--output-format",
+      "json",
+      "-p"
+    ]
+  },
+  {
+    "id": "grok",
+    "name": "Grok Build",
+    "mark": "K",
+    "accent": "mauve",
+    "launch": [
+      "grok"
+    ],
+    "processes": [
+      "grok"
+    ],
+    "version_args": [
+      "--version"
+    ],
+    "keys": [
+      "esc",
+      "⇧tab",
+      "1",
+      "2",
+      "3",
+      "4",
+      "↑",
+      "↓",
+      "enter",
+      "^C"
+    ],
+    "multiline": "bracketed-paste",
+    "mention": "@",
+    "reply_marker": null,
+    "headless": [
+      "grok",
+      "--output-format",
+      "json",
+      "-p"
+    ]
+  },
+  {
+    "id": "antigravity",
+    "name": "Antigravity CLI",
+    "mark": "A",
+    "accent": "teal",
+    "launch": [
+      "agy"
+    ],
+    "processes": [
+      "agy"
+    ],
+    "version_args": [
+      "--version"
+    ],
+    "keys": [
+      "esc",
+      "⇧tab",
+      "1",
+      "2",
+      "3",
+      "4",
+      "↑",
+      "↓",
+      "tab",
+      "enter",
+      "^C"
+    ],
+    "multiline": "bracketed-paste",
+    "mention": "@",
+    "reply_marker": null,
+    "headless": [
+      "agy",
+      "--output-format",
+      "json",
+      "-p"
+    ]
+  }
+]
