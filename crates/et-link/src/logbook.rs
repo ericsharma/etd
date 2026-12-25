@@ -2,12 +2,11 @@
 //! transcripts on an archive machine, followed live, "do not record", the
 //! report, and "Send to session". Call these on a `RemoteHost` connected to
 //! an archive (`NetworkInfo.archive`, first name).
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use et_proto::{read_frame, write_frame, Request, Response};
 use iroh::endpoint::{RecvStream, SendStream};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use crate::{closed, no_answer, stream_error, unexpected, Delivered, LinkError, RemoteHost, SendProgress};
 
@@ -110,30 +109,47 @@ fn lines(bytes: &[u8]) -> Vec<String> {
 pub struct LogStream {
     send: std::sync::Mutex<Option<SendStream>>,
     recv: Mutex<RecvStream>,
-    closed: AtomicBool,
+    /// Set by `close`; it wakes a `next` that waits.
+    closed: watch::Sender<bool>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl LogStream {
     /// The next chunk. Waits for new lines once the stored ones are sent.
+    /// After `close`, also one that waits now: `Closed`.
     pub async fn next(&self) -> Result<LogChunk, LinkError> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(LinkError::Closed { message: "log stream closed".into() });
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            biased;
+            _ = async { closed.wait_for(|closed| *closed).await.is_ok() } => {
+                // This `next` had the stream while `close` ran.
+                let _ = self.recv.lock().await.stop(0u32.into());
+                Err(LinkError::Closed { message: "log stream closed".into() })
+            }
+            chunk = self.chunk() => chunk,
         }
+    }
+
+    /// Stops the follow: the machine ends the stream; `next` then fails.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+        if let Ok(mut recv) = self.recv.try_lock() {
+            let _ = recv.stop(0u32.into());
+        }
+        if let Some(mut send) = self.send.lock().unwrap().take() {
+            let _ = send.finish();
+        }
+    }
+}
+
+impl LogStream {
+    async fn chunk(&self) -> Result<LogChunk, LinkError> {
         let mut recv = self.recv.lock().await;
         match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
             Some(Response::LogChunk { offset, bytes, live }) => Ok(LogChunk { offset, lines: lines(&bytes), live }),
             Some(Response::Error(message)) => Err(LinkError::Remote { message }),
             Some(other) => Err(unexpected(other)),
             None => Err(LinkError::Closed { message: "log stream ended".into() }),
-        }
-    }
-
-    /// Stops the follow: the machine ends the stream; `next` then fails.
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        if let Some(mut send) = self.send.lock().unwrap().take() {
-            let _ = send.finish();
         }
     }
 }
@@ -154,7 +170,7 @@ impl RemoteHost {
         let (mut send, recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
         let request = Request::LogRead { machine: key.machine, session_id: key.session_id, from };
         write_frame(&mut send, &request).await.map_err(stream_error)?;
-        Ok(Arc::new(LogStream { send: std::sync::Mutex::new(Some(send)), recv: Mutex::new(recv), closed: AtomicBool::new(false) }))
+        Ok(Arc::new(LogStream { send: std::sync::Mutex::new(Some(send)), recv: Mutex::new(recv), closed: watch::Sender::new(false) }))
     }
 
     /// Records a manymux session of `machine`, or not ("do not record").

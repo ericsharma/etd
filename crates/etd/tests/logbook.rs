@@ -382,6 +382,43 @@ async fn the_apps_read_the_archive() {
     assert!(doc.starts_with("# From the Logbook report: Green CI") && doc.contains("gmktec/claude (Fix the build): works"), "{doc}");
 }
 
+/// An asker that leaves while the stored bytes go out: the archive stops at
+/// once, also when the asker reads no more of them (a write would wait for it
+/// until the connection ends).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_ends_when_the_asker_leaves_in_the_catch_up() {
+    let book = MemoryLookup::new();
+    let trigkey = Machine::start("trigkey", &book).await;
+    let gmktec = Machine::start("gmktec", &book).await;
+    let url = pair::invite_url(&trigkey.paths, &local_addr(&trigkey.endpoint), "trigkey", Kind::Machine).unwrap();
+    network::join(&gmktec.endpoint, &gmktec.paths, &url, "gmktec").await.unwrap();
+    logbook::save_settings(&trigkey.paths, &Settings { archive: true, ..Default::default() }).unwrap();
+    let meta = et_proto::logbook::LogMeta {
+        agent: "claude".into(),
+        mm_session: "claude".into(),
+        cwd: "/tmp".into(),
+        repo: None,
+        branch: None,
+        status: "busy".into(),
+        previous: None,
+    };
+    // More than a stream takes with nobody reading it.
+    let line = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1000));
+    let mut store = Store::open(&trigkey.paths.logbook()).unwrap();
+    store.append("gmktec", X, meta, 0, line.repeat(8 * 1024).as_bytes(), 1).unwrap();
+    drop(store);
+
+    let conn = gmktec.endpoint.connect(local_addr(&trigkey.endpoint), ALPN).await.unwrap();
+    let (mut up, mut down) = conn.open_bi().await.unwrap();
+    write_frame(&mut up, &Request::LogRead { machine: "gmktec".into(), session_id: X.into(), from: 0 }).await.unwrap();
+    let Some(Response::LogChunk { live, .. }) = next(&mut down).await else { panic!("a chunk") };
+    assert!(!live, "more to come");
+    up.finish().unwrap();
+    // Nothing is read here: only the archive's own look at `up` ends it.
+    let ended = tokio::time::timeout(Duration::from_secs(5), down.received_reset()).await.expect("the archive stops");
+    assert!(matches!(ended, Ok(Some(_))), "{ended:?}");
+}
+
 /// A stand-in for `claude -p` (the archive's `ETD_WATCHER_COMMAND`): a
 /// digest, or a report with one project that holds `key`.
 fn fake_claude(dir: &Path, key: &str) {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use et_proto::files::{Files, GC_EVERY};
 use et_proto::relays;
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, Ticket, ALPN};
-use iroh::endpoint::{ConnectionError, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey};
 use tokio::sync::Mutex;
 
@@ -32,7 +32,7 @@ uniffi::setup_scaffolding!();
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, uniffi::Error)]
+#[derive(Debug, Clone, uniffi::Error)]
 pub enum LinkError {
     /// This device is not paired with the machine (or was revoked).
     NotPaired { message: String },
@@ -81,6 +81,12 @@ fn closed(e: &ConnectionError) -> LinkError {
         return LinkError::Closed { message: reason };
     }
     LinkError::Closed { message: e.to_string() }
+}
+
+/// A stream ended before its answer: why the connection closed, if it did
+/// (etd closes the connection of a device it does not know), else `or`.
+fn eof(conn: &Connection, or: LinkError) -> LinkError {
+    conn.close_reason().map(|e| closed(&e)).unwrap_or(or)
 }
 
 /// An anyhow error from et-proto framing: a closed connection if it was one.
@@ -767,8 +773,7 @@ impl RemoteHost {
         send.finish().map_err(|e| LinkError::Closed { message: e.to_string() })?;
         match read_frame::<Response>(&mut recv).await {
             Ok(Some(response)) => Ok(response),
-            // etd closes the connection of a device it does not know.
-            Ok(None) => Err(self.conn.close_reason().map(|e| closed(&e)).unwrap_or(no_answer())),
+            Ok(None) => Err(eof(&self.conn, no_answer())),
             Err(e) => Err(stream_error(e)),
         }
     }

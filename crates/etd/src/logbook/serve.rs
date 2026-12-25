@@ -95,7 +95,12 @@ pub async fn follow(
     };
     let mut offset = from.min(stored);
     let mut sent_live = false;
-    let mut asker_done = [0u8; 64];
+    // Until the asker finishes its side (or the stream breaks).
+    let left = async move {
+        let mut buf = [0u8; 64];
+        while let Ok(Some(_)) = recv.read(&mut buf).await {}
+    };
+    tokio::pin!(left);
     loop {
         // Made before the look, so an append in between still wakes us.
         let appended = state.logbook().appended.notified();
@@ -106,20 +111,28 @@ pub async fn follow(
             // end: the asker then knows it has caught up.
             let live = bytes.is_empty() || offset >= stored;
             sent_live |= live;
-            if write_frame(&mut send, &Response::LogChunk { offset, bytes, live }).await.is_err() {
-                break;
+            let chunk = Response::LogChunk { offset, bytes, live };
+            tokio::select! {
+                biased;
+                // An asker that left reads no more: a write would wait for
+                // it until the connection ends. The frame may be cut off, so
+                // the stream does not end as if it were whole.
+                _ = &mut left => {
+                    let _ = send.reset(0u32.into());
+                    break;
+                }
+                sent = write_frame(&mut send, &chunk) => {
+                    if sent.is_err() {
+                        break;
+                    }
+                }
             }
             continue;
         }
         tokio::select! {
             _ = appended => {}
             _ = tokio::time::sleep(LOOK_EVERY) => {}
-            // The asker finished its side (or the stream broke): stop.
-            read = recv.read(&mut asker_done) => {
-                if !matches!(read, Ok(Some(_))) {
-                    break;
-                }
-            }
+            _ = &mut left => break,
         }
     }
     debug!("logbook: follow of {machine}/{session_id} ended at {offset}");

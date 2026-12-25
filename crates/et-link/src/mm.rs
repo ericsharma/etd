@@ -5,22 +5,32 @@
 //! stream, except `Attach` (a live session) and `Events` (a feed).
 //!
 //! On the way down, etd wraps the agent's bytes in `ControlFrame`s; a task
-//! unwraps them into a pipe that manymux's own frame reader reads. On the way
-//! up, manymux frames go straight onto the iroh stream.
+//! unwraps them into a pipe that manymux's own frame reader reads, and keeps
+//! why the stream ended. On the way up, one task writes the manymux frames
+//! onto the iroh stream (`write_up`).
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response};
-use iroh::endpoint::SendStream;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use manymux::proto::{self as mp, tag, FrameReader};
 use serde::Serialize;
 use tokio::io::{AsyncWriteExt, DuplexStream};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::task::AbortHandle;
 
-use crate::{closed, stream_error, unexpected, ExecResult, LinkError, RemoteHost};
+use crate::{closed, eof, stream_error, unexpected, ExecResult, LinkError, RemoteHost};
 
 /// Bytes kept in the pipe between the iroh stream and the frame reader.
 const PIPE: usize = 256 * 1024;
+/// Lines kept of the agent's stderr.
+const STDERR_LINES: usize = 20;
+/// `detach` waits this long for an uplink that stalls. The end of the stream
+/// leaves the session too.
+const DETACH_WAIT: Duration = Duration::from_secs(1);
+/// What a node takes (its `paste.rs`); it saves anything else as `.bin`.
+const PASTE_KINDS: [&str; 4] = ["png", "jpg", "gif", "webp"];
 
 fn protocol(e: anyhow::Error) -> LinkError {
     LinkError::Protocol { message: format!("{e:#}") }
@@ -30,12 +40,134 @@ fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, LinkError> {
     mp::decode(body).map_err(protocol)
 }
 
-/// One `Agent` stream, as manymux frames.
+fn detached() -> LinkError {
+    LinkError::Closed { message: "already detached".into() }
+}
+
+/// What the app sends up an `Agent` stream.
+enum Up {
+    /// One encoded frame.
+    Frame(Vec<u8>),
+    Paste {
+        kind: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Told when it is on the stream, or why not.
+type Done = oneshot::Sender<Result<(), LinkError>>;
+
+/// One `Agent` stream, as manymux frames. Dropping it ends both ways.
 struct Agent {
-    send: Mutex<Option<SendStream>>,
+    /// To `write_up`. None: finished.
+    up: std::sync::Mutex<Option<mpsc::UnboundedSender<(Up, Done)>>>,
+    /// Asks `write_up` for a PONG.
+    pong: Arc<Notify>,
     reader: Mutex<FrameReader<DuplexStream>>,
-    /// The agent's stderr, for when it ends early.
-    stderr: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Why the stream ended, once the reader has read it all. None: cleanly.
+    end: Arc<std::sync::Mutex<Option<LinkError>>>,
+    reading: AbortHandle,
+    writing: AbortHandle,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.reading.abort();
+        self.writing.abort();
+    }
+}
+
+/// Unwraps the agent's stdout into `pipe` until the stream ends, and says why
+/// it did (`None`: the agent ended well).
+async fn read_down(conn: &Connection, mut recv: RecvStream, pipe: &mut DuplexStream) -> Option<LinkError> {
+    let mut stderr = VecDeque::new();
+    let said = |stderr: VecDeque<String>| Some(Vec::from(stderr).join("\n")).filter(|s| !s.trim().is_empty());
+    loop {
+        match read_frame::<ControlFrame>(&mut recv).await {
+            Ok(Some(ControlFrame::Stdout(bytes))) => {
+                if pipe.write_all(&bytes).await.is_err() {
+                    return None; // nobody reads it any more
+                }
+            }
+            Ok(Some(ControlFrame::Stderr(line))) => {
+                stderr.push_back(line);
+                if stderr.len() > STDERR_LINES {
+                    stderr.pop_front();
+                }
+            }
+            Ok(Some(ControlFrame::Exit(code))) => {
+                return match (said(stderr), code) {
+                    (Some(message), _) => Some(LinkError::Remote { message }),
+                    (None, Some(0)) => None,
+                    (None, Some(code)) => Some(LinkError::Remote { message: format!("mm agent ended with exit code {code}") }),
+                    (None, None) => Some(LinkError::Closed { message: "mm agent was killed".into() }),
+                };
+            }
+            Ok(None) => {
+                let message = said(stderr);
+                return conn.close_reason().map(|e| closed(&e)).or(message.map(|message| LinkError::Remote { message }));
+            }
+            Err(e) => return Some(stream_error(e)),
+        }
+    }
+}
+
+/// Writes what the app sends, one whole frame at a time, until `up` closes.
+/// A PONG goes first (the node detaches a client that stops answering), then
+/// frames in their order, then the chunks of a paste: a slow uplink with a
+/// large image still takes keystrokes. One paste goes after the other, as the
+/// node joins the chunks before a `PASTE_END` into one file. For the same
+/// reason a paste goes on when its caller stops waiting.
+async fn write_up(mut send: SendStream, mut up: mpsc::UnboundedReceiver<(Up, Done)>, pong: Arc<Notify>) {
+    // Each: its kind, its bytes, and how many of those are sent.
+    let mut pastes: VecDeque<(String, Vec<u8>, usize, Done)> = VecDeque::new();
+    loop {
+        tokio::select! {
+            biased;
+            // The reader learns of a stream that broke.
+            _ = pong.notified() => {
+                let _ = put(&mut send, tag::PONG, &[]).await;
+            }
+            next = up.recv() => match next {
+                Some((Up::Frame(bytes), done)) => {
+                    let _ = done.send(send.write_all(&bytes).await.map_err(|e| stream_error(e.into())));
+                }
+                Some((Up::Paste { kind, bytes }, done)) => pastes.push_back((kind, bytes, 0, done)),
+                // Finished. A paste half way is dropped by the node.
+                None => break,
+            },
+            _ = std::future::ready(()), if !pastes.is_empty() => {
+                let (kind, bytes, sent, _) = &mut pastes[0];
+                let chunk = &bytes[*sent..bytes.len().min(*sent + mp::PASTE_CHUNK)];
+                *sent += chunk.len();
+                let mut result = put(&mut send, tag::PASTE, chunk).await;
+                if result.is_ok() {
+                    if *sent < bytes.len() {
+                        continue;
+                    }
+                    let info = mp::encode(&mp::PasteInfo { kind: std::mem::take(kind) }).map_err(protocol);
+                    result = match info {
+                        Ok(info) => put(&mut send, tag::PASTE_END, &info).await,
+                        Err(e) => Err(e),
+                    };
+                }
+                if let Some((.., done)) = pastes.pop_front() {
+                    let _ = done.send(result);
+                }
+            }
+        }
+    }
+    let _ = send.finish();
+}
+
+async fn encode_frame(tag: u8, body: &[u8]) -> Result<Vec<u8>, LinkError> {
+    let mut bytes = Vec::with_capacity(body.len() + 5);
+    mp::write_frame(&mut bytes, tag, body).await.map_err(protocol)?;
+    Ok(bytes)
+}
+
+async fn put(send: &mut SendStream, tag: u8, body: &[u8]) -> Result<(), LinkError> {
+    send.write_all(&encode_frame(tag, body).await?).await.map_err(|e| stream_error(e.into()))
 }
 
 impl Agent {
@@ -45,38 +177,39 @@ impl Agent {
         match read_frame::<Response>(&mut recv).await.map_err(stream_error)? {
             Some(Response::AgentStarted) => {}
             Some(other) => return Err(unexpected(other)),
-            None => return Err(LinkError::Protocol { message: "no answer to Agent".into() }),
+            None => return Err(eof(&host.conn, LinkError::Protocol { message: "no answer to Agent".into() })),
         }
         let (mut pipe, reader) = tokio::io::duplex(PIPE);
-        let stderr = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let lines = stderr.clone();
-        tokio::spawn(async move {
-            // Ends on Exit, a closed stream, or a reader that went away;
-            // dropping `pipe` is the end of input for the frame reader.
-            while let Ok(Some(frame)) = read_frame::<ControlFrame>(&mut recv).await {
-                match frame {
-                    ControlFrame::Stdout(bytes) => {
-                        if pipe.write_all(&bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    ControlFrame::Stderr(line) => {
-                        let mut lines = lines.lock().unwrap();
-                        lines.push(line);
-                        let excess = lines.len().saturating_sub(20);
-                        lines.drain(..excess);
-                    }
-                    ControlFrame::Exit(_) => break,
-                }
-            }
+        let end = Arc::new(std::sync::Mutex::new(None));
+        let (conn, ended) = (host.conn.clone(), end.clone());
+        let reading = tokio::spawn(async move {
+            let why = read_down(&conn, recv, &mut pipe).await;
+            *ended.lock().unwrap() = why;
+            // The end of input for the frame reader, which then looks at `end`.
+            drop(pipe);
         });
-        Ok(Self { send: Mutex::new(Some(send)), reader: Mutex::new(FrameReader::new(reader)), stderr })
+        let (up, frames) = mpsc::unbounded_channel();
+        let pong = Arc::new(Notify::new());
+        let writing = tokio::spawn(write_up(send, frames, pong.clone()));
+        Ok(Self {
+            up: std::sync::Mutex::new(Some(up)),
+            pong,
+            reader: Mutex::new(FrameReader::new(reader)),
+            end,
+            reading: reading.abort_handle(),
+            writing: writing.abort_handle(),
+        })
+    }
+
+    /// Sends `what`, and waits until it is on the stream.
+    async fn send(&self, what: Up) -> Result<(), LinkError> {
+        let (done, sent) = oneshot::channel();
+        self.up.lock().unwrap().as_ref().ok_or_else(detached)?.send((what, done)).map_err(|_| detached())?;
+        sent.await.unwrap_or_else(|_| Err(detached()))
     }
 
     async fn frame(&self, tag: u8, body: &[u8]) -> Result<(), LinkError> {
-        let mut send = self.send.lock().await;
-        let send = send.as_mut().ok_or_else(|| LinkError::Closed { message: "already detached".into() })?;
-        mp::write_frame(send, tag, body).await.map_err(stream_error)
+        self.send(Up::Frame(encode_frame(tag, body).await?)).await
     }
 
     async fn msg<T: Serialize>(&self, tag: u8, msg: &T) -> Result<(), LinkError> {
@@ -86,24 +219,19 @@ impl Agent {
     /// The next frame. `None`: the agent ended cleanly.
     async fn next(&self) -> Result<Option<mp::Frame>, LinkError> {
         let next = self.reader.lock().await.next().await;
-        match next {
-            Ok(Some(frame)) => Ok(Some(frame)),
-            Ok(None) => {
-                let stderr = self.stderr.lock().unwrap().join("\n");
-                if stderr.trim().is_empty() {
-                    Ok(None)
-                } else {
-                    Err(LinkError::Remote { message: stderr })
-                }
-            }
-            Err(e) => Err(protocol(e)),
+        if let Ok(Some(frame)) = next {
+            return Ok(Some(frame));
+        }
+        // Why the stream ended comes before what that did to a frame.
+        match self.end.lock().unwrap().clone() {
+            Some(why) => Err(why),
+            None => next.map_err(protocol),
         }
     }
 
-    async fn finish(&self) {
-        if let Some(mut send) = self.send.lock().await.take() {
-            let _ = send.finish();
-        }
+    /// No more from the app: what is queued still goes, except a paste.
+    fn finish(&self) {
+        self.up.lock().unwrap().take();
     }
 
     /// Sends `request` and returns the one answer (`Error` as `Remote`).
@@ -126,10 +254,7 @@ impl Agent {
 
 /// One request on its own stream, as the node expects.
 async fn one(host: &RemoteHost, machine: Option<String>, request: mp::Request) -> Result<mp::Response, LinkError> {
-    let agent = Agent::open(host, machine).await?;
-    let response = agent.request(&request).await;
-    agent.finish().await;
-    response
+    Agent::open(host, machine).await?.request(&request).await
 }
 
 fn wrong(response: mp::Response) -> LinkError {
@@ -312,15 +437,11 @@ impl RemoteHost {
         match agent.request(&request).await? {
             mp::Response::Attached { size, read_only: honoured, .. } => {
                 if read_only && !honoured {
-                    agent.finish().await;
                     return Err(LinkError::Remote { message: "this machine's manymux cannot attach read-only".into() });
                 }
                 Ok(Arc::new(MmAttachment { agent, cols: size.cols, rows: size.rows, read_only }))
             }
-            other => {
-                agent.finish().await;
-                Err(wrong(other))
-            }
+            other => Err(wrong(other)),
         }
     }
 
@@ -330,10 +451,7 @@ impl RemoteHost {
         let agent = Agent::open(self, None).await?;
         match agent.request(&mp::Request::Events).await? {
             mp::Response::Ok => Ok(Arc::new(MmEvents { agent })),
-            other => {
-                agent.finish().await;
-                Err(wrong(other))
-            }
+            other => Err(wrong(other)),
         }
     }
 }
@@ -381,7 +499,8 @@ impl MmAttachment {
     }
 
     /// The next output. Liveness pings are answered here. After `Exit`, or a
-    /// detach, an error.
+    /// detach, an error: `NotPaired` after a revoke, `Closed` when the stream
+    /// ended (attach again), `Remote` when `mm agent` failed.
     pub async fn next(&self) -> Result<MmOutput, LinkError> {
         loop {
             let Some(frame) = self.agent.next().await? else {
@@ -404,7 +523,9 @@ impl MmAttachment {
                 tag::PING => {
                     // Answering once means answering always: the node then
                     // detaches a client silent for 45 s (a suspended app).
-                    self.agent.frame(tag::PONG, &[]).await?;
+                    // Not waited for: the next output comes at once, also
+                    // while the uplink is busy.
+                    self.agent.pong.notify_one();
                     continue;
                 }
                 // PARK and anything newer than this build.
@@ -435,20 +556,30 @@ impl MmAttachment {
 
     /// Sends an image file. The machine saves it and types its path into the
     /// session. `kind`: the file extension (`png`, `jpg`, `gif`, `webp`).
+    /// Keystrokes written meanwhile go before the rest of it; a second paste
+    /// waits for the first.
     pub async fn paste(&self, kind: String, bytes: Vec<u8>) -> Result<(), LinkError> {
+        let kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "jpeg" => "jpg".to_string(),
+            known if PASTE_KINDS.contains(&known) => known.to_string(),
+            _ => return Err(LinkError::Invalid { message: format!("cannot paste {kind:?}, only {}", PASTE_KINDS.join(", ")) }),
+        };
+        if bytes.is_empty() {
+            return Err(LinkError::Invalid { message: "the image is empty".into() });
+        }
         if bytes.len() > mp::MAX_PASTE {
             return Err(LinkError::Invalid { message: format!("{} bytes; the limit is {}", bytes.len(), mp::MAX_PASTE) });
         }
-        for chunk in bytes.chunks(mp::PASTE_CHUNK) {
-            self.agent.frame(tag::PASTE, chunk).await?;
-        }
-        self.agent.msg(tag::PASTE_END, &mp::PasteInfo { kind }).await
+        self.agent.send(Up::Paste { kind, bytes }).await
     }
 
-    /// Leaves the session running and closes this stream.
+    /// Leaves the session running and closes this stream. A paste still on
+    /// its way is dropped.
     pub async fn detach(&self) {
-        let _ = self.agent.frame(tag::DETACH, &[]).await;
-        self.agent.finish().await;
+        if tokio::time::timeout(DETACH_WAIT, self.agent.frame(tag::DETACH, &[])).await.is_err() {
+            self.agent.writing.abort();
+        }
+        self.agent.finish();
     }
 }
 
@@ -465,13 +596,16 @@ impl MmEvents {
             let Some(frame) = self.agent.next().await? else {
                 return Err(LinkError::Closed { message: "event feed ended".into() });
             };
+            // A node sends nothing else here, and no PING (manymux
+            // `pump_events`). It must get no answer either: the node ends the
+            // feed at the first frame from the app.
             if frame.tag == tag::EVENT {
-                return Ok(mp::decode::<mp::HostedEvent>(&frame.body).map_err(protocol)?.into());
+                return Ok(decode::<mp::HostedEvent>(&frame.body)?.into());
             }
         }
     }
 
     pub async fn close(&self) {
-        self.agent.finish().await;
+        self.agent.finish();
     }
 }
