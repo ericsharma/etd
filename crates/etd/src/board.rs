@@ -1815,7 +1815,7 @@ async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow::Result<()
         (None, _) => (home, None),
     };
     if repo.is_some() {
-        if let Some(config) = claude_config() {
+        if let Some(config) = claude_config(&std::env::vars().collect()) {
             println!("{}", trust(&config, &dir));
         }
     }
@@ -1946,12 +1946,12 @@ fn first_prompt(task: &Task, with: &[Task]) -> String {
     prompt
 }
 
-/// Claude Code's own config file: `$CLAUDE_CONFIG_DIR/.claude.json`, else
-/// `~/.claude.json`.
-pub(crate) fn claude_config() -> Option<PathBuf> {
-    match std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()) {
+/// Claude Code's own config file in `env`: `$CLAUDE_CONFIG_DIR/.claude.json`,
+/// else `~/.claude.json`.
+pub(crate) fn claude_config(env: &crate::tmux::Env) -> Option<PathBuf> {
+    match env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => Some(PathBuf::from(dir).join(".claude.json")),
-        None => dirs::home_dir().map(|h| h.join(".claude.json")),
+        None => crate::ops::home(env).ok().map(|h| h.join(".claude.json")),
     }
 }
 

@@ -56,7 +56,7 @@ if [ -n "$prompt" ]; then
   echo "{\"type\":\"assistant\",\"message\":{},\"cwd\":\"$cwd\"}" >> "$file"
 fi
 if [ -n "$print" ]; then
-  touch "$HOME/copied"
+  echo $$ > "$HOME/copied"
   while [ -e "$HOME/slow" ]; do sleep 0.1; done
   echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"ready\",\"session_id\":\"$id\"}"
   exit 0
@@ -330,6 +330,48 @@ async fn a_machine_without_the_repository_refuses_and_the_source_still_runs() {
     assert!(!out.status.success() && said(&out).contains("no repository ~/proj there"), "{}", said(&out));
     assert_eq!(alpha.claudes(), claudes, "the same process: it never stopped");
     assert!(beta.claudes().is_empty() && beta.sessions().await.is_empty());
+
+    // Board #270: what is no move says so to a script too.
+    let progress = |out: &Output| said(out).contains(r#""state":"failed""#);
+    let out = alpha.run("etd", &["move", "--status", "fix"]).await;
+    assert!(out.status.success() && progress(&out), "{}", said(&out));
+    std::fs::copy(alpha.paths.state.join("moves/fix.json"), alpha.paths.state.join("fix.json")).unwrap();
+    for words in
+        [&["--status", "../fix"][..], &["--status", "alpha/../fix"], &["--status"], &["fix"], &["fix", "beta", "now"], &["--now", "fix"]]
+    {
+        let out = alpha.run("etd", &[&["move"], words].concat()).await;
+        assert!(!out.status.success() && !progress(&out), "{words:?}: {}", said(&out));
+    }
+    let out = alpha.run("etd", &["move", "--help"]).await;
+    assert!(out.status.success() && said(&out).contains("usage:"), "{}", said(&out));
+}
+
+/// Board #270: `Exec` ends a step past its time with SIGTERM. What the step
+/// started ends too, and the copy that claude was making goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_that_is_stopped_leaves_no_claude_and_no_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
+    let (folder, _) = arrive(&alpha, &beta, "d1", 0);
+    let out = beta.run("etd", &["move-in", "take", "d1", folder.to_str().unwrap()]).await;
+    assert!(out.status.success(), "{}", said(&out));
+    std::fs::write(beta.home.join("slow"), "").unwrap();
+    let etd = Path::new(&beta.env["ETD_HOME"]).with_file_name("bin").join("etd");
+    let mut start = tokio::process::Command::new(etd);
+    start.args(["move-in", "start", "d1"]).env_clear().envs(&beta.env).stderr(std::process::Stdio::piped());
+    let start = start.spawn().unwrap();
+    let copied = beta.home.join("copied");
+    until("the copy", || std::fs::read_to_string(&copied).is_ok_and(|p| p.ends_with('\n'))).await;
+    let claude: i32 = std::fs::read_to_string(&copied).unwrap().trim().parse().unwrap();
+    let copies = || conversations(&beta).iter().filter(|f| f.ends_with(format!("{COPY}.jsonl"))).count();
+    assert_eq!(copies(), 1);
+    unsafe { libc::kill(start.id().unwrap() as i32, libc::SIGTERM) };
+    let out = tokio::time::timeout(Duration::from_secs(5), start.wait_with_output()).await.expect("ends before Exec's SIGKILL").unwrap();
+    assert!(!out.status.success() && said(&out).contains("stopped"), "{}", said(&out));
+    until("claude ends", || unsafe { libc::kill(claude, 0) } != 0).await;
+    assert_eq!(copies(), 0);
+    let out = beta.run("etd", &["move-in", "undo", "d1"]).await;
+    assert!(out.status.success() && conversations(&beta).is_empty(), "{}", said(&out));
 }
 
 #[tokio::test(flavor = "multi_thread")]

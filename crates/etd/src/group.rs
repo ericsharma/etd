@@ -6,6 +6,7 @@
 //! (Board #263). So each runs in a process group of its own and is stopped as
 //! one: on its time limit SIGTERM, then SIGKILL after a grace; dropped before
 //! its end (its caller gave up), SIGKILL at once.
+use std::future::Future;
 use std::io;
 use std::process::{ExitStatus, Output};
 use std::time::Duration;
@@ -83,22 +84,28 @@ fn signal(id: libc::pid_t, sig: libc::c_int) -> bool {
 /// `cmd`'s output, of the pipes it sets. After `limit` the group is stopped
 /// (`Group::stop`) and the error is `TimedOut`.
 pub async fn run_with_group_timeout(cmd: &mut Command, limit: Duration, grace: Duration) -> io::Result<Output> {
+    let output = run_until(cmd, tokio::time::sleep(limit), grace).await?;
+    output.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("no end in {limit:?}: stopped")))
+}
+
+/// `cmd`'s output, of the pipes it sets. None: `stop` ended first, and the
+/// group was stopped (`Group::stop`).
+pub async fn run_until(cmd: &mut Command, stop: impl Future<Output = ()>, grace: Duration) -> io::Result<Option<Output>> {
     let mut group = Group::spawn(cmd)?;
     let (stdout, stderr) = (group.child.stdout.take(), group.child.stderr.take());
-    let ran = tokio::time::timeout(limit, async {
-        // The pipes first: until they close, the child is not reaped and the
-        // group id stays its own.
-        let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
-        Ok(Output { status: group.wait().await?, stdout, stderr })
-    })
-    .await;
-    match ran {
-        Ok(output) => output,
-        Err(_) => {
-            group.stop(grace).await;
-            Err(io::Error::new(io::ErrorKind::TimedOut, format!("no end in {limit:?}: stopped")))
-        }
+    let ran = tokio::select! {
+        output = async {
+            // The pipes first: until they close, the child is not reaped and
+            // the group id stays its own.
+            let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
+            io::Result::Ok(Output { status: group.wait().await?, stdout, stderr })
+        } => Some(output),
+        () = stop => None,
+    };
+    if ran.is_none() {
+        group.stop(grace).await;
     }
+    ran.transpose()
 }
 
 async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {

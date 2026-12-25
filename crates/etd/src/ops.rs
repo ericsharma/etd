@@ -39,6 +39,9 @@ async fn exec_within(env: &Env, script: &str, limit: Duration) -> Response {
         // The running etd's version, for `etd manage` (since 0.0.38): an
         // older etd leaves it unset, and so counts as too old.
         .env("ETD_VERSION", env!("CARGO_PKG_VERSION"))
+        // This etd's own program, for a script that needs the CLI on a machine
+        // where it is not on the PATH (E.T. for Mac has it inside the app).
+        .envs(std::env::current_exe().ok().map(|exe| ("ETD_EXE", exe)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

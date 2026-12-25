@@ -28,8 +28,13 @@
 //! one, claude does not go on with it: in a terminal it asks a person first.
 //! There `start` makes a copy with a new id (`claude -p --fork-session`; the
 //! owner's decision on Board #120), and the session goes on with the copy.
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Output, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context};
@@ -39,11 +44,14 @@ use et_proto::{Request, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
+use tokio::process::Command;
+use tokio::sync::watch;
 
 use crate::config::{self, Paths};
+use crate::group::run_until;
 use crate::logbook::claude::{Claude, Live, Reader};
 use crate::tmux::Env;
-use crate::{board, files, local, logbook, mm};
+use crate::{board, files, local, logbook, mm, repos};
 
 pub const USAGE: &str = "\
 usage:
@@ -63,10 +71,22 @@ const FIRST_ANSWER: Duration = Duration::from_secs(180);
 const COPY: Duration = Duration::from_secs(100);
 /// A dialog open this long on the target (looks, one a second) needs a person.
 const DIALOG: u32 = 10;
+/// How long claude may take to say who is logged in.
+const LOGIN: Duration = Duration::from_secs(30);
 /// How long a failed move tries to reach the target again.
 const REACH: Duration = Duration::from_secs(60);
 /// One step on another machine: `Exec` ends it after 120 s.
 const STEP: Duration = Duration::from_secs(130);
+/// One command of a step: less than an `Exec`, so that the step says why.
+const COMMAND: Duration = Duration::from_secs(100);
+/// One command that packs what moves: on the source, where no `Exec` waits.
+const PACK: Duration = Duration::from_secs(10 * 60);
+/// From SIGTERM to SIGKILL for a command past its time: less than what `Exec`
+/// gives a step.
+const GRACE: Duration = Duration::from_secs(2);
+/// The longest `work.json` for `check`, where it is one argument of a shell
+/// (Linux takes 128 KiB).
+const WORDS: usize = 100_000;
 /// Free space the target keeps.
 const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -97,6 +117,9 @@ struct Work {
     /// The worktree on the source, and claude's folder inside it.
     root: PathBuf,
     inside: PathBuf,
+    /// Other names of `root` in the transcript, through a symlink.
+    #[serde(default)]
+    aliases: Vec<PathBuf>,
     /// Empty: a detached HEAD.
     branch: String,
     tip: String,
@@ -106,7 +129,8 @@ struct Work {
     bundle: bool,
     /// Options of claude that go along.
     flags: Vec<String>,
-    /// Bytes of the worktree and the transcript.
+    /// Bytes of the worktree, the commits origin does not have, and the
+    /// conversation with the files beside it.
     size: u64,
 }
 
@@ -123,6 +147,9 @@ struct Taken {
     /// The copy's id, once it is made.
     #[serde(default)]
     copy: Option<String>,
+    /// The conversations that were in the transcript's folder before this move.
+    #[serde(default)]
+    others: BTreeSet<String>,
     /// The branch `take` made, or moved from this commit.
     branch: Option<(String, Option<String>)>,
     /// Older copies of the transcript, renamed: (now, before).
@@ -185,47 +212,111 @@ fn progress(paths: &Paths, session: &str) -> anyhow::Result<Progress> {
     Ok(p)
 }
 
-// ---- git ----
+// ---- commands ----
 
-fn git(dir: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
-        .stdin(Stdio::null())
-        .output()
-        .context("run git")?;
+/// True once this process got SIGTERM: `Exec` ends a step past its time so.
+/// Each command has a process group of its own, so the step must end it.
+fn stopping() -> &'static watch::Sender<bool> {
+    static STOPPING: OnceLock<watch::Sender<bool>> = OnceLock::new();
+    STOPPING.get_or_init(|| watch::Sender::new(false))
+}
+
+async fn stopped() {
+    let _ = stopping().subscribe().wait_for(|stop| *stop).await;
+}
+
+/// `program` in `env`, and no other environment.
+fn command(env: &Env, program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+
+/// Runs `command`, called `what`. After `limit` it and all it started are
+/// stopped, and at once when this process is.
+async fn run(command: &mut Command, what: &str, limit: Duration) -> anyhow::Result<Output> {
+    let stop = async {
+        tokio::select! {
+            () = tokio::time::sleep(limit) => {}
+            () = stopped() => {}
+        }
+    };
+    let out = run_until(command, stop, GRACE).await.with_context(|| format!("run {what}"))?;
+    out.with_context(|| match *stopping().borrow() {
+        true => format!("{what} was stopped"),
+        false => format!("{what} took more than {} s", limit.as_secs()),
+    })
+}
+
+/// git in `dir`: what it printed, or git's reason.
+async fn git<A: AsRef<OsStr>>(env: &Env, dir: &Path, args: impl IntoIterator<Item = A>) -> anyhow::Result<Vec<u8>> {
+    git_within(env, dir, args, COMMAND).await
+}
+
+async fn git_within<A: AsRef<OsStr>>(env: &Env, dir: &Path, args: impl IntoIterator<Item = A>, limit: Duration) -> anyhow::Result<Vec<u8>> {
+    let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
+    let what = format!("git {}", args.first().map(|a| a.to_string_lossy()).unwrap_or_default());
+    let mut command = repos::git_command(env, dir);
+    command.args(&args).env("GIT_REFLOG_ACTION", "etd move");
+    let out = run(&mut command, &what, limit).await?;
     if !out.status.success() {
-        bail!("git {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{what}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(out.stdout)
 }
 
-fn git_text(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    Ok(String::from_utf8_lossy(&git(dir, args)?).trim().to_string())
+async fn git_text<A: AsRef<OsStr>>(env: &Env, dir: &Path, args: impl IntoIterator<Item = A>) -> anyhow::Result<String> {
+    Ok(String::from_utf8_lossy(&git(env, dir, args).await?).trim().to_string())
 }
 
+/// The path that git prints, whatever bytes it has.
+async fn git_path(env: &Env, dir: &Path, args: &[&str]) -> anyhow::Result<PathBuf> {
+    let mut path = git(env, dir, args).await?;
+    path.truncate(path.trim_ascii_end().len());
+    Ok(OsString::from_vec(path).into())
+}
+
+// ---- git ----
+
 /// New files that git does not ignore, relative to `root`, each ended by NUL.
-fn new_files(root: &Path) -> anyhow::Result<Vec<u8>> {
-    git(root, &["ls-files", "--others", "--exclude-standard", "-z"])
+async fn new_files(env: &Env, root: &Path) -> anyhow::Result<Vec<u8>> {
+    git(env, root, ["ls-files", "--others", "--exclude-standard", "-z"]).await
 }
 
 fn sizes(root: &Path, list: &[u8]) -> u64 {
-    use std::os::unix::ffi::OsStrExt;
-    let path = |name: &[u8]| root.join(std::ffi::OsStr::from_bytes(name));
+    let path = |name: &[u8]| root.join(OsStr::from_bytes(name));
     list.split(|b| *b == 0).filter(|n| !n.is_empty()).filter_map(|n| std::fs::symlink_metadata(path(n)).ok()).map(|m| m.len()).sum()
 }
 
 /// A merge or a rebase half way cannot be sent as patches.
-fn half_way(root: &Path) -> anyhow::Result<()> {
+async fn half_way(env: &Env, root: &Path) -> anyhow::Result<()> {
     for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
-        let path = root.join(git_text(root, &["rev-parse", "--git-path", name])?);
+        let path = root.join(git_path(env, root, &["rev-parse", "--git-path", name]).await?);
         ensure!(!path.exists(), "{} has a merge or rebase half way ({name}); finish it first", root.display());
     }
-    ensure!(git(root, &["ls-files", "--unmerged"])?.is_empty(), "{} has merge conflicts; solve them first", root.display());
+    ensure!(git(env, root, ["ls-files", "--unmerged"]).await?.is_empty(), "{} has merge conflicts; solve them first", root.display());
     Ok(())
+}
+
+/// The first submodule in which something is not in the commit that `root`
+/// names: a patch of `root` does not hold it, so it would not come along.
+async fn dirty_submodule(env: &Env, root: &Path) -> anyhow::Result<Option<String>> {
+    // `1 .M SCMU <3 modes> <2 hashes> <path>`: another commit, changed files, new files.
+    let status = git_text(env, root, ["status", "--porcelain=v2", "--ignore-submodules=none"]).await?;
+    Ok(status.lines().find_map(|line| {
+        let fields: Vec<&str> = line.splitn(9, ' ').collect();
+        let [kind, _, sub, .., path] = fields[..] else { return None };
+        (matches!(kind, "1" | "2") && sub.starts_with('S') && sub.contains(['C', 'M', 'U'])).then(|| path.to_string())
+    }))
+}
+
+/// A commit among `sent` whose parents this shallow clone does not have: the
+/// target could not take it.
+async fn cut_commit(env: &Env, root: &Path, sent: &[&str]) -> anyhow::Result<Option<String>> {
+    let file = root.join(git_path(env, root, &["rev-parse", "--git-path", "shallow"]).await?);
+    let Ok(cut) = std::fs::read_to_string(file) else { return Ok(None) };
+    let sent: BTreeSet<&str> = sent.iter().copied().collect();
+    Ok(cut.lines().find(|c| sent.contains(c)).map(String::from))
 }
 
 // ---- claude ----
@@ -263,8 +354,8 @@ fn state_of(env: &Env, pid: u32) -> Option<String> {
 }
 
 /// The options of a claude command line that go along. `ps` does not say
-/// where a word ends, so this stops at the first word that is not an option
-/// known here: a prompt that talks about options sets none.
+/// where a word ends, so this stops at the first word that is no option and no
+/// value of one known here: a prompt that talks about options sets none.
 fn flags_of(command_line: &str) -> Vec<String> {
     let mut words = command_line.split_whitespace().skip(1).peekable();
     let mut out = Vec::new();
@@ -276,7 +367,8 @@ fn flags_of(command_line: &str) -> Vec<String> {
         let keep = matches!(name, "--model" | "--effort" | "--permission-mode");
         match name {
             "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" => out.push(word.to_string()),
-            "--fork-session" => {}
+            // Without an id, claude asks for one.
+            "--resume" | "-r" if value.is_none() && words.peek().is_some_and(|w| w.starts_with('-')) => {}
             "--resume" | "-r" | "--session-id" | "--model" | "--effort" | "--permission-mode" => {
                 let Some(value) = value.or_else(|| words.next().map(String::from)) else { break };
                 let safe = !value.starts_with('-') && value.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]".contains(c));
@@ -284,6 +376,16 @@ fn flags_of(command_line: &str) -> Vec<String> {
                     out.extend([name.to_string(), value]);
                 }
             }
+            // Options that stay here. Their value is one word; of more, the
+            // next one ends this.
+            "--agent" | "--settings" | "--setting-sources" | "--mcp-config" | "--add-dir" | "--plugin-dir" | "--fallback-model"
+            | "--name" | "-n" | "--debug-file"
+                if value.is_none() =>
+            {
+                words.next();
+            }
+            // Another option: it can have a value only if a plain word follows.
+            _ if name.starts_with('-') && (value.is_some() || words.peek().is_none_or(|w| w.starts_with('-'))) => {}
             _ => break,
         }
     }
@@ -326,9 +428,8 @@ fn org_of(transcript: &str) -> Option<String> {
 
 /// `claude auth status` here: `None` if nobody is logged in, else the
 /// organization, when claude says it.
-fn login() -> anyhow::Result<Option<Option<String>>> {
-    let out =
-        Command::new("claude").args(["auth", "status"]).stdin(Stdio::null()).output().context("run claude (is Claude Code installed?)")?;
+async fn login(env: &Env) -> anyhow::Result<Option<Option<String>>> {
+    let out = run(command(env, "claude").args(["auth", "status"]), "claude (is Claude Code installed?)", LOGIN).await?;
     let text = String::from_utf8_lossy(&out.stdout);
     let json: serde_json::Value = text.find('{').and_then(|at| serde_json::from_str(&text[at..]).ok()).unwrap_or_default();
     if json.get("loggedIn").and_then(|v| v.as_bool()) != Some(true) {
@@ -337,10 +438,27 @@ fn login() -> anyhow::Result<Option<Option<String>>> {
     Ok(Some(json.get("orgId").and_then(|v| v.as_str()).map(String::from)))
 }
 
-/// The transcript for its new place: `cwd` in `root` becomes `cwd` in `dir`.
+/// The other names that folders of `transcript` have for `root`: claude keeps
+/// `cwd` as its shell had it, through a symlink too (`/tmp` on macOS).
+fn aliases(transcript: &str, cwd: &str, root: &Path) -> Vec<PathBuf> {
+    // Inside a JSON string the quotes are escaped, so this finds only the field.
+    let fields = transcript.split(r#""cwd":""#).skip(1).filter_map(|rest| rest.split_once('"').map(|(cwd, _)| cwd));
+    let folders: BTreeSet<&str> = fields.chain([cwd]).filter(|c| !c.contains('\\')).collect();
+    let mut out = BTreeSet::new();
+    for folder in folders.into_iter().map(Path::new).filter(|f| !f.starts_with(root)) {
+        let Some(rest) = folder.canonicalize().ok().and_then(|f| f.strip_prefix(root).ok().map(Path::to_path_buf)) else { continue };
+        // `/link/crates` is `<root>/crates`: `/link` is `root`.
+        if folder.ends_with(&rest) || rest.as_os_str().is_empty() {
+            out.extend(folder.ancestors().nth(rest.components().count()).map(Path::to_path_buf));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The transcript for its new place: `cwd` in one of `roots` becomes `cwd` in `dir`.
 /// Lines that name a worktree claude switched to go: they would send it to a
 /// folder of the source. The text of the conversation stays as it is.
-fn relocate(transcript: &str, root: &Path, dir: &Path) -> anyhow::Result<String> {
+fn relocate(transcript: &str, roots: &[&Path], dir: &Path) -> anyhow::Result<String> {
     #[derive(Deserialize)]
     struct Line {
         #[serde(default, rename = "type")]
@@ -355,7 +473,8 @@ fn relocate(transcript: &str, root: &Path, dir: &Path) -> anyhow::Result<String>
         if known.as_ref().is_some_and(|l| matches!(l.kind.as_str(), "worktree-state" | "relocated")) {
             continue;
         }
-        match known.and_then(|l| l.cwd).and_then(|cwd| Some((cwd.strip_prefix(root).ok()?.to_path_buf(), cwd))) {
+        let inside = |cwd: &Path| roots.iter().find_map(|root| Some(cwd.strip_prefix(root).ok()?.to_path_buf()));
+        match known.and_then(|l| l.cwd).and_then(|cwd| Some((inside(&cwd)?, cwd))) {
             Some((rest, cwd)) => {
                 let new = if rest.as_os_str().is_empty() { dir.to_path_buf() } else { dir.join(rest) };
                 // Inside a JSON string the quotes are escaped, so this finds only the field.
@@ -369,26 +488,60 @@ fn relocate(transcript: &str, root: &Path, dir: &Path) -> anyhow::Result<String>
     Ok(out)
 }
 
-/// What the transcript says after the prompt that holds `marker`: `None`: no
-/// answer yet, `Ok`: an answer, `Err`: the API's error.
-fn answer_after(transcript: &str, marker: &str) -> Option<Result<(), String>> {
-    let mut asked = false;
-    let mut said = None;
-    for line in transcript.lines() {
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+/// What a transcript says after the prompt that holds `marker`. A look reads
+/// only what was written since the one before.
+struct Answers {
+    marker: String,
+    file: PathBuf,
+    /// Where the lines end that were read.
+    at: u64,
+    asked: bool,
+    /// The last thing claude said: an answer, or the API's error.
+    said: Option<Result<(), String>>,
+}
+
+impl Answers {
+    fn new(marker: String) -> Self {
+        Self { marker, file: PathBuf::new(), at: 0, asked: false, said: None }
+    }
+
+    /// Reads on in `file`. `None`: no answer yet.
+    fn look(&mut self, file: &Path) -> std::io::Result<Option<&Result<(), String>>> {
+        let mut open = std::fs::File::open(file)?;
+        if file != self.file || open.metadata()?.len() < self.at {
+            // Another transcript, or one that was written again.
+            *self = Self { file: file.to_path_buf(), ..Self::new(std::mem::take(&mut self.marker)) };
+        }
+        open.seek(SeekFrom::Start(self.at))?;
+        let mut new = Vec::new();
+        open.read_to_end(&mut new)?;
+        // A line that claude is still writing is for the next look.
+        let end = new.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        self.at += end as u64;
+        for line in String::from_utf8_lossy(&new[..end]).lines() {
+            self.line(line);
+        }
+        Ok(self.said.as_ref())
+    }
+
+    fn line(&mut self, line: &str) {
+        // Most of a transcript is from before the prompt: not parsed.
+        if self.said == Some(Ok(())) || !self.asked && !line.contains(&self.marker) {
+            return;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else { return };
         match json.get("type").and_then(|t| t.as_str()) {
-            Some("user") if !asked => asked = line.contains(marker),
-            Some("assistant") if asked => {
-                if json.get("isApiErrorMessage").and_then(|v| v.as_bool()) != Some(true) {
-                    return Some(Ok(()));
-                }
-                let text = json.pointer("/message/content/0/text").and_then(|t| t.as_str()).unwrap_or("an API error");
-                said = Some(Err(text.to_string()));
+            Some("user") => self.asked = true,
+            Some("assistant") if self.asked => {
+                self.said = Some(if json.get("isApiErrorMessage").and_then(|v| v.as_bool()) == Some(true) {
+                    Err(json.pointer("/message/content/0/text").and_then(|t| t.as_str()).unwrap_or("an API error").to_string())
+                } else {
+                    Ok(())
+                });
             }
             _ => {}
         }
     }
-    said
 }
 
 // ---- asking the machines ----
@@ -400,9 +553,16 @@ async fn ask(paths: &Paths, request: &Request) -> anyhow::Result<UnixStream> {
     Ok(stream)
 }
 
+/// The script that runs `etd <words>`: the etd on the PATH, else the one that
+/// runs the script (`ops::exec`; E.T. for Mac has its etd inside the app).
+fn etd_script(words: &[&str]) -> String {
+    let words: Vec<String> = words.iter().map(|w| quote(w)).collect();
+    format!("etd=etd; command -v etd >/dev/null 2>&1 || etd=${{ETD_EXE:-etd}}\n\"$etd\" {}", words.join(" "))
+}
+
 /// Runs an `etd …` command on the machine `host`; returns the JSON it printed last.
 async fn etd_on<T: DeserializeOwned>(paths: &Paths, host: &str, words: &[&str]) -> anyhow::Result<T> {
-    let script = std::iter::once("etd".to_string()).chain(words.iter().map(|w| quote(w))).collect::<Vec<_>>().join(" ");
+    let script = etd_script(words);
     let asked = async {
         let mut stream = ask(paths, &Request::ExecOn { host: host.to_string(), script }).await?;
         local::receive::<_, Response>(&mut stream).await?.context("etd closed the connection")
@@ -426,9 +586,17 @@ fn answer_of<T: DeserializeOwned>(host: &str, output: &str, exit_code: Option<i3
     bail!("{host}: {}", output.trim().trim_start_matches("Error: "))
 }
 
+/// Step 1 on `to`: may `work` come there?
+async fn check_on(paths: &Paths, to: &str, work: &Work) -> anyhow::Result<Checked> {
+    let work = serde_json::to_string(work)?;
+    ensure!(work.len() < WORDS, "too much to ask {to} about ({} bytes): push the branch first", work.len());
+    etd_on(paths, to, &["move-in", "check", &work]).await
+}
+
 /// Sends the folder `dir` to `to`; returns its path there.
 async fn send_folder(paths: &Paths, dir: &Path, to: &str) -> anyhow::Result<String> {
-    let request = Request::Send { paths: vec![dir.display().to_string()], to: to.to_string(), session: None };
+    let path = dir.to_str().with_context(|| format!("{} has a name that is not UTF-8", dir.display()))?;
+    let request = Request::Send { paths: vec![path.to_string()], to: to.to_string(), session: None };
     let mut stream = ask(paths, &request).await?;
     loop {
         match local::receive::<_, Response>(&mut stream).await?.context("etd closed the connection")? {
@@ -453,35 +621,62 @@ async fn look(env: &Env, from: &str, session: &str, id: &str) -> anyhow::Result<
     let live = claude_in(env, session)
         .await?
         .with_context(|| format!("no Claude Code with a conversation runs in {session} (only Claude Code sessions move)"))?;
-    let work = gather(from, session, id, &live)?;
-    let out = Command::new("ps").args(["-o", "args=", "-p", &live.pid.to_string()]).output().context("run ps")?;
+    let work = gather(env, from, session, id, &live).await?;
+    let out = run(command(env, "ps").args(["-o", "args=", "-p", &live.pid.to_string()]), "ps", COMMAND).await?;
     let flags = flags_of(String::from_utf8_lossy(&out.stdout).trim());
     Ok(Source { work: Work { flags: flags_elsewhere(&flags), ..work }, live, flags })
 }
 
-fn gather(from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Work> {
+async fn gather(env: &Env, from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Work> {
     let cwd = Path::new(&live.cwd);
-    let root = PathBuf::from(
-        git_text(cwd, &["rev-parse", "--show-toplevel"]).with_context(|| format!("{} is not in a git repository", live.cwd))?,
-    );
-    half_way(&root)?;
+    let root =
+        git_path(env, cwd, &["rev-parse", "--show-toplevel"]).await.with_context(|| format!("{} is not in a git repository", live.cwd))?;
+    half_way(env, &root).await?;
+    if let Some(path) = dirty_submodule(env, &root).await? {
+        bail!("the submodule {path} in {} has changes of its own, which do not move; commit them in both first", root.display());
+    }
     let project = board::project_of(&root);
-    let tip = git_text(&root, &["rev-parse", "--verify", "HEAD"]).context("the repository has no commit yet")?;
+    let tip = git_text(env, &root, ["rev-parse", "--verify", "HEAD"]).await.context("the repository has no commit yet")?;
     // `-<commit>`: what origin has and the new commits build on.
-    let list = git_text(&root, &["rev-list", "--boundary", "HEAD", "--not", "--remotes=origin"])?;
+    let list = git_text(env, &root, ["rev-list", "--boundary", "HEAD", "--not", "--remotes=origin"]).await?;
     let mut base: Vec<String> = list.lines().filter_map(|l| l.strip_prefix('-')).map(String::from).collect();
-    let mut bundle = list.lines().any(|l| !l.starts_with('-'));
-    if !bundle {
+    let mut sent: Vec<&str> = list.lines().filter(|l| !l.starts_with('-')).collect();
+    if sent.is_empty() {
         base = vec![tip.clone()];
     } else if base.is_empty() {
         // No origin: the same repository starts with the same commit.
-        base = git_text(&root, &["rev-list", "--max-parents=0", "HEAD"])?.lines().map(String::from).collect();
+        base = git_text(env, &root, ["rev-list", "--max-parents=0", "HEAD"]).await?.lines().map(String::from).collect();
+        sent.retain(|c| !base.iter().any(|b| b == c));
         // One commit is all there is: the target has it.
-        bundle = !base.contains(&tip);
+        if base.contains(&tip) {
+            sent.clear();
+        }
+    } else if base.len() > 1 {
+        // The newest of them are enough, and a long branch has many.
+        let words = ["merge-base", "--independent"].into_iter().chain(base.iter().map(String::as_str));
+        base = git_text(env, &root, words).await?.lines().map(String::from).collect();
     }
-    let transcript = std::fs::read_to_string(&live.transcript).with_context(|| live.transcript.display().to_string())?;
-    let org = org_of(&transcript).or_else(|| login().ok().flatten().flatten());
-    let size = sizes(&root, &git(&root, &["ls-files", "-z"])?) + sizes(&root, &new_files(&root)?) + transcript.len() as u64;
+    let bundle = !sent.is_empty();
+    if let Some(commit) = cut_commit(env, &root, &sent).await? {
+        bail!(
+            "{} is a shallow clone without the commits before {}, which origin does not have; `git fetch --unshallow` first",
+            root.display(),
+            commit.get(..9).unwrap_or(&commit)
+        );
+    }
+    let transcript = std::fs::read(&live.transcript).with_context(|| live.transcript.display().to_string())?;
+    let transcript = String::from_utf8_lossy(&transcript);
+    let org = match org_of(&transcript) {
+        Some(org) => Some(org),
+        None => login(env).await.ok().flatten().flatten(),
+    };
+    let mut size = sizes(&root, &git(env, &root, ["ls-files", "-z"]).await?) + sizes(&root, &new_files(env, &root).await?);
+    size += transcript.len() as u64 + beside(&live.transcript);
+    if bundle {
+        let words = ["rev-list", "--disk-usage", "--objects", "HEAD", "--not"].into_iter().chain(base.iter().map(String::as_str));
+        // An older git has no `--disk-usage`.
+        size += git_text(env, &root, words).await.ok().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    }
     Ok(Work {
         id: id.to_string(),
         from: from.to_string(),
@@ -489,8 +684,9 @@ fn gather(from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Wo
         project,
         claude_session: live.session_id.clone(),
         org,
-        inside: cwd.strip_prefix(&root).unwrap_or(Path::new("")).to_path_buf(),
-        branch: git_text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default(),
+        inside: cwd.canonicalize()?.strip_prefix(&root).unwrap_or(Path::new("")).to_path_buf(),
+        aliases: aliases(&transcript, &live.cwd, &root),
+        branch: git_text(env, &root, ["symbolic-ref", "--quiet", "--short", "HEAD"]).await.unwrap_or_default(),
         root,
         tip,
         base,
@@ -500,80 +696,107 @@ fn gather(from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Wo
     })
 }
 
+/// Bytes of the long tool results and subagents next to a transcript.
+fn beside(transcript: &Path) -> u64 {
+    let files = et_proto::files::walk(&transcript.with_extension("")).unwrap_or_default();
+    files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
+}
+
 /// Writes what moves into the new folder `dir`, which only this user can
 /// open: the conversation is in it.
-fn pack(work: &Work, transcript: &Path, dir: &Path) -> anyhow::Result<()> {
+async fn pack(env: &Env, work: &Work, transcript: &Path, dir: &Path) -> anyhow::Result<()> {
     private::make_dir(dir)?;
     let root = &work.root;
     if work.bundle {
-        let file = dir.join("commits.bundle").display().to_string();
+        let file = dir.join("commits.bundle");
         // Not `--remotes=origin`: a fetch may have moved it since `gather`,
         // and `base` is what the target has.
-        let base = work.base.iter().map(String::as_str);
-        git(root, &["bundle", "create", "--quiet", &file, "HEAD", "--not"].into_iter().chain(base).collect::<Vec<_>>())?;
+        let words = ["bundle", "create", "--quiet"].map(OsStr::new).into_iter().chain([file.as_os_str()]);
+        let words = words.chain(["HEAD", "--not"].map(OsStr::new)).chain(work.base.iter().map(OsStr::new));
+        git_within(env, root, words, PACK).await?;
     }
     // Plain patches, whatever the user's diff settings are.
     let plain =
         ["--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
-    let diff = |more: &[&str]| git(root, &[&["diff"], &plain[..], more].concat());
-    std::fs::write(dir.join("staged.patch"), diff(&["--cached", "HEAD"])?)?;
-    std::fs::write(dir.join("unstaged.patch"), diff(&[])?)?;
-    let new = new_files(root)?;
+    for (name, more) in [("staged.patch", &["--cached", "HEAD"][..]), ("unstaged.patch", &[])] {
+        let diff = git_within(env, root, [&["diff"], &plain[..], more].concat(), PACK).await?;
+        std::fs::write(dir.join(name), diff)?;
+    }
+    let new = new_files(env, root).await?;
     if !new.is_empty() {
         let list = dir.join("new.list");
         // `./` before each name, so that none is an option of tar (`--checkpoint-action=…`).
         let names = new.split_inclusive(|b| *b == 0).flat_map(|name| [b"./", name].concat());
         std::fs::write(&list, names.collect::<Vec<u8>>())?;
-        tar(root, &["-cf", &dir.join("new.tar").display().to_string(), "--null", "-T", &list.display().to_string()])?;
+        let mut tar = tar(env, root);
+        tar.arg("-cf").arg(dir.join("new.tar")).args(["--null", "-T"]).arg(&list);
+        run_tar(&mut tar, PACK).await?;
         std::fs::remove_file(list)?;
     }
     std::fs::copy(transcript, dir.join("transcript.jsonl")).context("copy the transcript")?;
     // Long tool results and subagents, next to the transcript.
     if transcript.with_extension("").is_dir() {
-        let parent = transcript.parent().context("no folder")?;
-        tar(parent, &["-cf", &dir.join("beside.tar").display().to_string(), &work.claude_session])?;
+        let mut tar = tar(env, transcript.parent().context("no folder")?);
+        tar.arg("-cf").arg(dir.join("beside.tar")).arg(&work.claude_session);
+        run_tar(&mut tar, PACK).await?;
     }
     config::write_json(&dir.join("work.json"), work)
 }
 
-fn tar(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
-    run_tar(Command::new("tar").args(args), dir)
+fn tar(env: &Env, dir: &Path) -> Command {
+    let mut tar = command(env, "tar");
+    // COPYFILE_DISABLE: no `._` files from macOS.
+    tar.current_dir(dir).env("COPYFILE_DISABLE", "1");
+    tar
 }
 
 /// Extracts `archive` into `dir` for this user only, whatever modes it has.
-fn untar_private(dir: &Path, archive: &Path) -> anyhow::Result<()> {
-    let mut command = Command::new("tar");
-    command.arg("--no-same-permissions").arg("-xf").arg(archive);
+async fn untar_private(env: &Env, dir: &Path, archive: &Path) -> anyhow::Result<()> {
+    let mut tar = tar(env, dir);
+    tar.arg("--no-same-permissions").arg("-xf").arg(archive);
     // SAFETY: umask is async-signal-safe and touches no memory.
     unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+        tar.pre_exec(|| {
             libc::umask(0o077);
             Ok(())
         })
     };
-    run_tar(&mut command, dir)
+    run_tar(&mut tar, COMMAND).await
 }
 
-fn run_tar(command: &mut Command, dir: &Path) -> anyhow::Result<()> {
-    // COPYFILE_DISABLE: no `._` files from macOS.
-    let out = command.current_dir(dir).env("COPYFILE_DISABLE", "1").stdin(Stdio::null()).output().context("run tar")?;
+async fn run_tar(tar: &mut Command, limit: Duration) -> anyhow::Result<()> {
+    let out = run(tar, "tar", limit).await?;
     ensure!(out.status.success(), "tar: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(())
 }
 
 /// Ends the manymux session `name` here, and waits until it is gone.
-fn end_session(name: &str) -> anyhow::Result<()> {
-    let out = Command::new("/bin/sh").args(["-c", &board::end_script(name)]).stdin(Stdio::null()).output()?;
+async fn end_session(env: &Env, name: &str) -> anyhow::Result<()> {
+    let out = run(command(env, "/bin/sh").args(["-c", &board::end_script(name)]), "mm kill", COMMAND).await?;
     ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout).trim());
     Ok(())
 }
 
-/// Starts `command` in the new manymux session `name` here, in a login shell.
-fn start_session(env: &Env, name: &str, command: &str) -> anyhow::Result<()> {
+/// The login shell that runs `line` in a new session, and the line for it.
+/// `line` is for sh: a shell with a language of its own (fish, nu) gets sh in
+/// its place, with what its profile set for claude.
+fn login_shell(env: &Env, line: &str) -> (String, String) {
     let shell = env.get("SHELL").filter(|s| !s.is_empty()).map_or("/bin/sh", String::as_str);
+    let name = Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !matches!(name, "fish" | "nu" | "csh" | "tcsh" | "elvish" | "xonsh" | "pwsh") {
+        return (shell.to_string(), line.to_string());
+    }
+    let set = ["PATH", "CLAUDE_CONFIG_DIR"].iter().filter_map(|name| Some(format!("export {name}={}; ", quote(env.get(*name)?))));
+    ("/bin/sh".into(), set.collect::<String>() + line)
+}
+
+/// Starts `line` in the new manymux session `name` here, in a login shell.
+async fn start_session(env: &Env, name: &str, line: &str) -> anyhow::Result<()> {
+    let (shell, line) = login_shell(env, line);
     let mm = mm::mm_path(env).context("manymux (mm) is not installed")?;
-    let out =
-        Command::new(mm).args(["new", "-d", "-n", name, "local", shell, "-lc", command]).stdin(Stdio::null()).output().context("run mm")?;
+    let mut new = command(env, mm);
+    new.args(["new", "-d", "-n", name, "local", &shell, "-lc", &line]);
+    let out = run(&mut new, "mm new", COMMAND).await?;
     ensure!(out.status.success(), "mm new: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(())
 }
@@ -607,7 +830,7 @@ impl Worker<'_> {
         ensure!(from != to, "{session} is on {to} already");
         let source = look(&self.env, &from, &session, id).await?;
         let tasks = self.board_tasks(&session).await?;
-        let checked: Checked = etd_on(self.paths, &to, &["move-in", "check", &serde_json::to_string(&source.work)?]).await?;
+        let checked = check_on(self.paths, &to, &source.work).await?;
         self.say(format!("{to} can take it: it has {}, a Claude login and enough disk", source.work.project));
         if checked.fork {
             self.say(format!("{to} has another Claude account: there it is a copy with a new id"));
@@ -617,7 +840,7 @@ impl Worker<'_> {
         }
         let source = self.wait_for_the_turn(&from, &session, id, source).await?;
 
-        end_session(&session).with_context(|| format!("{session} was not ended; it stays on {from}"))?;
+        end_session(&self.env, &session).await.with_context(|| format!("{session} was not ended; it stays on {from}"))?;
         self.say(format!("{session} stopped on {from}"));
         let moved = self.send(&source, id, &to).await;
         let _ = std::fs::remove_dir_all(self.outbox(id));
@@ -679,10 +902,11 @@ impl Worker<'_> {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // Now nothing here writes to the worktree or the transcript.
-        let work = Work { flags: source.work.flags.clone(), ..gather(&source.work.from, &source.work.session, id, &source.live)? };
-        let _: Checked = etd_on(self.paths, to, &["move-in", "check", &serde_json::to_string(&work)?]).await?;
+        let gathered = gather(&self.env, &source.work.from, &source.work.session, id, &source.live).await?;
+        let work = Work { flags: source.work.flags.clone(), ..gathered };
+        check_on(self.paths, to, &work).await?;
         let dir = self.outbox(id).join(format!("move-{id}"));
-        pack(&work, &source.live.transcript, &dir)?;
+        pack(&self.env, &work, &source.live.transcript, &dir).await?;
         let there = send_folder(self.paths, &dir, to).await?;
         self.say(format!("sent to {to}"));
         let taken: Taken = etd_on(self.paths, to, &["move-in", "take", id, &there]).await?;
@@ -723,7 +947,7 @@ impl Worker<'_> {
             Ok(_) => String::new(),
             Err(e) => format!("; what was made on {to} may still be there ({e:#})"),
         };
-        Some(match start_session(&self.env, session, &command) {
+        Some(match start_session(&self.env, session, &command).await {
             Ok(()) => why.context(format!("not moved; {session} runs on {from} again{undone}")),
             Err(e) => {
                 why.context(format!("not moved, and {session} did not start on {from} again ({e:#}). Start it with: {command}{undone}"))
@@ -827,7 +1051,7 @@ async fn start(paths: &Paths, session: &str, to: &str) -> anyhow::Result<Progres
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     let id = data_encoding::HEXLOWER.encode(&bytes);
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = std::process::Command::new(std::env::current_exe()?);
     command.args(["move-out", session, to, &id]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy();
@@ -913,21 +1137,30 @@ fn repo_of(env: &Env, work: &Work) -> anyhow::Result<PathBuf> {
     Ok(repo)
 }
 
+/// The first of `commits` that `repo` does not have.
+async fn missing<'a>(env: &Env, repo: &Path, commits: &'a [String]) -> Option<&'a String> {
+    for commit in commits {
+        if git(env, repo, ["cat-file", "-e", &format!("{commit}^{{commit}}")]).await.is_err() {
+            return Some(commit);
+        }
+    }
+    None
+}
+
 /// Step 1: may the session come here? Fetches from origin if commits are
 /// missing; changes nothing else. `arrived`: the folder of the move is here.
 async fn check(env: &Env, work: &Work, arrived: bool) -> anyhow::Result<Checked> {
     ensure!(session_ok(&work.session), "{}: not a session name", work.session);
     ensure!(et_proto::logbook::valid_session_id(&work.claude_session), "{}: not a Claude session", work.claude_session);
     let repo = repo_of(env, work)?;
-    let missing = || work.base.iter().find(|c| git(&repo, &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_err());
-    if missing().is_some() {
-        let fetched = git(&repo, &["fetch", "--quiet", "origin"]);
-        if let Some(commit) = missing() {
+    if missing(env, &repo, &work.base).await.is_some() {
+        let fetched = git(env, &repo, ["fetch", "--quiet", "origin"]).await;
+        if let Some(commit) = missing(env, &repo, &work.base).await {
             let why = fetched.err().map(|e| format!(" ({e:#})")).unwrap_or_default();
             bail!("~/{} there does not have commit {}, also not from origin{why}", work.project, commit.get(..9).unwrap_or(commit));
         }
     }
-    let org = login()?.context("Claude Code there is not logged in (`claude auth login`)")?;
+    let org = login(env).await?.context("Claude Code there is not logged in (`claude auth login`)")?;
     let (_, free) = et_proto::files::disk(&repo)?;
     // Three times: etd's store, the folder that arrives, the worktree. After
     // it arrived, the first two are on the disk.
@@ -957,8 +1190,9 @@ async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Resu
     let file = taken_file(paths, id)?;
 
     if work.bundle {
-        let bundle = folder.join("commits.bundle").display().to_string();
-        git(&repo, &["fetch", "--quiet", "--no-tags", &bundle, &format!("+HEAD:refs/etd-move/{id}")])?;
+        let (bundle, to) = (folder.join("commits.bundle"), format!("+HEAD:refs/etd-move/{id}"));
+        let words = ["fetch", "--quiet", "--no-tags"].map(OsStr::new).into_iter().chain([bundle.as_os_str(), OsStr::new(&to)]);
+        git(env, &repo, words).await?;
     }
     let name = format!("{}-{}", work.project, work.session);
     let dir = std::iter::once(name.clone())
@@ -967,22 +1201,26 @@ async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Resu
         .find(|d| std::fs::symlink_metadata(d).is_err())
         .context("no free folder name")?;
     let mut taken = Taken { work, repo, dir, fork, ..Default::default() };
-    let (branch, note) = plan_branch(&taken.repo, &taken.work)?;
+    let (branch, note) = plan_branch(env, &taken.repo, &taken.work).await?;
     taken.notes.extend(note);
     taken.branch = branch;
     config::write_json(&file, &taken)?;
-    add_worktree(&taken)?;
+    add_worktree(env, &taken).await?;
 
     let (work, dir) = (taken.work.clone(), taken.dir.clone());
     for (patch, more) in [("staged.patch", &["--index"][..]), ("unstaged.patch", &[])] {
         let patch = folder.join(patch);
         if std::fs::metadata(&patch)?.len() > 0 {
-            git(&dir, &[&["apply", "--binary", "--whitespace=nowarn"], more, &[&patch.display().to_string()]].concat())?;
+            let words = ["apply", "--binary", "--whitespace=nowarn"].iter().chain(more).map(OsStr::new).chain([patch.as_os_str()]);
+            git(env, &dir, words).await?;
         }
     }
     let new = folder.join("new.tar");
     if new.exists() {
-        tar(&dir, &["-xf", &new.display().to_string()])?;
+        run_tar(tar(env, &dir).arg("-xf").arg(&new), COMMAND).await?;
+    }
+    if dir.join(".gitmodules").exists() {
+        taken.notes.push(format!("its submodules are not checked out there: git -C {} submodule update --init", dir.display()));
     }
     let cwd = dir.join(&work.inside);
     std::fs::create_dir_all(&cwd)?;
@@ -991,6 +1229,7 @@ async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Resu
     let projects = claude_dir(env)?.join("projects");
     let name = format!("{}.jsonl", work.claude_session);
     taken.transcript = projects.join(project_folder(&cwd.canonicalize()?)).join(&name);
+    taken.others = conversations(&taken.transcript);
     // An older copy (it was here before) must not be found instead.
     for old in std::fs::read_dir(&projects).into_iter().flatten().flatten().map(|d| d.path().join(&name)).filter(|p| p.is_file()) {
         let now = old.with_extension(format!("jsonl.before-{id}"));
@@ -999,8 +1238,8 @@ async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Resu
         std::fs::rename(&old, &now)?;
     }
     config::write_json(&file, &taken)?;
-    put_conversation(&folder, &work, &dir, &taken.transcript)?;
-    if let Some(config) = board::claude_config() {
+    put_conversation(env, &folder, &work, &dir, &taken.transcript).await?;
+    if let Some(config) = board::claude_config(env) {
         board::trust(&config, &cwd.canonicalize()?);
     }
     if in_downloads {
@@ -1024,13 +1263,14 @@ fn arrived(paths: &Paths, env: &Env, folder: &Path) -> anyhow::Result<(PathBuf, 
 /// Writes the conversation in `folder` to `transcript`, with what was beside
 /// it, for claude in the worktree `dir`. For this user only: a conversation
 /// can hold secrets.
-fn put_conversation(folder: &Path, work: &Work, dir: &Path, transcript: &Path) -> anyhow::Result<()> {
+async fn put_conversation(env: &Env, folder: &Path, work: &Work, dir: &Path, transcript: &Path) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(folder.join("transcript.jsonl"))?;
-    let text = relocate(&text, &work.root, dir)?;
+    let roots: Vec<&Path> = std::iter::once(&work.root).chain(&work.aliases).map(PathBuf::as_path).collect();
+    let text = relocate(&text, &roots, dir)?;
     private::write(transcript, text.as_bytes())?;
     let results = folder.join("beside.tar");
     if results.exists() {
-        untar_private(transcript.parent().context("no folder")?, &results)?;
+        untar_private(env, transcript.parent().context("no folder")?, &results).await?;
     }
     Ok(())
 }
@@ -1040,36 +1280,37 @@ type Branch = Option<(String, Option<String>)>;
 /// How the worktree gets the branch: a new one, or the one there moved
 /// forward. `None` with a note: a detached HEAD, because the branch there is
 /// checked out or has other commits.
-fn plan_branch(repo: &Path, work: &Work) -> anyhow::Result<(Branch, Option<String>)> {
+async fn plan_branch(env: &Env, repo: &Path, work: &Work) -> anyhow::Result<(Branch, Option<String>)> {
     let branch = &work.branch;
     if branch.is_empty() {
         return Ok((None, None));
     }
     let full = format!("refs/heads/{branch}");
-    let Ok(old) = git_text(repo, &["rev-parse", "--verify", "--quiet", &full]) else {
+    let Ok(old) = git_text(env, repo, ["rev-parse", "--verify", "--quiet", &full]).await else {
         return Ok((Some((branch.clone(), None)), None));
     };
     let detached = |why: &str| Ok((None, Some(format!("{branch} {why} there, so the worktree has its commits with no branch"))));
     let used = format!("branch {full}");
-    if git_text(repo, &["worktree", "list", "--porcelain"])?.lines().any(|l| l == used) {
+    if git_text(env, repo, ["worktree", "list", "--porcelain"]).await?.lines().any(|l| l == used) {
         return detached("is checked out in another folder");
     }
-    if git(repo, &["merge-base", "--is-ancestor", &old, &work.tip]).is_err() {
+    if git(env, repo, ["merge-base", "--is-ancestor", &old, &work.tip]).await.is_err() {
         return detached("has other commits");
     }
     Ok((Some((branch.clone(), Some(old))), None))
 }
 
-fn add_worktree(taken: &Taken) -> anyhow::Result<()> {
-    let (repo, tip) = (&taken.repo, &taken.work.tip);
-    let dir = taken.dir.display().to_string();
+async fn add_worktree(env: &Env, taken: &Taken) -> anyhow::Result<()> {
+    let (repo, tip) = (&taken.repo, OsStr::new(&taken.work.tip));
+    let (add, dir) = (["worktree", "add", "--quiet"].map(OsStr::new), taken.dir.as_os_str());
     let Some((branch, old)) = &taken.branch else {
-        return git(repo, &["worktree", "add", "--quiet", "--detach", &dir, tip]).map(drop);
+        return git(env, repo, add.into_iter().chain([OsStr::new("--detach"), dir, tip])).await.map(drop);
     };
     let how = if old.is_some() { "-B" } else { "-b" };
-    git(repo, &["worktree", "add", "--quiet", "--no-track", how, branch, &dir, tip])?;
-    if old.is_none() && git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).is_ok() {
-        git(repo, &["branch", "--quiet", &format!("--set-upstream-to=origin/{branch}"), branch])?;
+    git(env, repo, add.into_iter().chain(["--no-track", how, branch].map(OsStr::new)).chain([dir, tip])).await?;
+    let theirs = format!("refs/remotes/origin/{branch}");
+    if old.is_none() && git(env, repo, ["rev-parse", "--verify", "--quiet", &theirs]).await.is_ok() {
+        git(env, repo, ["branch", "--quiet", &format!("--set-upstream-to=origin/{branch}"), branch]).await?;
     }
     Ok(())
 }
@@ -1095,13 +1336,12 @@ fn prompt(taken: &Taken, here: &str) -> String {
 
 /// Another account's conversation: a copy of it for the account here, with the
 /// first prompt answered. Returns the copy's id.
-async fn copy_here(work: &Work, cwd: &Path, words: &str) -> anyhow::Result<String> {
-    let mut claude = tokio::process::Command::new("claude");
+async fn copy_here(env: &Env, work: &Work, cwd: &Path, words: &str) -> anyhow::Result<String> {
+    let mut claude = command(env, "claude");
     claude.args(["-p", "--resume", &work.claude_session, "--fork-session", "--output-format", "json"]).args(&work.flags).arg(words);
     // Its hooks tell the Board about the session it will run in.
-    claude.env("MM_SESSION", &work.session).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
-    let out =
-        tokio::time::timeout(COPY, claude.output()).await.with_context(|| format!("claude made no copy in {} s", COPY.as_secs()))??;
+    claude.env("MM_SESSION", &work.session).current_dir(cwd);
+    let out = run(&mut claude, "claude, to make a copy,", COPY).await?;
     let text = String::from_utf8_lossy(&out.stdout);
     let json: serde_json::Value = text.lines().rfind(|l| l.starts_with('{')).and_then(|l| serde_json::from_str(l).ok()).unwrap_or_default();
     let field = |name: &str| json.get(name).and_then(|v| v.as_str()).unwrap_or_default();
@@ -1132,7 +1372,12 @@ async fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
     };
     let words = prompt(&taken, &here);
     let (cwd, flags) = (taken.dir.join(&taken.work.inside), &taken.work.flags);
-    let copy = if taken.fork { Some(copy_here(&taken.work, &cwd, &words).await?) } else { None };
+    let copy = match taken.fork {
+        // Stopped half way, it does not say what it made, and `undo` may
+        // have been here already.
+        true => Some(copy_here(env, &taken.work, &cwd, &words).await.inspect_err(|_| remove_copies(&taken))?),
+        false => None,
+    };
 
     // Held until the session is there: `end` comes before it, or ends it.
     let (_lock, mut now) = going_on(paths, id).inspect_err(|_| {
@@ -1147,12 +1392,37 @@ async fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
     };
     now.copy = copy;
     config::write_json(&file, &now)?;
-    start_session(env, &now.work.session, &command)
+    start_session(env, &now.work.session, &command).await
 }
 
 /// Removes the conversation `copy`, made from `transcript`.
 fn remove_copy(transcript: &Path, copy: &str) {
     let _ = std::fs::remove_file(transcript.with_file_name(format!("{copy}.jsonl")));
+}
+
+/// The names of the conversations in the folder of `transcript`.
+fn conversations(transcript: &Path) -> BTreeSet<String> {
+    let files = transcript.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
+    files.map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jsonl")).collect()
+}
+
+/// In a transcript: this move's first prompt.
+fn marker(id: &str) -> String {
+    format!("(etd move {id})")
+}
+
+/// Removes the copies of the move's conversation that were made here, also
+/// one whose id claude did not get to say: new here, with this move's prompt.
+fn remove_copies(taken: &Taken) {
+    let marker = marker(&taken.work.id);
+    for name in conversations(&taken.transcript).difference(&taken.others) {
+        let file = taken.transcript.with_file_name(name);
+        let ours = || std::fs::read(&file).is_ok_and(|text| String::from_utf8_lossy(&text).contains(&marker));
+        if file != taken.transcript && ours() {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_dir_all(file.with_extension(""));
+        }
+    }
 }
 
 /// Step 3c: claude answered in the new session. Waits up to 20 s for it.
@@ -1162,8 +1432,7 @@ async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
     if taken.runs {
         return Ok(true);
     }
-    let marker = format!("(etd move {id})");
-    let (mut said, mut dialog) = (None, 0);
+    let (mut answers, mut dialog) = (Answers::new(marker(id)), 0);
     let expected = taken.copy.as_ref().unwrap_or(&taken.work.claude_session);
     for _ in 0..20 {
         let live = claude_in(env, &taken.work.session).await.context("claude ended at once there")?;
@@ -1173,26 +1442,23 @@ async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
             ensure!(dialog < DIALOG, "claude there asks something before it goes on");
             // A copy has its answer already: it runs when it is at its prompt.
             let ready = live.session_id == *expected && (taken.copy.is_none() || state == "idle");
-            match answer_after(&std::fs::read_to_string(&live.transcript)?, &marker) {
-                Some(Ok(())) if ready => {
-                    // `end` may have been here since: then it does not run.
-                    let (_lock, mut taken) = going_on(paths, id)?;
-                    // It runs: the move is over here.
-                    if taken.work.bundle {
-                        let _ = git(&taken.repo, &["update-ref", "-d", &format!("refs/etd-move/{id}")]);
-                    }
-                    // Kept until the source knows (`done`).
-                    taken.runs = true;
-                    config::write_json(&taken_file(paths, id)?, &taken)?;
-                    return Ok(true);
+            let said = answers.look(&live.transcript)?;
+            if ready && matches!(said, Some(Ok(()))) {
+                // `end` may have been here since: then it does not run.
+                let (_lock, mut taken) = going_on(paths, id)?;
+                // It runs: the move is over here.
+                if taken.work.bundle {
+                    let _ = git(env, &taken.repo, ["update-ref", "-d", &format!("refs/etd-move/{id}")]).await;
                 }
-                Some(Err(e)) => said = Some(e),
-                _ => {}
+                // Kept until the source knows (`done`).
+                taken.runs = true;
+                config::write_json(&taken_file(paths, id)?, &taken)?;
+                return Ok(true);
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    if let Some(e) = said {
+    if let Some(Err(e)) = answers.said {
         bail!("claude there said: {e}");
     }
     Ok(false)
@@ -1209,77 +1475,111 @@ fn done(paths: &Paths, id: &str) -> anyhow::Result<()> {
 /// Step 4: ends the session here, unless claude answered in it: then true,
 /// and it goes on. After false nothing starts here, also not from a `start`
 /// that still runs.
-fn end(paths: &Paths, id: &str) -> anyhow::Result<bool> {
+async fn end(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
     let Some((_lock, mut taken)) = locked(paths, id)? else { return Ok(false) };
     if !taken.runs {
-        cancel(paths, &mut taken)?;
+        cancel(paths, env, &mut taken).await?;
     }
     Ok(taken.runs)
 }
 
 /// Nothing starts here any more, and what started ends. By who holds the lock.
-fn cancel(paths: &Paths, taken: &mut Taken) -> anyhow::Result<()> {
+async fn cancel(paths: &Paths, env: &Env, taken: &mut Taken) -> anyhow::Result<()> {
     let file = taken_file(paths, &taken.work.id)?;
     taken.cancelled = true;
     config::write_json(&file, taken)?;
     if taken.started {
-        end_session(&taken.work.session)?;
+        end_session(env, &taken.work.session).await?;
         taken.started = false;
         config::write_json(&file, taken)?;
     }
     Ok(())
 }
 
+/// What arrived for the move `id` in `folder`: `move-<id>`, or `move-<id> (2)`
+/// when it was sent again (`files::claim`).
+fn arrivals(folder: &Path, id: &str) -> Vec<PathBuf> {
+    let name = format!("move-{id}");
+    let ours = |n: &str| n.strip_prefix(&name).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("));
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.filter(|e| e.file_name().to_str().is_some_and(ours)).map(|e| e.path()).filter(|p| p.is_dir()).collect()
+}
+
 /// Step 4: removes what this move made here, and nothing else. All of it is
 /// still on the source.
-fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
+async fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
     // Waits for a `take` that still runs.
     let _lock = lock(paths, id)?;
-    // The folder that arrived, if `take` did not get to its end.
-    let arrived = dir(paths).join(format!("move-{id}"));
-    if arrived.is_dir() {
-        std::fs::remove_dir_all(&arrived)?;
+    // What cannot be removed keeps nothing else from being put back. Then the
+    // state stays, for another `undo`.
+    let mut failed: Vec<anyhow::Error> = Vec::new();
+    // What arrived, if `take` did not get to its end.
+    for folder in arrivals(&dir(paths), id) {
+        failed.extend(std::fs::remove_dir_all(&folder).with_context(|| format!("remove {}", folder.display())).err());
     }
     // From an older etd (`arrived`).
-    let downloads = files::downloads(env)?;
-    let arrived = downloads.join(format!("move-{id}"));
-    if arrived.is_dir() {
-        files::unshare(paths, &downloads, &arrived.display().to_string())?;
+    if let Ok(downloads) = files::downloads(env) {
+        for folder in arrivals(&downloads, id) {
+            failed.extend(files::unshare(paths, &downloads, &folder.display().to_string()).err());
+        }
     }
-    let Some(mut taken) = config::read_json::<Taken>(&taken_file(paths, id)?)? else { return forget(paths, id) };
-    if taken.runs {
-        return Ok(()); // an older source's: the session is in use
+    if let Some(mut taken) = config::read_json::<Taken>(&taken_file(paths, id)?)? {
+        if taken.runs {
+            return Ok(()); // an older source's: the session is in use
+        }
+        cancel(paths, env, &mut taken).await?;
+        failed.extend(remove_worktree(env, &taken).await.err());
+        failed.extend(put_conversations_back(&taken).err());
     }
-    cancel(paths, &mut taken)?;
+    if !failed.is_empty() {
+        bail!("{}", failed.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; "));
+    }
+    forget(paths, id)
+}
+
+/// Removes the worktree and the commits of `taken`, and puts its branch back.
+async fn remove_worktree(env: &Env, taken: &Taken) -> anyhow::Result<()> {
+    let repo = &taken.repo;
+    let words = ["worktree", "remove", "--force"].map(OsStr::new).into_iter().chain([taken.dir.as_os_str()]);
+    let removed = git(env, repo, words).await;
+    // Also for a folder that is gone: git may still count it as a worktree.
     if taken.dir.join(".git").exists() {
-        git(&taken.repo, &["worktree", "remove", "--force", &taken.dir.display().to_string()])?;
+        removed?;
     }
     if let Some((branch, old)) = &taken.branch {
         let full = format!("refs/heads/{branch}");
         // Only while it is where this move put it.
-        if git_text(&taken.repo, &["rev-parse", "--verify", "--quiet", &full]).is_ok_and(|at| at == taken.work.tip) {
+        if git_text(env, repo, ["rev-parse", "--verify", "--quiet", &full]).await.is_ok_and(|at| at == taken.work.tip) {
             match old {
-                Some(old) => git(&taken.repo, &["update-ref", &full, old, &taken.work.tip])?,
-                None => git(&taken.repo, &["branch", "--quiet", "-D", branch])?,
+                Some(old) => git(env, repo, ["update-ref", &full, old, &taken.work.tip]).await?,
+                None => git(env, repo, ["branch", "--quiet", "-D", branch]).await?,
             };
         }
     }
     if taken.work.bundle {
-        let _ = git(&taken.repo, &["update-ref", "-d", &format!("refs/etd-move/{id}")]);
+        let _ = git(env, repo, ["update-ref", "-d", &format!("refs/etd-move/{}", taken.work.id)]).await;
     }
+    Ok(())
+}
+
+/// Removes the conversation that came with `taken`, and gives older copies
+/// their names again.
+fn put_conversations_back(taken: &Taken) -> anyhow::Result<()> {
     if !taken.transcript.as_os_str().is_empty() {
         let _ = std::fs::remove_file(&taken.transcript);
         let _ = std::fs::remove_dir_all(taken.transcript.with_extension(""));
         if let Some(copy) = &taken.copy {
             remove_copy(&taken.transcript, copy);
         }
+        remove_copies(taken);
     }
+    let mut result = Ok(());
     for (now, before) in &taken.renamed {
         if now.is_file() && !before.exists() {
-            std::fs::rename(now, before)?;
+            result = result.and(std::fs::rename(now, before).with_context(|| format!("put {} back", before.display())));
         }
     }
-    forget(paths, id)
+    result
 }
 
 // ---- the commands ----
@@ -1287,23 +1587,39 @@ fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
 /// `etd move-in <step> …`, run by the source (see the module comment).
 /// Prints JSON.
 pub async fn cli_in(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
+    tokio::spawn(async {
+        if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            term.recv().await;
+            stopping().send_replace(true);
+        }
+    });
     let env = env();
+    let line = tokio::select! {
+        line = step(paths, &env, args) => line?,
+        // Its command had the time to end.
+        () = async { stopped().await; tokio::time::sleep(GRACE * 3 / 2).await } => bail!("stopped"),
+    };
+    println!("{line}");
+    Ok(())
+}
+
+async fn step(paths: &Paths, env: &Env, args: &[&str]) -> anyhow::Result<String> {
     let runs = |runs| serde_json::to_string(&Running { runs });
-    let line = match args {
-        ["check", work] => serde_json::to_string(&check(&env, &serde_json::from_str(work)?, false).await?)?,
-        ["take", id, folder] => serde_json::to_string(&take(paths, &env, id, Path::new(folder)).await?)?,
+    Ok(match args {
+        ["check", work] => serde_json::to_string(&check(env, &serde_json::from_str(work)?, false).await?)?,
+        ["take", id, folder] => serde_json::to_string(&take(paths, env, id, Path::new(folder)).await?)?,
         ["start", id] => {
-            start_here(paths, &env, id).await?;
+            start_here(paths, env, id).await?;
             runs(false)?
         }
-        ["running", id] => runs(running(paths, &env, id).await?)?,
-        ["end", id] => runs(end(paths, id)?)?,
+        ["running", id] => runs(running(paths, env, id).await?)?,
+        ["end", id] => runs(end(paths, env, id).await?)?,
         ["done", id] => {
             done(paths, id)?;
             runs(true)?
         }
         ["undo", id] => {
-            undo(paths, &env, id)?;
+            undo(paths, env, id).await?;
             runs(false)?
         }
         ["claim", session, task] => {
@@ -1311,9 +1627,7 @@ pub async fn cli_in(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
             runs(true)?
         }
         _ => bail!("{USAGE}"),
-    };
-    println!("{line}");
-    Ok(())
+    })
 }
 
 /// `etd move-out …`: the worker that `start` runs.
@@ -1324,6 +1638,10 @@ pub async fn cli_out(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
 
 /// `etd move …`.
 pub async fn cli(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
+    if matches!(args, [] | ["help" | "--help" | "-h"]) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let me = config::load_or_create_key(&paths.key())?.public();
     let own = board::own_name(paths, me)?;
     let split = |who: &str| match who.split_once('/') {
@@ -1333,6 +1651,8 @@ pub async fn cli(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
     match args {
         ["--status", who] => {
             let (machine, session) = split(who);
+            // It is the name of a file.
+            ensure!(session_ok(&session), "{session}: not a session name");
             println!("{}", serde_json::to_string(&status(paths, &own, &machine, &session).await?)?);
         }
         ["--start", who, to] => {
@@ -1349,7 +1669,7 @@ pub async fn cli(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
             }
             follow(paths, &own, &machine, &session).await?;
         }
-        _ => println!("{USAGE}"),
+        _ => bail!("{USAGE}"),
     }
     Ok(())
 }
@@ -1408,19 +1728,30 @@ mod tests {
         assert_eq!(all, words("--dangerously-skip-permissions --model claude-opus-5-6[1m] --permission-mode bypassPermissions"));
         assert_eq!(flags_elsewhere(&all), words("--model claude-opus-5-6[1m]"));
         assert_eq!(flags_elsewhere(&words("--permission-mode plan")), words("--permission-mode plan"));
+        // Board #270: an option that stays here does not hide the ones after it.
+        for before in
+            ["--verbose", "-c", "--ide --chrome", "--agent reviewer", "--settings=x.json", "--add-dir /a --verbose", "-r", "--new-one"]
+        {
+            assert_eq!(flags_of(&format!("claude {before} --model opus fix it")), words("--model opus"), "{before}");
+        }
+        // It can have a value of many words, or be followed by the prompt.
+        for before in ["--append-system-prompt You are", "--ide fix", "--name my fix", "--new-one fix"] {
+            assert_eq!(flags_of(&format!("claude {before} --dangerously-skip-permissions")), words(""), "{before}");
+        }
     }
 
     /// Board #243.
-    #[test]
-    fn a_move_is_private_and_no_file_name_is_an_option() {
+    #[tokio::test]
+    async fn a_move_is_private_and_no_file_name_is_an_option() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let (root, there) = (tmp.path().join("proj"), tmp.path().join("there"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&there).unwrap();
-        git(&root, &["init", "-q"]).unwrap();
+        let env = env();
+        git(&env, &root, ["init", "-q"]).await.unwrap();
         let commit = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "first"];
-        git(&root, &commit).unwrap();
+        git(&env, &root, commit).await.unwrap();
         let names = ["-v", "--checkpoint=1", "--checkpoint-action=exec=touch ran", "--to-command=touch ran", "a b"];
         for name in names {
             std::fs::write(root.join(name), name).unwrap();
@@ -1435,9 +1766,9 @@ mod tests {
 
         let work = Work { claude_session: id.into(), root: root.clone(), ..Default::default() };
         let out = tmp.path().join("out-1");
-        pack(&work, &transcript, &out.join("move-1")).unwrap();
+        pack(&env, &work, &transcript, &out.join("move-1")).await.unwrap();
         let folder = out.join("move-1");
-        tar(&there, &["-xf", &folder.join("new.tar").display().to_string()]).unwrap();
+        run_tar(tar(&env, &there).arg("-xf").arg(folder.join("new.tar")), COMMAND).await.unwrap();
         for name in names {
             assert_eq!(std::fs::read_to_string(there.join(name)).unwrap(), name);
         }
@@ -1445,7 +1776,7 @@ mod tests {
 
         let taken = tmp.path().join("projects/y").join(format!("{id}.jsonl"));
         std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
-        put_conversation(&folder, &work, &there, &taken).unwrap();
+        put_conversation(&env, &folder, &work, &there, &taken).await.unwrap();
         let beside = taken.with_extension("");
         for path in [&out, &folder, &taken, &beside, &beside.join("subagents"), &beside.join("subagents/a.jsonl")] {
             let mode = std::fs::metadata(path).unwrap().permissions().mode();
@@ -1453,45 +1784,346 @@ mod tests {
         }
     }
 
-    /// Board #262: origin gets the commits, or some of them, after `gather`.
-    #[test]
-    fn the_bundle_builds_on_what_the_target_was_asked_for() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (root, there) = (tmp.path().join("proj"), tmp.path().join("there"));
+    /// This environment, with a home of its own.
+    fn env_in(home: &Path) -> Env {
+        let mut env = env();
+        env.insert("HOME".into(), home.display().to_string());
+        env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
+        for (name, value) in [("NAME", "t"), ("EMAIL", "t@example.invalid")] {
+            env.insert(format!("GIT_AUTHOR_{name}"), value.into());
+            env.insert(format!("GIT_COMMITTER_{name}"), value.into());
+        }
+        env.remove("CLAUDE_CONFIG_DIR");
+        env
+    }
+
+    async fn commit(env: &Env, root: &Path, name: &str) -> String {
+        git(env, root, ["commit", "-q", "--allow-empty", "-m", name]).await.unwrap();
+        git_text(env, root, ["rev-parse", "HEAD"]).await.unwrap()
+    }
+
+    /// A repository `name` in `home` with one commit, and claude in it.
+    async fn repository(env: &Env, home: &Path, name: &str) -> (PathBuf, Live) {
+        let root = home.canonicalize().unwrap().join(name);
         std::fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "-q"]).unwrap();
-        let commit = |name: &str| {
-            let words = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", name];
-            git(&root, &words).unwrap();
-            git_text(&root, &["rev-parse", "HEAD"]).unwrap()
-        };
-        let transcript = tmp.path().join("t.jsonl");
+        git(env, &root, ["init", "-q", "-b", "main"]).await.unwrap();
+        commit(env, &root, "first").await;
+        let transcript = home.join(format!("projects-{name}/s.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{\"type\":\"session-owner\",\"organizationUuid\":\"o\"}\n").unwrap();
         let cwd = root.display().to_string();
-        let live = Live { agent: "claude", pid: 0, session_id: "s".into(), cwd: cwd.clone(), status: String::new(), transcript };
-        let gathered = || gather("alpha", "fix", "1", &live).unwrap();
-        let origin_has = |commit: &str| git(&root, &["update-ref", "refs/remotes/origin/main", commit]).unwrap();
+        (root, Live { agent: "claude", pid: 0, session_id: "s".into(), cwd, status: String::new(), transcript })
+    }
 
-        let first = commit("first");
+    /// Board #262: origin gets the commits, or some of them, after `gather`.
+    #[tokio::test]
+    async fn the_bundle_builds_on_what_the_target_was_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let (root, live) = repository(&env, tmp.path(), "proj").await;
+        let there = tmp.path().join("there");
+        let gathered = || async { gather(&env, "alpha", "fix", "1", &live).await.unwrap() };
+        let origin_has = async |commit: &str| {
+            git(&env, &root, ["update-ref", "refs/remotes/origin/main", commit]).await.unwrap();
+        };
+
+        let first = git_text(&env, &root, ["rev-parse", "HEAD"]).await.unwrap();
         // No origin and one commit: the target must have it, and nothing is sent.
-        let alone = gathered();
+        let alone = gathered().await;
         assert_eq!((alone.bundle, &alone.base), (false, &vec![first.clone()]));
-        origin_has(&first);
-        git(tmp.path(), &["clone", "-q", &cwd, &there.display().to_string()]).unwrap();
-        let (second, tip) = (commit("second"), commit("third"));
+        origin_has(&first).await;
+        git(&env, tmp.path(), [OsStr::new("clone"), OsStr::new("-q"), root.as_os_str(), there.as_os_str()]).await.unwrap();
+        let (second, tip) = (commit(&env, &root, "second").await, commit(&env, &root, "third").await);
         for (n, fetched) in [&second, &tip].into_iter().enumerate() {
-            origin_has(&first);
-            let work = gathered();
+            origin_has(&first).await;
+            let work = gathered().await;
             assert_eq!((work.bundle, &work.base), (true, &vec![first.clone()]));
-            origin_has(fetched);
+            origin_has(fetched).await;
             let out = tmp.path().join(format!("out-{n}"));
-            pack(&work, &live.transcript, &out).unwrap();
+            pack(&env, &work, &live.transcript, &out).await.unwrap();
             // The target has `base`, and no more.
             let to = tmp.path().join(format!("there-{n}"));
-            git(tmp.path(), &["clone", "-q", &there.display().to_string(), &to.display().to_string()]).unwrap();
-            git(&to, &["fetch", "-q", &out.join("commits.bundle").display().to_string(), "+HEAD:refs/etd-move/1"]).unwrap();
-            assert_eq!(git_text(&to, &["rev-parse", "refs/etd-move/1"]).unwrap(), tip);
+            git(&env, tmp.path(), [OsStr::new("clone"), OsStr::new("-q"), there.as_os_str(), to.as_os_str()]).await.unwrap();
+            let bundle = out.join("commits.bundle");
+            git(&env, &to, [OsStr::new("fetch"), OsStr::new("-q"), bundle.as_os_str(), OsStr::new("+HEAD:refs/etd-move/1")]).await.unwrap();
+            assert_eq!(git_text(&env, &to, ["rev-parse", "refs/etd-move/1"]).await.unwrap(), tip);
         }
+    }
+
+    /// Board #270: what a git hook sets names another repository, and hooks,
+    /// prompts and another language are not for etd. The user's ssh is.
+    #[tokio::test]
+    async fn git_works_in_its_folder_and_as_the_user_reaches_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = env_in(tmp.path());
+        let ((root, _), (other, _)) = (repository(&plain, tmp.path(), "proj").await, repository(&plain, tmp.path(), "other").await);
+        let mut env = plain.clone();
+        for (name, value) in [("GIT_DIR", other.join(".git")), ("GIT_WORK_TREE", other.clone()), ("GIT_INDEX_FILE", other.join("index"))] {
+            env.insert(name.into(), value.display().to_string());
+        }
+        let top = git_path(&env, &root, &["rev-parse", "--show-toplevel"]).await.unwrap();
+        assert_eq!(top, root);
+
+        let ran = tmp.path().join("ran");
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        crate::testing::script(&root.join(".git/hooks"), "post-commit", &format!("touch '{}'", ran.display()));
+        commit(&env, &root, "second").await;
+        assert!(!ran.exists(), "a hook ran");
+
+        // The user's way to origin, from the environment and from git's config.
+        let ssh = tmp.path().join("my-ssh");
+        crate::testing::script(tmp.path(), "my-ssh", "echo \"mine: $LC_ALL $GIT_ASKPASS\" >&2; exit 1");
+        git(&env, &root, ["remote", "add", "origin", "ssh://git@example.invalid/x"]).await.unwrap();
+        let mut mine = env.clone();
+        mine.insert("GIT_SSH_COMMAND".into(), ssh.display().to_string());
+        let e = git(&mine, &root, ["fetch", "origin"]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("mine: C false"), "{e:#}");
+        env.remove("GIT_SSH_COMMAND");
+        git(&env, &root, ["config", "core.sshCommand", ssh.to_str().unwrap()]).await.unwrap();
+        let e = git(&env, &root, ["fetch", "origin"]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("mine: C false"), "{e:#}");
+    }
+
+    /// Board #270: git that waits for good is stopped, with what it started.
+    #[tokio::test]
+    async fn git_that_does_not_end_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let (root, _) = repository(&env, tmp.path(), "proj").await;
+        let pid = tmp.path().join("pid");
+        let alias = format!("alias.wait=!sleep 60 & echo $! > '{}'; wait", pid.display());
+        let begun = std::time::Instant::now();
+        let e = git_within(&env, &root, ["-c", &alias, "wait"], Duration::from_secs(1)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("took more than 1 s"), "{e:#}");
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        let pid = crate::group::testing::pid_in(&pid).await;
+        assert!(crate::group::testing::ends(pid).await, "sleep {pid} still runs");
+    }
+
+    /// Board #270: before the session is stopped, a move says what would not
+    /// come along.
+    #[tokio::test]
+    async fn a_dirty_submodule_does_not_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let ((root, live), (lib, _)) = (repository(&env, tmp.path(), "proj").await, repository(&env, tmp.path(), "lib").await);
+        let add = [&["-c", "protocol.file.allow=always", "submodule", "--quiet", "add"][..], &[lib.to_str().unwrap(), "the lib"]].concat();
+        git(&env, &root, add).await.unwrap();
+        commit(&env, &root, "with lib").await;
+        let gathered = || gather(&env, "alpha", "fix", "1", &live);
+        gathered().await.expect("a clean submodule");
+
+        let sub = root.join("the lib");
+        let dirty = |e: anyhow::Error| format!("{e:#}").contains("the submodule the lib in ");
+        std::fs::write(sub.join("new"), "").unwrap();
+        assert!(gathered().await.is_err_and(dirty), "a new file");
+        std::fs::remove_file(sub.join("new")).unwrap();
+        commit(&env, &sub, "second").await;
+        assert!(gathered().await.is_err_and(dirty), "a commit that the repository does not name");
+        git(&env, &root, ["commit", "-qam", "lib: second"]).await.unwrap();
+        gathered().await.expect("clean again");
+    }
+
+    /// Board #270: the commits in a shallow clone may build on ones that
+    /// nobody has here.
+    #[tokio::test]
+    async fn a_shallow_clone_sends_no_commit_without_its_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let (full, _) = repository(&env, tmp.path(), "full").await;
+        commit(&env, &full, "second").await;
+        let (root, live) = repository(&env, tmp.path(), "proj").await;
+        std::fs::remove_dir_all(&root).unwrap();
+        let url = format!("file://{}", full.display());
+        git(&env, tmp.path(), ["clone", "-q", "--depth", "1", &url, root.to_str().unwrap()]).await.unwrap();
+        commit(&env, &root, "mine").await;
+        let gathered = || gather(&env, "alpha", "fix", "1", &live);
+        let work = gathered().await.unwrap();
+        assert!(work.bundle && work.base.len() == 1, "origin has what it builds on");
+        // origin's branch is another line now, of which this has a part.
+        let (cut, tree) = (git_text(&env, &root, ["rev-parse", "HEAD^"]).await.unwrap(), "HEAD^{tree}");
+        let old = git_text(&env, &root, ["commit-tree", "-m", "old", tree]).await.unwrap();
+        let merged = git_text(&env, &root, ["commit-tree", "-m", "merge", "-p", "HEAD", "-p", &old, tree]).await.unwrap();
+        git(&env, &root, ["reset", "-q", "--hard", &merged]).await.unwrap();
+        git(&env, &root, ["update-ref", "refs/remotes/origin/main", &old]).await.unwrap();
+        git(&env, &root, ["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]).await.unwrap();
+        let e = gathered().await.map(|w| w.base).unwrap_err();
+        assert!(format!("{e:#}").contains("shallow clone") && format!("{e:#}").contains(&cut[..9]), "{e:#}");
+    }
+
+    /// Board #270: all that is sent, and the target's disk must hold.
+    #[tokio::test]
+    async fn the_size_counts_the_bundle_and_the_files_beside_the_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let (root, live) = repository(&env, tmp.path(), "proj").await;
+        let size = async || gather(&env, "alpha", "fix", "1", &live).await.unwrap().size;
+        let before = size().await;
+        let beside = live.transcript.with_extension("").join("subagents");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(beside.join("a.jsonl"), vec![b'x'; 50_000]).unwrap();
+        assert_eq!(size().await, before + 50_000);
+
+        // A file that a later commit removed is in the bundle all the same.
+        let noise: Vec<u8> = (0..100_000u32).flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes()).collect();
+        std::fs::write(root.join("noise"), &noise).unwrap();
+        git(&env, &root, ["add", "."]).await.unwrap();
+        commit(&env, &root, "noise").await;
+        git(&env, &root, ["rm", "-q", "noise"]).await.unwrap();
+        commit(&env, &root, "no noise").await;
+        assert!(size().await > before + 50_000 + 100_000, "{} {before}", size().await);
+    }
+
+    /// Board #270: a merge of many branches names one commit, not each.
+    #[tokio::test]
+    async fn the_target_is_asked_for_the_newest_commits_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let (root, live) = repository(&env, tmp.path(), "proj").await;
+        let mut theirs = Vec::new();
+        for n in 0..4 {
+            // My commit on each of origin's commits, all merged into mine.
+            theirs.push(git_text(&env, &root, ["rev-parse", "HEAD"]).await.unwrap());
+            git(&env, &root, ["checkout", "-q", "-b", &format!("mine-{n}")]).await.unwrap();
+            commit(&env, &root, &format!("mine {n}")).await;
+            git(&env, &root, ["checkout", "-q", "main"]).await.unwrap();
+            commit(&env, &root, &format!("theirs {n}")).await;
+        }
+        git(&env, &root, ["update-ref", "refs/remotes/origin/main", "main"]).await.unwrap();
+        git(&env, &root, ["checkout", "-q", "mine-3"]).await.unwrap();
+        git(&env, &root, ["merge", "-q", "--no-edit", "mine-0", "mine-1", "mine-2"]).await.unwrap();
+        let work = gather(&env, "alpha", "fix", "1", &live).await.unwrap();
+        assert_eq!((work.bundle, &work.base), (true, &vec![theirs[3].clone()]));
+        let out = tmp.path().join("out");
+        pack(&env, &work, &live.transcript, &out).await.unwrap();
+        let there = tmp.path().join("there");
+        git(&env, tmp.path(), ["clone", "-q", "-b", "main", root.to_str().unwrap(), there.to_str().unwrap()]).await.unwrap();
+        git(&env, &there, ["bundle", "verify", out.join("commits.bundle").to_str().unwrap()]).await.unwrap();
+    }
+
+    /// Board #270: claude in a folder that a symlink leads to.
+    #[tokio::test]
+    async fn a_symlinked_folder_moves_as_its_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let (root, mut live) = repository(&env, tmp.path(), "proj").await;
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        live.cwd = link.join("crates").display().to_string();
+        let line = |cwd: &Path| format!("{{\"type\":\"user\",\"cwd\":\"{}\"}}\n", cwd.display());
+        let text = [&link, &link.join("crates/a"), &root, &tmp.path().join("elsewhere")].map(|p| line(p)).concat();
+        std::fs::write(&live.transcript, &text).unwrap();
+        // The account is in no line: nobody is asked for it.
+        let env = Env::from([("PATH".to_string(), env["PATH"].clone()), ("HOME".into(), env["HOME"].clone())]);
+        let work = gather(&env, "alpha", "fix", "1", &live).await.unwrap();
+        assert_eq!((work.root.as_path(), work.inside.as_path()), (root.as_path(), Path::new("crates")));
+        assert_eq!(work.aliases, [link.as_path()]);
+        let roots: Vec<&Path> = [&work.root].into_iter().chain(&work.aliases).map(PathBuf::as_path).collect();
+        let want = [Path::new("/b/x"), Path::new("/b/x/crates/a"), Path::new("/b/x"), &tmp.path().join("elsewhere")].map(line).concat();
+        assert_eq!(relocate(&text, &roots, Path::new("/b/x")).unwrap(), want);
+    }
+
+    /// Board #270: one part that cannot be removed keeps no conversation from
+    /// its owner, and the state stays for another `undo`.
+    #[tokio::test]
+    async fn undo_restores_the_conversations_when_the_worktree_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        let paths = Paths::at(tmp.path().join("etd"));
+        let (repo, _) = repository(&env, tmp.path(), "proj").await;
+        let tree = repo.with_file_name("proj-fix");
+        let tip = git_text(&env, &repo, ["rev-parse", "HEAD"]).await.unwrap();
+        let folder = tmp.path().join("projects/x");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (transcript, renamed) = (folder.join("s.jsonl"), folder.join("s.jsonl.before-a1"));
+        let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).unwrap();
+        write("other.jsonl", "(etd move a1)");
+        let taken = Taken {
+            work: Work { id: "a1".into(), tip, ..Default::default() },
+            repo: repo.clone(),
+            dir: tree.clone(),
+            transcript: transcript.clone(),
+            others: conversations(&transcript),
+            branch: Some(("feature".into(), None)),
+            renamed: vec![(renamed.clone(), transcript.clone())],
+            ..Default::default()
+        };
+        add_worktree(&env, &taken).await.unwrap();
+        git(&env, &repo, ["worktree", "lock", tree.to_str().unwrap()]).await.unwrap();
+        write("s.jsonl", "arrived");
+        write("s.jsonl.before-a1", "from before");
+        // claude was stopped before it said the id of the copy.
+        write("half.jsonl", "{\"type\":\"user\",\"message\":\"moved (etd move a1).\"}\n");
+        write("new.jsonl", "of another session");
+        config::write_json(&taken_file(&paths, "a1").unwrap(), &taken).unwrap();
+        // The folder came twice.
+        for name in ["move-a1", "move-a1 (2)", "move-a12", "out-a1"] {
+            std::fs::create_dir_all(dir(&paths).join(name)).unwrap();
+        }
+
+        let e = undo(&paths, &env, "a1").await.unwrap_err();
+        assert!(format!("{e:#}").contains("locked"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&transcript).unwrap(), "from before");
+        assert_eq!(conversations(&transcript).into_iter().collect::<Vec<_>>(), ["new.jsonl", "other.jsonl", "s.jsonl"]);
+        assert!(!renamed.exists() && tree.exists());
+        let mut left: Vec<_> = std::fs::read_dir(dir(&paths)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["in-a1.json", "in-a1.lock", "move-a12", "out-a1"]);
+
+        // Unlocked, and the folder is gone: git forgets it, with its branch.
+        git(&env, &repo, ["worktree", "unlock", tree.to_str().unwrap()]).await.unwrap();
+        std::fs::remove_dir_all(&tree).unwrap();
+        std::fs::write(&transcript, "from before, and on").unwrap();
+        let mut taken: Taken = config::read_json(&taken_file(&paths, "a1").unwrap()).unwrap().unwrap();
+        taken.transcript = PathBuf::new();
+        config::write_json(&taken_file(&paths, "a1").unwrap(), &taken).unwrap();
+        undo(&paths, &env, "a1").await.unwrap();
+        assert!(!git_text(&env, &repo, ["worktree", "list"]).await.unwrap().contains("proj-fix"));
+        assert_eq!(git_text(&env, &repo, ["for-each-ref", "--format=%(refname)", "refs/heads"]).await.unwrap(), "refs/heads/main");
+        assert!(!taken_file(&paths, "a1").unwrap().exists());
+    }
+
+    /// Board #270: claude's folder, its login and its trust are those of the
+    /// environment that the step got.
+    #[tokio::test]
+    async fn claude_is_the_one_of_the_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = env_in(tmp.path());
+        assert_eq!(board::claude_config(&env), Some(tmp.path().join(".claude.json")));
+        env.insert("CLAUDE_CONFIG_DIR".into(), tmp.path().join("cc").display().to_string());
+        assert_eq!(board::claude_config(&env), Some(tmp.path().join("cc/.claude.json")));
+        crate::testing::script(tmp.path(), "claude", "echo \"{\\\"loggedIn\\\": true, \\\"orgId\\\": \\\"$CLAUDE_CONFIG_DIR\\\"}\"");
+        env.insert("PATH".into(), format!("{}:{}", tmp.path().display(), env["PATH"]));
+        assert_eq!(login(&env).await.unwrap(), Some(Some(env["CLAUDE_CONFIG_DIR"].clone())));
+    }
+
+    /// Board #270: E.T. for Mac has no etd on the PATH.
+    #[test]
+    fn a_step_finds_the_etd_that_runs_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("E.T.app");
+        std::fs::create_dir(&bin).unwrap();
+        let etd = bin.join("etd");
+        crate::testing::script(&bin, "etd", "echo \"$#: $*\"");
+        let sh = |path: &str| {
+            let mut sh = std::process::Command::new("/bin/sh");
+            let out = sh.args(["-c", &etd_script(&["move-in", "it's $HOME"])]).env_clear().env("PATH", path).env("ETD_EXE", &etd).output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        assert_eq!(sh("/nowhere"), "2: move-in it's $HOME\n");
+        let path = tmp.path().join("bin");
+        std::fs::create_dir(&path).unwrap();
+        crate::testing::script(&path, "etd", "echo on the path");
+        assert_eq!(sh(path.to_str().unwrap()), "on the path\n");
+    }
+
+    #[test]
+    fn a_shell_with_its_own_language_gets_sh() {
+        let shell = |shell: &str| login_shell(&Env::from([("SHELL".into(), shell.into()), ("PATH".into(), "/a b:/c".into())]), "cd x && y");
+        assert_eq!(shell("/bin/zsh"), ("/bin/zsh".into(), "cd x && y".into()));
+        assert_eq!(shell(""), ("/bin/sh".into(), "cd x && y".into()));
+        assert_eq!(shell("/opt/homebrew/bin/fish"), ("/bin/sh".into(), "export PATH='/a b:/c'; cd x && y".into()));
     }
 
     #[test]
@@ -1518,19 +2150,47 @@ mod tests {
             r#"{"type":"mode"}"#,
             "\n",
         );
-        assert_eq!(relocate(text, Path::new("/a/etd"), Path::new("/b/x")).unwrap(), want);
+        assert_eq!(relocate(text, &[Path::new("/a/etd")], Path::new("/b/x")).unwrap(), want);
     }
 
+    /// Board #270: each look reads what is new, and a line only when it is
+    /// whole.
     #[test]
     fn an_answer_counts_only_after_the_prompt() {
+        use std::io::Write;
         let old = r#"{"type":"assistant","message":{}}"#;
         let ask = r#"{"type":"user","message":{"content":"moved (etd move 12)"}}"#;
         let error = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"Usage limit"}]}}"#;
-        let marker = "(etd move 12)";
-        assert_eq!(answer_after(old, marker), None);
-        assert_eq!(answer_after(&[old, ask].join("\n"), marker), None);
-        assert_eq!(answer_after(&[ask, error].join("\n"), marker), Some(Err("Usage limit".into())));
-        assert_eq!(answer_after(&[ask, error, old].join("\n"), marker), Some(Ok(())));
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("t.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let mut answers = Answers::new(marker("12"));
+        let mut look = |more: &str| {
+            std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(more.as_bytes()).unwrap();
+            let said = answers.look(&file).unwrap().cloned();
+            (said, answers.at == std::fs::metadata(&file).unwrap().len())
+        };
+        assert_eq!(look(&format!("{old}\n")), (None, true));
+        let (start, end) = ask.split_at(20);
+        assert_eq!(look(start), (None, false), "half a line");
+        assert_eq!(look(&format!("{end}\n")), (None, true));
+        let limit = Some(Err("Usage limit".to_string()));
+        assert_eq!(look(&format!("{error}\n")), (limit.clone(), true));
+        assert_eq!(look(""), (limit, true));
+        assert_eq!(look(&format!("{old}\n{error}\n")), (Some(Ok(())), true), "an answer stays");
+
+        // What was read is not read again: it could be anything now.
+        let size = std::fs::metadata(&file).unwrap().len() as usize;
+        std::fs::write(&file, " ".repeat(size)).unwrap();
+        assert_eq!(look(""), (Some(Ok(())), true));
+        // Another conversation, or a shorter one: from its start.
+        let other = tmp.path().join("other.jsonl");
+        std::fs::write(&other, format!("{ask}\n")).unwrap();
+        assert_eq!(answers.look(&other).unwrap(), None);
+        std::fs::write(&other, format!("{ask}\n{old}\n")).unwrap();
+        assert_eq!(answers.look(&other).unwrap(), Some(&Ok(())));
+        std::fs::write(&other, format!("{old}\n")).unwrap();
+        assert_eq!(answers.look(&other).unwrap(), None);
     }
 
     #[test]

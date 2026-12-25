@@ -63,9 +63,11 @@ fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
         .collect()
 }
 
-/// Runs git in `dir`: what it printed, or git's reason. It asks nobody for a
-/// password and runs no hook of the repository.
-async fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+/// git in the repository of `dir`, whatever repository a git hook that etd was
+/// started from names. It asks nobody for a password and runs no hook of the
+/// repository. How it reaches origin (`GIT_SSH_COMMAND`, `core.sshCommand`) is
+/// the user's.
+pub(crate) fn git_command(env: &Env, dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear().envs(env).arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false"]);
     // git's own login first, else gh's (a machine can have only `gh auth login`).
@@ -73,19 +75,34 @@ async fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Result<St
         cmd.args(["-c", "credential.https://github.com.helper=!gh auth git-credential"]);
     }
     // Set in a git hook: they would name another repository than `dir`.
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_NAMESPACE",
+    ] {
         cmd.env_remove(name);
     }
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "false")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_REFLOG_ACTION", "etd repos sync")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd
+}
+
+/// Runs git in `dir`: what it printed, or git's reason.
+async fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    let mut cmd = git_command(env, dir);
+    cmd.args(args).env("GIT_REFLOG_ACTION", "etd repos sync");
     // Past its time, git and all it started (ssh, a credential helper) get
     // SIGTERM first: git removes its lock files.
     let out = match run_with_group_timeout(&mut cmd, limit, Duration::from_secs(5)).await {
