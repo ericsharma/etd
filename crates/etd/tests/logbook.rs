@@ -577,9 +577,10 @@ impl Wire {
                         *at = (*at).max(offset + bytes.len() as u64);
                         Response::LogAck { offset: *at }
                     };
+                    // Before the answer: the test looks as soon as it has that.
+                    wire.seen.lock().unwrap().push((session_id, meta.mm_session, bytes));
                     write_frame(&mut send, &answer).await.unwrap();
                     send.finish().unwrap();
-                    wire.seen.lock().unwrap().push((session_id, meta.mm_session, bytes));
                 }
             }
         });
