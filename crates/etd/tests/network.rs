@@ -318,6 +318,13 @@ async fn a_managed_machine_holds_no_key_and_reaches_only_managed_members() {
     assert!(matches!(call(&from_c, exec.clone()).await.unwrap(), Response::Error(_)));
     assert!(matches!(call(&from_c, Request::Ping).await.unwrap(), Response::Pong));
     assert!(matches!(call(&from_c, Request::Network).await.unwrap(), Response::NetworkDoc(_)));
+    // This connection stays: trigkey looks at its document every 2 s, and
+    // closes only what was open before.
+    let looked = || etd::config::running_status(&a.paths).unwrap().map(|status| status.updated).unwrap();
+    let first = looked();
+    eventually("trigkey looked twice more", &[&a], |_| looked() > first + 3).await;
+    assert!(from_c.close_reason().is_none(), "{:?}", from_c.close_reason());
+    assert!(matches!(call(&from_c, Request::Ping).await.unwrap(), Response::Pong));
     // It cannot change the network, even with a document it made.
     let doc = network::load(&c.paths).unwrap().unwrap();
     assert!(matches!(call(&from_c, Request::NetworkUpdate { network: doc }).await.unwrap(), Response::Error(_)));

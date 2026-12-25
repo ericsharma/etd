@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use et_proto::network::{Kind, Network, Signed};
+use et_proto::network::{Kind, Signed};
 use et_proto::udp::UDP_ALPN;
 use et_proto::{read_frame, read_frame_max, write_frame, ControlFrame, HostInfo, Request, Response, Target, TmuxStatus, ALPN};
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
@@ -63,7 +63,7 @@ pub struct State {
     /// Set by `serve`: for invites (our address) and for sending the network.
     endpoint: OnceLock<Endpoint>,
     /// Open connections of members, for revokes and `etd status`.
-    live: Mutex<HashMap<EndpointId, (String, Vec<Connection>)>>,
+    live: Mutex<HashMap<EndpointId, (String, Vec<Open>)>>,
     /// Recent `Pair`/`Join` tries.
     tries: Mutex<Tries>,
     /// One permit for each connected peer that is not a member (yet).
@@ -98,6 +98,14 @@ pub struct State {
     answered: crate::answer::Answered,
     /// The event feed of this machine's manymux node is open (events.rs).
     follows: AtomicBool,
+}
+
+/// A member's open connection.
+#[derive(Debug)]
+struct Open {
+    conn: Connection,
+    /// The member could make requests here when it opened (`Peer::reaches`).
+    reached: bool,
 }
 
 /// While it lives, `State::follows` is true.
@@ -289,40 +297,51 @@ impl State {
         Some(Peer { name: m.name.to_string(), kind: m.kind, managed: m.managed, reaches })
     }
 
-    pub(crate) fn add_live(&self, id: EndpointId, name: &str, conn: &Connection) {
+    /// `reached`: the member may make requests here (`Peer::reaches`).
+    pub(crate) fn add_live(&self, id: EndpointId, name: &str, conn: &Connection, reached: bool) {
         let mut live = self.live.lock().unwrap();
         let entry = live.entry(id).or_insert_with(|| (name.to_string(), Vec::new()));
-        entry.1.push(conn.clone());
+        entry.1.push(Open { conn: conn.clone(), reached });
         while entry.1.len() > CONNECTIONS_OF_ONE {
-            entry.1.remove(0).close(4u32.into(), b"too many connections");
+            entry.1.remove(0).conn.close(4u32.into(), b"too many connections");
         }
     }
 
     pub(crate) fn remove_live(&self, id: EndpointId, conn: &Connection) {
         let mut live = self.live.lock().unwrap();
         if let Some((_, conns)) = live.get_mut(&id) {
-            conns.retain(|c| c.stable_id() != conn.stable_id());
+            conns.retain(|open| open.conn.stable_id() != conn.stable_id());
             if conns.is_empty() {
                 live.remove(&id);
             }
         }
     }
 
-    /// Closes connections of members that are no longer in the network, or
-    /// that may no longer make requests here (made managed).
-    fn apply_revokes(&self, network: &Network) {
+    /// Closes the connections of members that are no longer in the network,
+    /// and those that were open when a member lost its right to make requests
+    /// here (made managed). One that a managed member opens after that stays:
+    /// `serve_stream` answers it `Ping` and `Network`, and nothing else.
+    /// Returns the document it went by.
+    fn apply_revokes(&self) -> anyhow::Result<Option<Signed>> {
         let me = self.endpoint().id();
+        // The list first, then the document: so it is not older than any
+        // connection in the list, and knows a member that joined just now.
         let mut live = self.live.lock().unwrap();
+        let signed = network::load(&self.paths)?;
+        let Some(network) = signed.as_ref().map(|s| &s.network) else { return Ok(None) };
         live.retain(|id, (name, conns)| {
-            let keep = network.member(id).is_some() && network.may_reach(id, &me);
-            if !keep {
-                info!("{name} ({}) revoked or managed: closing {} connection(s)", id.fmt_short(), conns.len());
-                for conn in conns.iter() {
-                    conn.close(2u32.into(), b"revoked");
+            let (member, reaches) = (network.member(id).is_some(), network.may_reach(id, &me));
+            conns.retain(|open| {
+                let keep = member && (reaches || !open.reached);
+                if !keep {
+                    info!("{name} ({}) revoked or managed: closing a connection", id.fmt_short());
+                    open.conn.close(2u32.into(), b"revoked");
                 }
-            }
-            keep
+                keep
+            });
+            !conns.is_empty()
         });
+        Ok(signed)
     }
 
     fn connected_names(&self) -> Vec<String> {
@@ -519,9 +538,8 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
             Ok(false) => {}
             Err(e) => debug!("network: relays not recorded: {e:#}"),
         }
-        match network::load(&state.paths) {
+        match state.apply_revokes() {
             Ok(Some(signed)) => {
-                state.apply_revokes(&signed.network);
                 if listed.as_ref() != Some(&signed) && manage_mm_hosts {
                     let me = endpoint.id();
                     // Only machines this one may reach: a managed machine
@@ -579,15 +597,15 @@ impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let state = &self.0;
         let id = conn.remote_id();
-        let (name, kind, managed) = match state.peer(&id) {
-            Some(p) => (p.name, p.kind, p.managed),
+        let (name, kind, managed, reaches) = match state.peer(&id) {
+            Some(p) => (p.name, p.kind, p.managed, p.reaches),
             None => match admission(state, &conn).await {
-                Some((name, kind)) => (name, kind, false),
+                Some((name, kind)) => (name, kind, false, true),
                 None => return Ok(()),
             },
         };
         info!("{name} ({}) connected{}", id.fmt_short(), if managed { " (managed)" } else { "" });
-        state.add_live(id, &name, &conn);
+        state.add_live(id, &name, &conn, reaches);
         if let Some(hints) = state.hints.get() {
             hints.watch(conn.clone());
         }

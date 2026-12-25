@@ -220,7 +220,7 @@ impl ProtocolHandler for Handler {
         let name = peer.name;
         info!("{name} ({}) connected for UDP", id.fmt_short());
         // For revokes.
-        state.add_live(id, &name, &conn);
+        state.add_live(id, &name, &conn, peer.reaches);
         if let Err(e) = host(state, &conn).await {
             debug!("udp: {name}: {e:#}");
         }
