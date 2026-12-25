@@ -18,6 +18,9 @@ pub const BEAT: u64 = 30;
 pub const POLL: u64 = 3;
 /// A waiter that has not asked for this long is out of the line.
 pub const IN_LINE: u64 = 30;
+/// Locks that are held or waited for at one time, and the line of one.
+const MAX_LOCKS: usize = 200;
+const MAX_LINE: usize = 100;
 
 /// Who holds a lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +107,17 @@ impl Board {
         now.saturating_sub(waiter.seen) < IN_LINE && !self.ended_session(&waiter.by)
     }
 
+    /// Who holds and who waits, without the times: a poll or a beat that only
+    /// renews one is not worth a save (Board #278). `restarted` makes up for
+    /// the older times in the file.
+    fn lines(&self) -> Vec<(String, Vec<String>)> {
+        let line = |l: &Lock| {
+            let held = l.held.as_ref().map_or(String::new(), |h| h.token.clone());
+            std::iter::once(held).chain(l.waiting.iter().map(|w| w.token.clone())).collect()
+        };
+        self.locks.iter().map(|(name, lock)| (name.clone(), line(lock))).collect()
+    }
+
     /// Drops lapsed holds and stale waiters, and locks with neither.
     fn tidy_locks(&mut self, now: u64) {
         let mut locks = std::mem::take(&mut self.locks);
@@ -129,7 +143,8 @@ impl Board {
 
     /// `Op::Lock`: the run `token` of `me` on `machine` takes lock `name`, or
     /// renews it. A free lock goes to the first in line; a run that is not
-    /// gets in line, unless it only `keep`s (a beat never waits).
+    /// gets in line, unless it only `keep`s (a beat never waits). A line that
+    /// is full takes it when there is room: it asks again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lock(
         &mut self,
@@ -146,7 +161,11 @@ impl Board {
         if token.is_empty() || token.len() > 64 {
             return Err("a lock run has a token of 1 to 64 characters".into());
         }
+        let before = self.lines();
         self.tidy_locks(now);
+        if self.locks.len() >= MAX_LOCKS && !self.locks.contains_key(&name) {
+            return Err(format!("{MAX_LOCKS} locks are in use"));
+        }
         let ended = self.ended_session(me);
         let lock = self.locks.entry(name.clone()).or_default();
         let held = match &mut lock.held {
@@ -167,9 +186,11 @@ impl Board {
                 first
             }
         };
+        let full = lock.waiting.len() >= MAX_LINE;
         if !held && !keep && !ended {
             match lock.waiting.iter_mut().find(|w| w.token == token) {
                 Some(w) => w.seen = now,
+                None if full => {}
                 None => lock.waiting.push(Waiter { by: me.clone(), machine: machine.into(), token, since: now, seen: now }),
             }
         }
@@ -178,11 +199,13 @@ impl Board {
         }
         let view = self.lock_views(now).into_iter().find(|v| v.name == name);
         let view = view.unwrap_or(LockView { name, held: None, waiting: vec![] });
-        Ok(Outcome { reply: Reply::Lock { held, lock: view }, pushes: vec![], changed: true, action: None })
+        let changed = self.lines() != before;
+        Ok(Outcome { reply: Reply::Lock { held, lock: view }, pushes: vec![], changed, action: None })
     }
 
     /// `Op::Unlock`: the run `token` gives lock `name` back, or leaves its line.
     pub(crate) fn unlock(&mut self, machine: &str, name: &str, token: &str, now: u64) -> Outcome {
+        let before = self.lines();
         if let Some(lock) = self.locks.get_mut(&full_name(name, machine)) {
             if lock.held.as_ref().is_some_and(|h| h.token == token) {
                 lock.held = None;
@@ -190,17 +213,22 @@ impl Board {
             lock.waiting.retain(|w| w.token != token);
         }
         self.tidy_locks(now);
-        Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None }
+        Outcome { reply: Reply::Ok, pushes: vec![], changed: self.lines() != before, action: None }
     }
 
     /// The Board's etd started: each held lock gets a new `LOCK_TTL`, as its
     /// holder could not renew it while the Board was away (a deploy restarts
-    /// etd, also on the Board's machine). A confirmed change that it was
-    /// making is answered (`confirms_restarted`).
+    /// etd, also on the Board's machine), and each waiter keeps its place for
+    /// `IN_LINE`. A confirmed change that it was making is answered
+    /// (`confirms_restarted`).
     pub fn restarted(&mut self, now: u64) {
-        for hold in self.locks.values_mut().filter_map(|l| l.held.as_mut()) {
-            hold.expiry = hold.expiry.max(now + LOCK_TTL);
+        for lock in self.locks.values_mut() {
+            if let Some(hold) = &mut lock.held {
+                hold.expiry = hold.expiry.max(now + LOCK_TTL);
+            }
+            lock.waiting.iter_mut().for_each(|w| w.seen = w.seen.max(now));
         }
+        self.waits_restarted(now);
         self.confirms_restarted(now);
     }
 }
@@ -276,6 +304,39 @@ mod tests {
             lock(&mut board, agent("d"), "4", false, 10_001),
             (false, Some(Who::Agent("gmktec/c".into())), vec![Who::Agent("gmktec/d".into())])
         );
+    }
+
+    /// Each waiter asks every 3 s, and each holder beats: the Board is saved
+    /// only when the line changes. Who asked last is known all the same.
+    #[test]
+    fn a_poll_changes_nothing_that_is_saved() {
+        let mut board = Board::default();
+        let ask = |board: &mut Board, session: &str, token: &str, keep: bool, now: u64| {
+            let op = Op::Lock { name: "deploy".into(), token: token.into(), label: String::new(), keep };
+            board.apply(Ask { by: agent(session), op }, "gmktec", now).changed
+        };
+        assert!(ask(&mut board, "a", "1", false, 100), "held");
+        assert!(ask(&mut board, "b", "2", false, 100), "in line");
+        for now in (103..100 + 3 * LOCK_TTL).step_by(3) {
+            assert!(!ask(&mut board, "b", "2", false, now), "a poll at {now}");
+            assert!(!ask(&mut board, "a", "1", true, now), "a beat at {now}");
+        }
+        let now = 100 + 3 * LOCK_TTL;
+        let lock = &board.locks["gmktec/deploy"];
+        assert!(lock.held.as_ref().unwrap().token == "1" && lock.waiting.len() == 1, "{lock:?}");
+        // The Board's etd starts again: the one in line keeps its place.
+        board.restarted(now + 5 * IN_LINE);
+        assert!(!ask(&mut board, "b", "2", false, now + 5 * IN_LINE + 1));
+
+        let unlock = |board: &mut Board, token: &str, now: u64| {
+            let op = Op::Unlock { name: "deploy".into(), token: token.into() };
+            board.apply(Ask { by: agent("a"), op }, "gmktec", now).changed
+        };
+        let now = now + 5 * IN_LINE + 2;
+        assert!(unlock(&mut board, "1", now) && !unlock(&mut board, "1", now), "given back once");
+        assert!(ask(&mut board, "b", "2", false, now), "its turn");
+        // Nobody renews it: the end of a lock is a change too.
+        assert!(unlock(&mut board, "9", now + LOCK_TTL) && board.locks.is_empty());
     }
 
     #[test]

@@ -11,7 +11,8 @@ use et_proto::{read_frame, read_frame_max, write_frame, ControlFrame, HostInfo, 
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use n0_future::task::AbortOnDropHandle;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
@@ -39,6 +40,20 @@ const PAIR_AT_ONCE: usize = 16;
 const PAIR_TRIES: usize = 5;
 const PAIR_TRIES_ALL: usize = 60;
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
+/// Connections of one member; the oldest one closes for a new one. An app or
+/// an etd has one or two, and some more from before its network changed.
+const CONNECTIONS_OF_ONE: usize = 64;
+/// Requests of one connection that are answered at the same time (its open
+/// streams; each forwarded TCP connection is one).
+const STREAMS_OF_ONE: u32 = 100;
+/// `Offer`s at one time: each holds its files in the store, and one task,
+/// for up to `OFFER_TIMEOUT`.
+const OFFERS: usize = 32;
+const OFFER_TIMEOUT: Duration = Duration::from_secs(3600);
+/// The longest line of a program's stderr in one frame.
+const STDERR_LINE: usize = 16 * 1024;
+/// A program whose peer is gone gets this long to end by itself.
+const PIPE_END: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct State {
@@ -52,6 +67,8 @@ pub struct State {
     tries: Mutex<Tries>,
     /// One permit for each connected peer that is not a member (yet).
     strangers: Semaphore,
+    /// One permit for each `Offer`.
+    offers: Semaphore,
     /// The push command (`$ETD_NOTIFY_COMMAND`), if this machine sends pushes.
     notify: OnceLock<String>,
     /// Until when (Unix seconds) each device said the app is open.
@@ -113,6 +130,7 @@ impl State {
             live: Mutex::default(),
             tries: Mutex::default(),
             strangers: Semaphore::new(PAIR_AT_ONCE),
+            offers: Semaphore::new(OFFERS),
             notify: OnceLock::new(),
             foreground: Mutex::default(),
             connections,
@@ -251,6 +269,9 @@ impl State {
         let mut live = self.live.lock().unwrap();
         let entry = live.entry(id).or_insert_with(|| (name.to_string(), Vec::new()));
         entry.1.push(conn.clone());
+        while entry.1.len() > CONNECTIONS_OF_ONE {
+            entry.1.remove(0).close(4u32.into(), b"too many connections");
+        }
     }
 
     pub(crate) fn remove_live(&self, id: EndpointId, conn: &Connection) {
@@ -296,7 +317,11 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         TmuxStatus::NotFound(why) => format!("not found yet: {why}"),
     };
     info!("tmux: {tmux_text}");
-    let transport = QuicTransportConfig::builder().keep_alive_interval(KEEP_ALIVE).max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?)).build();
+    let transport = QuicTransportConfig::builder()
+        .keep_alive_interval(KEEP_ALIVE)
+        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
+        .max_concurrent_bidi_streams(STREAMS_OF_ONE.into())
+        .build();
     let relays = config::relays_from_env()?;
     // Where each member was last reached: the first dial after a restart
     // tries these, also while n0's lookup or our relays are down.
@@ -720,7 +745,7 @@ async fn serve_stream(
             },
             TmuxStatus::NotFound(why) => Response::Error(format!("tmux not found: {why}")),
         },
-        Request::Control { target } => return control(state, target, send, recv).await,
+        Request::Control { target } => return control(state, conn, target, send, recv).await,
         Request::Connect { host, port } => return crate::forward::handle(state, host, port, send, recv).await,
         Request::LanBookmarks => Response::LanBookmarks(state.lan_bookmarks().to_vec()),
         Request::Board { json } => {
@@ -735,7 +760,8 @@ async fn serve_stream(
         Request::Upload { path, len } => ops::upload(&state.env, &path, len, &mut recv).await,
         Request::Agent { host: None } => match mm::wait_for_service(&state.env).await {
             Ok(()) => {
-                return pipe(state, mm::agent_local(&state.env), Response::AgentStarted, "mm agent on this machine", send, recv).await
+                let agent = mm::agent_local(&state.env);
+                return pipe(state, conn, agent, Response::AgentStarted, "mm agent on this machine", send, recv).await;
             }
             Err(e) => Response::Error(format!("{e:#}")),
         },
@@ -943,7 +969,11 @@ fn member_name(state: &State, id: EndpointId) -> String {
 /// `Offer`: offers a shared file or folder for `Blobs` until the asker
 /// closes this stream.
 async fn offer(state: &State, path: &str, mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
+    let permit = state.offers.try_acquire();
     let offered = async {
+        if permit.is_err() {
+            anyhow::bail!("{OFFERS} files are offered already; try again when one is copied");
+        }
         let full = files::inside(&files::downloads(&state.env)?, path)?;
         let files = state.connections.files.get(&state.paths).await?;
         files.import(&[full]).await
@@ -958,8 +988,8 @@ async fn offer(state: &State, path: &str, mut send: SendStream, mut recv: RecvSt
         }
     };
     write_frame(&mut send, &Response::Offered { hash: *outgoing.hash().as_bytes(), total: outgoing.total }).await?;
-    // Held until the asker finishes or drops the stream (at most an hour).
-    let _ = tokio::time::timeout(Duration::from_secs(3600), recv.read_to_end(1024)).await;
+    // Held until the asker finishes or drops the stream.
+    let _ = tokio::time::timeout(OFFER_TIMEOUT, recv.read_to_end(1024)).await;
     drop(outgoing);
     let _ = send.finish();
     Ok(())
@@ -1091,7 +1121,7 @@ async fn log_send(
 
 /// `tmux -C` without a PTY (et-ios SPEC.md §2.1 step 4). When the phone closes
 /// its side, tmux's stdin closes and tmux detaches; the session keeps running.
-async fn control(state: &State, target: Target, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
+async fn control(state: &State, conn: &Connection, target: Target, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
     let tmux = match tmux::find(&state.env).await {
         TmuxStatus::Found(t) => t,
         TmuxStatus::NotFound(why) => {
@@ -1107,14 +1137,16 @@ async fn control(state: &State, target: Target, mut send: SendStream, recv: Recv
     };
     // TERM=et-ios marks E.T.'s control clients (#{client_termname}).
     cmd.env("TERM", "et-ios");
-    pipe(state, cmd, Response::ControlStarted, &format!("tmux -C {target:?}"), send, recv).await
+    pipe(state, conn, cmd, Response::ControlStarted, &format!("tmux -C {target:?}"), send, recv).await
 }
 
 /// Runs `cmd` with its stdin fed from the phone, and its stdout and stderr
 /// sent down as `ControlFrame`s, then `Exit`. When the phone closes its side,
 /// stdin closes: tmux detaches, `mm agent` ends; the sessions keep running.
+/// When its connection is gone, a program that does not end then is killed.
 async fn pipe(
     state: &State,
+    conn: &Connection,
     mut cmd: Command,
     started: Response,
     label: &str,
@@ -1142,7 +1174,7 @@ async fn pipe(
     let (frames, mut frames_rx) = mpsc::channel::<ControlFrame>(64);
 
     // Phone → process. Ends when the phone finishes or drops the stream.
-    let up = tokio::spawn(async move {
+    let up = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut buf = vec![0u8; READ_CHUNK];
         while let Ok(Some(n)) = recv.read(&mut buf).await {
             if stdin.write_all(&buf[..n]).await.is_err() {
@@ -1150,39 +1182,55 @@ async fn pipe(
             }
         }
         // Dropping stdin sends EOF: tmux detaches, mm agent ends.
-    });
+    }));
     let out_frames = frames.clone();
-    let out = tokio::spawn(async move {
+    let out = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut buf = vec![0u8; READ_CHUNK];
         while let Ok(n) = stdout.read(&mut buf).await {
             if n == 0 || out_frames.send(ControlFrame::Stdout(buf[..n].to_vec())).await.is_err() {
                 break;
             }
         }
-    });
+    }));
     let err_frames = frames.clone();
-    let err = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+    let err = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut stderr = BufReader::new(stderr);
+        while let Ok(Some(line)) = next_line(&mut stderr, STDERR_LINE).await {
             if err_frames.send(ControlFrame::Stderr(line)).await.is_err() {
                 break;
             }
         }
-    });
+    }));
     drop(frames);
-    let writer = tokio::spawn(async move {
+    let writer = AbortOnDropHandle::new(tokio::spawn(async move {
         while let Some(frame) = frames_rx.recv().await {
             if write_frame(&mut send, &frame).await.is_err() {
                 return None;
             }
         }
         Some(send)
-    });
+    }));
 
-    let _ = out.await;
-    let _ = err.await;
-    let status = child.wait().await?;
-    up.abort();
+    let ended = async {
+        let _ = out.await;
+        let _ = err.await;
+        child.wait().await
+    };
+    let status = tokio::select! {
+        status = ended => status?,
+        _ = conn.closed() => {
+            drop(up);
+            match tokio::time::timeout(PIPE_END, child.wait()).await {
+                Ok(status) => info!("{label}: its peer is gone; it exited: {}", status?),
+                Err(_) => {
+                    warn!("{label}: its peer is gone, and it runs on: killed");
+                    child.kill().await?;
+                }
+            }
+            return Ok(());
+        }
+    };
+    drop(up);
     info!("{label} exited: {status}");
     if let Ok(Some(mut send)) = writer.await {
         write_frame(&mut send, &ControlFrame::Exit(status.code())).await?;
@@ -1191,10 +1239,35 @@ async fn pipe(
     Ok(())
 }
 
+/// The next line of `r`, without its end. A longer one than `most` bytes
+/// comes in parts, and bytes that are not UTF-8 as `\u{fffd}`.
+async fn next_line<R: AsyncBufRead + Unpin>(r: &mut R, most: usize) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    if r.take(most as u64).read_until(b'\n', &mut line).await? == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        line.pop_if(|end| *end == b'\r');
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use et_proto::{logbook, Note};
+
+    #[tokio::test]
+    async fn a_line_without_an_end_comes_in_parts() {
+        let text = [b"one\r\n\ntwo\xff\n".as_slice(), &[b'x'; 10], b"\nend"].concat();
+        let mut from = BufReader::new(text.as_slice());
+        let mut lines = vec![];
+        while let Some(line) = next_line(&mut from, 8).await.unwrap() {
+            lines.push(line);
+        }
+        assert_eq!(lines, ["one", "", "two\u{fffd}", "xxxxxxxx", "xx", "end"]);
+    }
 
     #[test]
     fn a_request_in_the_log_shows_no_text_and_no_secret() {

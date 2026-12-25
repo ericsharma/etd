@@ -189,6 +189,18 @@ async fn bind(ports: &[ForwardPort]) -> anyhow::Result<Listeners> {
     Ok((tcp, udps))
 }
 
+/// Connections to one port that are open at one time. The next one waits in
+/// the listener's queue until one of them closes.
+const MOST: usize = 256;
+
+/// Returns when fewer than `most` of `open` still run.
+async fn room(open: &mut JoinSet<()>, most: usize) {
+    while open.try_join_next().is_some() {}
+    while open.len() >= most {
+        open.join_next().await;
+    }
+}
+
 /// Each connection to `listener` becomes a `Connect` on the other machine.
 /// Aborting this closes them all.
 async fn accept(
@@ -202,8 +214,8 @@ async fn accept(
 ) -> anyhow::Result<()> {
     let mut open = JoinSet::new();
     loop {
+        room(&mut open, MOST).await;
         let (tcp, _) = local::accepted("forward", || listener.accept()).await;
-        while open.try_join_next().is_some() {}
         let (endpoint, connections, to, log) = (endpoint.clone(), connections.clone(), to.clone(), log.clone());
         open.spawn(async move { carry(tcp, p, &endpoint, &connections, id, &to, &log).await });
     }
@@ -257,10 +269,25 @@ async fn check(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn port(udp: bool, local: u16, port: u16) -> ForwardPort {
         ForwardPort { udp, local, port }
+    }
+
+    #[tokio::test]
+    async fn a_port_with_many_connections_waits_for_one_to_close() {
+        let mut open = JoinSet::new();
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        open.spawn(async move { drop(closed.await) });
+        open.spawn(std::future::pending());
+        room(&mut open, 3).await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), room(&mut open, 2)).await.is_err(), "full");
+        close.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), room(&mut open, 2)).await.expect("one closed");
+        assert_eq!(open.len(), 1);
     }
 
     #[test]

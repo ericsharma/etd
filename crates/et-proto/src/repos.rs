@@ -12,7 +12,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::board::{session_ok, Action, Agent, Board, Caller, NewTask, Op, Outcome, Reply, Who};
+use crate::board::{
+    first_chars, session_ok, Action, Agent, Board, Caller, NewTask, Op, Outcome, Reply, Who, MAX_NAME, MAX_PATH, MAX_REPOS,
+};
 
 /// A machine that said nothing for this long is not shown.
 const FORGET: u64 = 14 * 86_400;
@@ -280,7 +282,10 @@ impl Board {
             Some(kept) if kept.origin == origin => kept,
             _ => Kept { origin, ..Kept::default() },
         };
-        let checkouts = names.into_iter().map(|(name, origin)| (name.clone(), keep(&name, origin))).collect();
+        let short = |(name, origin): &(String, String)| name.len() <= MAX_NAME && origin.len() <= MAX_PATH;
+        let names = names.into_iter().filter(short).take(MAX_REPOS);
+        let checkouts = names.map(|(name, origin)| (name.clone(), keep(&name, origin))).collect();
+        let home = first_chars(home, MAX_PATH);
         self.repos.insert(machine.to_string(), Machine { seen: now, home, checkouts });
         self.repos_answer(machine, vec![], now)
     }

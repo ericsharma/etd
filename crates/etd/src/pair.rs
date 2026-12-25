@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::config::{self, now_secs, Paths, Status};
 
 pub const TTL: Duration = Duration::from_secs(10 * 60);
+/// Invites that are open at one time: each try to join reads them all.
+const MOST: usize = 32;
 
 fn hash_hex(secret: &[u8; 32]) -> String {
     Sha256::digest(secret).iter().map(|b| format!("{b:02x}")).collect()
@@ -30,6 +32,11 @@ fn kind_name(kind: Kind) -> &'static str {
 /// Makes a secret for one `kind` member, valid for `TTL`, and the ticket
 /// that carries it. The kind stays here, not in the ticket.
 pub fn create(paths: &Paths, addr: EndpointAddr, host_name: String, kind: Kind) -> anyhow::Result<Ticket> {
+    remove_expired(paths);
+    let open = fs::read_dir(paths.pending()).map_or(0, |entries| entries.count());
+    if open >= MOST {
+        bail!("{open} invites are open already; each ends {} minutes after it was made", TTL.as_secs() / 60);
+    }
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     let expires = now_secs() + TTL.as_secs();
@@ -186,5 +193,20 @@ mod tests {
         let ticket = create(&paths, addr(), "box".into(), Kind::Machine).unwrap();
         fs::write(paths.pending().join(hash_hex(&ticket.secret)), (now_secs() + 60).to_string()).unwrap();
         assert_eq!(redeem(&paths, &ticket.secret), Some(Kind::Device));
+    }
+    /// Each `Pair` or `Join` try reads them all.
+    #[test]
+    fn only_so_many_invites_are_open_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let invite = || create(&paths, addr(), "box".into(), Kind::Device);
+        let open: Vec<_> = (0..100).map_while(|_| invite().ok()).collect();
+        assert_eq!(open.len(), 32);
+        assert!(invite().unwrap_err().to_string().contains("32 invites"));
+        assert_eq!(fs::read_dir(paths.pending()).unwrap().count(), 32);
+        // One is used, and one ends: there is room again.
+        assert!(redeem(&paths, &open[0].secret).is_some());
+        fs::write(paths.pending().join(hash_hex(&open[1].secret)), "1 device").unwrap();
+        assert!(invite().is_ok() && invite().is_ok() && invite().is_err());
     }
 }

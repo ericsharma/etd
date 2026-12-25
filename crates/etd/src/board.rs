@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::board::{Action, ActivityEvent, Ask, Board, Caller, Change, Cleanup, Message, NewTask, Op, Push, Reply, Status, Task, Who};
+use et_proto::board::{
+    Action, ActivityEvent, Ask, Board, Caller, Change, Cleanup, Message, NewTask, Op, Push, Reply, Status, Task, Who, MAX_TEXT,
+};
 use et_proto::confirm::{owner, Routed};
 use et_proto::network::Kind;
 use et_proto::signed::SignedAsk;
@@ -168,6 +170,31 @@ impl Store {
             *lock = Some(taken.with_context(|| format!("another etd has the Board ({})", self.file.display()))?);
         }
         load(&self.file)
+    }
+
+    /// `ask` on the Board, its Live Activity pushes, and whether it is saved.
+    /// One that only moved a time on (a poll, a beat) is not, and nobody is
+    /// woken for it: the time counts all the same, in memory (Board #278).
+    fn request(
+        &self,
+        board: &mut Board,
+        ask: Ask,
+        machine: &str,
+        app: bool,
+        now: u64,
+    ) -> anyhow::Result<(et_proto::board::Outcome, Vec<ActivityEvent>, bool)> {
+        let mut next = board.clone();
+        let out = next.request(ask, machine, app, now);
+        let events = live(self, &mut next, now);
+        let changed = out.changed || !events.is_empty();
+        if changed {
+            self.write(&next).context("the Board was not saved")?;
+        }
+        // What an error left half done is dropped.
+        if changed || !matches!(out.reply, Reply::Error { .. }) {
+            *board = next;
+        }
+        Ok((out, events, changed))
     }
 
     /// Changes the Board and saves it, or does neither (Board #255): `change`
@@ -388,13 +415,7 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
     let out = {
         let mut board = store.board.lock().await;
         let now = config::now_secs();
-        let saved = store.mutate(&mut board, |board| {
-            let out = board.request(ask, machine, app, now);
-            let events = live(&store, board, now);
-            let changed = out.changed || !events.is_empty();
-            ((out, events, changed), changed)
-        });
-        match saved {
+        match store.request(&mut board, ask, machine, app, now) {
             Ok((out, events, changed)) => {
                 send_live(&store, events);
                 if changed {
@@ -654,7 +675,8 @@ async fn start(here: &Here<'_>, store: &Store, id: u32, machine: &str, session: 
             return Ok(Begun::Waits(Box::new(task)));
         }
     }
-    let why = failed.why;
+    // What the machine printed can be longer than a note may be.
+    let why: String = failed.why.chars().take(MAX_TEXT / 2).collect();
     let changes = if child && resume.is_empty() {
         vec![Change::Drop { note: why.clone() }]
     } else if child || matches!(by, By::Autopilot) {
@@ -1399,8 +1421,26 @@ pub(crate) fn lands_on(checkout: &Path) -> Option<String> {
     candidates.into_iter().find(|b| git(&["rev-parse", "--quiet", "--verify", &format!("refs/remotes/origin/{b}")]).is_some())
 }
 
+/// How long a command waits for this machine's etd: longer than etd itself
+/// waits for the Board's machine, whose answer says more. A start or a merge
+/// on the Board's machine has several steps.
+const ASK_TIMEOUT: Duration = Duration::from_secs(60);
+const ASK_START_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// One request through this machine's etd, as `by`.
 pub async fn ask_as(paths: &Paths, by: Caller, op: Op) -> anyhow::Result<Reply> {
+    let wait = if starts(&op) { ASK_START_TIMEOUT } else { ASK_TIMEOUT };
+    ask_within(paths, by, op, wait).await
+}
+
+/// `ask_as`, for at most `wait`: an etd that hangs does not hold a command up
+/// for ever.
+async fn ask_within(paths: &Paths, by: Caller, op: Op, wait: Duration) -> anyhow::Result<Reply> {
+    let no_answer = || format!("etd did not answer in {wait:?}; what you asked can still be done (`etd board` shows it)");
+    tokio::time::timeout(wait, ask_socket(paths, by, op)).await.with_context(no_answer)?
+}
+
+async fn ask_socket(paths: &Paths, by: Caller, op: Op) -> anyhow::Result<Reply> {
     let socket = crate::local::socket_path(paths);
     let mut stream =
         tokio::net::UnixStream::connect(&socket).await.with_context(|| format!("etd is not running here ({})", socket.display()))?;
@@ -2552,6 +2592,43 @@ mod tests {
         let board = store.board.lock().await;
         assert_eq!(board.autopilot.approvals[0].starts.len(), 1, "one start of the day's one");
         assert_eq!(load(&file).unwrap(), *board, "the file has what is in memory");
+    }
+
+    #[tokio::test]
+    async fn a_command_does_not_wait_for_ever_for_an_etd_that_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        std::fs::create_dir_all(&paths.state).unwrap();
+        // It takes the connection, and says nothing.
+        let _hangs = tokio::net::UnixListener::bind(paths.state.join("etd.sock")).unwrap();
+        let asked = ask_within(&paths, owner(), Op::Overview, Duration::from_millis(50));
+        let answer = tokio::time::timeout(Duration::from_secs(5), asked).await.expect("it gives up");
+        assert!(format!("{:#}", answer.unwrap_err()).contains("did not answer"));
+    }
+
+    /// `etd lock run` and `etd agent wait` ask every few seconds.
+    #[tokio::test]
+    async fn a_poll_does_not_write_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("board.json");
+        let store = Store::open(file.clone());
+        let mut board = store.board.lock().await;
+        let ask = |board: &mut Board, session: &str, now: u64| {
+            let by = Caller::Agent { session: session.into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+            let op = Op::Lock { name: "deploy".into(), token: session.into(), label: String::new(), keep: false };
+            store.request(board, Ask { by, op }, "mac", false, now).unwrap();
+        };
+        ask(&mut board, "a", 100);
+        ask(&mut board, "b", 100);
+        // Its inode: each save is a new file.
+        let inode = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&file).unwrap());
+        let (saved, before) = (std::fs::read(&file).unwrap(), inode());
+        for now in (103..160).step_by(3) {
+            ask(&mut board, "b", now);
+        }
+        assert!(std::fs::read(&file).unwrap() == saved && inode() == before, "written again");
+        // The polls count: it is still in line, long after it first asked.
+        assert_eq!(board.lock_views(160)[0].waiting.len(), 1);
     }
 
     /// Board #255: a second etd with the same data folder saves nothing; when

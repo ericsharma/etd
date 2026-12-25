@@ -232,3 +232,98 @@ async fn daemon_end_to_end() {
 
     watcher.abort();
 }
+
+/// A member with a bug, or a bad one, does not use up this machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_opens_only_so_much() {
+    let files = tempfile::tempdir().unwrap();
+    let mut env: tmux::Env = std::env::vars().filter(|(k, _)| k != "TMUX" && k != "TMUX_PANE").collect();
+    env.insert("HOME".into(), files.path().display().to_string());
+    env.insert("ETD_DOWNLOADS".into(), files.path().join("in").display().to_string());
+    std::fs::create_dir(files.path().join("in")).unwrap();
+    std::fs::write(files.path().join("in/a.txt"), "a").unwrap();
+    let paths = Paths::at(files.path().join("etd"));
+    let endpoint = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+    etd::network::ensure(&paths, endpoint.id(), "hub").unwrap();
+    let _router = server::serve(endpoint.clone(), server::State::new(paths.clone(), env));
+    let daemon = Daemon { endpoint, paths };
+    let (device, first, reply) = pair_with(&daemon, &SecretKey::generate(), daemon.ticket_secret(), "phone").await;
+    assert!(matches!(reply, Response::Paired { .. }), "{reply:?}");
+
+    // Each offer holds its files for as long as its stream is open.
+    let path = files.path().join("in/a.txt").display().to_string();
+    let mut held = Vec::new();
+    let refused = loop {
+        let (mut send, mut recv) = first.open_bi().await.unwrap();
+        write_frame(&mut send, &Request::Offer { path: path.clone() }).await.unwrap();
+        match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
+            Response::Offered { .. } => held.push((send, recv)),
+            other => break other,
+        }
+        assert!(held.len() <= 64, "offers without an end");
+    };
+    assert!(matches!(&refused, Response::Error(e) if e.contains("offered")), "{refused:?}");
+    held.pop();
+    let again = async {
+        while !matches!(call(&first, Request::Offer { path: path.clone() }).await.unwrap(), Response::Offered { .. }) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), again).await.expect("one that ended leaves room");
+
+    // Connections: the newest ones stay.
+    let mut conns = vec![first];
+    for _ in 0..70 {
+        conns.push(device.connect(daemon.addr(), ALPN).await.unwrap());
+        assert_eq!(call(conns.last().unwrap(), Request::Ping).await.unwrap(), Response::Pong);
+    }
+    let open = conns.iter().filter(|c| c.close_reason().is_none()).count();
+    assert!(open <= 64 && conns[0].close_reason().is_some(), "{open} connections of one member");
+    assert_eq!(call(&conns[40], Request::Ping).await.unwrap(), Response::Pong);
+}
+
+/// `mm agent` ends when its stdin does; one that hangs ends with its peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_does_not_outlive_the_peer_it_ran_for() {
+    let files = tempfile::tempdir().unwrap();
+    let bin = files.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // Text without an end of the line comes too, in more than one frame.
+    let mm = "#!/bin/sh\necho $$\nhead -c 40000 /dev/zero | tr '\\0' x >&2\necho >&2\nexec sleep 600\n";
+    std::fs::write(bin.join("mm"), mm).unwrap();
+    std::fs::set_permissions(bin.join("mm"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let node = files.path().join("mm.sock");
+    let _node = std::os::unix::net::UnixListener::bind(&node).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let env = [("HOME", files.path().display().to_string()), ("PATH", path), ("ETD_MM_SOCKET", node.display().to_string())];
+    let env: tmux::Env = env.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let paths = Paths::at(files.path().join("etd"));
+    let endpoint = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+    etd::network::ensure(&paths, endpoint.id(), "hub").unwrap();
+    let _router = server::serve(endpoint.clone(), server::State::new(paths.clone(), env));
+    let daemon = Daemon { endpoint, paths };
+    let (_device, conn, _) = pair_with(&daemon, &SecretKey::generate(), daemon.ticket_secret(), "phone").await;
+
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Agent { host: None }).await.unwrap();
+    assert_eq!(read_frame::<Response>(&mut recv).await.unwrap(), Some(Response::AgentStarted));
+    let (mut pid, mut parts) = (String::new(), vec![]);
+    while pid.is_empty() || parts.iter().sum::<usize>() < 40000 {
+        match read_frame::<ControlFrame>(&mut recv).await.unwrap().unwrap() {
+            ControlFrame::Stdout(bytes) => pid += String::from_utf8(bytes).unwrap().trim(),
+            ControlFrame::Stderr(line) => parts.push(line.len()),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(parts.len() > 1 && parts.iter().all(|n| *n <= 16 * 1024), "{parts:?}");
+    let pid: i32 = pid.parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process is there.
+    let runs = || unsafe { libc::kill(pid, 0) } == 0;
+    assert!(runs());
+    conn.close(0u32.into(), b"");
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    while runs() {
+        assert!(std::time::Instant::now() < end, "it runs on");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

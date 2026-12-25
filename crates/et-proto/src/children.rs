@@ -179,6 +179,8 @@ impl Board {
         let agent = task.for_.clone();
         let reply = Reply::Answer { id, state: state.to_string(), text, by: agent.clone(), branch: task.branch.clone() };
         let taken = match state {
+            // Only the Board in memory knows it: not worth a save every 10 s
+            // (Board #278). After a restart, `waits_restarted`.
             "working" => {
                 if let Some(parent) = self.tasks.iter_mut().find(|t| t.id == id).and_then(|t| t.parent.as_mut()) {
                     parent.waited = now;
@@ -189,6 +191,7 @@ impl Board {
             "blocked" => Some(Change::Drop { note: format!("{me} took the reason") }),
             _ => None,
         };
+        let mut changed = taken.is_some();
         if let Some(change) = taken {
             self.change(me, id, change, now)?;
         }
@@ -198,9 +201,18 @@ impl Board {
                 self.messages.iter_mut().filter(|m| m.to == *me && m.task == Some(id) && m.text.starts_with(NOTICE) && m.read.is_none())
             {
                 m.read = Some(now);
+                changed = true;
             }
         }
-        Ok(Outcome { reply, pushes: vec![], changed: true, action: None })
+        Ok(Outcome { reply, pushes: vec![], changed, action: None })
+    }
+
+    /// The Board's etd started: each parent has a moment to ask again before
+    /// it gets a message.
+    pub(crate) fn waits_restarted(&mut self, now: u64) {
+        for parent in self.tasks.iter_mut().filter(|t| !t.status.closed()).filter_map(|t| t.parent.as_mut()) {
+            parent.waited = now;
+        }
     }
 
     /// The parent of child `id` knows its end: it took it, or its start failed.
@@ -519,5 +531,21 @@ mod tests {
         let json = r#"{"id":1,"title":"t","for":"anyone","status":{"state":"open"},"by":"you","created":1,"updated":1}"#;
         let task: Task = serde_json::from_str(json).unwrap();
         assert!(task.parent.is_none() && !serde_json::to_string(&task).unwrap().contains("parent"));
+    }
+    /// `etd agent wait` asks every 10 s, for hours.
+    #[test]
+    fn a_parent_that_waits_saves_nothing() {
+        let mut board = board();
+        let id = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
+        ask(&mut board, agent(&format!("task-{id}")), "gmktec", Op::Seen { state: "working".into(), messages: false }, NOW);
+        let poll = |board: &mut Board, now: u64| ask(board, agent("work"), "trigkey", Op::AgentWait { id }, now).changed;
+        for now in (NOW + 10..NOW + 600).step_by(10) {
+            assert!(!poll(&mut board, now), "a poll at {now}");
+        }
+        // It is known to wait all the same: no message for it.
+        ends(&mut board, id, Change::Deliver { note: "12".into() }, NOW + 600);
+        assert!(!board.children(NOW + 605).changed);
+        assert!(poll(&mut board, NOW + 606), "it took the answer");
+        assert!(!poll(&mut board, NOW + 607), "again: the same answer");
     }
 }

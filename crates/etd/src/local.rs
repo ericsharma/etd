@@ -22,10 +22,11 @@ use et_proto::network::Kind;
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, ALPN, MAX_FRAME};
 use iroh::endpoint::{ConnectOptions, Connection, QuicTransportConfig};
 use iroh::{Endpoint, EndpointId};
+use n0_future::task::AbortOnDropHandle;
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{debug, warn};
 
 use crate::config::Paths;
@@ -63,12 +64,18 @@ pub async fn receive<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> an
 /// the file store that sends over them.
 #[derive(Debug, Default)]
 pub struct Connections {
-    open: Mutex<Open>,
+    open: Arc<Mutex<Open>>,
+    /// The machines that are being dialed: who asks for one waits for its
+    /// result, and does not dial again (Board #278).
+    dials: Arc<std::sync::Mutex<HashMap<EndpointId, watch::Receiver<Option<Dialed>>>>>,
     pub files: files::Lazy,
     paths: std::sync::OnceLock<Paths>,
     /// Set by the daemon: each connection's working paths are saved here.
     hints: std::sync::OnceLock<std::sync::Arc<crate::hints::Hints>>,
 }
+
+/// How a dial ended.
+type Dialed = Result<Connection, String>;
 
 /// A machine that is off must not hold `etd-ssh` up for long.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -130,22 +137,76 @@ impl Connections {
                 return Ok(conn.clone());
             }
         }
-        // Not under the lock: a machine that is off would hold up the others.
+        let mut dial = {
+            let mut dials = self.dials.lock().unwrap();
+            match dials.get(&id) {
+                Some(dial) => dial.clone(),
+                None => {
+                    let dial = self.dial(endpoint, id)?;
+                    dials.insert(id, dial.clone());
+                    dial
+                }
+            }
+        };
+        // An error: its task ended without a result.
+        let ended = dial.wait_for(Option::is_some).await.map(|dialed| dialed.clone());
+        match ended {
+            Ok(Some(Ok(conn))) => Ok(conn),
+            Ok(Some(Err(why))) => bail!("{why}"),
+            _ => bail!("reach the machine: the dial stopped"),
+        }
+    }
+
+    /// Dials `id` in a task of its own: a caller that gives up does not end
+    /// it for the others. Nor under a lock: a machine that is off would hold
+    /// up the others.
+    fn dial(&self, endpoint: &Endpoint, id: EndpointId) -> anyhow::Result<watch::Receiver<Option<Dialed>>> {
         let transport = QuicTransportConfig::builder()
             .keep_alive_interval(crate::server::KEEP_ALIVE)
             .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
             .build();
         let options = ConnectOptions::new().with_transport_config(transport);
-        let dial = async { anyhow::Ok(endpoint.connect_with_opts(self.addr_of(id), ALPN, options).await?.await?) };
-        let conn =
-            tokio::time::timeout(CONNECT_TIMEOUT, dial).await.context("reach the machine: timed out")?.context("reach the machine")?;
-        if let Some(hints) = self.hints.get() {
-            hints.watch(conn.clone());
-        }
-        let mut open = self.open.lock().await;
-        open.close_slept(wake::asleep());
-        open.by_id.insert(id, conn.clone());
-        Ok(conn)
+        let (tx, rx) = watch::channel(None);
+        let (endpoint, addr, hints) = (endpoint.clone(), self.addr_of(id), self.hints.get().cloned());
+        let (open, dialing) = (self.open.clone(), Dialing { dials: self.dials.clone(), id });
+        tokio::spawn(async move {
+            // One that ended just before this one began.
+            let there = open.lock().await.by_id.get(&id).filter(|c| c.close_reason().is_none()).cloned();
+            if let Some(conn) = there {
+                drop(dialing);
+                let _ = tx.send(Some(Ok(conn)));
+                return;
+            }
+            let dial = async { anyhow::Ok(endpoint.connect_with_opts(addr, ALPN, options).await?.await?) };
+            let dialed = match tokio::time::timeout(CONNECT_TIMEOUT, dial).await {
+                Ok(dialed) => dialed.context("reach the machine").map_err(|e| format!("{e:#}")),
+                Err(_) => Err("reach the machine: timed out".to_string()),
+            };
+            if let Ok(conn) = &dialed {
+                if let Some(hints) = hints {
+                    hints.watch(conn.clone());
+                }
+                let mut open = open.lock().await;
+                open.close_slept(wake::asleep());
+                open.by_id.insert(id, conn.clone());
+            }
+            // From here on, who asks gets the open connection, or dials.
+            drop(dialing);
+            let _ = tx.send(Some(dialed));
+        });
+        Ok(rx)
+    }
+}
+
+/// `id` is in `dials` for as long as this lives.
+struct Dialing {
+    dials: Arc<std::sync::Mutex<HashMap<EndpointId, watch::Receiver<Option<Dialed>>>>>,
+    id: EndpointId,
+}
+
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        self.dials.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -250,7 +311,7 @@ async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, conn
         return Ok(stream.shutdown().await?);
     }
     if let Request::Shared = request {
-        let reply = Response::SharedList(shared_everywhere(endpoint, paths, connections).await);
+        let reply = Response::SharedList(shared_everywhere(endpoint, paths, connections, SHARED_TIMEOUT).await);
         send(&mut stream, &reply).await?;
         return Ok(stream.shutdown().await?);
     }
@@ -274,15 +335,18 @@ async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, conn
     forward(request, rx, tx, endpoint, paths, connections).await
 }
 
-/// The `Shared` lists of this machine and every other machine of the network
-/// (a machine that does not answer is left out).
-async fn shared_everywhere(endpoint: &Endpoint, paths: &Paths, connections: &Connections) -> Vec<et_proto::SharedItem> {
+/// For each machine's `Shared` list.
+const SHARED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The `Shared` lists of this machine and every other machine of the network,
+/// all asked at once (a machine that does not answer in `wait` is left out).
+async fn shared_everywhere(endpoint: &Endpoint, paths: &Paths, connections: &Connections, wait: Duration) -> Vec<et_proto::SharedItem> {
     let me = endpoint.id();
     let Ok(Some(signed)) = network::load(paths) else { return Vec::new() };
     let mine = signed.network.member(&me).map(|m| m.name.to_string()).unwrap_or_default();
     let own = paths.clone();
     let mut all = tokio::task::spawn_blocking(move || crate::files::shared(&own, &mine)).await.unwrap_or_default();
-    for m in signed.network.reachable_machines(me) {
+    let lists = signed.network.reachable_machines(me).map(|m| async move {
         let asked = async {
             let conn = connections.to(endpoint, m.id).await?;
             let (mut up, mut down) = conn.open_bi().await?;
@@ -290,11 +354,15 @@ async fn shared_everywhere(endpoint: &Endpoint, paths: &Paths, connections: &Con
             up.finish()?;
             read_frame::<Response>(&mut down).await?.context("no answer")
         };
-        match tokio::time::timeout(Duration::from_secs(10), asked).await {
-            Ok(Ok(Response::SharedList(list))) => all.extend(list),
-            other => debug!("no shared list from {}: {other:?}", m.name),
+        match tokio::time::timeout(wait, asked).await {
+            Ok(Ok(Response::SharedList(list))) => list,
+            other => {
+                debug!("no shared list from {}: {other:?}", m.name);
+                vec![]
+            }
         }
-    }
+    });
+    all.extend(n0_future::join_all(lists).await.into_iter().flatten());
     all.sort_by_key(|i| std::cmp::Reverse(i.received));
     all
 }
@@ -382,7 +450,7 @@ where
         return Ok(tx.shutdown().await?);
     }
     // The pipe: frames down as they come, raw bytes up.
-    let pump = tokio::spawn(async move {
+    let _pump = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match rx.read(&mut buf).await {
@@ -395,7 +463,7 @@ where
             }
         }
         let _ = up.finish();
-    });
+    }));
     while let Some(frame) = read_frame::<ControlFrame>(&mut down).await? {
         let last = matches!(frame, ControlFrame::Exit(_));
         if send(&mut tx, &frame).await.is_err() {
@@ -405,7 +473,6 @@ where
             break;
         }
     }
-    pump.abort();
     let _ = tx.shutdown().await;
     Ok(())
 }
@@ -528,5 +595,59 @@ mod tests {
         let second = connections.to(&me, id).await.unwrap();
         assert_ne!(second.stable_id(), first.stable_id());
         assert_eq!(connections.to(&me, id).await.unwrap().stable_id(), second.stable_id(), "the new one stays");
+    }
+    /// An app that opens, say, asks for everything at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_at_the_same_time_share_one_new_connection() {
+        let other = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let id = other.id();
+        let port = other.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+        let book = MemoryLookup::new();
+        book.add_endpoint_info(iroh::EndpointAddr::new(id).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
+        let dialed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn({
+            let dialed = dialed.clone();
+            async move {
+                let mut held = Vec::new();
+                while let Some(incoming) = other.accept().await {
+                    dialed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(incoming.await);
+                }
+            }
+        });
+        let me = Endpoint::builder(presets::Minimal).address_lookup(book).bind().await.unwrap();
+        let connections = Connections::default();
+        // The first gives up at once: the others do not wait for its end.
+        let given_up = tokio::time::timeout(Duration::from_micros(1), connections.to(&me, id)).await;
+        let all = n0_future::join_all((0..8).map(|_| connections.to(&me, id))).await;
+        let ids: std::collections::BTreeSet<usize> = all.into_iter().map(|c| c.unwrap().stable_id()).collect();
+        assert_eq!(ids.len(), 1);
+        assert!(dialed.load(std::sync::atomic::Ordering::SeqCst) <= 1 + usize::from(given_up.is_err()), "{dialed:?} dials");
+        // A failure is for those who waited for it, not for the next one.
+        let nobody = iroh::SecretKey::generate().public();
+        let (a, b) = tokio::join!(connections.to(&me, nobody), connections.to(&me, nobody));
+        assert!(a.is_err() && b.is_err());
+        assert!(connections.dials.lock().unwrap().is_empty());
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn machines_that_are_off_hold_the_shared_list_up_together_not_one_after_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let me = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        network::ensure(&paths, me.id(), "here").unwrap();
+        // They take no connection: what is sent to them goes nowhere.
+        let book = MemoryLookup::new();
+        let sockets: Vec<_> = (0..5).map(|_| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).collect();
+        for (n, socket) in sockets.iter().enumerate() {
+            let id = iroh::SecretKey::generate().public();
+            network::admit(&paths, me.id(), id, &format!("off{n}"), Kind::Machine).unwrap();
+            book.add_endpoint_info(iroh::EndpointAddr::new(id).with_ip_addr(socket.local_addr().unwrap()));
+        }
+        me.address_lookup().unwrap().add(book);
+        let start = std::time::Instant::now();
+        let wait = Duration::from_millis(500);
+        assert!(shared_everywhere(&me, &paths, &Connections::default(), wait).await.is_empty());
+        let took = start.elapsed();
+        assert!(took >= wait && took < wait * 3, "{took:?}");
     }
 }

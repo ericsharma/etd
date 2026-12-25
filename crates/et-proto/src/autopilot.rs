@@ -111,7 +111,7 @@ impl Approval {
         self.starts.iter().filter(|t| now.saturating_sub(**t) < DAY).count() as u32
     }
 
-    fn valid(&self, now: u64) -> bool {
+    pub(crate) fn valid(&self, now: u64) -> bool {
         self.until.is_none_or(|u| now < u)
     }
 
@@ -858,14 +858,18 @@ mod tests {
         let starts: Vec<&Action> = actions.iter().filter(|a| matches!(a, Action::Start { .. })).collect();
         assert_eq!(starts.len(), 1, "a day later: {c}");
         assert_eq!(actions.len(), 3, "{a} and {b} never reported: blocked and ended");
-        // Ended: nothing more; revoked: gone from the list.
+        // Ended: nothing more, and gone from the list, as a revoked one is.
         let d = add(&mut board, "Four", "et-ios");
         for m in ["trigkey", "gmktec", "mac-mini"] {
             report(&mut board, m, 10.0, 10.0, until + 1);
         }
         let (actions, _) = board.dispatch(until + 1);
         assert!(!actions.iter().any(|a| matches!(a, Action::Start { .. })), "#{d}: the approval ended; {actions:?}");
-        assert_eq!(ask(&mut board, you(), "trigkey", Op::Revoke { id: approval }, NOW).reply, Reply::Ok);
+        assert!(board.autopilot.approvals.is_empty());
+        assert!(matches!(ask(&mut board, you(), "trigkey", Op::Revoke { id: approval }, until + 1).reply, Reply::Error { .. }));
+        let allow = Op::Allow { project: "et-ios".into(), for_: None, per_day: 2, until: None, on: vec![] };
+        let Reply::Added { id } = ask(&mut board, you(), "trigkey", allow, until + 1).reply else { panic!() };
+        assert_eq!(ask(&mut board, you(), "trigkey", Op::Revoke { id }, until + 1).reply, Reply::Ok);
         assert!(board.autopilot.approvals.is_empty());
     }
 

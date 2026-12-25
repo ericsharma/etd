@@ -20,6 +20,23 @@ pub const MAX_TEXT: usize = 8000;
 pub const MAX_WITH: usize = 9;
 /// Messages kept; the oldest go first.
 const MAX_MESSAGES: usize = 2000;
+/// Agents in the record; the ones that ended leave first.
+const MAX_AGENTS: usize = 1000;
+/// Standing approvals at one time.
+const MAX_APPROVALS: usize = 100;
+/// `after`, `refs`, `needs` and `on`, each.
+const MAX_LIST: usize = 100;
+/// One of `refs`, and an error that a machine reports.
+const MAX_REF: usize = 1000;
+/// Repositories of one machine.
+pub(crate) const MAX_REPOS: usize = 1000;
+/// A session, a project: as long as a file name can be.
+pub(crate) const MAX_NAME: usize = 255;
+/// A folder, as Linux has it.
+pub(crate) const MAX_PATH: usize = 4096;
+/// When an agent was last seen is saved once in this time, if it is the only
+/// news: an agent sends a request at every tool call, and polls (Board #278).
+const SEEN_SAVED: u64 = 3600;
 /// An agent not seen for this long leaves the overview and cannot be named
 /// by its machine alone.
 pub const AGENT_FRESH: u64 = 24 * 3600;
@@ -372,6 +389,11 @@ impl Agent {
     pub fn live(&self, now: u64) -> bool {
         self.state != GONE && now.saturating_sub(self.seen) < AGENT_FRESH
     }
+
+    /// Worth a save after `before`: more than a later `seen`.
+    fn news(&self, before: &Agent) -> bool {
+        self.seen / SEEN_SAVED != before.seen / SEEN_SAVED || *self != Agent { seen: self.seen, ..before.clone() }
+    }
 }
 
 /// Who asks. The Board makes the agent's full name from the machine the
@@ -401,6 +423,23 @@ impl Caller {
         match self {
             Caller::You { project } | Caller::Agent { project, .. } => project,
         }
+    }
+
+    /// What it says of itself goes into the Board, so it has limits.
+    fn check(&self) -> Result<(), String> {
+        let (session, claude_session, cwd) = match self {
+            Caller::You { .. } => ("", "", ""),
+            Caller::Agent { session, claude_session, cwd, .. } => (session.as_str(), claude_session.as_str(), cwd.as_str()),
+        };
+        for (what, name) in [("session", session), ("Claude session", claude_session), ("project", self.project())] {
+            if name.len() > MAX_NAME || name.contains(char::is_control) {
+                return Err(format!("the asker's {what} is not a name: longer than {MAX_NAME} characters, or not on one line"));
+            }
+        }
+        if cwd.len() > MAX_PATH {
+            return Err(format!("the asker's folder is longer than {MAX_PATH} characters"));
+        }
+        Ok(())
     }
 }
 
@@ -900,7 +939,7 @@ pub fn ids_text(ids: &[u32]) -> String {
 /// A task's project is the name of a folder in the home directory: never a
 /// path that leaves it (etd trusts it in Claude Code, Board #165). Or none.
 pub fn project_ok(name: &str) -> bool {
-    !name.contains(['/', '\0']) && !matches!(name, "." | "..")
+    !name.contains(['/', '\0']) && !matches!(name, "." | "..") && name.len() <= MAX_NAME
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -959,18 +998,48 @@ pub(crate) fn text_ok(what: &str, text: &str, max: usize) -> Result<(), String> 
     Ok(())
 }
 
+/// A text that may be empty.
+fn short_ok(what: &str, text: &str) -> Result<(), String> {
+    match text.trim().is_empty() {
+        true => Ok(()),
+        false => text_ok(what, text, MAX_TEXT),
+    }
+}
+
+/// `items` are at most `MAX_LIST`.
+fn list_ok<T>(what: &str, items: &[T]) -> Result<(), String> {
+    match items.len() <= MAX_LIST {
+        true => Ok(()),
+        false => Err(format!("{what} has {} entries; {MAX_LIST} is the most", items.len())),
+    }
+}
+
+/// The first `max` characters.
+pub(crate) fn first_chars(text: String, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => text[..end].to_string(),
+        None => text,
+    }
+}
+
 impl Board {
     /// Applies one request. `machine`: the network's name for the machine
-    /// it came from (the agent's machine).
+    /// it came from (the agent's machine). `Outcome::changed` is false for a
+    /// request that only moved a time on (a poll, a beat): the caller keeps
+    /// this Board, and does not save it for that.
     pub fn apply(&mut self, ask: Ask, machine: &str, now: u64) -> Outcome {
+        if let Err(e) = ask.by.check() {
+            return err(e);
+        }
         let me = match &ask.by {
             Caller::You { .. } => Who::You,
             Caller::Agent { session, .. } => Who::Agent(format!("{machine}/{session}")),
         };
-        let mut seen = false;
+        let (mut seen, mut began) = (false, false);
+        let before = self.agents.get(&me.to_string()).cloned();
         if let Caller::Agent { claude_session, project, cwd, .. } = &ask.by {
             let name = me.to_string();
-            let known = self.agents.get(&name).cloned();
+            let known = before.clone();
             // A request from a gone agent: it is back (a resumed session), in
             // a state its next hook reports.
             let gone = known.as_ref().is_some_and(|a| a.state == GONE);
@@ -1023,6 +1092,7 @@ impl Board {
                     if *by == me {
                         task.status = Status::Doing { by: me.clone(), since: *since };
                         task.updated = now;
+                        began = true;
                     }
                 }
             }
@@ -1032,7 +1102,12 @@ impl Board {
             Ok(out) => out,
             Err(e) => err(e),
         };
-        out.changed |= seen | expired;
+        let news = match (&before, self.agents.get(&me.to_string())) {
+            (Some(before), Some(agent)) => agent.news(before),
+            (None, agent) => agent.is_some(),
+            (Some(_), None) => true,
+        };
+        out.changed |= news | began | expired;
         out.changed |= self.prune(now);
         out
     }
@@ -1094,6 +1169,12 @@ impl Board {
                 }
                 if new.body.chars().count() > MAX_TEXT {
                     return Err(format!("the body is longer than {MAX_TEXT} characters"));
+                }
+                list_ok("after", &new.after)?;
+                list_ok("needs", &new.needs)?;
+                list_ok("refs", &new.refs)?;
+                if new.refs.iter().any(|r| r.chars().count() > MAX_REF) {
+                    return Err(format!("a ref is longer than {MAX_REF} characters"));
                 }
                 let for_ = match new.for_ {
                     Some(w) => self.resolve(w, me, now)?,
@@ -1276,13 +1357,11 @@ impl Board {
                 let Who::Agent(name) = me else {
                     return Err("only an agent reports its state".into());
                 };
-                if state == GONE {
-                    // At once: a wait it left behind must not take an answer.
-                    self.parent_ended(|by| by == me, now);
-                }
+                // At once: a wait it left behind must not take an answer.
+                let over = state == GONE && self.parent_ended(|by| by == me, now);
                 if state == GONE && self.tasks.iter().any(|t| matches!(&t.status, Status::Starting { by, .. } if by == me)) {
                     // An earlier session by this name ended; the new one starts.
-                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
+                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: over, action: None });
                 }
                 if let Some(agent) = self.agents.get_mut(name) {
                     // Working, and it takes its messages: `UserPromptSubmit`,
@@ -1292,8 +1371,9 @@ impl Board {
                     }
                     agent.state = state;
                 }
+                // `apply` sees what is new of the agent itself.
                 if !messages {
-                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None });
+                    return Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: over, action: None });
                 }
                 let mut out = self.op(me, caller, machine, Op::Inbox { peek: false }, now)?;
                 // A stop that gets messages is blocked: the agent works on
@@ -1303,7 +1383,7 @@ impl Board {
                         agent.state = "working".into();
                     }
                 }
-                out.changed = true;
+                out.changed |= over;
                 Ok(out)
             }
             Op::Lock { name, token, label, keep } => self.lock(me, machine, name, token, label, keep, now),
@@ -1355,13 +1435,17 @@ impl Board {
                 if for_.is_some_and(|w| w != Who::Anyone) {
                     return Err("Autopilot takes only tasks for anyone: a standing approval has no --for".into());
                 }
+                list_ok("on", &on)?;
                 let on: Vec<String> = on.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
                 if let Some(bad) = on.iter().find(|m| !session_ok(m)) {
                     return Err(format!("{bad}: not a machine name"));
                 }
+                self.autopilot.approvals.retain(|a| a.valid(now));
+                if self.autopilot.approvals.len() >= MAX_APPROVALS {
+                    return Err(format!("there are {MAX_APPROVALS} standing approvals; end one first (`etd autopilot revoke <id>`)"));
+                }
                 self.autopilot.next_approval += 1;
                 let id = self.autopilot.next_approval;
-                self.autopilot.approvals.retain(|a| a.until.is_none_or(|u| u > now));
                 self.autopilot.approvals.push(crate::autopilot::Approval {
                     id,
                     project,
@@ -1400,6 +1484,8 @@ impl Board {
                 } else {
                     let limited_until = if cap.limited_until > now { cap.limited_until } else { 0 };
                     let abilities = abilities.or_else(|| cap.abilities.clone());
+                    let error = first_chars(error, MAX_REF);
+                    let projects = projects.into_iter().filter(|p| p.len() <= MAX_NAME).take(MAX_REPOS).collect();
                     *cap = Capacity { five_hour, weekly, error, at: now, limited_until, projects, abilities };
                 }
                 Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
@@ -1410,10 +1496,8 @@ impl Board {
                     .iter_mut()
                     .find(|t| t.budget.is_some() && matches!(&t.status, Status::Doing { by, .. } if by == me))
                     .ok_or("no Autopilot task is yours")?;
-                if let Some(budget) = task.budget.as_mut() {
-                    budget.calls = calls;
-                }
-                Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: true, action: None })
+                let before = task.budget.as_mut().map(|budget| std::mem::replace(&mut budget.calls, calls));
+                Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: before != Some(calls), action: None })
             }
             Op::Confirm { .. } => Err("only the app confirms a change: Confirm on your phone".into()),
             Op::Pending { id } => read(self.pending(id)?),
@@ -1560,6 +1644,7 @@ impl Board {
                 task.resume = None;
             }
             Change::Done { note: text } => {
+                short_ok("the note", &text)?;
                 if matches!(task.status, Status::Done { .. }) {
                     return Err(format!("#{id} is already done"));
                 }
@@ -1594,6 +1679,7 @@ impl Board {
                 task.status = Status::Open;
             }
             Change::Drop { note: text } => {
+                short_ok("the note", &text)?;
                 if matches!(task.status, Status::Dropped { .. }) {
                     return Err(format!("#{id} is already dropped"));
                 }
@@ -1714,12 +1800,18 @@ impl Board {
         Ok(Outcome { reply: Reply::Changed { task }, pushes, changed: true, action })
     }
 
-    /// Keeps `message` under the next number, and drops the oldest ones.
+    /// Keeps `message` under the next number. Over `MAX_MESSAGES` the oldest
+    /// that was read goes; if none was, the oldest for an agent that is not
+    /// known any more, and only then one that somebody can still read.
     pub(crate) fn message(&mut self, message: Message) -> u32 {
         self.next_message += 1;
         self.messages.push(Message { id: self.next_message, ..message });
-        let extra = self.messages.len().saturating_sub(MAX_MESSAGES);
-        self.messages.drain(..extra);
+        while self.messages.len() > MAX_MESSAGES {
+            let earlier = &self.messages[..self.messages.len() - 1];
+            let nobody = |m: &Message| matches!(&m.to, Who::Agent(name) if !self.agents.contains_key(name));
+            let out = earlier.iter().position(|m| m.read.is_some()).or_else(|| earlier.iter().position(nobody));
+            self.messages.remove(out.unwrap_or(0));
+        }
         self.next_message
     }
 
@@ -1783,17 +1875,23 @@ impl Board {
         }
     }
 
-    /// Drops old agents from the record, and the Live Activity records of
-    /// agents it no longer has (iOS ends those within 8 h). True if any went.
+    /// Drops old agents from the record, the Live Activity records of agents
+    /// it no longer has (iOS ends those within 8 h), and the standing
+    /// approvals that ended. True if any went.
     fn prune(&mut self, now: u64) -> bool {
-        let (agents, live) = (self.agents.len(), self.live.len());
+        let (agents, live, approvals) = (self.agents.len(), self.live.len(), self.autopilot.approvals.len());
+        self.autopilot.approvals.retain(|a| a.valid(now));
         self.agents.retain(|_, a| {
             let age = now.saturating_sub(a.seen);
             age < AGENT_KEEP && !(a.state == GONE && age >= AGENT_FRESH)
         });
+        while self.agents.len() > MAX_AGENTS {
+            let oldest = self.agents.iter().min_by_key(|(_, a)| (a.state != GONE, a.seen)).map(|(name, _)| name.clone());
+            oldest.and_then(|name| self.agents.remove(&name));
+        }
         let kept = &self.agents;
         self.live.retain(|name, _| kept.contains_key(name));
-        agents != self.agents.len() || live != self.live.len()
+        agents != self.agents.len() || live != self.live.len() || approvals != self.autopilot.approvals.len()
     }
 
     /// The Live Activity pushes that bring the owner's phones in line with
@@ -2637,5 +2735,123 @@ mod tests {
         board.apply(Ask { by, op: Op::Inbox { peek: true } }, "trigkey", 110);
         assert_eq!(board.agents["trigkey/claude-1234abcd"].state, "");
         assert_eq!(names(&mut board), ["trigkey/claude-1234abcd", "trigkey/task-7"]);
+    }
+    /// Agents list tasks and send hooks all day: only what they change is saved.
+    #[test]
+    fn an_agent_that_only_looks_changes_nothing() {
+        let mut board = Board::default();
+        let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+        let ask = |board: &mut Board, op: Op, now: u64| board.apply(Ask { by: agent("a", "etd"), op }, "trigkey", now).changed;
+        assert!(ask(&mut board, Op::Overview, 100), "a new agent");
+        assert!(ask(&mut board, seen("working"), 101));
+        for (now, op) in [(102, Op::Overview), (103, seen("working")), (104, Op::Inbox { peek: false }), (200, Op::Show { id: 9 })] {
+            assert!(!ask(&mut board, op, now), "at {now}");
+            assert_eq!(board.agents["trigkey/a"].seen, now, "but it was seen");
+        }
+        assert!(ask(&mut board, seen("done"), 201));
+        assert!(ask(&mut board, seen(GONE), 202) && ask(&mut board, seen("idle"), 203), "it ended, and is back");
+    }
+
+    /// 2000 messages are kept. The oldest go first, but never one that waits
+    /// to be read while others are read already.
+    #[test]
+    fn a_full_board_forgets_the_messages_that_were_read() {
+        let mut board = Board::default();
+        let tell = |board: &mut Board, to: &str, text: &str, read: Option<u64>| {
+            let to = Who::Agent(to.into());
+            let from = Who::You;
+            board.message(Message { id: 0, from, to, task: None, text: text.into(), at: 100, read, shell: String::new() })
+        };
+        board.apply(Ask { by: agent("a", "etd"), op: Op::Overview }, "trigkey", 100);
+        tell(&mut board, "trigkey/a", "wait for me", None);
+        tell(&mut board, "trigkey/none", "nobody reads this", None);
+        for n in 0..MAX_MESSAGES + 100 {
+            tell(&mut board, "trigkey/a", &n.to_string(), Some(100));
+        }
+        assert_eq!(board.messages.len(), MAX_MESSAGES);
+        assert_eq!((board.messages[0].text.as_str(), board.messages[1].text.as_str()), ("wait for me", "nobody reads this"));
+        assert_eq!(board.messages[2].text, "102", "the oldest that were read went");
+        // None is read: first those for an agent that is not known any more.
+        for n in 0..MAX_MESSAGES - 1 {
+            tell(&mut board, "trigkey/a", &format!("new {n}"), None);
+        }
+        assert_eq!((board.messages.len(), board.messages[0].text.as_str()), (MAX_MESSAGES, "wait for me"));
+        assert!(board.messages.iter().all(|m| m.text != "nobody reads this"));
+        tell(&mut board, "trigkey/a", "the last", None);
+        assert_eq!(board.messages[0].text, "new 0", "then the oldest");
+        assert!(board.messages.windows(2).all(|m| m[0].id < m[1].id));
+    }
+
+    #[test]
+    fn what_a_request_brings_has_its_limits() {
+        let mut board = Board::default();
+        let refused = |board: &mut Board, by: Caller, op: Op| {
+            let before = board.clone();
+            let out = board.apply(Ask { by, op }, "trigkey", 100);
+            matches!(out.reply, Reply::Error { .. }) && !out.changed && *board == before
+        };
+        let long = "x".repeat(5000);
+        for by in [
+            Caller::Agent { session: long.clone(), claude_session: String::new(), project: String::new(), cwd: String::new() },
+            Caller::Agent { session: "a".into(), claude_session: long.clone(), project: String::new(), cwd: String::new() },
+            Caller::Agent { session: "a".into(), claude_session: String::new(), project: long.clone(), cwd: String::new() },
+            Caller::Agent { session: "a".into(), claude_session: String::new(), project: String::new(), cwd: long.clone() },
+            Caller::Agent { session: "a\nb".into(), claude_session: String::new(), project: String::new(), cwd: String::new() },
+        ] {
+            assert!(refused(&mut board, by, Op::Overview));
+        }
+        let task = |refs: Vec<String>, after: Vec<u32>, needs: Vec<String>| NewTask {
+            title: "T".into(),
+            body: String::new(),
+            project: None,
+            for_: None,
+            after,
+            refs,
+            needs,
+            anyway: true,
+        };
+        assert!(matches!(
+            board.apply(Ask { by: you(), op: Op::Add { task: task(vec![], vec![], vec![]) } }, "trigkey", 100).reply,
+            Reply::Added { .. }
+        ));
+        for task in [
+            task(vec!["r".into(); 101], vec![], vec![]),
+            task(vec![long.clone()], vec![], vec![]),
+            task(vec![], vec![1; 101], vec![]),
+            task(vec![], vec![], vec!["xcode".into(); 101]),
+        ] {
+            assert!(refused(&mut board, you(), Op::Add { task }));
+        }
+        assert!(refused(&mut board, you(), Op::Change { id: 1, change: Change::Done { note: "x".repeat(MAX_TEXT + 1) } }));
+        assert!(refused(&mut board, you(), Op::Change { id: 1, change: Change::Drop { note: "x".repeat(MAX_TEXT + 1) } }));
+
+        // etd's own reports: cut, so the rest of them still comes.
+        let names = (0..3000).map(|n| (format!("r{n:04}"), "github.com/o/r".to_string())).chain([(long.clone(), "x".into())]).collect();
+        board.apply(Ask { by: you(), op: Op::ReposHere { home: "/home/o".into(), names } }, "trigkey", 100);
+        assert_eq!(board.repos["trigkey"].checkouts.len(), 1000);
+        // Locks: many names, and a long line.
+        let lock = |name: String, token: String| Op::Lock { name, token, label: String::new(), keep: false };
+        for n in 0..500 {
+            board.apply(Ask { by: you(), op: lock(format!("l{n}"), "t".into()) }, "trigkey", 100);
+            board.apply(Ask { by: you(), op: lock("l0".into(), format!("t{n}")) }, "trigkey", 100);
+        }
+        assert_eq!((board.locks.len(), board.locks["trigkey/l0"].waiting.len()), (200, 100));
+        // Agents: those that ended leave first.
+        for n in 0..1500 {
+            let state = if n < 600 { GONE } else { "working" };
+            board.apply(Ask { by: agent(&format!("s{n}"), ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100 + n);
+        }
+        assert!(board.agents.len() == 1000 && board.agents.contains_key("trigkey/s600"), "{}", board.agents.len());
+    }
+
+    #[test]
+    fn a_standing_approval_that_ended_leaves_the_record() {
+        let mut board = Board::default();
+        let allow = Op::Allow { project: "etd".into(), for_: None, per_day: 1, until: Some(200), on: vec![] };
+        board.apply(Ask { by: you(), op: allow }, "trigkey", 100);
+        assert!(!board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 199).changed);
+        assert_eq!(board.autopilot.approvals.len(), 1);
+        assert!(board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 200).changed);
+        assert!(board.autopilot.approvals.is_empty());
     }
 }
