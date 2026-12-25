@@ -29,6 +29,9 @@ const EXCERPT: usize = 300;
 const REPEATS: u32 = 3;
 /// The turn id before the first prompt (the app's `Transcript.leadingTurnID`).
 const LEADING: &str = "leading";
+/// Goes up when `Scan` reads the same lines in another way: each transcript
+/// is then read again (1: Board #265).
+const READS: u32 = 1;
 
 /// One signal (B's JSON in PLAN-logbook-v2 §8, B5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +71,9 @@ struct Scan {
     /// The last failed call and how many times in a row it failed.
     streak: Option<(String, String, u32)>,
     found: Vec<Signal>,
+    /// `READS` when these lines were read.
+    #[serde(default)]
+    reads: u32,
 }
 
 fn cache_path(logbook: &Path) -> PathBuf {
@@ -191,8 +197,7 @@ impl Scan {
     fn read(&mut self, key: &str, jsonl: &[u8]) {
         for line in jsonl.split(|&b| b == b'\n') {
             let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-            let compact = has(br#""subtype":"compact_boundary""#);
-            if !compact && !has(br#""type":"user""#) && !has(br#""type":"assistant""#) {
+            if !["user", "assistant", "system", "etd-gap"].iter().any(|kind| has(format!(r#""type":"{kind}""#).as_bytes())) {
                 continue;
             }
             let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
@@ -200,18 +205,20 @@ impl Scan {
             if flag("isSidechain") {
                 continue;
             }
-            if compact {
-                let trigger = entry.pointer("/compactMetadata/trigger").and_then(Value::as_str).unwrap_or("auto");
-                self.add("compact", key, &entry, &format!("Conversation compacted ({trigger})"));
-                continue;
-            }
-            if flag("isMeta") {
-                continue;
-            }
-            let Some(content) = entry.pointer("/message/content") else { continue };
-            match entry.get("type").and_then(Value::as_str) {
-                Some("assistant") => self.assistant(content),
-                Some("user") => self.user(key, &entry, content),
+            let content = entry.pointer("/message/content").filter(|_| !flag("isMeta") && !flag("isCompactSummary"));
+            match (entry.get("type").and_then(Value::as_str), content) {
+                (Some("system"), _) if entry.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
+                    let trigger = entry.pointer("/compactMetadata/trigger").and_then(Value::as_str).unwrap_or("auto");
+                    self.add("compact", key, &entry, &format!("Conversation compacted ({trigger})"));
+                }
+                // Lines are missing here (the session was not recorded): what
+                // comes after does not go on from what was before.
+                (Some("etd-gap"), _) => {
+                    self.pending.clear();
+                    (self.streak, self.replied, self.last_line) = (None, false, None);
+                }
+                (Some("assistant"), Some(content)) => self.assistant(content),
+                (Some("user"), Some(content)) => self.user(key, &entry, content),
                 _ => {}
             }
         }
@@ -248,7 +255,8 @@ impl Scan {
             let (name, input) = self.pending.remove(id).unwrap_or_else(|| ("tool".into(), String::new()));
             let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
             let text = result_text(block.get("content").unwrap_or(&Value::Null));
-            if text.contains("The user doesn't want to proceed with this tool use") {
+            // Not a file or a transcript that only has these words.
+            if failed && text.contains("The user doesn't want to proceed with this tool use") {
                 self.add("denied", key, entry, &format!("{name}: {input}"));
                 self.streak = None;
             } else if failed {
@@ -277,9 +285,14 @@ impl Scan {
         if not_a_turn(&text) {
             return;
         }
+        self.turn = entry.get("uuid").and_then(Value::as_str).unwrap_or_default().into();
+        // A background task's note is a turn in the app too, so signals name
+        // it; but nobody answered, and the agent's calls go on.
+        if super::overview::not_a_prompt(&text) {
+            return;
+        }
         // A new turn: the signals about how the owner answered go in it.
         let (replied, question) = (self.replied, self.last_line.take());
-        self.turn = entry.get("uuid").and_then(Value::as_str).unwrap_or_default().into();
         self.replied = false;
         self.pending.clear();
         if replied && is_correction(&text) {
@@ -311,8 +324,8 @@ pub(crate) fn scan(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Resu
     for (e, file) in entries {
         let key = format!("{}/{}", e.machine, e.session_id);
         let scan = cache.entry(key.clone()).or_default();
-        if scan.offset > e.bytes {
-            *scan = Scan::default();
+        if scan.offset > e.bytes || scan.reads < READS {
+            *scan = Scan { reads: READS, ..Default::default() };
         }
         while scan.offset < e.bytes {
             let (start, bytes) = read_lines(file, scan.offset, CHUNK)?;
@@ -486,6 +499,65 @@ mod tests {
     }
 
     #[test]
+    fn quoted_words_are_not_signals() {
+        const REFUSED: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected";
+        let mut quotes = call("t2", "cat other.jsonl");
+        quotes["message"]["content"][0]["input"] = json!({"type": "system", "subtype": "compact_boundary"});
+        let found = scan_of(&[
+            prompt("p1", "read that transcript"),
+            call("t1", "grep refused other.jsonl"),
+            result("r1", "t1", REFUSED, false),
+            quotes,
+            result("r2", "t2", REFUSED, true),
+        ]);
+        assert_eq!(kinds(&found), [("denied", "p1")], "only the real one");
+        assert_eq!(found[0].uuid, "r2");
+        // A line that has the subtype and is not Claude Code's own.
+        let mut line = says("x");
+        line["subtype"] = "compact_boundary".into();
+        assert!(scan_of(&[line]).is_empty());
+    }
+
+    #[test]
+    fn a_compact_summary_or_a_tasks_note_answers_nothing() {
+        let mut summary = prompt("s1", "No conversation before this one: it is a summary.");
+        summary["isCompactSummary"] = true.into();
+        let caveat = prompt("c1", "Caveat: the messages below were made by the user while running local commands.");
+        for (line, turn) in [(summary, "p1"), (prompt("n1", "<task-notification>done</task-notification>"), "n1"), (caveat, "c1")] {
+            // Three calls go on over it, each another one.
+            let found = scan_of(&[
+                prompt("p1", "start"),
+                call("t1", "a"),
+                call("t2", "b"),
+                call("t3", "c"),
+                line.clone(),
+                result("r1", "t1", "x", true),
+                result("r2", "t2", "x", true),
+                result("r3", "t3", "x", true),
+            ]);
+            assert_eq!(kinds(&found), [("tool-error", turn); 3], "{line}");
+            assert_eq!(found[2].excerpt, "Bash: c → x");
+            // And the owner's answer after it is still one.
+            let found = scan_of(&[prompt("p1", "start"), says("Shall I run it?"), line.clone(), prompt("p2", "yes")]);
+            assert_eq!(kinds(&found), [("asked-needlessly", "p2")], "{line}");
+        }
+    }
+
+    #[test]
+    fn nothing_goes_on_over_a_gap() {
+        let gap = || json!({"type": "etd-gap", "skipped": 96});
+        let fails = |i: u32| [call(&format!("t{i}"), "make"), result(&format!("r{i}"), &format!("t{i}"), "x", true)];
+        let lines: Vec<Value> = fails(0).into_iter().chain(fails(1)).chain([gap()]).chain(fails(2)).collect();
+        assert_eq!(scan_of(&lines).iter().filter(|s| s.kind == "repeat-error").count(), 0);
+        // The question and the answer are not of one another.
+        assert!(scan_of(&[says("Shall I run it?"), gap(), prompt("p2", "yes")]).is_empty());
+        assert!(scan_of(&[says("Done."), gap(), prompt("p2", "no, not that")]).is_empty());
+        // A result whose call is before the gap: no name from there.
+        let found = scan_of(&[call("t1", "make"), gap(), result("r1", "t1", "x", true)]);
+        assert_eq!(found[0].excerpt, "tool: → x");
+    }
+
+    #[test]
     fn a_first_prompt_or_a_new_question_is_not_a_correction() {
         assert!(is_correction("No. Use the other branch"));
         assert!(is_correction("don't push yet"));
@@ -534,5 +606,14 @@ mod tests {
         let found = scan(dir.path(), &[(entry(size()), file.clone())]).unwrap();
         assert_eq!(kinds(&found["gmktec/s"]), [("asked-needlessly", "p2")]);
         assert_eq!(counts(&found["gmktec/s"]), BTreeMap::from([("asked-needlessly".to_string(), 1)]));
+
+        // What an older etd found is found again, in the way of this one.
+        let mut cache: BTreeMap<String, Value> = config::read_json(&cache_path(dir.path())).unwrap().unwrap();
+        let old = cache.get_mut("gmktec/s").unwrap().as_object_mut().unwrap();
+        old.remove("reads");
+        old["found"][0]["kind"] = "denied".into();
+        config::write_json(&cache_path(dir.path()), &cache).unwrap();
+        let again = scan(dir.path(), &[(entry(size()), file.clone())]).unwrap();
+        assert_eq!(kinds(&again["gmktec/s"]), [("asked-needlessly", "p2")]);
     }
 }

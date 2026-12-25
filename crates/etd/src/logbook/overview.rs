@@ -48,8 +48,8 @@ struct Seen {
 }
 
 /// Goes up when `Seen` finds more in the same lines: live transcripts are
-/// then read again (1: `ask`).
-const READS: u32 = 1;
+/// then read again (1: `ask`; 2: Board #265).
+const READS: u32 = 2;
 
 /// One transcript in the `Overview` JSON (§4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +109,7 @@ fn one_line(text: &str, max: usize) -> Option<String> {
 
 /// A user line that is not the owner's prompt: a slash command or its
 /// output, an interrupt, a background task's note to the agent.
-fn not_a_prompt(text: &str) -> bool {
+pub(super) fn not_a_prompt(text: &str) -> bool {
     ["<command-", "<local-command", "<task-notification>", "[Request interrupted by user", "Caveat:"].iter().any(|p| text.starts_with(p))
 }
 
@@ -118,7 +118,7 @@ impl Seen {
     fn read(&mut self, jsonl: &[u8]) {
         for line in jsonl.split(|&b| b == b'\n') {
             let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-            if !has(br#""type":"user""#) && !has(br#""type":"assistant""#) {
+            if !has(br#""type":"user""#) && !has(br#""type":"assistant""#) && !has(br#""type":"etd-gap""#) {
                 continue;
             }
             let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
@@ -356,7 +356,23 @@ mod tests {
     }
 
     #[test]
+    fn a_question_before_a_gap_does_not_wait() {
+        let mut asks: Value = serde_json::from_str(&assistant("Should I push?")).unwrap();
+        asks["uuid"] = "a1".into();
+        asks["message"]["stop_reason"] = "end_turn".into();
+        let mut seen = Seen::default();
+        seen.read(&jsonl(&[user("fix it"), asks.to_string()]));
+        assert_eq!(seen.ask.as_ref().map(|a| a.text.as_str()), Some("Should I push?"));
+        // Paused, then recorded again: nobody knows what was said between.
+        seen.read(&jsonl(&[r#"{"type":"etd-gap","skipped":96}"#.to_string()]));
+        assert_eq!(seen.ask, None);
+        assert_eq!(seen.prompts, 1);
+    }
+
+    #[test]
     fn long_text_is_cut_at_a_word() {
+        // The place is counted in characters, not bytes.
+        assert_eq!(cut(&format!("{} {}", "ä".repeat(15), "x".repeat(100)), 40).chars().count(), 40);
         let text = "word ".repeat(60);
         let line = cut(&text, 40);
         assert!(line.chars().count() <= 40 && line.ends_with('…'), "{line}");

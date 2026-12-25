@@ -26,8 +26,6 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJE
   (`crates/et-proto/src/autopilot.rs:302`).
 - One machine that is off makes `network::push` send the member list to all
   machines again, up to every 5 minutes (`crates/etd/src/network.rs:340`).
-- `logbook/signals.rs:251` counts a quoted refusal text as a denied tool call:
-  it does not look at the error flag.
 
 ## Findings considered and rejected
 

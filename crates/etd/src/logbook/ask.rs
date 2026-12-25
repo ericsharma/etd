@@ -32,6 +32,8 @@ pub fn follow(ask: &mut Option<Ask>, entry: &Value) {
         }
         // A slash command and its output do not answer anything.
         Some("user") if !flag("isMeta") && !["<command-", "<local-command"].iter().any(|p| text().starts_with(p)) => *ask = None,
+        // Lines are missing here (the session was not recorded).
+        Some("etd-gap") => *ask = None,
         _ => {}
     }
 }
@@ -93,12 +95,30 @@ fn prose(text: &str) -> Vec<String> {
 fn plain_links(line: &str) -> String {
     let (mut out, mut rest) = (String::new(), line);
     while let Some(middle) = rest.find("](") {
-        let (Some(open), Some(close)) = (rest[..middle].rfind('['), rest[middle..].find(')')) else { break };
+        let url = &rest[middle + 2..];
+        let (Some(open), Some(close)) = (rest[..middle].rfind('['), link_end(url)) else { break };
         out.push_str(&rest[..open]);
         out.push_str(&rest[open + 1..middle]);
-        rest = &rest[middle + close + 1..];
+        rest = &url[close + 1..];
     }
     out + rest
+}
+
+/// Where the `)` of a link is: its URL can have pairs of its own
+/// (`…/wiki/Rust_(language)`).
+fn link_end(url: &str) -> Option<usize> {
+    let mut open = 0;
+    for (i, c) in url.char_indices() {
+        match c {
+            '(' => open += 1,
+            ')' if open == 0 => return Some(i),
+            ')' => open -= 1,
+            // Not a pair: the first `)` was the end.
+            c if c.is_whitespace() && open > 0 => break,
+            _ => {}
+        }
+    }
+    url.find(')')
 }
 
 /// Closing marks after a sentence's end.
@@ -152,15 +172,34 @@ fn wants_a_reply(after: &[&String]) -> bool {
 
 /// "Want me to deploy?" yes; "A or B?", "Which one?", "Can you paste it?" no.
 fn yes_answers(question: &str) -> bool {
+    if asks_more(question) {
+        return false;
+    }
     match question.rsplit_once(": ") {
         // "Separately: want me to …?" and "Want me to delete these: a, b?"
-        Some((_, last)) => offers(last) || (offers(question) && !words(last).next().is_some_and(|w| OPEN.contains(&w.as_str()))),
+        Some((_, last)) => offers(last) || offers(question),
         None => offers(question),
     }
 }
 
-/// Words that ask for more than yes.
-const OPEN: [&str; 9] = ["which", "what", "where", "when", "how", "who", "whose", "why", "whom"];
+/// A word that asks for more than yes; also "what's".
+fn is_open(word: &str) -> bool {
+    const OPEN: [&str; 9] = ["which", "what", "where", "when", "how", "who", "whose", "why", "whom"];
+    OPEN.contains(&word.split('\'').next().unwrap_or_default())
+}
+
+/// A later part of the question asks for more than yes: "Is this a bug, and
+/// which file?". Not each open word does: "Want me to find out why it fails?"
+fn asks_more(question: &str) -> bool {
+    const BEFORE: [&str; 11] = ["on", "in", "at", "to", "for", "from", "with", "by", "of", "under", "about"];
+    let question = question.replace('’', "'").replace(" and ", ", ").replace(" but ", ", ");
+    question.split([',', ';', ':', '(', '–', '—']).skip(1).any(|part| {
+        // "and which file", "and in which file".
+        let mut words = words(part).skip_while(|w| w == "and" || w == "but").take(2);
+        let (first, second) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+        is_open(&first) || (BEFORE.contains(&first.as_str()) && is_open(&second))
+    })
+}
 
 fn offers(question: &str) -> bool {
     let words: Vec<String> = words(question).collect();
@@ -187,7 +226,11 @@ fn offers(question: &str) -> bool {
         (0..words.len()).find(|&i| OFFERS.iter().any(|o| words[i..].iter().map(String::as_str).take(o.len()).eq(o.iter().copied())));
     match offer {
         // "Which one should I render?"
-        Some(at) => !words[..at].iter().any(|w| OPEN.contains(&w.as_str())),
+        Some(at) => !words[..at].iter().any(|w| is_open(w)),
+        // "Do you know which file it is?"
+        None if ["know", "remember"].iter().any(|w| words.starts_with(&["do", "you", w].map(String::from))) => {
+            !words.iter().any(|w| is_open(w))
+        }
         None => {
             // "Start with option 1?" is an offer too.
             const ASKS: [&str; 18] = [
@@ -207,7 +250,7 @@ pub fn cut(text: &str, max: usize) -> String {
     }
     let head: String = text.chars().take(max - 1).collect();
     let head = match head.rfind(' ') {
-        Some(at) if at > max / 2 => &head[..at],
+        Some(at) if head[..at].chars().count() > max / 2 => &head[..at],
         _ => &head,
     };
     format!("{}…", head.trim_end_matches([',', ';', ':', '.', ' ']))
@@ -235,6 +278,9 @@ mod tests {
             "Is `etd` in that list? If not, tell me, because then the fix is in etd.",
             "Start with option 1?",
             "Want me to delete the three old items on mac-mini: ~/.cache/uv, ~/etd/target and ~/x/target?",
+            "Want me to find out why CI fails, and fix it?",
+            "Is that what you want?",
+            "Should I tell you when it's done?",
         ] {
             let (_, yes) = asks(reply).unwrap_or_else(|| panic!("no question in {reply:?}"));
             assert!(yes, "{reply}");
@@ -248,6 +294,11 @@ mod tests {
             "What next?",
             "Want me to do one of these: the icons, the tests, or the docs?",
             "Is the plan clear: which step should I do first?",
+            "Is this a bug, and which file?",
+            "Is this a bug and in which file is it?",
+            "Want me to fix it, and what's the branch?",
+            "Should I deploy it now — and where?",
+            "Do you know which file it is?",
         ] {
             let (_, yes) = asks(reply).unwrap_or_else(|| panic!("no question in {reply:?}"));
             assert!(!yes, "{reply}");
@@ -277,6 +328,11 @@ mod tests {
             text("etd 0.0.37 is out. Want me to put `etd` 0.0.37 (e.g. from [the release](https://x.y/z?a=b)) on the Air?"),
             "Want me to put etd 0.0.37 (e.g. from the release) on the Air?"
         );
+        assert_eq!(
+            text("Should I link [Rust](https://en.wikipedia.org/wiki/Rust_(language)) (the [Go](https://x.y/Go_(game)) page too)?"),
+            "Should I link Rust (the Go page too)?"
+        );
+        assert_eq!(text("Should I read [a](https://x.y/a(b) first (today)?"), "Should I read a first (today)?");
         assert_eq!(text("Does it look right? Should I deploy it?"), "Does it look right? Should I deploy it?");
         assert!(text(&format!("Want me to {}?", "go on and ".repeat(60))).chars().count() <= LONGEST);
     }
@@ -302,6 +358,7 @@ mod tests {
         }
         // These do: the agent works again.
         for entry in [
+            json!({"type": "etd-gap", "skipped": 96}),
             line("user", None, json!("yes")),
             line("user", None, json!("<task-notification>done</task-notification>")),
             line("user", None, json!([{"type": "tool_result", "content": "ok"}])),
