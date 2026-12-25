@@ -1,4 +1,5 @@
 //! etd-probe: a small et/1 client for testing etd without the app.
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -24,6 +25,8 @@ usage: etd-probe [--relay-only] <command>
 
 The probe key is probe.key next to etd's files ($ETD_HOME or the config directory).";
 
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,6 +37,11 @@ async fn main() -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let key = config::load_or_create_key(&paths.config.join("probe.key"))?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Before the connection: a wrong count is said at once.
+    let rounds = match args.as_slice() {
+        ["bench", _, _, n] => n.parse::<NonZeroU32>().context("bench: n is a number from 1")?,
+        _ => NonZeroU32::new(20).expect("not 0"),
+    };
     let (command, addr, ticket, rest) = match args.as_slice() {
         ["id"] => {
             println!("{}", key.public());
@@ -63,7 +71,8 @@ async fn main() -> anyhow::Result<()> {
     let builder = if relay_only { builder.clear_ip_transports() } else { builder };
     let endpoint = builder.bind().await?;
     let bound = start.elapsed();
-    let conn = endpoint.connect(addr, ALPN).await.context("connect")?;
+    let connect = tokio::time::timeout(CONNECT_LIMIT, endpoint.connect(addr, ALPN));
+    let conn = connect.await.with_context(|| format!("no connection in {CONNECT_LIMIT:?}"))?.context("connect")?;
     eprintln!("bind {:?}, connect {:?}, path: {}", bound, start.elapsed() - bound, path(&conn));
 
     match (command, rest) {
@@ -104,10 +113,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{:?}", read_frame::<Response>(&mut recv).await?.context("no response")?);
         }
         ("attach", [session]) => attach(&conn, session).await?,
-        ("bench", [session, n @ ..]) => {
-            let n = n.first().map(|n| n.parse()).transpose()?.unwrap_or(20);
-            bench(&conn, session, n).await?;
-        }
+        ("bench", [session] | [session, _]) => bench(&conn, session, rounds).await?,
         _ => bail!("{USAGE}"),
     }
     conn.close(0u32.into(), b"bye");
@@ -202,13 +208,13 @@ fn reply_end(line: &str) -> Option<bool> {
     Some(f.nth(2) == Some("1"))
 }
 
-async fn bench(conn: &Connection, session: &str, n: usize) -> anyhow::Result<()> {
+async fn bench(conn: &Connection, session: &str, n: NonZeroU32) -> anyhow::Result<()> {
     let (mut send, mut recv) = open_control(conn, session).await?;
     let mut lines = Lines { buf: Vec::new() };
     // tmux answers the attach itself first (flags 0).
     while reply_end(&lines.next(&mut recv).await?) != Some(false) {}
-    let mut times = Vec::with_capacity(n);
-    for _ in 0..n {
+    let mut times = Vec::new();
+    for _ in 0..n.get() {
         let t = Instant::now();
         send.write_all(b"display-message -p etd-bench\n").await?;
         while reply_end(&lines.next(&mut recv).await?) != Some(true) {}
@@ -216,12 +222,12 @@ async fn bench(conn: &Connection, session: &str, n: usize) -> anyhow::Result<()>
     }
     send.finish()?;
     times.sort();
-    let mean = times.iter().sum::<Duration>() / n as u32;
+    let mean = times.iter().sum::<Duration>() / n.get();
     println!(
         "{n} round trips: min {:?}, median {:?}, mean {mean:?}, max {:?}; path now: {}",
         times[0],
-        times[n / 2],
-        times[n - 1],
+        times[times.len() / 2],
+        times[times.len() - 1],
         path(conn)
     );
     Ok(())

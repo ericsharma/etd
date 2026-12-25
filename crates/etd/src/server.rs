@@ -355,7 +355,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     // Lives as long as the daemon: n0's relays while ours are all down.
     let _failover = (!relays.is_empty()).then(|| et_proto::relays::Failover::spawn(endpoint.clone(), relays.clone()));
     // The first start makes the network (and moves paired devices into it).
-    let signed = network::ensure(&paths, endpoint.id(), &tmux::host_name())?;
+    let signed = network::ensure(&paths, endpoint.id(), &network::machine_name())?;
     info!("network {}: {} member(s)", signed.network.name, signed.network.members().count());
     let state_paths = paths.clone();
     let has_mm = mm::available(&env);

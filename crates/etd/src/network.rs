@@ -87,6 +87,13 @@ pub fn ensure(paths: &Paths, me: EndpointId, host_name: &str) -> anyhow::Result<
     Ok(signed)
 }
 
+/// This machine's name for a new network, or to join one: its host name
+/// without the domain (macOS adds `.local`), as manymux calls it too.
+pub fn machine_name() -> String {
+    let host = crate::tmux::host_name();
+    host.split('.').next().unwrap_or_default().to_string()
+}
+
 fn short(key: &iroh::PublicKey) -> String {
     key.fmt_short().to_string()
 }

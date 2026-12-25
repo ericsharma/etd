@@ -60,6 +60,11 @@ pub const TAKEN: i32 = 75;
 /// start another one. Returns the exit code: `TAKEN` only if another process
 /// holds the socket; any other failure must not stop the node.
 pub async fn node_ready(pid: i32, limit: Duration) -> i32 {
+    if pid <= 0 {
+        // For kill(2) that is not a process, but a group of them, or all.
+        eprintln!("not a process: {pid}");
+        return 1;
+    }
     let socket = crate::mm::node_socket(&std::env::vars().collect());
     let end = tokio::time::Instant::now() + limit;
     let mut other = None;
@@ -867,6 +872,13 @@ mod tests {
             assert!(systemd_unit(&Service { env: vec![("A".into(), text.into())], ..service() }).is_err(), "{text:?}");
             assert!(systemd_unit(&Service { args: vec![text.into()], ..service() }).is_err(), "{text:?}");
             assert!(systemd_unit(&Service { args: vec!["/x".into(), text.into()], ..service() }).is_err(), "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn node_ready_takes_a_process_only() {
+        for pid in [0, -1, i32::MIN] {
+            assert_eq!(node_ready(pid, Duration::from_secs(60)).await, 1);
         }
     }
 

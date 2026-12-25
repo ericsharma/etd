@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The manymux commit is written in five places and its version in three more,
-# and the Rust version in two workflows. A bump that misses one gives etd, the
+# and the Rust version in two workflows and build-ios.sh. A bump that misses one gives etd, the
 # app and the installed `mm` different protocols. CI runs this; it needs jq.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -35,4 +35,5 @@ same "manymux version" Cargo.lock "$version" service.rs \
   "$(sed -n 's/^const MM_VERSION: &str = "\([^"]*\)";/\1/p' crates/etd/src/service.rs)"
 
 same "Rust" ci.yml "$(rust ci.yml)" build.yml "$(rust build.yml)"
+same "Rust" ci.yml "$(rust ci.yml)" build-ios.sh "$(sed -n 's/^TC=.*:-\([0-9.]*\)-.*/\1/p' scripts/build-ios.sh)"
 exit "$bad"

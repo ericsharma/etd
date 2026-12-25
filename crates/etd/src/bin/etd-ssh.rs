@@ -11,11 +11,23 @@
 use std::process::ExitCode;
 
 use anyhow::{bail, Context};
-use et_proto::{ControlFrame, Request, Response};
+use et_proto::{ControlFrame, Request, Response, MAX_EXEC_OUTPUT};
 use etd::config::Paths;
 use etd::local::{receive, send, socket_path};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+/// ssh's options that have a value (the getopt string in OpenSSH's ssh.c).
+const WITH_VALUE: &str = "BDEFIJLOPQRSWbceilmopw";
+
+/// How many words the option `flag` takes: 2 when its value is the next word.
+/// As getopt reads it: `-p 22`, `-p22`, and `-Tp 22` (flags in one word).
+fn words(flag: &str) -> usize {
+    match flag.char_indices().skip(1).find(|(_, c)| WITH_VALUE.contains(*c)) {
+        Some((at, _)) if at + 1 == flag.len() => 2,
+        _ => 1,
+    }
+}
 
 /// `(machine, command words)` from an ssh-style command line.
 fn parse(args: &[String]) -> anyhow::Result<(String, Vec<String>)> {
@@ -26,9 +38,7 @@ fn parse(args: &[String]) -> anyhow::Result<(String, Vec<String>)> {
                 i += 1;
                 break;
             }
-            // Options with a value, as ssh has them.
-            "-o" | "-p" | "-l" | "-i" | "-F" | "-J" | "-S" | "-E" | "-b" | "-c" | "-m" | "-O" | "-W" | "-w" => i += 2,
-            flag if flag.starts_with('-') => i += 1,
+            flag if flag.starts_with('-') => i += words(flag),
             _ => break,
         }
     }
@@ -58,10 +68,13 @@ async fn run() -> anyhow::Result<u8> {
     if !is_agent(&command) {
         send(&mut stream, &Request::ExecOn { host, script: command.join(" ") }).await?;
         return match receive::<_, Response>(&mut stream).await?.context("no answer from etd")? {
-            Response::ExecResult { output, exit_code, .. } => {
+            Response::ExecResult { output, exit_code, truncated } => {
                 let mut stdout = tokio::io::stdout();
                 stdout.write_all(&output).await?;
                 stdout.flush().await?;
+                if truncated {
+                    eprintln!("etd-ssh: the output was longer than {} MiB; the rest is left out", MAX_EXEC_OUTPUT >> 20);
+                }
                 Ok(exit_code.map(|c| c.clamp(0, 254) as u8).unwrap_or(255))
             }
             Response::Error(e) => bail!("{e}"),
@@ -136,5 +149,20 @@ mod tests {
         assert!(is_agent(&command));
         assert!(!is_agent(&args("echo agent")));
         assert!(parse(&args("-T -o X")).is_err());
+    }
+
+    #[test]
+    fn an_options_value_is_not_the_machine() {
+        for c in WITH_VALUE.chars() {
+            let (host, command) = parse(&args(&format!("-{c} value box -- true"))).unwrap();
+            assert_eq!((host.as_str(), command), ("box", args("true")), "-{c}");
+        }
+        for line in ["-L 8080:localhost:80 -D 1080 box true", "-p22 -oBatchMode=yes box true", "-Tp 22 -vT box true", "-T -- box -- true"] {
+            assert_eq!(parse(&args(line)).unwrap(), ("box".to_string(), args("true")), "{line}");
+        }
+        // The value, or the machine, is missing.
+        for line in ["-o", "-T -o", "-L", "-D 1080", "--", ""] {
+            assert!(parse(&args(line)).is_err(), "{line:?}");
+        }
     }
 }

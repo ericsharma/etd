@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{bail, Context};
 use et_proto::network::Kind;
@@ -80,8 +81,9 @@ usage:
 files: $ETD_HOME, else ~/.config/etd and ~/.local/state/etd
        (macOS: ~/Library/Application Support/etd)";
 
-/// `$ETD_LOG_FILE`, opened to append. A leading `~/` means the home
-/// directory (a login item's plist cannot know it).
+/// `$ETD_LOG_FILE`, opened to append, for its owner only: the log names
+/// machines and sessions. A leading `~/` means the home directory (a login
+/// item's plist cannot know it).
 fn log_file() -> anyhow::Result<Option<std::fs::File>> {
     let Some(path) = std::env::var("ETD_LOG_FILE").ok().filter(|p| !p.is_empty()) else {
         return Ok(None);
@@ -93,7 +95,16 @@ fn log_file() -> anyhow::Result<Option<std::fs::File>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).with_context(|| format!("open {}", path.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    if file.metadata()?.is_file() {
+        // One that an older etd made; not fatal, as in `DaemonLock::take`.
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
     Ok(Some(file))
 }
 
@@ -147,8 +158,9 @@ fn member_word(m: &et_proto::network::Member<'_>) -> String {
 /// cannot read a document that has one.
 const MANAGED_SINCE: (u32, u32, u32) = (0, 0, 38);
 
+/// `0.0.38` of `0.0.38`, `0.0.38-rc1` and `0.0.38+build`.
 fn version_triple(v: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = v.trim().split('.').map(|p| p.parse::<u32>().ok());
+    let mut parts = v.trim().split(['-', '+']).next()?.split('.').map(|p| p.parse::<u32>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
@@ -167,10 +179,10 @@ async fn manage(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
     if network::load_key(paths)?.is_none() {
         bail!("this machine has no network key; run `etd manage` on a machine that has it");
     }
-    let mut behind = Vec::new();
-    for m in signed.network.machines().filter(|m| m.id != me) {
+    let socket = etd::local::socket_path(paths);
+    // All at once: a machine that is off takes the whole time limit.
+    let asked = n0_future::join_all(signed.network.machines().filter(|m| m.id != me).map(|m| {
         let asked = async {
-            let socket = etd::local::socket_path(paths);
             let mut stream = tokio::net::UnixStream::connect(&socket)
                 .await
                 .with_context(|| format!("etd is not running here ({})", socket.display()))?;
@@ -182,22 +194,23 @@ async fn manage(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
                 other => bail!("unexpected answer: {other:?}"),
             }
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(20), asked).await {
-            Ok(Ok(v)) if version_triple(&v).is_some_and(|t| t >= MANAGED_SINCE) => println!("  {:<20} etd {v}", m.name),
-            Ok(Ok(v)) => behind.push(format!("{}: etd {}", m.name, if v.is_empty() { "older than 0.0.38" } else { &v })),
-            Ok(Err(e)) => behind.push(format!("{}: {e:#}", m.name)),
-            Err(_) => behind.push(format!("{}: no answer in 20 s", m.name)),
+        async move { (m.name, tokio::time::timeout(std::time::Duration::from_secs(20), asked).await) }
+    }))
+    .await;
+    let mut behind = Vec::new();
+    for (name, version) in asked {
+        match version {
+            Ok(Ok(v)) if version_triple(&v).is_some_and(|t| t >= MANAGED_SINCE) => println!("  {name:<20} etd {v}"),
+            Ok(Ok(v)) => behind.push(format!("{name}: etd {}", if v.is_empty() { "older than 0.0.38" } else { &v })),
+            Ok(Err(e)) => behind.push(format!("{name}: {e:#}")),
+            Err(_) => behind.push(format!("{name}: no answer in 20 s")),
         }
     }
     if !behind.is_empty() && !force {
         bail!(
-            "every machine must run etd 0.0.38 or newer first, or it can no longer read the network:
-  {}
+            "every machine must run etd 0.0.38 or newer first, or it can no longer read the network:\n  {}\n\
              Update them (or run again with --force if you know they are new).",
-            behind.join(
-                "
-  "
-            )
+            behind.join("\n  ")
         );
     }
     let made = network::manage(paths, me, &who)?;
@@ -209,14 +222,13 @@ async fn manage(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
         println!("managed {name} ({id})");
     }
     println!(
-        "They reach none of your machines now, and a managed machine holds no network key.
-         The E.T. apps on your devices must be 0.0.38 or newer to read the network.
+        "They reach none of your machines now, and a managed machine holds no network key.\n\
+         The E.T. apps on your devices must be 0.0.38 or newer to read the network.\n\
          To undo: `etd revoke` the member, then invite it again."
     );
     Ok(())
 }
 
-/// `etd send <path>… <machine>[:<session>]`, through the running etd.
 /// `etd forward`: the daemon holds the listeners while this runs.
 async fn forward(paths: &Paths, to: &str, words: &[&str]) -> anyhow::Result<()> {
     let ports = etd::listen::ports(words)?;
@@ -241,12 +253,30 @@ async fn forward(paths: &Paths, to: &str, words: &[&str]) -> anyhow::Result<()> 
     }
 }
 
+/// `<machine>[:<session>]`.
+fn send_target(target: &str) -> anyhow::Result<(String, Option<String>)> {
+    let (machine, session) = match target.split_once(':') {
+        Some((machine, session)) => (machine, Some(session)),
+        None => (target, None),
+    };
+    if machine.is_empty() || session == Some("") {
+        bail!("{target:?}: expected <machine> or <machine>:<session>");
+    }
+    Ok((machine.to_string(), session.map(String::from)))
+}
+
+/// How much of `total` is done, 0 to 100. The numbers come from another machine.
+fn percent(done: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 100;
+    }
+    (u128::from(done) * 100 / u128::from(total)).min(100) as u64
+}
+
+/// `etd send <path>… <machine>[:<session>]`, through the running etd.
 async fn send(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
     let (target, files) = args.split_last().context(USAGE)?;
-    let (to, session) = match target.split_once(':') {
-        Some((machine, session)) => (machine.to_string(), Some(session.to_string())),
-        None => (target.to_string(), None),
-    };
+    let (to, session) = send_target(target)?;
     let files = files
         .iter()
         .map(|f| std::path::Path::new(f).canonicalize().map(|p| p.display().to_string()).with_context(|| f.to_string()))
@@ -260,7 +290,7 @@ async fn send(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
         match etd::local::receive::<_, et_proto::Response>(&mut stream).await?.context("etd closed the connection")? {
             et_proto::Response::Progress { done, total } => {
                 if show {
-                    let pct = (done * 100).checked_div(total).unwrap_or(100);
+                    let pct = percent(done, total);
                     eprint!("\r{to}: {pct:>3}%  {:.1} / {:.1} MB ", done as f64 / 1e6, total as f64 / 1e6);
                 }
             }
@@ -404,11 +434,7 @@ fn logbook_status(paths: &Paths) -> anyhow::Result<()> {
             }
             println!("sending     {} transcript(s)", s.transcripts.len());
             for t in &s.transcripts {
-                let sent: Vec<String> = t
-                    .sent
-                    .iter()
-                    .map(|(name, done)| format!("{name} {}%", (done * 100).checked_div(t.size).unwrap_or(100).min(100)))
-                    .collect();
+                let sent: Vec<String> = t.sent.iter().map(|(name, done)| format!("{name} {}%", percent(*done, t.size))).collect();
                 let paused = if t.paused { "  (not recorded)" } else { "" };
                 println!("  {:<12} {:.8}  {:<5} {:>9}  {}{paused}", t.mm_session, t.session_id, t.status, size(t.size), sent.join(", "));
             }
@@ -437,14 +463,17 @@ fn logbook_status(paths: &Paths) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("etd=info"));
-    match log_file()? {
-        // A login item (E.T. for macOS) has no place for stderr.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let daemon = matches!(args.first().map(String::as_str), None | Some("run"));
+    // A login item (E.T. for macOS) has no place for stderr. A command has: it
+    // says there what went wrong, also with the daemon's setting in its shell.
+    let log = if daemon { log_file()? } else { None };
+    match log {
         Some(file) => tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
         None => tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init(),
     }
     let paths = Paths::from_env()?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if !matches!(args.first().map(String::as_str), None | Some("run")) {
+    if !daemon {
         // A command, not the daemon: end quietly when the reader of its
         // output goes away (`etd status | head`), as other CLI tools do.
         // SAFETY: done before any thread writes to a pipe.
@@ -481,12 +510,12 @@ async fn main() -> anyhow::Result<()> {
         ["uninstall"] => service::uninstall(),
         // For manymux.service, not for people: not in the usage text.
         ["node-ready", pid] => {
-            let pid = pid.parse().context("etd node-ready <pid>")?;
+            let pid = pid.parse().ok().filter(|pid| *pid > 0).context("etd node-ready <pid>: a process id")?;
             std::process::exit(service::node_ready(pid, std::time::Duration::from_secs(10)).await)
         }
         ["join", url, rest @ ..] => {
             let name = match rest {
-                [] => tmux::host_name(),
+                [] => network::machine_name(),
                 ["--name", name] => name.to_string(),
                 _ => bail!("{USAGE}"),
             };
@@ -506,8 +535,9 @@ async fn main() -> anyhow::Result<()> {
             for m in signed.network.members() {
                 println!("  {:<20} {}", m.name, member_word(&m));
             }
+            // The running etd's service may have the setting; the shell has not.
             let own = signed.network.relays();
-            if !own.is_empty() && config::relays_from_env()?.is_empty() {
+            if !own.is_empty() && config::relays_for_command(&paths)?.is_empty() {
                 let list: Vec<&str> = own.iter().map(|u| u.as_str()).collect();
                 println!(
                     "\nThe network's machines use their own relays. Give this machine's etd the same setting:\n  ETD_RELAYS={}",
@@ -604,7 +634,7 @@ async fn main() -> anyhow::Result<()> {
             let id: EndpointId = id.parse().context("not an endpoint id")?;
             let name = if rest.is_empty() { id.fmt_short().to_string() } else { rest.join(" ") };
             let me = config::load_or_create_key(&paths.key())?.public();
-            network::ensure(&paths, me, &tmux::host_name())?;
+            network::ensure(&paths, me, &network::machine_name())?;
             network::admit(&paths, me, id, &name, Kind::Device)?;
             println!("allowed {name} ({id})");
             Ok(())
@@ -643,5 +673,34 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => bail!("{USAGE}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_names_a_machine_and_perhaps_a_session() {
+        assert_eq!(send_target("mac").unwrap(), ("mac".into(), None));
+        assert_eq!(send_target("mac:my work:2").unwrap(), ("mac".into(), Some("my work:2".into())));
+        for bad in ["mac:", ":work", ":", ""] {
+            assert!(send_target(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn percent_of_any_size() {
+        assert_eq!([percent(0, 0), percent(1, 3), percent(3, 3), percent(9, 3)], [100, 33, 100, 100]);
+        assert_eq!(percent(u64::MAX / 2, u64::MAX), 49);
+    }
+
+    #[test]
+    fn a_release_candidate_has_a_version() {
+        for v in ["0.0.38", " 0.0.38\n", "0.0.38-rc1", "0.0.38+abc.1"] {
+            assert_eq!(version_triple(v), Some((0, 0, 38)), "{v:?}");
+        }
+        assert_eq!(version_triple("0.0"), None);
+        assert_eq!(version_triple(""), None);
     }
 }
