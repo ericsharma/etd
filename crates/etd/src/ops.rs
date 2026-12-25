@@ -241,7 +241,10 @@ mod tests {
     /// left behind would hold `.git/index.lock` (Board #263).
     #[tokio::test]
     async fn a_script_that_runs_too_long_leaves_nothing_running() {
-        let env = Env::from([("PATH".to_string(), std::env::var("PATH").unwrap())]);
+        // A home of its own: the one of a Nix build does not exist.
+        let home = tempfile::tempdir().unwrap();
+        let env =
+            Env::from([("PATH".to_string(), std::env::var("PATH").unwrap()), ("HOME".to_string(), home.path().display().to_string())]);
         let Response::ExecResult { output, exit_code, .. } =
             exec_within(&env, "sleep 60 & echo $!; wait", Duration::from_millis(300)).await
         else {
