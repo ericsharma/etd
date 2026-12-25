@@ -25,6 +25,7 @@ const ID: &str = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
 const COPY: &str = "2e178e16-da5b-45d8-b068-0e8a5df28d68";
 
 /// `$HOME/org`: the account. `$HOME/broken`: claude ends at once.
+/// `$HOME/slow`: a copy is written, and claude ends when that file is gone.
 const CLAUDE: &str = r#"
 org=$(cat "$HOME/org")
 if [ "$1" = auth ]; then echo "{\"loggedIn\": true, \"orgId\": \"$org\"}"; exit 0; fi
@@ -54,7 +55,12 @@ if [ -n "$prompt" ]; then
   echo "{\"type\":\"user\",\"message\":{\"content\":\"$prompt\"},\"cwd\":\"$cwd\"}" >> "$file"
   echo "{\"type\":\"assistant\",\"message\":{},\"cwd\":\"$cwd\"}" >> "$file"
 fi
-if [ -n "$print" ]; then echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"ready\",\"session_id\":\"$id\"}"; exit 0; fi
+if [ -n "$print" ]; then
+  touch "$HOME/copied"
+  while [ -e "$HOME/slow" ]; do sleep 0.1; done
+  echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"ready\",\"session_id\":\"$id\"}"
+  exit 0
+fi
 me="$HOME/.claude/sessions/$$.json"
 trap 'rm -f "$me"; exit 0' HUP TERM
 echo "{\"pid\":$$,\"sessionId\":\"$id\",\"cwd\":\"$cwd\",\"status\":\"$status\"}" > "$me"
@@ -366,4 +372,113 @@ async fn when_the_last_answer_is_lost_the_session_does_not_run_twice() {
     let moves = beta.paths.state.join("moves");
     let left: Vec<_> = std::fs::read_dir(&moves).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert!(!left.iter().any(|n| n.to_string_lossy().starts_with("in-")), "beta forgot the move: {left:?}");
+}
+
+/// What `alpha` sends for a move `id` of `fix`, as it arrives on beta:
+/// nothing but the conversation, and `size` bytes as the source counted them.
+fn arrive(alpha: &Machine, beta: &Machine, id: &str, size: u64) -> (PathBuf, String) {
+    let folder = beta.paths.state.join("moves").join(format!("move-{id}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let tip = git(&beta.home.join("proj"), &["rev-parse", "HEAD"]).trim().to_string();
+    let work = serde_json::json!({
+        "id": id, "from": "alpha", "session": "fix", "project": "proj", "claude_session": ID, "org": "org-alpha",
+        "root": alpha.home.join("proj"), "inside": "", "branch": "feature", "tip": tip, "base": [tip], "bundle": false,
+        "flags": [], "size": size,
+    })
+    .to_string();
+    std::fs::write(folder.join("work.json"), &work).unwrap();
+    std::fs::write(folder.join("staged.patch"), "").unwrap();
+    std::fs::write(folder.join("unstaged.patch"), "").unwrap();
+    std::fs::write(folder.join("transcript.jsonl"), "{\"type\":\"session-owner\",\"organizationUuid\":\"org-alpha\"}\n").unwrap();
+    (folder, work)
+}
+
+fn conversations(m: &Machine) -> Vec<PathBuf> {
+    let folders = std::fs::read_dir(m.home.join(".claude/projects")).into_iter().flatten().flatten();
+    folders.flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).map(|f| f.path()).collect()
+}
+
+/// Board #262: the link drops while beta makes the copy, and alpha takes the
+/// move back. `start` goes on on beta, and must not start claude there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_was_taken_back_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
+    let (slow, copied) = (beta.home.join("slow"), beta.home.join("copied"));
+    // With `undo` only: a source from before `end`.
+    for (id, steps) in [("a1", &["end"][..]), ("a2", &["undo"]), ("a3", &["end", "undo"])] {
+        let (folder, _) = arrive(&alpha, &beta, id, 0);
+        let out = beta.run("etd", &["move-in", "take", id, folder.to_str().unwrap()]).await;
+        assert!(out.status.success(), "{}", said(&out));
+        std::fs::write(&slow, "").unwrap();
+        let _ = std::fs::remove_file(&copied);
+        let take_back = async {
+            until("the copy", || copied.exists()).await;
+            for step in steps {
+                let out = beta.run("etd", &["move-in", step, id]).await;
+                assert!(out.status.success() && said(&out).contains(r#"{"runs":false}"#), "{step}: {}", said(&out));
+            }
+            std::fs::remove_file(&slow).unwrap();
+        };
+        let words = ["move-in", "start", id];
+        let (out, ()) = tokio::join!(beta.run("etd", &words), take_back);
+        assert!(!out.status.success() && said(&out).contains("taken back"), "{steps:?}: {}", said(&out));
+        assert!(beta.sessions().await.is_empty() && beta.claudes().is_empty(), "{steps:?}: it runs on beta");
+        assert!(!conversations(&beta).iter().any(|f| f.ends_with(format!("{COPY}.jsonl"))), "{steps:?}: the copy is left");
+        // Nor does a start that comes late, or a second one.
+        let out = beta.run("etd", &["move-in", "start", id]).await;
+        assert!(!out.status.success() && beta.sessions().await.is_empty(), "{steps:?}: {}", said(&out));
+
+        let out = beta.run("etd", &["move-in", "undo", id]).await;
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(!beta.home.join("proj-fix").exists() && conversations(&beta).is_empty(), "{steps:?}: {:?}", conversations(&beta));
+        let left: Vec<_> = std::fs::read_dir(beta.paths.state.join("moves")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "{steps:?}: {left:?}");
+    }
+}
+
+/// Board #262: `running` sees claude's answer while `end` ends the session.
+/// Whoever is first wins, and `running` does not write over an `end`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_does_not_undo_an_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
+    let (folder, _) = arrive(&alpha, &beta, "b1", 0);
+    for words in [&["take", "b1", folder.to_str().unwrap()][..], &["start", "b1"]] {
+        let out = beta.run("etd", &[&["move-in"], words].concat()).await;
+        assert!(out.status.success(), "{}", said(&out));
+    }
+    let file = beta.paths.state.join("moves/in-b1.json");
+    let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
+    // This test is the `end`.
+    let lock = config::FileLock::take(&file).unwrap();
+    let ends = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut taken = read();
+        assert_eq!(taken["runs"], false, "written without the lock");
+        taken["cancelled"] = true.into();
+        std::fs::write(&file, taken.to_string()).unwrap();
+        drop(lock);
+    };
+    let (out, ()) = tokio::join!(beta.run("etd", &["move-in", "running", "b1"]), ends);
+    assert!(!out.status.success() && said(&out).contains("taken back"), "{}", said(&out));
+    assert_eq!(read()["runs"], false);
+    let out = beta.run("etd", &["move-in", "end", "b1"]).await;
+    assert!(said(&out).contains(r#"{"runs":false}"#), "{}", said(&out));
+    assert!(beta.sessions().await.is_empty());
+}
+
+/// Board #262: when `take` looks at the disk, two of the three parts are on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_arrived_is_not_counted_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), true).await else { return };
+    let (_, free) = et_proto::files::disk(&beta.home).unwrap();
+    // Room for two times the size, next to the 2 GiB that stay free.
+    let size = free.saturating_sub(2 * 1024 * 1024 * 1024) / 2;
+    let (folder, work) = arrive(&alpha, &beta, "c1", size);
+    let out = beta.run("etd", &["move-in", "check", &work]).await;
+    assert!(!out.status.success() && said(&out).contains("not enough disk"), "before it is sent: {}", said(&out));
+    let out = beta.run("etd", &["move-in", "take", "c1", folder.to_str().unwrap()]).await;
+    assert!(out.status.success(), "{}", said(&out));
 }

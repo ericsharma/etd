@@ -19,6 +19,8 @@
 //!    says if claude answered after all: then the move is made), then `undo`,
 //!    and the source starts its session again. When `end` gets no answer the
 //!    source starts nothing: the conversation may run there (Board #148).
+//!    A `start` that still runs there starts nothing after `end` or `undo`
+//!    (`cancelled`, Board #262).
 //!
 //! The source's files (worktree, branch, transcript) always stay.
 //!
@@ -125,7 +127,11 @@ struct Taken {
     branch: Option<(String, Option<String>)>,
     /// Older copies of the transcript, renamed: (now, before).
     renamed: Vec<(PathBuf, PathBuf)>,
+    /// `start` was here: a session may run, or is about to.
     started: bool,
+    /// The source took the move back: nothing starts here any more.
+    #[serde(default)]
+    cancelled: bool,
     /// Claude answered here: the session is this machine's now.
     #[serde(default)]
     runs: bool,
@@ -464,12 +470,14 @@ fn gather(from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Wo
     // `-<commit>`: what origin has and the new commits build on.
     let list = git_text(&root, &["rev-list", "--boundary", "HEAD", "--not", "--remotes=origin"])?;
     let mut base: Vec<String> = list.lines().filter_map(|l| l.strip_prefix('-')).map(String::from).collect();
-    let bundle = list.lines().any(|l| !l.starts_with('-'));
+    let mut bundle = list.lines().any(|l| !l.starts_with('-'));
     if !bundle {
         base = vec![tip.clone()];
     } else if base.is_empty() {
         // No origin: the same repository starts with the same commit.
         base = git_text(&root, &["rev-list", "--max-parents=0", "HEAD"])?.lines().map(String::from).collect();
+        // One commit is all there is: the target has it.
+        bundle = !base.contains(&tip);
     }
     let transcript = std::fs::read_to_string(&live.transcript).with_context(|| live.transcript.display().to_string())?;
     let org = org_of(&transcript).or_else(|| login().ok().flatten().flatten());
@@ -499,7 +507,10 @@ fn pack(work: &Work, transcript: &Path, dir: &Path) -> anyhow::Result<()> {
     let root = &work.root;
     if work.bundle {
         let file = dir.join("commits.bundle").display().to_string();
-        git(root, &["bundle", "create", "--quiet", &file, "HEAD", "--not", "--remotes=origin"])?;
+        // Not `--remotes=origin`: a fetch may have moved it since `gather`,
+        // and `base` is what the target has.
+        let base = work.base.iter().map(String::as_str);
+        git(root, &["bundle", "create", "--quiet", &file, "HEAD", "--not"].into_iter().chain(base).collect::<Vec<_>>())?;
     }
     // Plain patches, whatever the user's diff settings are.
     let plain =
@@ -851,8 +862,46 @@ fn taken_file(paths: &Paths, id: &str) -> anyhow::Result<PathBuf> {
     Ok(dir(paths).join(format!("in-{id}.json")))
 }
 
-fn taken(paths: &Paths, id: &str) -> anyhow::Result<Taken> {
-    config::read_json(&taken_file(paths, id)?)?.with_context(|| format!("no move {id} here"))
+/// Held by each step that changes the move `id` here: when the link drops, a
+/// step can still run while the source asks for the next one.
+fn lock(paths: &Paths, id: &str) -> anyhow::Result<config::FileLock> {
+    let file = taken_file(paths, id)?;
+    private::make_dir(&dir(paths))?;
+    config::FileLock::take(&file)
+}
+
+/// The move `id` as it is now, and its lock. None: no such move, or it is over.
+fn locked(paths: &Paths, id: &str) -> anyhow::Result<Option<(config::FileLock, Taken)>> {
+    let file = taken_file(paths, id)?;
+    if !file.exists() {
+        return Ok(None);
+    }
+    let lock = lock(paths, id)?;
+    let Some(taken) = config::read_json(&file)? else {
+        // `forget` removed it while this waited.
+        let _ = std::fs::remove_file(file.with_extension("lock"));
+        return Ok(None);
+    };
+    Ok(Some((lock, taken)))
+}
+
+/// [`locked`], for a step that goes on with the move: not after the source
+/// took it back.
+fn going_on(paths: &Paths, id: &str) -> anyhow::Result<(config::FileLock, Taken)> {
+    let (lock, taken) = locked(paths, id)?.with_context(|| format!("no move {id} here: it is over, or was taken back"))?;
+    ensure!(!taken.cancelled, "the move {id} was taken back");
+    Ok((lock, taken))
+}
+
+/// Removes the state of the move `id`, by who holds its lock. The lock's file
+/// goes too: who waits for it finds no move.
+fn forget(paths: &Paths, id: &str) -> anyhow::Result<()> {
+    let file = taken_file(paths, id)?;
+    if file.exists() {
+        std::fs::remove_file(&file)?;
+    }
+    let _ = std::fs::remove_file(file.with_extension("lock"));
+    Ok(())
 }
 
 /// The repository of `work` here: `~/<project>`.
@@ -865,8 +914,8 @@ fn repo_of(env: &Env, work: &Work) -> anyhow::Result<PathBuf> {
 }
 
 /// Step 1: may the session come here? Fetches from origin if commits are
-/// missing; changes nothing else.
-async fn check(env: &Env, work: &Work) -> anyhow::Result<Checked> {
+/// missing; changes nothing else. `arrived`: the folder of the move is here.
+async fn check(env: &Env, work: &Work, arrived: bool) -> anyhow::Result<Checked> {
     ensure!(session_ok(&work.session), "{}: not a session name", work.session);
     ensure!(et_proto::logbook::valid_session_id(&work.claude_session), "{}: not a Claude session", work.claude_session);
     let repo = repo_of(env, work)?;
@@ -880,8 +929,10 @@ async fn check(env: &Env, work: &Work) -> anyhow::Result<Checked> {
     }
     let org = login()?.context("Claude Code there is not logged in (`claude auth login`)")?;
     let (_, free) = et_proto::files::disk(&repo)?;
-    // Three times: etd's store, the folder that arrives, the worktree.
-    let need = work.size.saturating_mul(3).saturating_add(FREE_MARGIN);
+    // Three times: etd's store, the folder that arrives, the worktree. After
+    // it arrived, the first two are on the disk.
+    let times = if arrived { 1 } else { 3 };
+    let need = work.size.saturating_mul(times).saturating_add(FREE_MARGIN);
     ensure!(free >= need, "not enough disk there: {} MB free, {} MB needed", free / 1_000_000, need / 1_000_000);
     ensure!(mm::available(env), "manymux (mm) is not installed there");
     mm::wait_for_service(env).await?;
@@ -896,10 +947,12 @@ async fn check(env: &Env, work: &Work) -> anyhow::Result<Checked> {
 /// Step 3a: the worktree and the transcript, from the folder that arrived.
 /// What it made is on disk before it makes the next thing, for `undo`.
 async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Result<Taken> {
+    // To the end: an `undo` that comes meanwhile takes back all of it.
+    let _lock = lock(paths, id)?;
     let (folder, in_downloads) = arrived(paths, env, folder)?;
     let work: Work = config::read_json(&folder.join("work.json"))?.context("no work.json arrived")?;
     ensure!(work.id == id, "another move arrived");
-    let fork = check(env, &work).await?.fork;
+    let fork = check(env, &work, true).await?.fork;
     let repo = repo_of(env, &work)?;
     let file = taken_file(paths, id)?;
 
@@ -1063,30 +1116,49 @@ async fn copy_here(work: &Work, cwd: &Path, words: &str) -> anyhow::Result<Strin
 }
 
 /// Step 3b: claude in the worktree, in a manymux session of the same name.
+/// The copy takes long, and the source may take the move back meanwhile: then
+/// nothing starts.
 async fn start_here(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
-    let mut taken = taken(paths, id)?;
     let me = config::load_or_create_key(&paths.key())?.public();
     let here = board::own_name(paths, me)?;
-    let words = prompt(&taken, &here);
-    let cwd = taken.dir.join(&taken.work.inside);
-    let command = if taken.fork {
-        let copy = copy_here(&taken.work, &cwd, &words).await?;
-        let command = claude_command(&cwd, &copy, &taken.work.flags, None);
-        taken.copy = Some(copy);
-        command
-    } else {
-        claude_command(&cwd, &taken.work.claude_session, &taken.work.flags, Some(&words))
+    let file = taken_file(paths, id)?;
+    let taken = {
+        let (_lock, mut taken) = going_on(paths, id)?;
+        ensure!(!taken.started, "the move {id} was started already");
+        // Not after `mm new`: a cut there would leave a session `undo` does not end.
+        taken.started = true;
+        config::write_json(&file, &taken)?;
+        taken
     };
-    let session = taken.work.session.clone();
-    // Not after `mm new`: a cut there would leave a session `undo` does not end.
-    taken.started = true;
-    config::write_json(&taken_file(paths, id)?, &taken)?;
-    start_session(env, &session, &command)
+    let words = prompt(&taken, &here);
+    let (cwd, flags) = (taken.dir.join(&taken.work.inside), &taken.work.flags);
+    let copy = if taken.fork { Some(copy_here(&taken.work, &cwd, &words).await?) } else { None };
+
+    // Held until the session is there: `end` comes before it, or ends it.
+    let (_lock, mut now) = going_on(paths, id).inspect_err(|_| {
+        // `undo` does not know this copy.
+        if let Some(copy) = &copy {
+            remove_copy(&taken.transcript, copy);
+        }
+    })?;
+    let command = match &copy {
+        Some(copy) => claude_command(&cwd, copy, flags, None),
+        None => claude_command(&cwd, &taken.work.claude_session, flags, Some(&words)),
+    };
+    now.copy = copy;
+    config::write_json(&file, &now)?;
+    start_session(env, &now.work.session, &command)
+}
+
+/// Removes the conversation `copy`, made from `transcript`.
+fn remove_copy(transcript: &Path, copy: &str) {
+    let _ = std::fs::remove_file(transcript.with_file_name(format!("{copy}.jsonl")));
 }
 
 /// Step 3c: claude answered in the new session. Waits up to 20 s for it.
 async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
-    let mut taken = taken(paths, id)?;
+    let (lock, taken) = going_on(paths, id)?;
+    drop(lock);
     if taken.runs {
         return Ok(true);
     }
@@ -1103,6 +1175,8 @@ async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
             let ready = live.session_id == *expected && (taken.copy.is_none() || state == "idle");
             match answer_after(&std::fs::read_to_string(&live.transcript)?, &marker) {
                 Some(Ok(())) if ready => {
+                    // `end` may have been here since: then it does not run.
+                    let (_lock, mut taken) = going_on(paths, id)?;
                     // It runs: the move is over here.
                     if taken.work.bundle {
                         let _ = git(&taken.repo, &["update-ref", "-d", &format!("refs/etd-move/{id}")]);
@@ -1126,28 +1200,41 @@ async fn running(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<bool> {
 
 /// The source knows that claude runs here: nothing to take back any more.
 fn done(paths: &Paths, id: &str) -> anyhow::Result<()> {
-    if config::read_json::<Taken>(&taken_file(paths, id)?)?.is_some_and(|t| t.runs) {
-        std::fs::remove_file(taken_file(paths, id)?)?;
+    match locked(paths, id)? {
+        Some((_lock, taken)) if taken.runs => forget(paths, id),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Step 4: ends the session here, unless claude answered in it: then true,
-/// and it goes on.
+/// and it goes on. After false nothing starts here, also not from a `start`
+/// that still runs.
 fn end(paths: &Paths, id: &str) -> anyhow::Result<bool> {
-    let Some(mut taken) = config::read_json::<Taken>(&taken_file(paths, id)?)? else { return Ok(false) };
-    if taken.started && !taken.runs {
-        end_session(&taken.work.session)?;
-        taken.started = false;
-        config::write_json(&taken_file(paths, id)?, &taken)?;
+    let Some((_lock, mut taken)) = locked(paths, id)? else { return Ok(false) };
+    if !taken.runs {
+        cancel(paths, &mut taken)?;
     }
     Ok(taken.runs)
+}
+
+/// Nothing starts here any more, and what started ends. By who holds the lock.
+fn cancel(paths: &Paths, taken: &mut Taken) -> anyhow::Result<()> {
+    let file = taken_file(paths, &taken.work.id)?;
+    taken.cancelled = true;
+    config::write_json(&file, taken)?;
+    if taken.started {
+        end_session(&taken.work.session)?;
+        taken.started = false;
+        config::write_json(&file, taken)?;
+    }
+    Ok(())
 }
 
 /// Step 4: removes what this move made here, and nothing else. All of it is
 /// still on the source.
 fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
-    let file = taken_file(paths, id)?;
+    // Waits for a `take` that still runs.
+    let _lock = lock(paths, id)?;
     // The folder that arrived, if `take` did not get to its end.
     let arrived = dir(paths).join(format!("move-{id}"));
     if arrived.is_dir() {
@@ -1159,13 +1246,11 @@ fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
     if arrived.is_dir() {
         files::unshare(paths, &downloads, &arrived.display().to_string())?;
     }
-    let Some(taken) = config::read_json::<Taken>(&file)? else { return Ok(()) };
+    let Some(mut taken) = config::read_json::<Taken>(&taken_file(paths, id)?)? else { return forget(paths, id) };
     if taken.runs {
         return Ok(()); // an older source's: the session is in use
     }
-    if taken.started {
-        end_session(&taken.work.session)?;
-    }
+    cancel(paths, &mut taken)?;
     if taken.dir.join(".git").exists() {
         git(&taken.repo, &["worktree", "remove", "--force", &taken.dir.display().to_string()])?;
     }
@@ -1186,7 +1271,7 @@ fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&taken.transcript);
         let _ = std::fs::remove_dir_all(taken.transcript.with_extension(""));
         if let Some(copy) = &taken.copy {
-            let _ = std::fs::remove_file(taken.transcript.with_file_name(format!("{copy}.jsonl")));
+            remove_copy(&taken.transcript, copy);
         }
     }
     for (now, before) in &taken.renamed {
@@ -1194,8 +1279,7 @@ fn undo(paths: &Paths, env: &Env, id: &str) -> anyhow::Result<()> {
             std::fs::rename(now, before)?;
         }
     }
-    std::fs::remove_file(file)?;
-    Ok(())
+    forget(paths, id)
 }
 
 // ---- the commands ----
@@ -1206,7 +1290,7 @@ pub async fn cli_in(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
     let env = env();
     let runs = |runs| serde_json::to_string(&Running { runs });
     let line = match args {
-        ["check", work] => serde_json::to_string(&check(&env, &serde_json::from_str(work)?).await?)?,
+        ["check", work] => serde_json::to_string(&check(&env, &serde_json::from_str(work)?, false).await?)?,
         ["take", id, folder] => serde_json::to_string(&take(paths, &env, id, Path::new(folder)).await?)?,
         ["start", id] => {
             start_here(paths, &env, id).await?;
@@ -1366,6 +1450,47 @@ mod tests {
         for path in [&out, &folder, &taken, &beside, &beside.join("subagents"), &beside.join("subagents/a.jsonl")] {
             let mode = std::fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "{}: {mode:o}", path.display());
+        }
+    }
+
+    /// Board #262: origin gets the commits, or some of them, after `gather`.
+    #[test]
+    fn the_bundle_builds_on_what_the_target_was_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, there) = (tmp.path().join("proj"), tmp.path().join("there"));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]).unwrap();
+        let commit = |name: &str| {
+            let words = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", name];
+            git(&root, &words).unwrap();
+            git_text(&root, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let transcript = tmp.path().join("t.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"session-owner\",\"organizationUuid\":\"o\"}\n").unwrap();
+        let cwd = root.display().to_string();
+        let live = Live { agent: "claude", pid: 0, session_id: "s".into(), cwd: cwd.clone(), status: String::new(), transcript };
+        let gathered = || gather("alpha", "fix", "1", &live).unwrap();
+        let origin_has = |commit: &str| git(&root, &["update-ref", "refs/remotes/origin/main", commit]).unwrap();
+
+        let first = commit("first");
+        // No origin and one commit: the target must have it, and nothing is sent.
+        let alone = gathered();
+        assert_eq!((alone.bundle, &alone.base), (false, &vec![first.clone()]));
+        origin_has(&first);
+        git(tmp.path(), &["clone", "-q", &cwd, &there.display().to_string()]).unwrap();
+        let (second, tip) = (commit("second"), commit("third"));
+        for (n, fetched) in [&second, &tip].into_iter().enumerate() {
+            origin_has(&first);
+            let work = gathered();
+            assert_eq!((work.bundle, &work.base), (true, &vec![first.clone()]));
+            origin_has(fetched);
+            let out = tmp.path().join(format!("out-{n}"));
+            pack(&work, &live.transcript, &out).unwrap();
+            // The target has `base`, and no more.
+            let to = tmp.path().join(format!("there-{n}"));
+            git(tmp.path(), &["clone", "-q", &there.display().to_string(), &to.display().to_string()]).unwrap();
+            git(&to, &["fetch", "-q", &out.join("commits.bundle").display().to_string(), "+HEAD:refs/etd-move/1"]).unwrap();
+            assert_eq!(git_text(&to, &["rev-parse", "refs/etd-move/1"]).unwrap(), tip);
         }
     }
 
