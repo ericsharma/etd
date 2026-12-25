@@ -570,6 +570,26 @@ mod tests {
         assert!(board.repo_views(600 + FORGET).is_empty() && board.repos.len() == 1);
     }
 
+    /// A machine's etd reports as its owner (`tell` in etd's repos.rs). An
+    /// agent's session must not: it could wipe its machine's checkouts, or
+    /// make others fetch.
+    #[test]
+    fn an_agent_may_not_report() {
+        let mut board = Board::default();
+        report(&mut board, "trigkey", vec![checkout("app", "a1")], 100);
+        report(&mut board, "mac", vec![checkout("app", "a1")], 100);
+        let before = board.repos.clone();
+        let agent =
+            Caller::Agent { session: "claude".into(), claude_session: String::new(), project: "app".into(), cwd: "/home/o/app".into() };
+        for op in [Op::ReposHere { home: "/".into(), names: BTreeMap::new() }, Op::ReposSeen { checkouts: vec![checkout("app", "forged")] }]
+        {
+            let out = board.apply(crate::board::Ask { by: agent.clone(), op }, "mac", 110);
+            assert!(matches!(out.reply, Reply::Error { .. }), "{:?}", out.reply);
+            assert!(out.action.is_none());
+        }
+        assert_eq!(board.repos, before);
+    }
+
     /// E.T. sends and reads this (et-ios `App/Shared/BoardTypes.swift`).
     #[test]
     fn the_app_gets_plain_json() {

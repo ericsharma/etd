@@ -2,7 +2,7 @@
 
 A member of the network can do what you can do in a shell on **every machine** of the network: run commands, and write files in your home directory. Invite only your own devices and machines. Use `etd revoke` for a lost one.
 
-The one exception is a **managed** member (`etd manage`, since 0.0.38): a machine you help someone with, such as a relative's Mac, and the E.T. app on it. Your machines and devices reach a managed machine as any other. A managed member reaches only managed members: your machines answer it nothing but `Ping` and `Network`. A managed machine holds no network key, so it cannot add, revoke or manage anyone.
+The one exception is a **managed** member (`etd manage`, since 0.0.38): a machine you help someone with, such as a relative's Mac, and the E.T. app on it. Your machines and devices reach a managed machine as any other. A managed member reaches only managed members: your machines answer it nothing but `Ping` and `Network`. A managed machine holds no network key, so it cannot invite, add, revoke or manage anyone.
 
 - A new member needs an invite from an existing machine in the network: a one-time secret, valid for 10 minutes. etd keeps only its hash.
 - iroh checks the keys of both ends (QUIC, TLS 1.3). Relays see only encrypted traffic.

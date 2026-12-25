@@ -331,6 +331,15 @@ async fn a_managed_machine_holds_no_key_and_reaches_only_managed_members() {
     // The owner's machines and phone still reach Dad's Mac.
     let phone_to_c = phone_ep.connect(c_id, ALPN).await.unwrap();
     assert!(matches!(call(&phone_to_c, hello()).await.unwrap(), Response::HostInfo(_)));
+    // It could admit nobody: the invite would be used up for nothing.
+    for from in [&app_to_c, &phone_to_c] {
+        match call(from, Request::Invite { kind: Kind::Device }).await.unwrap() {
+            Response::Error(e) => assert!(e.contains("network key"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let phone_to_a = phone_ep.connect(a_id, ALPN).await.unwrap();
+    assert!(matches!(call(&phone_to_a, Request::Invite { kind: Kind::Device }).await.unwrap(), Response::Invitation { .. }));
     let a_to_c = a.endpoint.connect(c_id, ALPN).await.unwrap();
     match call(&a_to_c, exec).await.unwrap() {
         Response::ExecResult { output, .. } => assert_eq!(String::from_utf8_lossy(&output).trim(), "hi"),

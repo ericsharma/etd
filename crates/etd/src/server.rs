@@ -822,6 +822,10 @@ async fn serve_stream(
             state.foreground.lock().unwrap().insert(peer, until);
             Response::Pong
         }
+        // Only a machine with the network key can let the new member in.
+        Request::Invite { .. } if !holds_key(state) => {
+            Response::Error("this machine holds no network key, so it cannot invite: ask one of the owner's machines".into())
+        }
         Request::Invite { kind } => match pair::invite_url(&state.paths, &state.public_addr(state.endpoint()), &tmux::host_name(), kind) {
             Ok(url) => Response::Invitation { url },
             Err(e) => Response::Error(format!("{e:#}")),
@@ -977,6 +981,12 @@ async fn share(state: &State, path: &str, to: &str, session: Option<String>, mut
     write_frame(&mut send, &reply).await?;
     send.finish()?;
     Ok(())
+}
+
+/// Whether the network document gives this machine the network key.
+fn holds_key(state: &State) -> bool {
+    let me = state.endpoint().id();
+    network::load(&state.paths).ok().flatten().and_then(|s| s.network.member(&me).map(|m| m.holds_key())).unwrap_or(false)
 }
 
 /// `request` for the log. Never what a person or an agent wrote, and never a

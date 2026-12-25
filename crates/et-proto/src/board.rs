@@ -1160,6 +1160,9 @@ impl Board {
             Op::Lock { name, token, label, keep } => self.lock(me, machine, name, token, label, keep, now),
             Op::Unlock { name, token } => Ok(self.unlock(machine, &name, &token, now)),
             Op::Repos => read(Reply::Repos { repos: self.repo_views(now) }),
+            Op::ReposHere { .. } | Op::ReposSeen { .. } if *me != Who::You => {
+                Err("only a machine's etd says which repositories it has".into())
+            }
             Op::ReposHere { home, names } => Ok(self.repos_here(machine, home, names, now)),
             Op::ReposSeen { checkouts } => Ok(self.repos_seen(machine, checkouts, now)),
             Op::ReposFix { repo, machine: on } => self.repos_fix(me, caller, machine, &repo, &on, now),

@@ -184,15 +184,18 @@ pub async fn serve(endpoint: Endpoint, paths: Paths, connections: Arc<Connection
     }
 }
 
-/// The machine member called `name`.
+/// The machine member called `name`, if this machine may make requests of it.
 pub(crate) fn machine(paths: &Paths, me: EndpointId, name: &str) -> anyhow::Result<EndpointId> {
     let signed = network::load(paths)?.context("no network yet")?;
     let found = signed.network.machines().find(|m| m.name == name).with_context(|| {
-        let names: Vec<String> = signed.network.machines().map(|m| m.name.to_string()).collect();
+        let names: Vec<String> = signed.network.reachable_machines(me).map(|m| m.name.to_string()).collect();
         format!("{name} is not a machine of the network (machines: {})", names.join(", "))
     })?;
     if found.id == me {
         bail!("{name} is this machine");
+    }
+    if !signed.network.may_reach(&me, &found.id) {
+        bail!("{name} takes no requests from this machine: a managed machine reaches only managed machines");
     }
     debug_assert_eq!(found.kind, Kind::Machine);
     Ok(found.id)
@@ -395,6 +398,26 @@ mod tests {
     use iroh::address_lookup::memory::MemoryLookup;
     use iroh::endpoint::presets;
     use std::net::{Ipv4Addr, SocketAddr};
+
+    /// A managed machine would only be refused by the owner's: not dialled.
+    #[test]
+    fn a_managed_machine_finds_only_managed_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let [me, other, dad, mum] = [(); 4].map(|()| iroh::SecretKey::generate().public());
+        network::ensure(&paths, me, "trigkey").unwrap();
+        for (id, name) in [(other, "gmktec"), (dad, "dads-mac"), (mum, "mums-mac")] {
+            network::admit(&paths, me, id, name, Kind::Machine).unwrap();
+        }
+        network::manage(&paths, me, &["dads-mac", "mums-mac"]).unwrap();
+        assert_eq!(machine(&paths, me, "gmktec").unwrap(), other);
+        assert_eq!(machine(&paths, me, "dads-mac").unwrap(), dad);
+        assert_eq!(machine(&paths, dad, "mums-mac").unwrap(), mum);
+        let err = format!("{:#}", machine(&paths, dad, "gmktec").unwrap_err());
+        assert!(err.contains("managed"), "{err}");
+        let err = format!("{:#}", machine(&paths, dad, "nobody").unwrap_err());
+        assert!(err.contains("machines: mums-mac)"), "only those it reaches: {err}");
+    }
 
     /// Board #155.
     #[tokio::test]
