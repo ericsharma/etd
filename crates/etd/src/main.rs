@@ -73,6 +73,7 @@ usage:
                                state (in ~/.claude/settings.json; other hooks stay)
   etd status [--json]         show the daemon's id, addresses, and connected members
   etd id                       print this machine's endpoint id
+  etd --version                print the version of this program
   etd pair [--url]             the same as `etd invite` (a device)
   etd allow <id> [name]        add a device without a QR code (for tests)
 
@@ -450,6 +451,11 @@ async fn main() -> anyhow::Result<()> {
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        // release.yml compares this with the tag before it publishes.
+        ["--version" | "-V"] => {
+            println!("etd {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         [] | ["run"] => {
             let key = config::load_or_create_key(&paths.key())?;
             // The out-of-the-box path: run `etd` by hand, scan, done.

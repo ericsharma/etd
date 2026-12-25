@@ -120,3 +120,13 @@ async fn without_a_relay_the_direct_address_joins() {
     let signed = tokio::time::timeout(Duration::from_secs(20), network::join(&b, &paths_b, &url, "a2")).await.unwrap().unwrap();
     assert_eq!(signed.network.members().count(), 2);
 }
+
+/// release.yml and a person ask the program itself: no etd runs here.
+#[test]
+fn version_needs_no_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etd")).arg("--version").env("ETD_HOME", dir.path()).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("etd {}\n", env!("CARGO_PKG_VERSION")));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "it wrote files");
+}

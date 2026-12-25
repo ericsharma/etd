@@ -28,6 +28,6 @@ debug = "line-tables-only"
 
 # iroh 1.7 → netwatch → netdev 0.48 does not build for iOS; see vendor/README.md.
 # Also keep libc at 0.2.189 in Cargo.lock: 0.2.190+ hides the Apple routing
-# names from iOS.
+# names from iOS. CI runs scripts/check-ios.sh, which finds such a break.
 [patch.crates-io]
 netdev = { path = "vendor/netdev" }

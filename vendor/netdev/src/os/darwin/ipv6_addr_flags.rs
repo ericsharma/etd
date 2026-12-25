@@ -14,9 +14,9 @@ const IN6_IFF_DEPRECATED: u32 = 0x10;
 #[cfg(target_os = "macos")]
 const IN6_IFF_TEMPORARY: u32 = 0x80;
 
-// p2poker patch (plan 017 S5): `libc` declares `in6_ifreq` only for macOS, so
-// this lookup does not compile for iOS. On other Apple OSes report no flags;
-// they only refine IPv6 address selection, which a relay path does not need.
+// Patched here (vendor/README.md): `libc` declares `in6_ifreq` only for macOS,
+// so this lookup does not compile for iOS. On other Apple OSes report no flags;
+// they only refine IPv6 address selection.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn get_ipv6_addr_flags(_ifname: &str, _addr: &Ipv6Addr) -> Ipv6AddrFlags {
     Ipv6AddrFlags::default()

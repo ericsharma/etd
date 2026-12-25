@@ -1,10 +1,12 @@
-# Format, clippy and all tests on Linux and macOS. release.yml only builds.
+# Format, clippy and all tests on Linux and macOS, and the checks that need no
+# Mac. release.yml waits for this run, or calls this file for the tag.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -13,6 +15,14 @@ permissions:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  # The version in the flake's nixpkgs (`nix develop -c cargo --version`): a
+  # newer clippy has new lints, so change both together, and release.yml.
+  RUSTUP_TOOLCHAIN: "1.99.0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
 jobs:
   test:
@@ -23,20 +33,18 @@ jobs:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    env:
-      # The version in the flake's nixpkgs (`nix develop -c cargo --version`):
-      # a newer clippy has new lints, so change both together.
-      RUSTUP_TOOLCHAIN: "1.99.0"
-      CARGO_INCREMENTAL: "0"
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       # Also keeps ~/.cargo/bin, so mm is built once.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+          # A tag or a pull request reads main's cache; its own would only push
+          # main's out of the 10 GB that GitHub keeps.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install tmux
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
@@ -58,3 +66,26 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: env -u TMUX cargo test --workspace --locked --no-fail-fast
+
+  # On Linux: macOS runners are scarce, and these need none.
+  checks:
+    name: pins, shellcheck, iOS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-pins.sh
+      - if: ${{ !cancelled() }}
+        run: shellcheck install.sh scripts/*.sh
+      - if: ${{ !cancelled() }}
+        id: rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: et-link compiles for iOS
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: scripts/check-ios.sh
