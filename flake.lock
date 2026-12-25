@@ -12,8 +12,8 @@
       },
       "original": {
         "owner": "rayfish",
-        "ref": "v0.2.2",
         "repo": "manymux",
+        "rev": "ee00f0786ea67ad65e780a9b47e554461f009c50",
         "type": "github"
       }
     },

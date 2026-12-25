@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The manymux commit is written in three places and its version in three more,
+# The manymux commit is written in five places and its version in three more,
 # and the Rust version in two workflows. A bump that misses one gives etd, the
 # app and the installed `mm` different protocols. CI runs this; it needs jq.
 set -euo pipefail
@@ -23,10 +23,16 @@ rev=$(cargo_rev crates/etd/Cargo.toml)
 same "manymux commit" crates/etd/Cargo.toml "$rev" crates/et-link/Cargo.toml "$(cargo_rev crates/et-link/Cargo.toml)"
 same "manymux commit" crates/etd/Cargo.toml "$rev" flake.lock "$(jq -r .nodes.manymux.locked.rev flake.lock)"
 
-tag=$(sed -n 's|.*"github:rayfish/manymux/\([^"]*\)".*|\1|p' flake.nix)
-same "manymux version" "flake.nix (input)" "$tag" flake.lock "$(jq -r .nodes.manymux.original.ref flake.lock)"
-same "manymux version" "flake.nix (input)" "$tag" "flake.nix (outputHashes)" \
-  "$(sed -n 's/.*outputHashes\."manymux-\([^"]*\)".*/v\1/p' flake.nix)"
+same "manymux commit" crates/etd/Cargo.toml "$rev" flake.nix \
+  "$(sed -n 's|.*"github:rayfish/manymux/\([^"]*\)".*|\1|p' flake.nix)"
+same "manymux commit" crates/etd/Cargo.toml "$rev" service.rs \
+  "$(sed -n 's/^const MM_COMMIT: &str = "\([^"]*\)";/\1/p' crates/etd/src/service.rs)"
+
+version=$(sed -n '/^name = "manymux"$/,/^version/s/^version = "\(.*\)"/\1/p' Cargo.lock)
+same "manymux version" Cargo.lock "$version" "flake.nix (outputHashes)" \
+  "$(sed -n 's/.*outputHashes\."manymux-\([^"]*\)".*/\1/p' flake.nix)"
+same "manymux version" Cargo.lock "$version" service.rs \
+  "$(sed -n 's/^const MM_VERSION: &str = "\([^"]*\)";/\1/p' crates/etd/src/service.rs)"
 
 same "Rust" ci.yml "$(rust ci.yml)" build.yml "$(rust build.yml)"
 exit "$bad"

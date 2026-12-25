@@ -50,6 +50,7 @@ use tokio::sync::watch;
 use crate::config::{self, Paths};
 use crate::group::run_until;
 use crate::logbook::claude::{Claude, Live, Reader};
+use crate::ops::sh_word;
 use crate::tmux::Env;
 use crate::{board, files, local, logbook, mm, repos};
 
@@ -174,11 +175,6 @@ struct Checked {
 #[derive(Debug, Serialize, Deserialize)]
 struct Running {
     runs: bool,
-}
-
-/// `text` as one word for sh.
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn env() -> Env {
@@ -411,10 +407,10 @@ fn flags_elsewhere(flags: &[String]) -> Vec<String> {
 
 /// The shell command that goes on with a conversation in `dir`.
 fn claude_command(dir: &Path, id: &str, flags: &[String], prompt: Option<&str>) -> String {
-    let mut line = format!("cd {} && exec claude --resume {id}", quote(&dir.display().to_string()));
+    let mut line = format!("cd {} && exec claude --resume {id}", sh_word(&dir.display().to_string()));
     for word in flags.iter().map(String::as_str).chain(prompt) {
         line.push(' ');
-        line.push_str(&quote(word));
+        line.push_str(&sh_word(word));
     }
     line
 }
@@ -556,7 +552,7 @@ async fn ask(paths: &Paths, request: &Request) -> anyhow::Result<UnixStream> {
 /// The script that runs `etd <words>`: the etd on the PATH, else the one that
 /// runs the script (`ops::exec`; E.T. for Mac has its etd inside the app).
 fn etd_script(words: &[&str]) -> String {
-    let words: Vec<String> = words.iter().map(|w| quote(w)).collect();
+    let words: Vec<String> = words.iter().map(|w| sh_word(w)).collect();
     format!("etd=etd; command -v etd >/dev/null 2>&1 || etd=${{ETD_EXE:-etd}}\n\"$etd\" {}", words.join(" "))
 }
 
@@ -786,7 +782,7 @@ fn login_shell(env: &Env, line: &str) -> (String, String) {
     if !matches!(name, "fish" | "nu" | "csh" | "tcsh" | "elvish" | "xonsh" | "pwsh") {
         return (shell.to_string(), line.to_string());
     }
-    let set = ["PATH", "CLAUDE_CONFIG_DIR"].iter().filter_map(|name| Some(format!("export {name}={}; ", quote(env.get(*name)?))));
+    let set = ["PATH", "CLAUDE_CONFIG_DIR"].iter().filter_map(|name| Some(format!("export {name}={}; ", sh_word(env.get(*name)?))));
     ("/bin/sh".into(), set.collect::<String>() + line)
 }
 

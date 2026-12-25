@@ -7,6 +7,9 @@ use std::process::Command;
 
 use anyhow::{bail, Context};
 
+use crate::ops::sh_word;
+use crate::service::unit_arg;
+
 /// In every file this writes, so `off` removes only its own.
 const MARK: &str = "Installed by etd meta schedule";
 const SERVICE: &str = "etd-meta.service";
@@ -19,14 +22,14 @@ const HOUR: u32 = 5;
 /// and `claude` on the login `PATH` (a Nix store path of today's etd can
 /// be gone tomorrow).
 pub fn command(exe: &Path, etd_home: Option<&str>) -> String {
-    let etd = if exe.starts_with("/nix/store") { "etd".to_string() } else { format!("'{}'", exe.display()) };
-    let home = etd_home.map(|h| format!("ETD_HOME='{h}' ")).unwrap_or_default();
+    let etd = if exe.starts_with("/nix/store") { "etd".to_string() } else { sh_word(&exe.display().to_string()) };
+    let home = etd_home.map(|h| format!("ETD_HOME={} ", sh_word(h))).unwrap_or_default();
     format!("{home}exec {etd} meta run --refresh")
 }
 
-pub fn systemd_service(command: &str) -> String {
-    let quoted = command.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("# {MARK}\n[Unit]\nDescription=etd meta agent: findings from the Logbook\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -lc \"{quoted}\"\n")
+pub fn systemd_service(command: &str) -> anyhow::Result<String> {
+    let command = unit_arg(command)?;
+    Ok(format!("# {MARK}\n[Unit]\nDescription=etd meta agent: findings from the Logbook\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -lc {command}\n"))
 }
 
 pub fn systemd_timer() -> String {
@@ -97,10 +100,14 @@ pub async fn cli(paths: &crate::config::Paths, on: bool) -> anyhow::Result<()> {
         bail!("not a Logbook archive (etd logbook archive on): the meta agent runs on the archive");
     }
     let exe = std::env::current_exe().context("where is etd")?;
-    let command = command(&exe, std::env::var("ETD_HOME").ok().as_deref());
+    // As one path from the root: the job starts in another directory.
+    let etd_home = std::env::var("ETD_HOME").ok().filter(|h| !h.is_empty()).map(std::path::absolute).transpose()?;
+    let command = command(&exe, etd_home.map(|h| h.display().to_string()).as_deref());
     if cfg!(target_os = "macos") {
         let path = plist()?;
         if on {
+            // launchd makes the log, but not its folder, and starts nothing without it.
+            et_proto::private::make_dir(&paths.state)?;
             write(&path, &launchd_plist(&command, &paths.state.join("meta.log")))?;
             crate::service::launchd_reload(LABEL, &path)?;
             println!(
@@ -119,7 +126,7 @@ pub async fn cli(paths: &crate::config::Paths, on: bool) -> anyhow::Result<()> {
     }
     let dir = systemd_dir()?;
     if on {
-        write(&dir.join(SERVICE), &systemd_service(&command))?;
+        write(&dir.join(SERVICE), &systemd_service(&command)?)?;
         write(&dir.join(TIMER), &systemd_timer())?;
         run("systemctl", &["--user", "daemon-reload"])?;
         run("systemctl", &["--user", "enable", "--now", TIMER])?;
@@ -148,11 +155,22 @@ mod tests {
             command(Path::new("/home/u/.local/bin/etd"), Some("/tmp/e")),
             "ETD_HOME='/tmp/e' exec '/home/u/.local/bin/etd' meta run --refresh"
         );
-        let unit = systemd_service("exec etd meta run --refresh");
+        let unit = systemd_service("exec etd meta run --refresh").unwrap();
         assert!(unit.contains("Type=oneshot") && unit.contains("ExecStart=/bin/sh -lc \"exec etd meta run --refresh\""), "{unit}");
         assert!(systemd_timer().contains("OnCalendar=*-*-* 05:00:00"));
         let plist = launchd_plist("a && b", Path::new("/l/meta.log"));
         assert!(plist.contains("<string>a &amp;&amp; b</string>") && plist.contains("<key>Hour</key><integer>5</integer>"), "{plist}");
+    }
+
+    /// A folder's name reaches sh as it is, through sh's quotes and systemd's.
+    #[test]
+    fn the_jobs_paths_are_quoted_for_sh_and_systemd() {
+        let command = command(Path::new("/h/it's/etd"), Some("/h/a 100% \"$HOME\" \\"));
+        assert_eq!(command, r#"ETD_HOME='/h/a 100% "$HOME" \' exec '/h/it'\''s/etd' meta run --refresh"#);
+        let unit = systemd_service(&command).unwrap();
+        let line = r#"ExecStart=/bin/sh -lc "ETD_HOME='/h/a 100%% \"$$HOME\" \\' exec '/h/it'\\''s/etd' meta run --refresh""#;
+        assert!(unit.lines().any(|l| l == line), "{unit}");
+        assert!(systemd_service("exec etd\nExecStart=/bin/x").is_err());
     }
 
     #[test]

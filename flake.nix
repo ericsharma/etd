@@ -3,10 +3,11 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The manymux node that etd installs next to itself (one pinned release;
-    # crates/etd and crates/et-link pin the same commit in Cargo.toml).
+    # The manymux node that etd installs next to itself: v0.2.2, by its commit,
+    # because a tag can move (crates/etd and crates/et-link pin the same commit
+    # in Cargo.toml; scripts/check-pins.sh).
     manymux = {
-      url = "github:rayfish/manymux/v0.2.2";
+      url = "github:rayfish/manymux/ee00f0786ea67ad65e780a9b47e554461f009c50";
       flake = false;
     };
   };
@@ -33,7 +34,16 @@
         etd = pkgs.rustPlatform.buildRustPackage {
           pname = "etd";
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-          src = self;
+          # Only what cargo reads: a change to the docs or the app builds nothing.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates
+              ./vendor
+            ];
+          };
           cargoLock = {
             lockFile = ./Cargo.lock;
             # manymux, a git dependency: etd (events) and et-link use its client core.
@@ -108,6 +118,8 @@
           mm = lib.getExe cfg.manymux.package;
           etdSsh = "${cfg.package}/bin/etd-ssh";
           logs = "${config.home.homeDirectory}/Library/Logs";
+          # The same path after each upgrade, unlike one in the Nix store.
+          profileBin = "${config.home.profileDirectory}/bin";
           etdEnv =
             lib.optionalAttrs (cfg.manymux.enable && cfg.manymux.manageHosts) { ETD_MANYMUX_HOSTS = "1"; }
             // lib.optionalAttrs (cfg.notifyCommand != null) { ETD_NOTIFY_COMMAND = cfg.notifyCommand; }
@@ -115,6 +127,9 @@
             // lib.optionalAttrs (cfg.relays != [ ]) { ETD_RELAYS = lib.concatStringsSep "," cfg.relays; }
             // lib.optionalAttrs (cfg.forward != [ ]) { ETD_FORWARD = lib.concatStringsSep "," cfg.forward; }
             // lib.optionalAttrs (cfg.port != null) { ETD_PORT = toString cfg.port; }
+            // lib.optionalAttrs (cfg.board != null) { ETD_BOARD = cfg.board; }
+            // lib.optionalAttrs (cfg.downloads != null) { ETD_DOWNLOADS = cfg.downloads; }
+            // lib.optionalAttrs (cfg.logFile != null) { ETD_LOG_FILE = cfg.logFile; }
             // lib.optionalAttrs (cfg.proxy.listen != null) {
               ETD_PROXY = cfg.proxy.listen;
               ETD_PROXY_VIA = cfg.proxy.via;
@@ -125,8 +140,15 @@
             // lib.optionalAttrs (cfg.lanBookmarks != { }) {
               ETD_LAN_BOOKMARKS = lib.concatStringsSep "," (lib.mapAttrsToList (name: url: "${name}=${url}") cfg.lanBookmarks);
             };
-          # systemd splits Environment= on spaces unless each assignment is quoted.
-          systemdEnv = lib.mapAttrsToList (k: v: ''"${k}=${v}"'') etdEnv;
+          # systemd splits Environment= on spaces unless each assignment is quoted,
+          # reads `\` escapes in the quotes, and replaces `%` specifiers
+          # (service.rs, unit_word).
+          systemdEnv = lib.mapAttrsToList (
+            k: v:
+            "\"${k}=${
+              lib.replaceStrings [ "\\" "\"" "%" "\n" "\r" ] [ "\\\\" "\\\"" "%%" "\\n" "\\r" ] v
+            }\""
+          ) etdEnv;
         in
         {
           options.services.etd = {
@@ -157,13 +179,35 @@
               '';
             };
             port = lib.mkOption {
-              type = lib.types.nullOr lib.types.port;
+              # Not types.port: it takes 0, with which etd does not start.
+              type = lib.types.nullOr (lib.types.ints.between 1 65535);
               default = null;
               example = 44256;
               description = ''
                 A fixed UDP port (ETD_PORT); etd also asks the router to forward it
                 (UPnP, NAT-PMP, PCP), so members outside the LAN connect directly.
                 Open it in the firewall. Null: a random port, no port mapping.
+              '';
+            };
+            board = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "trigkey";
+              description = "The machine that keeps the Board (ETD_BOARD). Null: the network's first Logbook archive by name.";
+            };
+            downloads = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "~/Downloads/etd";
+              description = "Where files sent to this machine go (ETD_DOWNLOADS); a leading `~/` is the home directory. Null: ~/etd-downloads.";
+            };
+            logFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "~/.local/state/etd/etd.log";
+              description = ''
+                Append etd's log to this file (ETD_LOG_FILE); a leading `~/` is the
+                home directory. Null: the journal, on macOS ~/Library/Logs/etd.log.
               '';
             };
             forward = lib.mkOption {
@@ -206,7 +250,7 @@
               example = {
                 Seerr = "http://seerr.local";
               };
-              description = "LAN web pages this machine offers to the app's Browser (ETD_LAN_BOOKMARKS): name → http(s) URL. Names must not contain commas.";
+              description = "LAN web pages this machine offers to the app's Browser (ETD_LAN_BOOKMARKS): name → http(s) URL. No comma or new line in either, and no `=` in a name.";
             };
             claudeHooks = lib.mkOption {
               type = lib.types.bool;
@@ -234,7 +278,20 @@
 
           config = lib.mkIf cfg.enable (
             lib.mkMerge [
-              { home.packages = [ cfg.package ]; }
+              {
+                home.packages = [ cfg.package ];
+                assertions = [
+                  {
+                    assertion = cfg.proxy.listen == null || lib.trim cfg.proxy.via != "";
+                    message = "services.etd.proxy.listen needs services.etd.proxy.via: the machine that opens the LAN connections.";
+                  }
+                ]
+                ++ lib.mapAttrsToList (name: url: {
+                  # ETD_LAN_BOOKMARKS is `name=url,name=url`.
+                  assertion = builtins.match "[^,=\n]*[^,=[:space:]][^,=\n]*" name != null && builtins.match "https?://[^,\n]+" url != null;
+                  message = "services.etd.lanBookmarks: ${builtins.toJSON name} = ${builtins.toJSON url}: a name without `,`, `=` and new lines, and an http(s) URL without `,` and new lines.";
+                }) cfg.lanBookmarks;
+              }
               # settings.json is Claude Code's own file (it writes there too): edit it, do not own it.
               (lib.mkIf cfg.claudeHooks {
                 home.activation.etdClaudeHooks = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
@@ -307,17 +364,22 @@
                   (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
                     launchd.agents.manymux = {
                       enable = true;
+                      # Home Manager loads an agent again when its plist changes,
+                      # and that ends every session. So no store paths here: the
+                      # plist stays the same over an upgrade of mm or etd. Pick
+                      # up a new mm with `launchctl kickstart -k
+                      # gui/$UID/org.nix-community.home.manymux`.
                       config = {
                         # launchd has no ExecStartPre: see the systemd unit.
                         ProgramArguments = [
                           "/bin/sh"
                           "-c"
                           "\"$0\" stop; exec \"$0\" \"$@\""
-                          mm
+                          "${profileBin}/mm"
                           "daemon"
                           "--no-notify"
                         ];
-                        EnvironmentVariables.MM_SSH = etdSsh;
+                        EnvironmentVariables.MM_SSH = "${profileBin}/etd-ssh";
                         RunAtLoad = true;
                         KeepAlive = true;
                         StandardErrorPath = "${logs}/manymux-daemon.log";
@@ -329,6 +391,15 @@
             ]
           );
         };
+
+      # `nix flake check`, or only the module, without a build of etd:
+      # `nix build .#checks.x86_64-linux.module`.
+      checks = forAll (pkgs: {
+        module = import ./nix/module-test.nix {
+          inherit pkgs;
+          module = self.homeManagerModules.default;
+        };
+      });
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {

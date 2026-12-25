@@ -109,7 +109,7 @@ fn candidates(env: &Env) -> Vec<String> {
     list
 }
 
-fn is_executable(path: &str) -> bool {
+pub(crate) fn is_executable(path: impl AsRef<Path>) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }

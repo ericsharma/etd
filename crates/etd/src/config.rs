@@ -26,7 +26,7 @@ impl Paths {
     /// (Linux: `~/.config/etd`, `~/.local/state/etd`, `~/.local/share/etd`;
     /// macOS: all in `~/Library/Application Support/etd`).
     pub fn from_env() -> anyhow::Result<Self> {
-        if let Some(dir) = std::env::var_os("ETD_HOME") {
+        if let Some(dir) = std::env::var_os("ETD_HOME").filter(|d| !d.is_empty()) {
             return Ok(Self::at(PathBuf::from(dir)));
         }
         let config = dirs::config_dir().context("no config directory")?.join("etd");

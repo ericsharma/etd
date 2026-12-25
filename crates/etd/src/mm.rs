@@ -13,7 +13,8 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 
 use crate::group::{run_with_group_timeout, GRACE};
-use crate::tmux::Env;
+use crate::ops::sh_word;
+use crate::tmux::{is_executable, Env};
 
 fn command(env: &Env, program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -31,7 +32,7 @@ pub(crate) fn mm_path(env: &Env) -> Option<PathBuf> {
         places.push(home.join(".local/bin/mm"));
     }
     places.extend(["/usr/local/bin/mm".into(), "/opt/homebrew/bin/mm".into()]);
-    places.into_iter().find(|p| p.is_file())
+    places.into_iter().find(|p| is_executable(p))
 }
 
 fn mm(env: &Env) -> Command {
@@ -248,7 +249,7 @@ pub fn typed_paths(paths: &[String]) -> String {
     paths
         .iter()
         .map(|p| p.chars().filter(|c| !c.is_control()).collect::<String>())
-        .map(|p| if !p.is_empty() && p.chars().all(safe) { format!("{p} ") } else { format!("'{}' ", p.replace('\'', "'\\''")) })
+        .map(|p| if !p.is_empty() && p.chars().all(safe) { format!("{p} ") } else { sh_word(&p) + " " })
         .collect()
 }
 
@@ -296,6 +297,8 @@ pub fn write_hosts(path: &std::path::Path, names: &[String]) -> anyhow::Result<b
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -320,6 +323,8 @@ mod tests {
         }
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, "").unwrap();
+        assert_ne!(mm_path(&env).as_ref(), Some(&local), "a file that is not executable is not mm");
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(available(&env));
         assert_eq!(mm_path(&env), Some(local));
     }

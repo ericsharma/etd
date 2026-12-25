@@ -25,6 +25,11 @@ pub fn home(env: &Env) -> anyhow::Result<PathBuf> {
     env.get("HOME").map(PathBuf::from).or_else(dirs::home_dir).context("no home directory")
 }
 
+/// `text` as one word for sh, bash and zsh.
+pub(crate) fn sh_word(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// `/bin/sh -c` in the home directory, stderr joined to stdout, with a time limit.
 pub async fn exec(env: &Env, script: &str) -> Response {
     exec_within(env, script, EXEC_TIMEOUT).await
