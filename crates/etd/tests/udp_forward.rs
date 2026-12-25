@@ -41,7 +41,11 @@ async fn host(rules: &str, idle: Duration) -> Host {
 
 /// An endpoint that is a member of the host's network.
 async fn member(host: &Host) -> Endpoint {
-    let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+    member_with(host, Endpoint::builder(presets::Minimal)).await
+}
+
+async fn member_with(host: &Host, endpoint: iroh::endpoint::Builder) -> Endpoint {
+    let endpoint = endpoint.bind().await.unwrap();
     let secret = pair::create(&host.paths, host.addr.clone(), "test".into(), et_proto::network::Kind::Device).unwrap().secret;
     let conn = endpoint.connect(host.addr.clone(), ALPN).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
@@ -219,4 +223,51 @@ async fn members_only_and_a_revoke_closes_it() {
     let why = tokio::time::timeout(SOON, client.closed()).await.unwrap();
     assert!(why.contains("revoked"), "{why}");
     watcher.abort();
+}
+
+/// A member that asks for flows and never reads the answers does not fill
+/// the host's memory: its connection closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_reads_no_answers_is_closed() {
+    use et_proto::udp::{Control, UDP_ALPN};
+    let host = host("", udp::IDLE).await;
+    // The stream itself holds little.
+    let config = iroh::endpoint::QuicTransportConfig::builder().stream_receive_window(16_384u32.into()).build();
+    let endpoint = member_with(&host, Endpoint::builder(presets::Minimal).transport_config(config)).await;
+    let conn = endpoint.connect(host.addr.clone(), UDP_ALPN).await.unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let many = async {
+        let mut frames = Vec::new();
+        for flow in 0..100 {
+            frames.extend(et_proto::encode(&Control::Open { flow, host: "127.0.0.1".into(), port: 1 }).unwrap());
+        }
+        for _ in 0..200 {
+            if send.write_all(&frames).await.is_err() {
+                break;
+            }
+        }
+        conn.closed().await
+    };
+    let why = tokio::time::timeout(Duration::from_secs(30), many).await.expect("the host keeps all its answers");
+    assert!(format!("{why}").contains("not read"), "{why}");
+}
+
+/// The flows that were just closed do not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_opens_right_after_the_most_were_closed() {
+    let echo = echo_server().await;
+    let host = host(&format!("udp/127.0.0.1:{echo}"), udp::IDLE).await;
+    let endpoint = member(&host).await;
+    let client = Client::connect(&endpoint, host.addr.clone()).await.unwrap();
+    for round in 0..2 {
+        let mut flows = Vec::new();
+        for _ in 0..udp::MAX_FLOWS {
+            flows.push(client.open("127.0.0.1", echo).await.unwrap());
+        }
+        assert!(refusal(&client, echo).await.contains("too many"));
+        drop(flows);
+        if let Err(e) = client.open("127.0.0.1", echo).await {
+            panic!("round {round}: {e:#}");
+        }
+    }
 }

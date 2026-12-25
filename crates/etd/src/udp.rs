@@ -5,13 +5,13 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use bytes::Bytes;
-use et_proto::udp::{parse, split, Control, Join, UDP_ALPN};
-use et_proto::{read_frame, write_frame};
+use et_proto::udp::{parse, split, Control, Join, MAX_CONTROL, UDP_ALPN};
+use et_proto::{read_frame_max, write_frame};
 use iroh::endpoint::{Connection, RecvStream, SendDatagramError, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
@@ -30,6 +30,9 @@ pub const IDLE: Duration = Duration::from_secs(120);
 pub const MAX_FLOWS: usize = 256;
 /// Packets that wait for one flow. More are dropped, as a full socket does.
 const QUEUE: usize = 1024;
+/// Control frames that wait to be written: a few for each flow. When the
+/// other side does not read them, the connection closes.
+const FRAMES: usize = 4 * MAX_FLOWS;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longer than the host's name lookup.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +42,26 @@ const REFUSED_PAUSE: Duration = Duration::from_secs(5);
 /// The largest UDP payload fits.
 const PACKET: usize = 64 * 1024;
 
+/// The control stream's writing end.
+#[derive(Debug, Clone)]
+struct Frames {
+    waiting: mpsc::Sender<Control>,
+    conn: Connection,
+}
+
+impl Frames {
+    fn new(conn: &Connection) -> (Self, mpsc::Receiver<Control>) {
+        let (waiting, frames) = mpsc::channel(FRAMES);
+        (Self { waiting, conn: conn.clone() }, frames)
+    }
+
+    fn send(&self, frame: Control) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.waiting.try_send(frame) {
+            self.conn.close(2u32.into(), b"the control stream is not read");
+        }
+    }
+}
+
 /// The open flows of one connection: where their datagrams go.
 #[derive(Debug, Clone, Default)]
 struct Flows(Arc<Mutex<HashMap<u32, Entry>>>);
@@ -46,26 +69,25 @@ struct Flows(Arc<Mutex<HashMap<u32, Entry>>>);
 #[derive(Debug)]
 struct Entry {
     datagrams: mpsc::Sender<Bytes>,
-    /// Client: who waits for `Opened` or `Refused`.
+    /// Client: who waits for `Opened` or `Refused`. Host: tells the flow's
+    /// task, while it still opens the socket, that the flow was closed.
     answer: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 impl Flows {
     /// `None`: the number is in use.
-    fn add(
-        &self,
-        conn: &Connection,
-        control: &mpsc::UnboundedSender<Control>,
-        id: u32,
-        answer: Option<oneshot::Sender<Result<(), String>>>,
-    ) -> Option<Flow> {
+    fn add(&self, conn: &Connection, control: &Frames, id: u32, answer: oneshot::Sender<Result<(), String>>) -> Option<Flow> {
         let mut flows = self.0.lock().unwrap();
         if flows.contains_key(&id) {
             return None;
         }
         let (tx, rx) = mpsc::channel(QUEUE);
-        flows.insert(id, Entry { datagrams: tx, answer });
+        flows.insert(id, Entry { datagrams: tx, answer: Some(answer) });
         Some(Flow { id, conn: conn.clone(), control: control.clone(), flows: self.clone(), datagrams: rx, join: Join::default(), seq: 0 })
+    }
+
+    fn open(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
 
     /// Its [`Flow::recv`] then ends.
@@ -95,7 +117,7 @@ impl Flows {
 pub struct Flow {
     id: u32,
     conn: Connection,
-    control: mpsc::UnboundedSender<Control>,
+    control: Frames,
     flows: Flows,
     datagrams: mpsc::Receiver<Bytes>,
     join: Join,
@@ -140,7 +162,7 @@ impl Drop for Flow {
     fn drop(&mut self) {
         // Not when the other side closed it.
         if self.flows.remove(self.id) {
-            let _ = self.control.send(Control::Close { flow: self.id });
+            self.control.send(Control::Close { flow: self.id });
         }
     }
 }
@@ -166,7 +188,7 @@ impl Idle {
 }
 
 /// Writes the control frames in order.
-async fn write_control(mut send: SendStream, mut frames: mpsc::UnboundedReceiver<Control>) {
+async fn write_control(mut send: SendStream, mut frames: mpsc::Receiver<Control>) {
     while let Some(frame) = frames.recv().await {
         if write_frame(&mut send, &frame).await.is_err() {
             return;
@@ -211,7 +233,7 @@ impl ProtocolHandler for Handler {
 
 async fn host(state: &Arc<State>, conn: &Connection) -> anyhow::Result<()> {
     let (send, recv) = conn.accept_bi().await?;
-    let (control, frames) = mpsc::unbounded_channel();
+    let (control, frames) = Frames::new(conn);
     let flows = Flows::default();
     tokio::select! {
         r = host_control(state, conn, &flows, &control, recv) => r,
@@ -221,28 +243,33 @@ async fn host(state: &Arc<State>, conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Opens and closes flows as the client asks. Its tasks end with it.
-async fn host_control(
-    state: &Arc<State>,
-    conn: &Connection,
-    flows: &Flows,
-    control: &mpsc::UnboundedSender<Control>,
-    mut recv: RecvStream,
-) -> anyhow::Result<()> {
+async fn host_control(state: &Arc<State>, conn: &Connection, flows: &Flows, control: &Frames, mut recv: RecvStream) -> anyhow::Result<()> {
     let mut tasks = JoinSet::new();
-    while let Some(frame) = read_frame::<Control>(&mut recv).await? {
-        while tasks.try_join_next().is_some() {}
+    while let Some(frame) = read_frame_max::<Control>(&mut recv, MAX_CONTROL).await? {
         match frame {
             Control::Open { flow: id, host, port } => {
+                // The member may have been revoked, or made managed, since the
+                // connection began.
+                if !state.peer(&conn.remote_id()).is_some_and(|peer| peer.reaches) {
+                    bail!("not a member that may forward any more");
+                }
                 let refuse = |message: String| control.send(Control::Refused { flow: id, message });
-                if tasks.len() >= MAX_FLOWS {
-                    let _ = refuse(format!("too many UDP flows ({MAX_FLOWS})"));
+                if flows.open() >= MAX_FLOWS {
+                    refuse(format!("too many UDP flows ({MAX_FLOWS})"));
                     continue;
                 }
-                let Some(flow) = flows.add(conn, control, id, None) else {
-                    let _ = refuse(format!("flow {id} is already open"));
+                // The tasks of flows that are closed end at once: not one
+                // more than the flows, however fast they open and close.
+                while tasks.try_join_next().is_some() {}
+                while tasks.len() >= MAX_FLOWS {
+                    tasks.join_next().await;
+                }
+                let (tx, closed) = oneshot::channel();
+                let Some(flow) = flows.add(conn, control, id, tx) else {
+                    refuse(format!("flow {id} is already open"));
                     continue;
                 };
-                tasks.spawn(host_flow(state.clone(), flow, host, port));
+                tasks.spawn(host_flow(state.clone(), flow, closed, host, port));
             }
             Control::Close { flow } => {
                 flows.remove(flow);
@@ -253,9 +280,14 @@ async fn host_control(
     Ok(())
 }
 
-async fn host_flow(state: Arc<State>, mut flow: Flow, host: String, port: u16) {
+async fn host_flow(state: Arc<State>, mut flow: Flow, closed: oneshot::Receiver<Result<(), String>>, host: String, port: u16) {
     let id = flow.id;
-    let opened = open(&state.forward(), &host, port).await.and_then(|socket| {
+    let rules = state.forward();
+    let opened = tokio::select! {
+        opened = open(&rules, &host, port) => opened,
+        _ = closed => return,
+    };
+    let opened = opened.and_then(|socket| {
         let addr = socket.peer_addr()?.ip();
         forward::still_allowed(&state, Proto::Udp, &host, port, addr)?;
         Ok((addr, socket))
@@ -266,12 +298,12 @@ async fn host_flow(state: Arc<State>, mut flow: Flow, host: String, port: u16) {
             debug!("udp {host}:{port}: {e:#}");
             // `Refused` closes the flow; no `Close` after it.
             if flow.flows.remove(id) {
-                let _ = flow.control.send(Control::Refused { flow: id, message: format!("{e:#}") });
+                flow.control.send(Control::Refused { flow: id, message: format!("{e:#}") });
             }
             return;
         }
     };
-    let _ = flow.control.send(Control::Opened { flow: id });
+    flow.control.send(Control::Opened { flow: id });
     debug!("udp: {host}:{port} opened (flow {id})");
     let mut idle = Idle::new(state.udp_idle());
     let withdrawn = forward::withdrawn(&state, Proto::Udp, &host, port, addr);
@@ -333,7 +365,7 @@ async fn open(rules: &[forward::Rule], host: &str, port: u16) -> anyhow::Result<
 #[derive(Debug)]
 pub struct Client {
     conn: Connection,
-    control: mpsc::UnboundedSender<Control>,
+    control: Frames,
     flows: Flows,
     next: AtomicU32,
 }
@@ -345,7 +377,7 @@ impl Client {
             .context("reach the machine for UDP: timed out")?
             .context("reach the machine for UDP (an etd without UDP forwarding?)")?;
         let (send, recv) = conn.open_bi().await?;
-        let (control, frames) = mpsc::unbounded_channel();
+        let (control, frames) = Frames::new(&conn);
         let flows = Flows::default();
         // Ends with the connection.
         tokio::spawn({
@@ -372,8 +404,8 @@ impl Client {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         // Dropped on any error below: that closes it on the host too.
-        let flow = self.flows.add(&self.conn, &self.control, id, Some(tx)).context("flow number in use")?;
-        let _ = self.control.send(Control::Open { flow: id, host: host.to_string(), port });
+        let flow = self.flows.add(&self.conn, &self.control, id, tx).context("flow number in use")?;
+        self.control.send(Control::Open { flow: id, host: host.to_string(), port });
         tokio::select! {
             answer = tokio::time::timeout(OPEN_TIMEOUT, rx) => match answer {
                 Ok(Ok(Ok(()))) => Ok(flow),
@@ -398,7 +430,7 @@ impl Drop for Client {
 }
 
 async fn client_control(flows: &Flows, mut recv: RecvStream) {
-    while let Ok(Some(frame)) = read_frame::<Control>(&mut recv).await {
+    while let Ok(Some(frame)) = read_frame_max::<Control>(&mut recv, MAX_CONTROL).await {
         match frame {
             Control::Opened { flow } => flows.answer(flow, Ok(())),
             Control::Refused { flow, message } => {
@@ -413,12 +445,29 @@ async fn client_control(flows: &Flows, mut recv: RecvStream) {
     }
 }
 
+/// One source address of a local socket.
+#[derive(Debug)]
+struct Source {
+    /// To its flow's task ([`client_flow`]); closed when that ends.
+    packets: mpsc::Sender<Bytes>,
+    /// Set before that, if the host refused: until then its packets are
+    /// dropped.
+    refused: Arc<OnceLock<Instant>>,
+}
+
+impl Source {
+    /// It has a flow (or waits for one), or was refused a moment ago.
+    fn holds(&self) -> bool {
+        !self.packets.is_closed() || self.refused.get().is_some_and(|until| Instant::now() < *until)
+    }
+}
+
 /// Carries the packets of `socket` to `host:port` on the other machine, one
 /// flow for each source address, and the replies back to that address. Runs
 /// until the connection or the socket fails; dropping it closes its flows.
 pub async fn listen(client: Arc<Client>, socket: UdpSocket, host: String, port: u16, idle: Duration) -> anyhow::Result<()> {
     let socket = Arc::new(socket);
-    let mut sources: HashMap<SocketAddr, mpsc::Sender<Bytes>> = HashMap::new();
+    let mut sources: HashMap<SocketAddr, Source> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut buf = vec![0u8; PACKET];
     loop {
@@ -427,29 +476,32 @@ pub async fn listen(client: Arc<Client>, socket: UdpSocket, host: String, port: 
             why = client.closed() => bail!("connection lost: {why}"),
         };
         let packet = Bytes::copy_from_slice(&buf[..n]);
-        if let Some(tx) = sources.get(&from).filter(|tx| !tx.is_closed()) {
-            let _ = tx.try_send(packet);
+        if let Some(source) = sources.get(&from).filter(|s| s.holds()) {
+            let _ = source.packets.try_send(packet);
             continue;
         }
         while tasks.try_join_next().is_some() {}
-        sources.retain(|_, tx| !tx.is_closed());
+        sources.retain(|_, s| s.holds());
         if sources.len() >= MAX_FLOWS {
             debug!("udp {host}:{port}: dropped a packet from {from}: too many sources");
             continue;
         }
         let (tx, rx) = mpsc::channel(QUEUE);
         let _ = tx.try_send(packet);
-        sources.insert(from, tx);
-        tasks.spawn(client_flow(client.clone(), socket.clone(), from, rx, host.clone(), port, idle));
+        let refused = Arc::default();
+        sources.insert(from, Source { packets: tx, refused: Arc::clone(&refused) });
+        tasks.spawn(client_flow(client.clone(), socket.clone(), from, rx, refused, host.clone(), port, idle));
     }
 }
 
 /// One source address. Its packets wait in `packets` until the flow is open.
+#[allow(clippy::too_many_arguments)]
 async fn client_flow(
     client: Arc<Client>,
     socket: Arc<UdpSocket>,
     from: SocketAddr,
     mut packets: mpsc::Receiver<Bytes>,
+    refused: Arc<OnceLock<Instant>>,
     host: String,
     port: u16,
     idle: Duration,
@@ -458,7 +510,8 @@ async fn client_flow(
         Ok(flow) => flow,
         Err(e) => {
             tracing::warn!("udp {host}:{port}: {e:#}");
-            tokio::time::sleep(REFUSED_PAUSE).await;
+            // The packets that wait go now, not after the pause.
+            let _ = refused.set(Instant::now() + REFUSED_PAUSE);
             return;
         }
     };
@@ -479,5 +532,62 @@ async fn client_flow(
             }
             _ = idle.over() => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The packets of a refused source are let go at once, and the host is
+    /// asked again only after the pause.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_source_holds_no_packets() {
+        use iroh::endpoint::presets;
+        let asked = Arc::new(AtomicU32::new(0));
+        let host = Endpoint::builder(presets::Minimal).alpns(vec![UDP_ALPN.to_vec()]).bind().await.unwrap();
+        let port = host.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+        let addr = EndpointAddr::new(host.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        tokio::spawn({
+            let asked = asked.clone();
+            async move {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                while let Ok(Some(frame)) = read_frame_max::<Control>(&mut recv, MAX_CONTROL).await {
+                    if let Control::Open { flow, .. } = frame {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        write_frame(&mut send, &Control::Refused { flow, message: "no".into() }).await.unwrap();
+                    }
+                }
+            }
+        });
+        let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let client = Arc::new(Client::connect(&endpoint, addr).await.unwrap());
+        let local = || async { UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap() };
+
+        let source = local().await;
+        let from = source.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel(QUEUE);
+        for _ in 0..QUEUE {
+            tx.try_send(Bytes::from_static(b"on")).unwrap();
+        }
+        let refused = Arc::default();
+        let flow = client_flow(client.clone(), Arc::new(local().await), from, rx, Arc::clone(&refused), "a".into(), 9, IDLE);
+        tokio::time::timeout(REFUSED_PAUSE / 2, flow).await.expect("the queue stays for the whole pause");
+        let held = Source { packets: tx, refused };
+        assert!(held.packets.is_closed() && held.holds(), "a refused source is known without its queue");
+
+        asked.store(0, Ordering::SeqCst);
+        let listener = local().await;
+        let at = listener.local_addr().unwrap();
+        let running = tokio::spawn(listen(client, listener, "127.0.0.1".into(), 9, IDLE));
+        let start = Instant::now();
+        while asked.load(Ordering::SeqCst) < 2 && start.elapsed() < REFUSED_PAUSE * 3 {
+            source.send_to(b"on", at).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(start.elapsed() >= REFUSED_PAUSE, "asked again after {:?}", start.elapsed());
+        running.abort();
     }
 }

@@ -41,7 +41,7 @@ This changes a scope decision: et-ios `docs/PLAN-iroh.md` §2.2 and line 400 say
 ### 4.2 Fragments
 
 - When `header + payload` is larger than `max_datagram_size`, the sender splits the payload into at most 15 parts with the same `seq`.
-- The receiver keeps one incomplete packet for each flow. A part with a new `seq` drops the old incomplete packet. A complete packet goes to the UDP socket at once.
+- The receiver keeps up to 8 incomplete packets for each flow (since Board #275; one before). One more drops the oldest. A complete packet goes to the UDP socket at once.
 - A packet that needs more than 15 parts is dropped, with a debug log. UDP can lose packets; Moonlight has error correction.
 
 ### 4.3 Commands
