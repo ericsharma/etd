@@ -383,11 +383,13 @@ async fn only_the_same_session_is_ended() {
     assert!(etd::hook::end_now(&env, "task-2", &[leader]).await.is_err(), "no such session");
     assert!(!typed.exists());
     etd::hook::end_now(&env, "task-1", &[leader + 1, leader]).await.unwrap();
+    // The shell makes the file first and writes to it after that.
+    let read = || std::fs::read_to_string(&typed).unwrap_or_default();
     for _ in 0..100 {
-        if typed.exists() {
+        if read().ends_with('\n') {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(std::fs::read_to_string(&typed).unwrap(), "/exit\n");
+    assert_eq!(read(), "/exit\n");
 }
