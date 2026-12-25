@@ -44,7 +44,7 @@ pub async fn probe_with(env: &Env, limit: Duration) -> Abilities {
 }
 
 /// `program` in the login `PATH`.
-fn find(program: &str, env: &Env) -> Option<PathBuf> {
+pub(crate) fn find(program: &str, env: &Env) -> Option<PathBuf> {
     let path = env.get("PATH")?;
     std::env::split_paths(path).map(|dir| dir.join(program)).find(|p| executable(p))
 }

@@ -35,6 +35,9 @@ pub struct Checkout {
     /// origin has no such branch.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tip: String,
+    /// Origin's default branch, if this checkout is on no branch of origin's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trunk: String,
     /// Commits that only this checkout has, and that only origin has.
     #[serde(default)]
     pub ahead: u32,
@@ -123,18 +126,36 @@ impl Checkout {
 /// a folder or a file on one machine, which another machine does not share.
 pub fn origin_id(address: &str) -> Option<String> {
     let address = address.trim();
+    // `file:/x` too, which git does not know: never another machine's.
+    if address.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("file:")) {
+        return None;
+    }
     let rest = match address.split_once("://") {
-        Some(("file", _)) => return None,
-        Some((_, rest)) => rest.to_string(),
-        // `git@host:path`; a path has no colon before its first slash.
+        // `ext::ssh://…`: a program of this machine makes the connection.
+        Some((scheme, _)) if scheme.contains(':') => return None,
+        Some((scheme, rest)) => match scheme.to_ascii_lowercase().as_str() {
+            "http" | "https" => rest.split(['?', '#']).next()?.to_string(),
+            _ => rest.to_string(),
+        },
+        // `git@host:path`; a path has no colon before its first slash. An
+        // IPv6 host is in brackets, and only there are its colons.
         None => {
-            let (host, path) = address.split_once(':').filter(|(host, _)| !host.is_empty() && !host.contains('/'))?;
+            let at = address.find(']').unwrap_or(0);
+            let colon = at + address[at..].find(':')?;
+            let (host, path) = (&address[..colon], &address[colon + 1..]);
+            if host.is_empty() || host.contains('/') || path.starts_with(':') {
+                return None;
+            }
             format!("{host}/{}", path.trim_start_matches('/'))
         }
     };
     let (host, path) = rest.split_once('/')?;
     let host = host.rsplit('@').next()?;
-    let host = host.split(':').next()?;
+    // Without the port.
+    let host = match host.starts_with('[') {
+        true => &host[..=host.find(']')?],
+        false => host.split(':').next()?,
+    };
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     if host.is_empty() || path.is_empty() {
@@ -402,17 +423,26 @@ impl Board {
         let Reply::Added { id } = self.op(me, caller, machine, Op::Add { task }, now)?.reply else {
             return Err("the task was not added".into());
         };
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+        if let Some(task) = self.tasks.last_mut() {
             task.for_ = Who::Agent(format!("{on}/task-{id}"));
         }
-        self.op(me, caller, machine, Op::Start { id, on: on.to_string(), with: vec![] }, now)
+        let started = self.op(me, caller, machine, Op::Start { id, on: on.to_string(), with: vec![] }, now);
+        if started.is_err() {
+            // Else it would block each later fix, and nobody would do it.
+            self.tasks.pop();
+        }
+        started
     }
 }
 
 /// What the agent of `Op::ReposFix` has to do.
 fn fix_text(c: &Checkout, machine: &str) -> String {
     let Checkout { name, branch, .. } = c;
-    let base = if branch.is_empty() || c.tip.is_empty() { "main" } else { branch };
+    let base = match (branch.is_empty() || c.tip.is_empty(), c.trunk.as_str()) {
+        (false, _) => branch,
+        (true, "") => "main",
+        (true, trunk) => trunk,
+    };
     let git = if c.why.is_empty() { String::new() } else { format!(" git said: {}.", c.why) };
     format!(
         "`~/{name}` on {machine} does not move forward by itself: {}.{git} Bring it level with origin's {base}, and lose nothing. \
@@ -467,11 +497,28 @@ mod tests {
             "https://github.com/o/app",
             "https://github.com/o/app.git/",
             "https://user:secret@github.com/o/app.git",
+            "HTTPS://github.com/o/app.git?ref=main#readme",
         ] {
             assert_eq!(origin_id(address).as_deref(), Some("github.com/o/app"), "{address}");
         }
-        for address in ["/srv/git/app.git", "../app", "file:///srv/git/app.git", "", "https://github.com"] {
+        for address in ["ssh://git@[fd00::7]:2222/o/app.git", "git@[fd00::7]:o/app.git", "[fd00::7]:/o/app", "http://[FD00::7]/o/app"] {
+            assert_eq!(origin_id(address).as_deref(), Some("[fd00::7]/o/app"), "{address}");
+        }
+        let local = ["/srv/git/app.git", "../app", "file:///srv/git/app.git", "FILE:///srv/git/app.git", "file:/srv/git/app.git"];
+        for address in local.into_iter().chain(["", "https://github.com", "ext::sh -c x/y", "ext::ssh://host/o/app", "[fd00::7/o/app"]) {
             assert_eq!(origin_id(address), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn the_agent_brings_it_level_with_origins_own_main_branch() {
+        let told = |c: Checkout| fix_text(&c, "mac");
+        assert!(told(checkout("app", "a1")).contains("rebase origin/main`"));
+        assert!(told(Checkout { branch: "side".into(), ..checkout("app", "a1") }).contains("rebase origin/side`"));
+        let off = Checkout { branch: "side".into(), trunk: "master".into(), ..checkout("app", "") };
+        for c in [off.clone(), Checkout { branch: String::new(), ..off }] {
+            let text = told(c);
+            assert!(text.contains("rebase origin/master`") && text.contains("HEAD:master`") && !text.contains("origin/main"), "{text}");
         }
     }
 
@@ -614,6 +661,36 @@ mod tests {
             ask(r#"{"op":"repos_fix","repo":"app","machine":"mac"}"#),
             r#"{"reply":"started","id":1,"machine":"mac","session":"task-1"}"#
         );
+    }
+
+    /// Nothing says that a new task can always be started. When it cannot, it
+    /// would stay open, and block each later fix of that checkout.
+    #[test]
+    fn a_fix_that_does_not_start_leaves_no_task() {
+        let mut board = Board::default();
+        for _ in 0..2 {
+            report(&mut board, "trigkey", vec![checkout("app", "a2")], 100);
+            report(&mut board, "mac", vec![Checkout { ahead: 1, ..checkout("app", "a2") }], 100);
+        }
+        let task = |title: &str| NewTask {
+            title: title.into(),
+            body: String::new(),
+            project: None,
+            for_: None,
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: false,
+        };
+        board.apply(crate::board::Ask { by: you(), op: Op::Add { task: task("Old") } }, "trigkey", 100);
+        board.tasks[0].status = Status::Done { at: 100 };
+        // A board whose count is wrong: the new task's number is the old one's.
+        board.next_task = 0;
+        let before = board.tasks.clone();
+        let out =
+            board.apply(crate::board::Ask { by: you(), op: Op::ReposFix { repo: "app".into(), machine: "mac".into() } }, "trigkey", 200);
+        assert!(matches!(out.reply, Reply::Error { .. }), "{:?}", out.reply);
+        assert_eq!(board.tasks, before);
     }
 
     #[test]

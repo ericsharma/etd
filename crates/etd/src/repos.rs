@@ -52,7 +52,7 @@ const GUARDED: [&str; 7] = ["Desktop", "Documents", "Downloads", "Library", "Mov
 /// A worktree has a file there: it is an agent's, and stays as it is. A hidden
 /// folder (~/.nvm, ~/.oh-my-zsh) is a tool's: its maker's next push must not
 /// run in every shell here some seconds later.
-fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
+pub(crate) fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
     let Ok(entries) = std::fs::read_dir(home) else { return BTreeMap::new() };
     entries
         .flatten()
@@ -71,7 +71,7 @@ pub(crate) fn git_command(env: &Env, dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear().envs(env).arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false"]);
     // git's own login first, else gh's (a machine can have only `gh auth login`).
-    if env.get("PATH").is_some_and(|p| std::env::split_paths(p).any(|d| d.join("gh").is_file())) {
+    if crate::abilities::find("gh", env).is_some() {
         cmd.args(["-c", "credential.https://github.com.helper=!gh auth git-credential"]);
     }
     // Set in a git hook: they would name another repository than `dir`.
@@ -185,6 +185,20 @@ fn other_commit(line: &str) -> Option<(&str, &str)> {
     sub.starts_with("SC.").then_some((path, pin))
 }
 
+/// Origin's default branch, as `dir` last saw it; empty: not known.
+async fn trunk(env: &Env, dir: &Path) -> String {
+    // Set by `git clone`; not by `git remote add`.
+    if let Ok(head) = git(env, dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], LOOK_LIMIT).await {
+        return head.trim_start_matches("origin/").to_string();
+    }
+    for name in ["main", "master"] {
+        if git(env, dir, &["rev-parse", "--quiet", "--verify", &format!("refs/remotes/origin/{name}")], LOOK_LIMIT).await.is_ok() {
+            return name.into();
+        }
+    }
+    String::new()
+}
+
 /// How `dir` stands to its origin, as it last saw it.
 async fn look(env: &Env, name: &str, dir: &Path) -> Local {
     let mut c = Checkout { name: name.into(), ..Checkout::default() };
@@ -223,13 +237,17 @@ async fn look(env: &Env, name: &str, dir: &Path) -> Local {
             }
         }
     }
+    if c.tip.is_empty() {
+        c.trunk = trunk(env, dir).await;
+    }
     found.checkout = c;
     found
 }
 
-/// Asks origin for its branches, and for the submodule commits they name.
+/// Asks origin for its branches, and for the submodule commits they name. A
+/// branch that origin deleted goes here too: else a checkout on it looks level.
 async fn fetch(env: &Env, dir: &Path) -> Result<String, String> {
-    git(env, dir, &["fetch", "--quiet", "--no-write-fetch-head", "--no-auto-maintenance", "origin"], FETCH_LIMIT).await
+    git(env, dir, &["fetch", "--quiet", "--prune", "--no-write-fetch-head", "--no-auto-maintenance", "origin"], FETCH_LIMIT).await
 }
 
 /// `look`, with `ask` after a fetch. A checkout that cannot ask origin is blind.
@@ -246,6 +264,15 @@ async fn see(env: &Env, name: &str, dir: &Path, ask: bool) -> Local {
     found
 }
 
+/// `first`, and then what failed too.
+fn both(first: &str, then: String) -> String {
+    if first.is_empty() {
+        then
+    } else {
+        format!("{first}; {then}")
+    }
+}
+
 /// Moves `dir` forward to origin's commit, and its submodules to the commits
 /// it then names, if nothing in it can be lost (`Checkout::may_move`). `found`
 /// is the look at it. How it stands after.
@@ -259,14 +286,14 @@ async fn forward(env: &Env, dir: &Path, found: Local) -> Local {
         // git too refuses when it would overwrite a file, also an ignored one.
         let merge = ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--quiet", &before.tip];
         if let Err(e) = git(env, dir, &merge, MOVE_LIMIT).await {
-            return Local { checkout: Checkout { why: e, ..before.clone() }, ..found };
+            return Local { checkout: Checkout { why: both(&why, e), ..before.clone() }, ..found };
         }
         info!("repos: {} moved forward {} commit(s) to {}", before.name, before.behind, &before.tip[..before.tip.len().min(7)]);
     }
     // Only those that were set up here (no `--init`).
     if dir.join(".gitmodules").exists() {
         if let Err(e) = git(env, dir, &["submodule", "--quiet", "update"], MOVE_LIMIT).await {
-            why = format!("submodules: {e}");
+            why = both(&why, format!("submodules: {e}"));
         }
     }
     let mut after = look(env, &before.name, dir).await;
@@ -353,12 +380,15 @@ struct Lock {
 
 impl Lock {
     async fn take(paths: &Paths) -> anyhow::Result<Lock> {
-        use std::os::fd::AsRawFd;
         std::fs::create_dir_all(&paths.state)?;
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.state.join("repos.lock"))?;
+        let path = paths.state.join("repos.lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
         let end = Instant::now() + FETCH_LIMIT * 2;
-        // SAFETY: flock on a file descriptor we own; it is released on close.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // flock: released on close.
+        while let Err(e) = file.try_lock() {
+            if let std::fs::TryLockError::Error(e) = e {
+                return Err(e).with_context(|| format!("lock {}", path.display()));
+            }
             if Instant::now() > end {
                 bail!("another `etd repos sync` runs here for {} s already", (FETCH_LIMIT * 2).as_secs());
             }
@@ -655,6 +685,36 @@ mod tests {
         assert_eq!(s.sync().await.0.text(), "on no branch");
     }
 
+    /// Merged and deleted on origin: the checkout stays on a branch that is
+    /// nowhere else.
+    #[tokio::test]
+    async fn a_branch_that_was_deleted_on_origin_is_not_level() {
+        let s = Setup::new();
+        s.sh("app", "git checkout -q -b side; git commit -q --allow-empty -m side; git push -q origin side");
+        assert_eq!(s.sync().await.0.state(), State::Level);
+        s.sh("other-app", "git push -q origin :side");
+        let c = s.sync().await.0;
+        assert_eq!((c.state(), c.text().as_str(), c.trunk.as_str()), (State::OffOrigin, "branch side is not on origin", "main"));
+        // No `git clone` said which is origin's default branch.
+        s.sh("app", "git remote set-head origin -d");
+        assert_eq!(s.sync().await.0.trunk, "main");
+        // On one of origin's branches, nobody asks.
+        s.sh("app", "git checkout -q main");
+        assert_eq!(s.sync().await.0.trunk, "");
+    }
+
+    /// A login helper that cannot run would hide git's own reason.
+    #[test]
+    fn gh_gives_the_login_only_where_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::from([("PATH".to_string(), dir.path().display().to_string())]);
+        let asks_gh = || git_command(&env, dir.path()).as_std().get_args().any(|a| a.to_string_lossy().contains("gh auth"));
+        std::fs::write(dir.path().join("gh"), "notes").unwrap();
+        assert!(!asks_gh());
+        crate::testing::script(dir.path(), "gh", "");
+        assert!(asks_gh());
+    }
+
     #[test]
     fn the_reason_is_the_line_that_says_why() {
         let ssh = "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n";
@@ -720,6 +780,22 @@ mod tests {
         s.sh("app/lib", "echo mine >> l");
         assert_eq!(s.sync().await.0.state(), State::Changed);
         assert!(s.sh("app/lib", "cat l").ends_with("mine"));
+    }
+
+    #[tokio::test]
+    async fn why_it_cannot_ask_origin_stays_when_a_submodule_fails_too() {
+        let s = Setup::new();
+        s.sh("other-app", "git submodule -q add https://example.test/lib.git lib; git commit -qm lib; git push -q origin main");
+        s.sync().await;
+        s.sh("app", "git submodule -q update --init");
+        s.sh("other-lib", "echo 2 >> l; git commit -qam l; git push -q origin main");
+        s.sh("other-app/lib", "git fetch -q; git checkout -q origin/main");
+        s.sh("other-app", "git commit -qam bump; git push -q origin main");
+        s.sh("app", "git pull -q --ff-only; git config submodule.lib.update '!false'");
+        s.sh(".", "mv app.git away.git");
+        let c = s.sync().await.0;
+        assert_eq!(c.state(), State::Blind);
+        assert!(c.why.contains("does not appear to be a git repository") && c.why.contains("submodules: "), "{c:?}");
     }
 
     #[tokio::test]

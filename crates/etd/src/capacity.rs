@@ -11,6 +11,7 @@
 //! an agent there. A login that is there but does not work (Claude Code blanks
 //! the token when it cannot refresh it, the keychain refuses, the usage API
 //! says no) is sent as the report's `error`, which the Board shows.
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
+use crate::config::now_secs;
 use crate::server::State;
 use crate::tmux::Env;
 
@@ -94,10 +96,19 @@ async fn login(env: &Env) -> Login {
     best(keychain, file.as_deref())
 }
 
+/// The name of the keychain item Claude Code keeps its login in: with
+/// `CLAUDE_CONFIG_DIR`, one for each folder.
+fn keychain_service(env: &Env) -> String {
+    match env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => format!("Claude Code-credentials-{}", &crate::agentcfg::sha256_hex(dir.as_bytes())[..8]),
+        None => "Claude Code-credentials".into(),
+    }
+}
+
 /// The macOS keychain item Claude Code keeps its login in; None: no such item.
 async fn keychain(env: &Env, limit: Duration) -> Result<Option<String>, String> {
     let run = Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .args(["find-generic-password", "-s", &keychain_service(env), "-w"])
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
@@ -149,52 +160,75 @@ fn best(keychain: Result<Option<String>, String>, file: Option<&str>) -> Login {
     }
 }
 
-/// Asks the usage API with `token`; curl reads the header from stdin.
+/// Asks the usage API with `token`; curl reads the header from stdin, and no
+/// `~/.curlrc` (`-q`, only as the first argument).
 async fn ask(env: &Env, token: &str) -> anyhow::Result<String> {
-    if token.contains(['"', '\n', '\\']) {
+    if token.contains(|c: char| c.is_control() || matches!(c, '"' | '\\')) {
         bail!("the token has characters a curl config cannot hold");
     }
     let mut child = Command::new("curl")
-        .args(["--silent", "--max-time", "10", "--config", "-", USAGE_URL])
+        .args(["-q", "--silent", "--show-error", "--proto", "=https", "--max-time", "10", "--config", "-", USAGE_URL])
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("curl")?;
     let config = format!("header = \"Authorization: Bearer {token}\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\n");
     let mut stdin = child.stdin.take().context("curl's stdin")?;
-    stdin.write_all(config.as_bytes()).await?;
+    let wrote = stdin.write_all(config.as_bytes()).await;
     drop(stdin);
     let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await.context("curl took too long")??;
+    if !out.status.success() {
+        // `curl: (6) Could not resolve host: …`: no network, most often.
+        let said = String::from_utf8_lossy(&out.stderr);
+        let why: String = said.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().chars().take(200).collect();
+        bail!("the usage API could not be asked: {}", if why.is_empty() { format!("curl: {}", out.status) } else { why });
+    }
+    wrote.context("curl's stdin")?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What the usage API said last, if that was "rate limited", and until when
+/// (unix time) it is not asked again: also not when this computer wakes up.
+#[derive(Debug, Default)]
+struct Limited(Option<(u64, Usage)>);
+
+impl Limited {
+    /// How long it still holds at `now`, and that reading.
+    fn at(&self, now: u64) -> Option<(Duration, &Usage)> {
+        let (until, usage) = self.0.as_ref()?;
+        // Further away than it was set: the clock was put back.
+        let left = until.checked_sub(now).filter(|left| (1..=BACK_OFF.as_secs()).contains(left))?;
+        Some((Duration::from_secs(left), usage))
+    }
 }
 
 /// This machine's usage now (or why there is none), or None when there is no
 /// Claude login.
-pub async fn read(env: &Env) -> Option<Usage> {
-    Some(match login(env).await {
+async fn read(env: &Env, limited: &mut Limited, now: u64) -> Option<Usage> {
+    let token = match login(env).await {
         Login::None => return None,
-        Login::Broken(why) => Usage::failed(why),
-        Login::Token(token) => match ask(env, &token).await {
-            Ok(json) => parse(&json),
-            Err(e) => Usage::failed(format!("{e:#}")),
-        },
-    })
+        Login::Broken(why) => return Some(Usage::failed(why)),
+        Login::Token(token) => token,
+    };
+    if let Some((_, usage)) = limited.at(now) {
+        return Some(usage.clone());
+    }
+    let usage = match ask(env, &token).await {
+        Ok(json) => parse(&json),
+        Err(e) => Usage::failed(format!("{e:#}")),
+    };
+    limited.0 = usage.rate_limited.then(|| (now + BACK_OFF.as_secs(), usage.clone()));
+    Some(usage)
 }
 
-/// The git repositories in the home folder: `~/<name>/.git` folders (a
-/// worktree's `.git` is a file: not listed), so Autopilot starts a task
-/// only where its repository is.
-pub fn projects() -> Vec<String> {
-    let Some(home) = dirs::home_dir() else { return vec![] };
-    let Ok(entries) = std::fs::read_dir(home) else { return vec![] };
-    let mut names: Vec<String> =
-        entries.flatten().filter(|e| e.path().join(".git").is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    names
+/// The git repositories in the home folder, as `etd repos` finds them, so
+/// Autopilot starts a task only where its repository is.
+fn projects(home: &Path) -> Vec<String> {
+    crate::repos::folders(home).into_keys().collect()
 }
 
 /// Every 5 minutes: this machine's usage (when it has a Claude login) and
@@ -205,6 +239,7 @@ pub async fn run(state: Arc<State>) {
     let mut said = None;
     let mut reported_login = false;
     let mut last_abilities: Option<(Instant, Abilities)> = None;
+    let mut limited = Limited::default();
     loop {
         let abilities = match &last_abilities {
             Some((at, a)) if at.elapsed() < ABILITIES_EVERY => a.clone(),
@@ -214,7 +249,7 @@ pub async fn run(state: Arc<State>) {
                 fresh
             }
         };
-        let (usage, has_login) = match read(state.env()).await {
+        let (usage, has_login) = match read(state.env(), &mut limited, now_secs()).await {
             Some(usage) => {
                 reported_login = true;
                 (usage, true)
@@ -224,10 +259,7 @@ pub async fn run(state: Arc<State>) {
             // No Claude login: still send abilities and repositories (Board #118).
             None => (Usage::failed(NO_LOGIN.into()), false),
         };
-        let mut wait = EVERY;
-        if usage.rate_limited {
-            wait = BACK_OFF;
-        }
+        let wait = limited.at(now_secs()).map_or(EVERY, |(left, _)| left);
         let error = usage.error.clone();
         let refused = send(&state, usage, abilities).await;
         let now = match (refused, has_login, error.is_empty()) {
@@ -270,7 +302,7 @@ async fn send(state: &State, usage: Usage, abilities: Abilities) -> Option<Strin
         weekly: usage.weekly,
         error: usage.error,
         limited_until: 0,
-        projects: projects(),
+        projects: crate::ops::home(state.env()).map(|home| projects(&home)).unwrap_or_default(),
         abilities: Some(abilities),
     };
     let ask = Ask { by: Caller::You { project: String::new() }, op };
@@ -288,8 +320,12 @@ async fn send(state: &State, usage: Usage, abilities: Abilities) -> Option<Strin
 mod tests {
     use super::*;
 
-    /// Board #162. (macOS asks the keychain too.)
-    #[cfg(not(target_os = "macos"))]
+    /// `PATH` with `dir` first.
+    fn path_with(dir: &Path) -> String {
+        format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default())
+    }
+
+    /// Board #162.
     #[tokio::test]
     async fn the_login_is_in_claudes_own_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -298,10 +334,91 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join(".credentials.json"), format!(r#"{{"claudeAiOauth":{{"accessToken":"{token}"}}}}"#)).unwrap();
         }
-        let mut env: Env = [("HOME".to_string(), home.display().to_string())].into_iter().collect();
+        // macOS asks the keychain too, which has none here.
+        crate::testing::script(dir.path(), "security", "exit 44");
+        let mut env = Env::from([("HOME".to_string(), home.display().to_string()), ("PATH".to_string(), path_with(dir.path()))]);
         assert_eq!(login(&env).await, Login::Token("home".into()));
         env.insert("CLAUDE_CONFIG_DIR".into(), other.display().to_string());
         assert_eq!(login(&env).await, Login::Token("other".into()));
+    }
+
+    /// Claude Code adds the start of the folder's SHA-256.
+    #[tokio::test]
+    async fn the_keychain_item_is_the_one_of_claudes_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::testing::script(dir.path(), "security", "echo \"$3\"");
+        let mut env = Env::from([("PATH".to_string(), path_with(dir.path()))]);
+        for (folder, item) in [
+            (None, "Claude Code-credentials"),
+            (Some(""), "Claude Code-credentials"),
+            (Some("/tmp/cc"), "Claude Code-credentials-aa3d8c96"),
+        ] {
+            if let Some(folder) = folder {
+                env.insert("CLAUDE_CONFIG_DIR".into(), folder.into());
+            }
+            assert_eq!(keychain(&env, KEYCHAIN_TIMEOUT).await, Ok(Some(format!("{item}\n"))));
+        }
+    }
+
+    /// A home with a Claude login, and `curl` and `security` that do as told.
+    fn with_curl(dir: &Path, curl: &str) -> Env {
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/.credentials.json"), r#"{"claudeAiOauth":{"accessToken":"secret"}}"#).unwrap();
+        crate::testing::script(dir, "security", "exit 44");
+        crate::testing::script(dir, "curl", curl);
+        Env::from([("HOME".to_string(), dir.display().to_string()), ("PATH".to_string(), path_with(dir))])
+    }
+
+    #[tokio::test]
+    async fn why_curl_failed_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut limited = Limited::default();
+        let env = with_curl(dir.path(), "echo 'curl: (6) Could not resolve host: api.anthropic.com' >&2; exit 6");
+        let usage = read(&env, &mut limited, 1000).await.unwrap();
+        assert_eq!(usage.error, "the usage API could not be asked: curl: (6) Could not resolve host: api.anthropic.com");
+        with_curl(dir.path(), "exit 28");
+        assert!(read(&env, &mut limited, 1000).await.unwrap().error.contains("28"));
+        // The token goes in on stdin only; no ~/.curlrc, nothing but https.
+        with_curl(dir.path(), "case \"$*\" in '-q '*'--proto =https'*) ;; *) exit 1;; esac; case \"$*\" in *secret*) exit 1;; esac; grep -q 'Bearer secret' && echo '{\"five_hour\":{\"utilization\":1}}'");
+        let usage = read(&env, &mut limited, 1000).await.unwrap();
+        assert_eq!((usage.error.as_str(), usage.five_hour.map(|w| w.used)), ("", Some(1.0)));
+        for bad in ["a\rb", "a\0b", "a\nb", "a\"b", "a\\b"] {
+            assert!(ask(&env, bad).await.unwrap_err().to_string().contains("characters"), "{bad:?}");
+        }
+    }
+
+    /// Also when this computer wakes up in between (`sleep_or_wake`).
+    #[tokio::test]
+    async fn a_usage_api_that_limits_is_left_alone_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        let curl = format!(
+            "echo x >> {}; cat > /dev/null; echo '{{\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"Rate limited\"}}}}'",
+            count.display()
+        );
+        let env = with_curl(dir.path(), &curl);
+        let asked = || std::fs::read_to_string(&count).unwrap().lines().count();
+        let mut limited = Limited::default();
+        let end = 1000 + BACK_OFF.as_secs();
+        for (now, times) in [(1000, 1), (1010, 1), (end - 1, 1), (end, 2), (end + 5, 2), (500, 3)] {
+            let usage = read(&env, &mut limited, now).await.unwrap();
+            assert_eq!((usage.error.as_str(), asked()), ("Rate limited", times), "at {now}");
+        }
+        assert_eq!(limited.at(600).unwrap().0, BACK_OFF - Duration::from_secs(100));
+    }
+
+    /// macOS asks the owner when a program looks into ~/Documents.
+    #[test]
+    fn the_projects_are_those_of_etd_repos() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["app", ".oh-my-zsh", "Documents", "zed"] {
+            std::fs::create_dir_all(home.path().join(name).join(".git")).unwrap();
+        }
+        std::fs::create_dir(home.path().join("notes")).unwrap();
+        std::os::unix::fs::symlink(home.path().join("app"), home.path().join("link")).unwrap();
+        let mut want = vec!["Documents", "app", "zed"];
+        want.retain(|name| !(cfg!(target_os = "macos") && *name == "Documents"));
+        assert_eq!(projects(home.path()), want);
     }
 
     #[test]
@@ -348,7 +465,7 @@ mod tests {
     async fn the_keychain_answers_or_says_why() {
         let dir = tempfile::tempdir().unwrap();
         crate::testing::script(dir.path(), "security", "eval \"$ANSWER\"");
-        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let path = path_with(dir.path());
         // A busy machine (an Xcode build beside it) can take over a second
         // to start the script: only the dialog nobody answers gets 1 s.
         let ask = |answer: &str, limit: u64| {
