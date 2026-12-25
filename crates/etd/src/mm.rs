@@ -1,6 +1,6 @@
 //! manymux on this machine: `mm hosts`, `mm agent`, manymux's machine list,
-//! and typing into a session (`type_into`). For the app, etd only starts
-//! `mm agent` and moves the bytes. Other machines are reached through the
+//! and typing into a session (`Typing`). For the app, etd only starts
+//! `mm agent` and moves the bytes; itself, it speaks to the node's socket. Other machines are reached through the
 //! network (local.rs).
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use manymux::proto::{self as mp, tag, FrameReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::UnixStream;
+use tokio::process::Command;
 
 use crate::group::{run_with_group_timeout, GRACE};
 use crate::tmux::Env;
@@ -73,7 +75,24 @@ pub fn node_socket(env: &Env) -> PathBuf {
 /// A node answers on this machine's socket. `mm agent` starts a node when
 /// none does; etd asks this first, so the node stays the user's service's.
 pub async fn node_running(env: &Env) -> bool {
-    tokio::net::UnixStream::connect(node_socket(env)).await.is_ok()
+    node(env).await.is_ok()
+}
+
+/// A connection to the node here, which is one request. `mm agent` is only a
+/// pipe to the same socket, but starts a node when none runs; this never does.
+pub(crate) async fn node(env: &Env) -> anyhow::Result<(FrameReader<OwnedReadHalf>, OwnedWriteHalf)> {
+    let (read, write) = UnixStream::connect(node_socket(env)).await.context("no manymux node yet")?.into_split();
+    Ok((FrameReader::new(read), write))
+}
+
+/// The sessions of the node here. It answers one request per connection.
+async fn list(env: &Env) -> anyhow::Result<Vec<mp::SessionInfo>> {
+    let (mut reader, mut write) = node(env).await?;
+    mp::write_msg(&mut write, tag::REQUEST, &mp::Request::List).await?;
+    match answer(&mut reader).await? {
+        mp::Response::Sessions(list) => Ok(list),
+        other => bail!("mm list: {other:?}"),
+    }
 }
 
 /// How long a node's service may take to start again: a node that stops gives
@@ -123,79 +142,92 @@ pub fn agent_local(env: &Env) -> Command {
     cmd
 }
 
-/// Types `text` into the session `name` on this machine's node, as a
-/// keyboard would. A session's size is the smallest of its attached
-/// clients' sizes, so attaching at the size it has already changes nothing:
-/// list it for its size, attach at that size, type, detach.
-pub async fn type_into(env: &Env, name: &str, text: &str) -> anyhow::Result<()> {
-    wait_for_service(env).await?;
-    let (_list, mut stdin, mut reader) = agent(env)?;
-    mp::write_msg(&mut stdin, tag::REQUEST, &mp::Request::List).await?;
-    let size = match answer(&mut reader).await? {
-        mp::Response::Sessions(list) => {
-            list.into_iter().find(|s| s.name == name).map(|s| s.size).with_context(|| format!("no session named {name} here"))?
+/// Longest wait for the node to take what is typed, and for its end.
+const TYPE_LIMIT: Duration = Duration::from_secs(5);
+/// Enter comes this long after the text, so that the agent's input box takes
+/// the line as typed, not as a paste.
+pub(crate) const BEFORE_ENTER: Duration = Duration::from_millis(300);
+
+/// Attached to a session on this machine's node, to type into it as a keyboard
+/// would. A session's size is the smallest of its attached clients' sizes, so
+/// attaching at the size it has already changes nothing.
+pub(crate) struct Typing {
+    name: String,
+    reader: FrameReader<OwnedReadHalf>,
+    write: OwnedWriteHalf,
+}
+
+impl Typing {
+    pub async fn start(env: &Env, name: &str) -> anyhow::Result<Self> {
+        wait_for_service(env).await?;
+        let session = list(env).await?.into_iter().find(|s| s.name == name);
+        let size = session.with_context(|| format!("no session named {name} here"))?.size;
+        let (mut reader, mut write) = node(env).await?;
+        let attach = mp::Request::Attach { name: name.to_string(), size, history: 0, read_only: false };
+        mp::write_msg(&mut write, tag::REQUEST, &attach).await?;
+        match answer(&mut reader).await.with_context(|| format!("attach {name}"))? {
+            mp::Response::Attached { .. } => Ok(Self { name: name.to_string(), reader, write }),
+            other => bail!("attach {name}: {other:?}"),
         }
-        other => bail!("mm list: {other:?}"),
-    };
-    let (mut child, mut stdin, mut reader) = agent(env)?;
-    let attach = mp::Request::Attach { name: name.to_string(), size, history: 0, read_only: false };
-    mp::write_msg(&mut stdin, tag::REQUEST, &attach).await?;
-    match answer(&mut reader).await? {
-        mp::Response::Attached { .. } => {}
-        other => bail!("attach {name}: {other:?}"),
     }
-    mp::write_frame(&mut stdin, tag::DATA, text.as_bytes()).await?;
-    mp::write_frame(&mut stdin, tag::DETACH, &[]).await?;
-    drop(stdin);
-    // The screen comes back while attached; nothing here needs it.
-    let drain = async { while let Ok(Some(_)) = reader.next().await {} };
-    let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
-    let _ = child.kill().await;
+
+    pub async fn keys(&mut self, text: &str) -> anyhow::Result<()> {
+        let typed = tokio::time::timeout(TYPE_LIMIT, mp::write_frame(&mut self.write, tag::DATA, text.as_bytes()));
+        typed.await.with_context(|| format!("{} takes no keys", self.name))?.with_context(|| format!("type into {}", self.name))
+    }
+
+    /// Lets `time` pass. The screen comes meanwhile; nothing here needs it.
+    /// An error: the session ended.
+    pub async fn wait(&mut self, time: Duration) -> anyhow::Result<()> {
+        match tokio::time::timeout(time, self.drain()).await {
+            Ok(()) => bail!("{} ended", self.name),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Until the node closes the connection.
+    async fn drain(&mut self) {
+        while let Ok(Some(_)) = self.reader.next().await {}
+    }
+
+    /// Detaches. The node closes the connection when it has taken all that was
+    /// typed; closed from here, it could lose that.
+    pub async fn end(mut self) {
+        if mp::write_frame(&mut self.write, tag::DETACH, &[]).await.is_ok() {
+            let _ = tokio::time::timeout(TYPE_LIMIT, self.drain()).await;
+        }
+    }
+}
+
+/// Types `text` into the session `name` on this machine's node.
+pub async fn type_into(env: &Env, name: &str, text: &str) -> anyhow::Result<()> {
+    let mut typing = Typing::start(env, name).await?;
+    typing.keys(text).await?;
+    typing.end().await;
     Ok(())
 }
 
-/// Types `text` into the session `name` and sends it. Enter comes apart, so
-/// the agent's input box takes the line as typed, not as a paste.
+/// Types `text` into the session `name` and sends it.
 pub async fn submit(env: &Env, name: &str, text: &str) -> anyhow::Result<()> {
-    type_into(env, name, text).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    type_into(env, name, "\r").await
+    let mut typing = Typing::start(env, name).await?;
+    typing.keys(text).await?;
+    typing.wait(BEFORE_ENTER).await?;
+    typing.keys("\r").await?;
+    typing.end().await;
+    Ok(())
 }
 
-/// (name, leader pid) of each session on this machine's node, asked on its
-/// socket (the Logbook asks every 2 seconds). A node answers one request per
-/// connection, and `mm agent` is only a pipe to that socket, so this opens
-/// one connection per call and no process. Never starts a node.
+/// (name, leader pid) of each session on this machine's node (the Logbook
+/// asks every 2 seconds). Never starts a node.
 pub async fn sessions(env: &Env) -> anyhow::Result<Vec<(String, u32)>> {
-    let node = tokio::net::UnixStream::connect(node_socket(env)).await.context("no manymux node yet")?;
-    let (read, mut write) = node.into_split();
-    let mut reader = FrameReader::new(read);
-    mp::write_msg(&mut write, tag::REQUEST, &mp::Request::List).await?;
-    match answer(&mut reader).await? {
-        mp::Response::Sessions(list) => Ok(list.into_iter().map(|s| (s.name, s.pid)).collect()),
-        other => bail!("mm list: {other:?}"),
-    }
-}
-
-/// A local `mm agent` with its pipes. The child dies when dropped.
-fn agent(env: &Env) -> anyhow::Result<(tokio::process::Child, ChildStdin, FrameReader<tokio::process::ChildStdout>)> {
-    let mut child = agent_local(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start `mm agent`")?;
-    let stdin = child.stdin.take().context("stdin")?;
-    let reader = FrameReader::new(child.stdout.take().context("stdout")?);
-    Ok((child, stdin, reader))
+    Ok(list(env).await?.into_iter().map(|s| (s.name, s.pid)).collect())
 }
 
 /// The node's answer to a request, skipping other frames.
-async fn answer<R: tokio::io::AsyncRead + Unpin>(reader: &mut FrameReader<R>) -> anyhow::Result<mp::Response> {
+pub(crate) async fn answer(reader: &mut FrameReader<OwnedReadHalf>) -> anyhow::Result<mp::Response> {
     let read = async {
         loop {
-            let frame = reader.next().await?.context("mm agent ended")?;
+            let frame = reader.next().await?.context("the manymux node closed the connection")?;
             if frame.tag == tag::RESPONSE {
                 return match mp::decode::<mp::Response>(&frame.body)? {
                     mp::Response::Error(e) => Err(anyhow::anyhow!("{e}")),
@@ -204,7 +236,7 @@ async fn answer<R: tokio::io::AsyncRead + Unpin>(reader: &mut FrameReader<R>) ->
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), read).await.context("mm agent did not answer")?
+    tokio::time::timeout(Duration::from_secs(10), read).await.context("the manymux node did not answer")?
 }
 
 /// Paths as one line for a prompt: each shell-quoted when it needs it, a
@@ -221,11 +253,19 @@ pub fn typed_paths(paths: &[String]) -> String {
 }
 
 /// manymux's machine list: `$MM_CONFIG_DIR/hosts.toml`, else
-/// `<config dir>/manymux/hosts.toml`, as manymux finds it.
+/// `<config dir>/manymux/hosts.toml`, as manymux finds it in `env` (etd's own
+/// environment, a service's, can be another).
 pub fn hosts_file(env: &Env) -> Option<std::path::PathBuf> {
     match env.get("MM_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => Some(std::path::PathBuf::from(dir).join("hosts.toml")),
-        None => Some(dirs::config_dir()?.join("manymux").join("hosts.toml")),
+        None => {
+            let xdg = env.get("XDG_CONFIG_HOME").map(PathBuf::from).filter(|d| d.is_absolute() && !cfg!(target_os = "macos"));
+            let dir = match xdg {
+                Some(xdg) => xdg.join("manymux"),
+                None => manymux::config::config_dir_for(&crate::ops::home(env).ok()?),
+            };
+            Some(dir.join("hosts.toml"))
+        }
     }
 }
 
@@ -250,9 +290,7 @@ pub fn write_hosts(path: &std::path::Path, names: &[String]) -> anyhow::Result<b
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
+    et_proto::private::write(path, text.as_bytes())?;
     Ok(true)
 }
 
@@ -302,7 +340,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hosts = [\n    \"gmktec\",\n    \"mac-mini\",\n]\n");
         assert!(!write_hosts(&path, &names).unwrap(), "unchanged");
         assert_eq!(hosts_toml(&[]), "hosts = [\n]\n");
-        let env: Env = [("MM_CONFIG_DIR".to_string(), "/x".to_string())].into_iter().collect();
-        assert_eq!(hosts_file(&env).unwrap(), std::path::Path::new("/x/hosts.toml"));
+        // As the node of the login environment finds it, not as etd's own does.
+        let file = |vars: &[(&str, &str)]| hosts_file(&vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).unwrap();
+        assert_eq!(file(&[("MM_CONFIG_DIR", "/x")]), std::path::Path::new("/x/hosts.toml"));
+        let (own, xdg) = match cfg!(target_os = "macos") {
+            true => ("/h/Library/Application Support/manymux/hosts.toml", "/h/Library/Application Support/manymux/hosts.toml"),
+            false => ("/h/.config/manymux/hosts.toml", "/c/manymux/hosts.toml"),
+        };
+        assert_eq!(file(&[("HOME", "/h")]), std::path::Path::new(own));
+        assert_eq!(file(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/c")]), std::path::Path::new(xdg));
+        assert_eq!(file(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "not/absolute")]), std::path::Path::new(own));
     }
 }

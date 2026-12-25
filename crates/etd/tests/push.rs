@@ -66,8 +66,12 @@ impl Node {
     }
 
     fn ring(&self, name: &str) {
+        self.run(name, "sleep 1; printf '\\a'; sleep 3");
+    }
+
+    fn run(&self, name: &str, script: &str) {
         let out = Command::new(self.dir.path().join("bin/mm"))
-            .args(["new", "-d", "-n", name, "sh", "-c", "sleep 1; printf '\\a'; sleep 3"])
+            .args(["new", "-d", "-n", name, "sh", "-c", script])
             .envs(Self::env_of(self.dir.path()))
             .env_remove("TMUX")
             .stdin(Stdio::null())
@@ -161,5 +165,38 @@ async fn a_bell_on_one_machine_is_pushed_by_another() {
     let after = std::fs::read_to_string(&notes).unwrap_or_default();
     assert!(!after.contains("second"), "pushed while the app was open: {after:?}");
 
+    follower.abort();
+}
+
+/// A program that rings all the time is one push now and then, not one each
+/// time; and a push command that hangs here does not hold up the other
+/// machine's, which is the one that reaches the phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storm_of_bells_is_few_pushes_and_a_slow_command_holds_up_nobody() {
+    let Some(real) = real_mm() else {
+        eprintln!("skipped: no `mm` on PATH");
+        return;
+    };
+    let node = Node::start(&real);
+    let book = MemoryLookup::new();
+    let hub = Machine::start("trigkey", &book, vec![]).await;
+    let notes = hub._dir.path().join("notes");
+    hub.state.set_notify_command(format!("echo \"$ETD_KIND|$ETD_SESSION|$ETD_BODY\" >> '{}'", notes.display()));
+    let gmktec = Machine::start("gmktec", &book, Node::env_of(node.dir.path())).await;
+    gmktec.state.set_notify_command("sleep 25".into());
+    let url = pair::invite_url(&hub.paths, &local_addr(&hub.endpoint), "trigkey", Kind::Machine).unwrap();
+    network::join(&gmktec.endpoint, &gmktec.paths, &url, "gmktec").await.unwrap();
+    let follower = tokio::spawn(events::follow(gmktec.state.clone()));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // 30 notes in some 3 s, each with its number.
+    node.run("storm", "sleep 1; for i in $(seq 1 30); do printf '\\033]9;note %s\\007' $i; sleep 0.1; done; sleep 20");
+    let seen = wait_for(&notes, "|storm|").await;
+    assert!(seen.contains("|storm|"), "the other machine waits for the command here: {seen:?}");
+    // The last one says how it stands now.
+    let seen = wait_for(&notes, "note 30").await;
+    assert!(seen.contains("note 30"), "{seen:?}");
+    let count = seen.lines().filter(|l| l.starts_with("notify|storm|")).count();
+    assert!((2..=3).contains(&count), "{count} pushes: {seen}");
     follower.abort();
 }
