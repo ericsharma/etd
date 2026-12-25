@@ -120,6 +120,12 @@ impl State {
         self.forward.get().map(|a| a.all()).unwrap_or_default()
     }
 
+    /// The same, at most `expose::RECENT` old: for the checks that each open
+    /// connection repeats.
+    pub(crate) fn forward_recent(&self) -> Arc<Vec<crate::forward::Rule>> {
+        self.forward.get().map(|a| a.recent()).unwrap_or_default()
+    }
+
     /// For tests: a shorter idle time for UDP flows.
     pub fn set_udp_idle(&self, idle: Duration) {
         let _ = self.udp_idle.set(idle);

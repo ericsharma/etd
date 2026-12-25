@@ -255,7 +255,11 @@ async fn host_control(
 
 async fn host_flow(state: Arc<State>, mut flow: Flow, host: String, port: u16) {
     let id = flow.id;
-    let opened = open(&state.forward(), &host, port).await.and_then(|socket| Ok((socket.peer_addr()?.ip(), socket)));
+    let opened = open(&state.forward(), &host, port).await.and_then(|socket| {
+        let addr = socket.peer_addr()?.ip();
+        forward::still_allowed(&state, Proto::Udp, &host, port, addr)?;
+        Ok((addr, socket))
+    });
     let (addr, socket) = match opened {
         Ok(opened) => opened,
         Err(e) => {

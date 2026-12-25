@@ -8,6 +8,7 @@
 //! again when it changes: no restart.
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,9 @@ use tracing::{info, warn};
 
 use crate::config::{self, Paths};
 use crate::forward::{self, Rule};
+
+/// How old [`Allowed::recent`] may be.
+pub const RECENT: Duration = Duration::from_millis(500);
 
 /// Named rule sets for `etd expose <name>`.
 pub const PRESETS: &[(&str, &str)] = &[(
@@ -85,6 +89,8 @@ pub struct Allowed {
 #[derive(Debug, Default)]
 struct Cache {
     stamp: Option<Stamp>,
+    /// When the file was last looked at.
+    checked: Option<Instant>,
     file: Vec<Rule>,
     all: Arc<Vec<Rule>>,
 }
@@ -115,6 +121,17 @@ impl Allowed {
         self.refresh().all.clone()
     }
 
+    /// As [`Allowed::all`], at most [`RECENT`] old: hundreds of open flows
+    /// that ask together look at the file once.
+    pub fn recent(&self) -> Arc<Vec<Rule>> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.checked.is_some_and(|at| at.elapsed() < RECENT) {
+            return cache.all.clone();
+        }
+        drop(cache);
+        self.all()
+    }
+
     /// `expose.json`'s rules, as it is now.
     pub fn file(&self) -> Vec<Rule> {
         self.refresh().file.clone()
@@ -122,6 +139,7 @@ impl Allowed {
 
     fn refresh(&self) -> std::sync::MutexGuard<'_, Cache> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.checked = Some(Instant::now());
         let now = stamp(&self.path);
         if now == cache.stamp {
             return cache;
@@ -209,6 +227,19 @@ mod tests {
         assert!(rules.contains(&"udp/127.0.0.1:47998-48000".to_string()));
         assert_eq!(preset_of(&rules), Some("sunshine"));
         assert_eq!(preset_of(&rules[1..]), None);
+    }
+
+    #[test]
+    fn recent_is_never_older_than_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("expose.json");
+        let allowed = Allowed::new(Vec::new(), path.clone());
+        config::write_json(&path, &Exposed { rules: vec!["127.0.0.1:5435".into()], updated: 1 }).unwrap();
+        std::thread::sleep(RECENT);
+        assert_eq!(texts(&allowed.recent()), ["127.0.0.1:5435"]);
+        config::write_json(&path, &Exposed::default()).unwrap();
+        assert!(allowed.all().is_empty(), "a new connection asks the file");
+        assert!(allowed.recent().is_empty());
     }
 
     #[test]

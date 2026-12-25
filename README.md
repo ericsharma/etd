@@ -95,7 +95,7 @@ A machine can open TCP connections on its LAN for the members of its network, so
 - A host is a name with `*` for any run of characters, an address, or a network (`192.168.0.0/24`, `[fd00::]/8`). A port is a number, a range (`47998-48000`) or `*`.
 - A rule is for TCP. `udp/` before it makes it a rule for UDP (`udp/127.0.0.1:47998-48000`); neither opens the other.
 - Names resolve on the machine, with its own resolver: `.local` names work through mDNS there.
-- Loopback and link-local addresses are refused unless a rule names them exactly (`127.0.0.1:5435`, `localhost:3000`). Many services listen on loopback only on purpose; `*:*` does not open them.
+- Loopback, link-local, multicast and broadcast addresses are refused unless a rule names the address itself (`127.0.0.1:5435`), or `localhost` for loopback (`localhost:3000`). Another name that resolves to such an address does not open it. Many services listen on loopback only on purpose; `*:*` does not open them.
 - `etd status` shows the rules. A connection with no traffic for 10 minutes closes.
 - Bookmarks for the app's Browser: `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` (Home Manager: `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`).
 
@@ -112,7 +112,7 @@ etd expose off               close them again
 
 - Rules as `ETD_FORWARD`, plus port ranges (`127.0.0.1:47998-48000`) and `udp/` for UDP (`udp/127.0.0.1:48010`). A TCP rule does not open UDP, and a `udp/` rule does not open TCP.
 - `sunshine` is TCP 47984, 47989, 47990, 48010 and UDP 47998-48000, 48002, 48010, on `127.0.0.1`.
-- Each `etd expose` replaces the last list. Open connections to a port that is no longer listed close within about a second. etd keeps it in `expose.json` in its state directory and allows what `ETD_FORWARD` lists and what `etd expose` lists. `etd status` shows both.
+- Each `etd expose` replaces the last list. Open connections to a port that is no longer listed close within about two seconds. etd keeps it in `expose.json` in its state directory and allows what `ETD_FORWARD` lists and what `etd expose` lists. `etd status` shows both.
 - Any member of the network can reach an exposed port, as with `ETD_FORWARD`. Sunshine still asks for its PIN when a new Moonlight pairs.
 
 ## Ports of another machine here: etd forward

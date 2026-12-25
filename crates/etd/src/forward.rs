@@ -9,14 +9,16 @@
 //!   an address or a network (`192.168.0.0/24`, `fd00::/8`);
 //! - port: a number, a range (`47998-48000`) or `*`.
 //!
-//! Loopback and link-local addresses are refused unless a rule names them
-//! exactly (`127.0.0.1:5435`, `localhost:3000`). Services bind to loopback on
-//! purpose; a wildcard such as `*:*` or `*.local:*` must not open them.
+//! Loopback, link-local, multicast and broadcast addresses are refused unless
+//! a rule names the address itself (`127.0.0.1:5435`), or `localhost` for
+//! loopback. Services bind to loopback on purpose; a wildcard such as `*:*` or
+//! `*.local:*` must not open them, and neither must another name: who runs its
+//! DNS chooses what it resolves to.
 use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use et_proto::{read_frame, write_frame, Request, Response};
@@ -76,11 +78,12 @@ impl Rule {
         self.proto == proto && self.ports.contains(&port)
     }
 
-    /// Names one host exactly: no `*`, or a network of one address.
-    fn exact(&self) -> bool {
+    /// Opens `addr` though it is [`guarded`]: the rule is that one address, or
+    /// `localhost` and `addr` is loopback. Another name can resolve to anything.
+    fn opens_guarded(&self, addr: &IpAddr) -> bool {
         match &self.host {
-            Host::Name(name) => !name.contains('*'),
-            Host::Net(ip, prefix) => u32::from(*prefix) == full_len(ip),
+            Host::Name(name) => name == "localhost" && addr.is_loopback(),
+            Host::Net(ip, prefix) => ip == addr && u32::from(*prefix) == full_len(ip),
         }
     }
 }
@@ -198,14 +201,16 @@ fn glob(pattern: &str, text: &str) -> bool {
     true
 }
 
-/// Loopback, link-local and the unspecified address: only by an exact rule.
+/// Loopback, link-local, multicast, broadcast and the unspecified address:
+/// only by a rule that [`Rule::opens_guarded`].
 fn guarded(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
-                // IPv4-mapped (::ffff:127.0.0.1, ::ffff:0.0.0.0): as the IPv4 address.
-                || v6.to_ipv4_mapped().is_some_and(|v4| guarded(&IpAddr::V4(v4)))
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // IPv4-mapped (::ffff:127.0.0.1) and the old IPv4-compatible
+                // form (::127.0.0.1): as the IPv4 address.
+                || v6.to_ipv4().is_some_and(|v4| guarded(&IpAddr::V4(v4)))
         }
     }
 }
@@ -217,7 +222,7 @@ fn allowed(rules: &[Rule], proto: Proto, host: &str, port: u16, addr: &IpAddr) -
             Host::Name(pattern) => glob(pattern, host),
             Host::Net(net, prefix) => in_net(addr, net, *prefix),
         };
-        matches && (!guarded(addr) || r.exact())
+        matches && (!guarded(addr) || r.opens_guarded(addr))
     })
 }
 
@@ -226,10 +231,19 @@ fn bare(host: &str) -> &str {
     host.trim_start_matches('[').trim_end_matches(']')
 }
 
+/// Asked again right before the answer: `etd expose off` can come while the
+/// connection is being made.
+pub(crate) fn still_allowed(state: &State, proto: Proto, host: &str, port: u16, addr: IpAddr) -> anyhow::Result<()> {
+    if !allowed(&state.forward(), proto, bare(host), port, &addr) {
+        bail!("{host}:{port} ({addr}) is not allowed any more");
+    }
+    Ok(())
+}
+
 /// Ends when no rule allows `host:port` at `addr` any more (`etd expose off`,
 /// or another list): what is open there must close. TCP and UDP (udp.rs).
 pub(crate) async fn withdrawn(state: &State, proto: Proto, host: &str, port: u16, addr: IpAddr) {
-    while allowed(&state.forward(), proto, bare(host), port, &addr) {
+    while allowed(&state.forward_recent(), proto, bare(host), port, &addr) {
         tokio::time::sleep(RECHECK).await;
     }
 }
@@ -269,10 +283,6 @@ async fn open(rules: &[Rule], host: &str, port: u16) -> anyhow::Result<TcpStream
     bail!("connect {host}:{port}: {}", last.unwrap_or_default())
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
-}
-
 /// Asks the machine at the other end of `conn` for a TCP connection to
 /// `host:port` (its `Connect`). Used by `etd proxy` and `etd forward`.
 pub(crate) async fn open_on(conn: &Connection, host: &str, port: u16) -> anyhow::Result<(SendStream, RecvStream)> {
@@ -289,7 +299,11 @@ pub(crate) async fn open_on(conn: &Connection, host: &str, port: u16) -> anyhow:
 /// Serves one `Connect`: the answer, then bytes both ways while a rule
 /// allows it.
 pub(crate) async fn handle(state: &State, host: String, port: u16, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
-    let opened = open(&state.forward(), &host, port).await.and_then(|tcp| Ok((tcp.peer_addr()?.ip(), tcp)));
+    let opened = open(&state.forward(), &host, port).await.and_then(|tcp| {
+        let addr = tcp.peer_addr()?.ip();
+        still_allowed(state, Proto::Tcp, &host, port, addr)?;
+        Ok((addr, tcp))
+    });
     let (addr, tcp) = match opened {
         Ok(opened) => opened,
         Err(e) => {
@@ -314,13 +328,16 @@ pub(crate) async fn handle(state: &State, host: String, port: u16, mut send: Sen
 /// connection: here (to the LAN target) and by `etd proxy` (to the browser).
 pub(crate) async fn pump(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream, label: &str) {
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let last = Arc::new(AtomicU64::new(now()));
+    // Seconds since `start`: a change of the clock neither closes a connection
+    // nor keeps it open.
+    let start = Instant::now();
+    let last = Arc::new(AtomicU64::new(0));
     let up = {
         let last = last.clone();
         async move {
             let mut buf = vec![0u8; 16 * 1024];
             while let Ok(Some(n)) = recv.read(&mut buf).await {
-                last.store(now(), Ordering::Relaxed);
+                last.store(start.elapsed().as_secs(), Ordering::Relaxed);
                 if tcp_write.write_all(&buf[..n]).await.is_err() {
                     return;
                 }
@@ -336,7 +353,7 @@ pub(crate) async fn pump(tcp: TcpStream, mut send: SendStream, mut recv: RecvStr
                 match tcp_read.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        last.store(now(), Ordering::Relaxed);
+                        last.store(start.elapsed().as_secs(), Ordering::Relaxed);
                         if send.write_all(&buf[..n]).await.is_err() {
                             return;
                         }
@@ -349,7 +366,7 @@ pub(crate) async fn pump(tcp: TcpStream, mut send: SendStream, mut recv: RecvStr
     let idle = async {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            if now().saturating_sub(last.load(Ordering::Relaxed)) >= IDLE.as_secs() {
+            if start.elapsed().as_secs().saturating_sub(last.load(Ordering::Relaxed)) >= IDLE.as_secs() {
                 return;
             }
         }
@@ -454,6 +471,40 @@ mod tests {
         assert!(allowed(&exact, Proto::Tcp, "127.0.0.1", 5435, &ip("127.0.0.1")));
         assert!(!allowed(&exact, Proto::Tcp, "127.0.0.1", 5436, &ip("127.0.0.1")), "another port");
         assert!(allowed(&exact, Proto::Tcp, "localhost", 3000, &ip("127.0.0.1")));
+    }
+
+    /// A name's owner chooses what it resolves to (DNS rebinding).
+    #[test]
+    fn an_exact_name_does_not_open_guarded_addresses() {
+        let rules = parse("rebind.example:80,udp/rebind.example:80,localhost:80").unwrap();
+        for proto in [Proto::Tcp, Proto::Udp] {
+            assert!(allowed(&rules, proto, "rebind.example", 80, &ip("192.168.0.9")));
+            for addr in ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "::ffff:127.0.0.1", "0.0.0.0"] {
+                assert!(!allowed(&rules, proto, "rebind.example", 80, &ip(addr)), "{proto:?} {addr}");
+            }
+        }
+        assert!(allowed(&rules, Proto::Tcp, "localhost", 80, &ip("127.0.0.1")));
+        assert!(allowed(&rules, Proto::Tcp, "localhost", 80, &ip("::1")));
+        assert!(!allowed(&rules, Proto::Tcp, "localhost", 80, &ip("169.254.169.254")), "localhost is loopback only");
+        let metadata = parse("169.254.169.254:80").unwrap();
+        assert!(allowed(&metadata, Proto::Tcp, "169.254.169.254", 80, &ip("169.254.169.254")), "an address names itself");
+    }
+
+    #[test]
+    fn a_wildcard_does_not_open_compatible_multicast_or_broadcast() {
+        let wild = parse("*:80,0.0.0.0/0:80,[::]/0:80").unwrap();
+        for addr in [
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "224.0.0.251",
+            "255.255.255.255",
+            "ff02::fb",
+            "::ffff:224.0.0.251",
+            "::ffff:255.255.255.255",
+        ] {
+            assert!(!allowed(&wild, Proto::Tcp, addr, 80, &ip(addr)), "{addr}");
+        }
+        assert!(allowed(&wild, Proto::Tcp, "::ffff:192.168.0.9", 80, &ip("::ffff:192.168.0.9")));
     }
 
     #[test]
