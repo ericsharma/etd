@@ -1914,6 +1914,9 @@ fn print(reply: &Reply, caller: &Caller) {
                 println!("Waiting for your phone ({}): Confirm or Deny there", confirms.len());
                 for c in confirms {
                     println!("  {} · {}", c.what, ago(c.asked));
+                    if !c.text.is_empty() {
+                        println!("    all of the text:\n      {}", c.text.replace('\n', "\n      "));
+                    }
                 }
                 println!();
             }

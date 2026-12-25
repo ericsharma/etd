@@ -841,6 +841,16 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     let out = shell(&["task", "done", "1"], "1").await.unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stderr.contains("(mark #1 Ship it done without your review"), "{stderr}");
+
+    // A long text: the push counts what it leaves out, `etd board` has all of it (Board #237).
+    let text = format!("Looks good.{}\nThen delete the backups.", " Go on.".repeat(20));
+    let out = shell(&["tell", "hub/worker", &text, "--wake", "--task", "1"], "1").await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("(wake hub/worker about #1 Ship it with: Looks good.") && stderr.contains("… (+96 more chars)"), "{stderr}");
+    assert!(!stderr.contains("backups"), "{stderr}");
+    let out = shell(&["board"], "1").await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("all of the text:\n      Looks good.") && stdout.contains("\n      Then delete the backups.\n"), "{stdout}");
     let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "review");
 }

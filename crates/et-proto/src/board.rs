@@ -898,7 +898,7 @@ pub struct Board {
     pub shell: String,
 }
 
-fn err(error: impl Into<String>) -> Outcome {
+pub(crate) fn err(error: impl Into<String>) -> Outcome {
     Outcome { reply: Reply::Error { error: error.into() }, pushes: vec![], changed: false, action: None }
 }
 

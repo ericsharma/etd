@@ -10,7 +10,7 @@
 //! approval (Board #236).
 use serde::{Deserialize, Serialize};
 
-use crate::board::{Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Who};
+use crate::board::{err, Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Who, MAX_TEXT};
 use crate::signed::SignedAsk;
 
 /// How long a pending change waits for the app's answer.
@@ -52,11 +52,18 @@ pub enum Answer {
     },
 }
 
+/// How much of a text `what` shows; the rest is counted (Board #237).
+const SHOWN: usize = 80;
+
 /// A pending change in the overview, for the app (a push can be missed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmView {
     pub id: u32,
     pub what: String,
+    /// The whole text of a message, revision, reason or note, with its lines,
+    /// when `what` shows only a part of it: to read before Confirm.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
     pub asked: u64,
 }
 
@@ -85,6 +92,20 @@ impl Op {
         }
     }
 
+    /// The free text that becomes the owner's word with Confirm.
+    fn text(&self) -> Option<&str> {
+        match self {
+            Op::Tell { text, .. } => Some(text),
+            Op::Change { change, .. } => match change {
+                Change::Revise { text } | Change::Note { text } => Some(text),
+                Change::Block { why } => Some(why),
+                Change::Done { note } | Change::Drop { note } | Change::Deliver { note } => Some(note),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The task it is about.
     fn task(&self) -> Option<u32> {
         match self {
@@ -93,6 +114,47 @@ impl Op {
             _ => None,
         }
     }
+}
+
+/// Characters that hide a part of a text, or show it in another order: control
+/// characters, direction marks, invisible ones (also Unicode's tags, which a
+/// model reads and a person does not see).
+fn hides(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t'))
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}')
+        || matches!(c, '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}')
+        || matches!(c, '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// `text` with its lines, and `<U+202E>` in place of what hides something.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.replace("\r\n", "\n").trim().chars() {
+        match c {
+            '\r' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            c if hides(c) => out += &format!("<U+{:04X}>", c as u32),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn one_line(text: &str) -> String {
+    plain(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The start of `text` in one line, and how much more there is.
+fn cut(text: &str, max: usize) -> String {
+    let line = one_line(text);
+    match line.chars().count().saturating_sub(max) {
+        0 => line,
+        more => format!("{} (+{more} more chars)", short(&line, max)),
+    }
+}
+
+/// A name in `what`: a project, a machine, an agent.
+fn name(name: impl ToString) -> String {
+    cut(&name.to_string(), 64)
 }
 
 /// Who said a message or a note, in words: `shell` is not empty when it came
@@ -117,7 +179,7 @@ impl Board {
     /// `#<id> <title>`, or `#<id>` for a task not on the Board.
     fn named(&self, id: u32) -> String {
         match self.tasks.iter().find(|t| t.id == id) {
-            Some(t) => format!("#{id} {}", short(&t.title, 60)),
+            Some(t) => format!("#{id} {}", short(&one_line(&t.title), 60)),
             None => format!("#{id}"),
         }
     }
@@ -125,8 +187,8 @@ impl Board {
     /// What a change that takes task `id` from where it is goes past.
     fn past(&self, id: u32) -> String {
         match self.tasks.iter().find(|t| t.id == id).map(|t| &t.status) {
-            Some(Status::Starting { by, .. } | Status::Doing { by, .. }) => format!(" ({by} is at work on it)"),
-            Some(Status::Waiting { machine, .. }) => format!(" (it starts when {machine} is back)"),
+            Some(Status::Starting { by, .. } | Status::Doing { by, .. }) => format!(" ({} is at work on it)", name(by)),
+            Some(Status::Waiting { machine, .. }) => format!(" (it starts when {} is back)", name(machine)),
             _ => " without your review".into(),
         }
     }
@@ -160,55 +222,67 @@ impl Board {
         out
     }
 
-    /// What an op that waits for Confirm does, in words.
+    /// What an op that waits for Confirm does, in words: one line, with
+    /// nothing hidden, and a count of what it leaves out (Board #237).
     pub fn what(&self, op: &Op, machine: &str) -> String {
         let on_off = |on: bool| if on { "on" } else { "off" };
+        let noted = |note: &str| if note.trim().is_empty() { String::new() } else { format!(", with the note: {}", cut(note, SHOWN)) };
         match op {
             Op::AutopilotSet { on } => format!("Autopilot {}", on_off(*on)),
             Op::Allow { project, for_, per_day, until, on } => {
-                let mut s = format!("let Autopilot run {project} tasks, {per_day} a day");
+                let mut s = format!("let Autopilot run {} tasks, {per_day} a day", name(project));
                 if let Some(who) = for_ {
-                    s += &format!(", for {who}");
+                    s += &format!(", for {}", name(who));
                 }
-                if until.is_some() {
-                    s += ", until a set day";
-                }
+                s += &match until {
+                    // Its last day: `until` itself is the end, midnight for `--until <day>`.
+                    Some(until) => format!(", until {}", crate::autopilot::date(until.saturating_sub(1))),
+                    None => ", with no end date".into(),
+                };
                 if !on.is_empty() {
-                    s += &format!(", on {}", on.join(", "));
+                    s += &format!(", on {}", cut(&on.join(", "), SHOWN));
                 }
                 s
             }
             Op::Revoke { id } => match self.autopilot.approvals.iter().find(|a| a.id == *id) {
-                Some(a) => format!("end standing approval {id} ({})", a.project),
+                Some(a) => format!("end standing approval {id} ({})", name(&a.project)),
                 None => format!("end standing approval {id}"),
             },
             Op::Start { id, on, with } => {
                 let on = if on.trim().is_empty() { machine } else { on.trim() };
                 let then = if with.is_empty() { String::new() } else { format!(", then {}", crate::board::ids_text(with)) };
-                format!("start an agent on {}{then} on {on}", self.named(*id))
+                format!("start an agent on {}{then} on {}", self.named(*id), name(on))
             }
-            Op::ReposFix { repo, machine } => format!("start an agent on {machine} that brings {repo} there level with origin"),
-            Op::Tell { to, text, .. } => format!("wake {to} with: {}", short(text, 80)),
+            Op::ReposFix { repo, machine } => {
+                format!("start an agent on {} that brings {} there level with origin", name(machine), name(repo))
+            }
+            Op::Tell { to, task, text, .. } => {
+                let about = task.map(|id| format!(" about {}", self.named(id))).unwrap_or_default();
+                format!("wake {}{about} with: {}", name(to), cut(text, SHOWN))
+            }
             Op::Change { id, change } => match change {
                 Change::Accept => format!("accept {} (merges its branch)", self.named(*id)),
-                Change::Revise { text } => format!("revise {}: {}", self.named(*id), short(text, 80)),
+                Change::Revise { text } => format!("revise {}: {}", self.named(*id), cut(text, SHOWN)),
                 Change::Auto { on } => format!("Auto {} for {}", on_off(*on), self.named(*id)),
                 Change::Priority { on } => format!("priority {} for {}", on_off(*on), self.named(*id)),
-                Change::Done { .. } => format!("mark {} done{}", self.named(*id), self.past(*id)),
-                Change::Drop { .. } => format!("drop {}{}", self.named(*id), self.past(*id)),
-                Change::Block { why } => format!("block {}: {}", self.named(*id), short(why, 80)),
+                Change::Done { note } => format!("mark {} done{}{}", self.named(*id), self.past(*id), noted(note)),
+                Change::Drop { note } => format!("drop {}{}{}", self.named(*id), self.past(*id), noted(note)),
+                Change::Block { why } => format!("block {}: {}", self.named(*id), cut(why, SHOWN)),
                 Change::Reopen => format!("reopen {}{}", self.named(*id), self.past(*id)),
-                Change::Give { to } => format!("give {} to {to}{}", self.named(*id), self.past(*id)),
+                Change::Give { to } => format!("give {} to {}{}", self.named(*id), name(to), self.past(*id)),
                 Change::Claim => format!("claim {} for you{}", self.named(*id), self.past(*id)),
-                other => format!("{other:?} {}", self.named(*id)),
+                other => format!("{} {}", cut(&format!("{other:?}"), SHOWN), self.named(*id)),
             },
-            other => format!("{other:?}"),
+            other => cut(&format!("{other:?}"), SHOWN),
         }
     }
 
     /// A shell's owner-only change: kept as pending, pushed to the phone.
     pub fn hold(&mut self, ask: Ask, machine: &str, now: u64) -> Outcome {
         self.prune_confirms(now);
+        if ask.op.text().is_some_and(|t| t.chars().count() > MAX_TEXT) {
+            return err(format!("the text is longer than {MAX_TEXT} characters"));
+        }
         self.next_confirm += 1;
         let id = self.next_confirm;
         let what = format!("{} (from a shell on {machine})", self.what(&ask.op, machine));
@@ -256,7 +330,10 @@ impl Board {
         self.confirms
             .iter()
             .filter(|c| c.answer.is_none())
-            .map(|c| ConfirmView { id: c.id, what: c.what.clone(), asked: c.asked })
+            .map(|c| {
+                let text = c.ask.op.text().map(plain).filter(|t| cut(t, SHOWN) != *t).unwrap_or_default();
+                ConfirmView { id: c.id, what: c.what.clone(), text, asked: c.asked }
+            })
             .collect()
     }
 
@@ -368,6 +445,62 @@ mod tests {
                 assert!(!board.needs_confirm(&Op::Change { id: 1, change: change.clone() }), "{change:?} on {}", status.word());
             }
         }
+    }
+
+    /// Board #237: what the owner confirms has the day it ends, the task it is
+    /// about, and how much of the text the push leaves out.
+    #[test]
+    fn what_shows_until_date_task_id_and_truncation_indicator() {
+        let board = board_with_task();
+        let allow = |until| Op::Allow { project: "etd".into(), for_: None, per_day: 3, until, on: vec![] };
+        let last_day = crate::autopilot::end_of_day("2099-12-31");
+        assert_eq!(board.what(&allow(last_day), "gmktec"), "let Autopilot run etd tasks, 3 a day, until 2099-12-31");
+        let noon = crate::autopilot::parse_time("2028-02-29T12:00:00Z");
+        assert_eq!(board.what(&allow(noon), "gmktec"), "let Autopilot run etd tasks, 3 a day, until 2028-02-29");
+        assert_eq!(board.what(&allow(None), "gmktec"), "let Autopilot run etd tasks, 3 a day, with no end date");
+
+        let agent = || Who::Agent("trigkey/a".into());
+        let tell = |task, text: String| Op::Tell { to: agent(), task, text, wake: true };
+        assert_eq!(board.what(&tell(Some(1), "go on".into()), "gmktec"), "wake trigkey/a about #1 Fix it with: go on");
+        assert_eq!(board.what(&tell(None, "go on".into()), "gmktec"), "wake trigkey/a with: go on");
+
+        // 80 characters fit; one more says so, in each text.
+        let fits = "é".repeat(80);
+        assert_eq!(board.what(&tell(None, fits.clone()), "gmktec"), format!("wake trigkey/a with: {fits}"));
+        let long = format!("{fits}{}", "x".repeat(3000));
+        let cut = format!("{fits}… (+3000 more chars)");
+        let change = |change| board.what(&Op::Change { id: 1, change }, "gmktec");
+        assert_eq!(board.what(&tell(None, long.clone()), "gmktec"), format!("wake trigkey/a with: {cut}"));
+        assert_eq!(change(Change::Revise { text: long.clone() }), format!("revise #1 Fix it: {cut}"));
+        assert_eq!(change(Change::Block { why: long.clone() }), format!("block #1 Fix it: {cut}"));
+        // The note of a done or a drop is the owner's word too, once confirmed.
+        assert_eq!(change(Change::Done { note: long.clone() }), format!("mark #1 Fix it done without your review, with the note: {cut}"));
+        assert_eq!(change(Change::Drop { note: "old".into() }), "drop #1 Fix it without your review, with the note: old");
+
+        // One line, with nothing that hides or turns around a part of it.
+        let text = "ok\n\r\n\tthen \u{1b}[2Kdeploy\u{202e}\u{200b} now\u{2028}!";
+        assert_eq!(board.what(&tell(None, text.into()), "gmktec"), "wake trigkey/a with: ok then <U+001B>[2Kdeploy<U+202E><U+200B> now !");
+        let allow = Op::Allow { project: format!("etd\n{}", "x".repeat(500)), for_: None, per_day: 999, until: None, on: vec![] };
+        let what = board.what(&allow, "gmktec");
+        assert!(what.ends_with("more chars) tasks, 999 a day, with no end date") && what.chars().count() < 200, "{what}");
+    }
+
+    /// Board #237: the overview has the whole text, for the app and `etd board`.
+    #[test]
+    fn a_cut_text_is_whole_in_the_overview() {
+        let mut board = board_with_task();
+        let mut hold = |text: &str| {
+            let op = Op::Tell { to: Who::Agent("trigkey/a".into()), task: None, text: text.into(), wake: true };
+            let reply = board.hold(Ask { by: owner(), op }, "gmktec", 1000).reply;
+            (reply, board.confirm_views().pop().map(|v| v.text).unwrap_or_default())
+        };
+        let long = format!("Good work.{}\nThen delete the backups.", " ".repeat(300));
+        assert_eq!(hold(&long).1, long);
+        assert_eq!(hold("two\nlines\u{200b}").1, "two\nlines<U+200B>");
+        assert_eq!(hold("go on").1, "", "`what` has all of it");
+        let (reply, _) = hold(&"x".repeat(MAX_TEXT + 1));
+        assert!(matches!(&reply, Reply::Error { error } if error.contains("longer than 8000")), "{reply:?}");
+        assert_eq!(board.confirms.len(), 3);
     }
 
     #[test]

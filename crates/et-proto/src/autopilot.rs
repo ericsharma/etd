@@ -650,6 +650,19 @@ pub fn end_of_day(date: &str) -> Option<u64> {
     parse_time(&format!("{}T00:00:00Z", date.trim())).map(|t| t + DAY)
 }
 
+/// The UTC day of `secs`: `2027-01-05`.
+pub fn date(secs: u64) -> String {
+    // Howard Hinnant's civil_from_days.
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    format!("{:04}-{month:02}-{day:02}", yoe + era * 400 + i64::from(month <= 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
