@@ -3,6 +3,7 @@ use std::io::IsTerminal;
 use anyhow::{bail, Context};
 use et_proto::network::Kind;
 use etd::config::{self, Paths};
+use etd::files::printable;
 use etd::{network, pair, server, service, tmux};
 use iroh::EndpointId;
 use tracing_subscriber::EnvFilter;
@@ -267,7 +268,7 @@ async fn send(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
                     eprintln!();
                 }
                 for path in paths {
-                    println!("{path}");
+                    println!("{}", printable(&path));
                 }
                 if let (Some(session), false) = (session, typed) {
                     eprintln!("(not typed into {to}:{session}: no such manymux session there, or see etd's log on {to})");
@@ -303,7 +304,7 @@ async fn files(paths: &Paths) -> anyhow::Result<()> {
     println!("{:<8} {:<12} {:<14} {:>9}  PATH", "WHEN", "MACHINE", "FROM", "SIZE");
     for item in list {
         let (when, size) = (ago(item.received), size(item.size));
-        let path = if item.is_dir { format!("{}/", item.path) } else { item.path };
+        let path = printable(&item.path) + if item.is_dir { "/" } else { "" };
         println!("{when:<8} {:<12} {:<14} {size:>9}  {path}", item.machine, item.from);
     }
     Ok(())

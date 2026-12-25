@@ -208,7 +208,8 @@ fn only_offered(offered: Arc<Mutex<HashMap<Hash, usize>>>) -> EventSender {
     tx
 }
 
-/// Every file under `path` (or `path` itself), skipping symlinks, sorted.
+/// Every file under `path` (or `path` itself), skipping symlinks and macOS
+/// folder icons (`Icon\r`: no content, and a name no machine takes), sorted.
 pub fn walk(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.is_file() {
@@ -218,15 +219,19 @@ pub fn walk(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if meta.is_dir() {
         let mut entries: Vec<_> = std::fs::read_dir(path)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
+        for entry in entries.iter().filter(|e| e.file_name() != "Icon\r") {
             out.extend(walk(&entry.path())?);
         }
     }
     Ok(out)
 }
 
-/// A relative path as a collection name: `a/b.txt`.
+/// A relative path as a collection name: `a/b.txt`. The receiver refuses
+/// control characters in it, so they are refused here, before anything is sent.
 fn name_of(rel: &Path) -> anyhow::Result<String> {
+    if let Some(name) = rel.to_str().filter(|n| n.chars().any(char::is_control)) {
+        bail!("{name:?} has control characters in its name: rename it first");
+    }
     let parts: Vec<String> = rel
         .components()
         .map(|c| match c {
@@ -235,4 +240,24 @@ fn name_of(rel: &Path) -> anyhow::Result<String> {
         })
         .collect::<anyhow::Result<_>>()?;
     Ok(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The receiver refuses names with control characters, so the sender says
+    /// it first; a macOS folder icon (`Icon\r`) must not stop its folder.
+    #[test]
+    fn control_characters_are_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("Icon\r"), "").unwrap();
+        std::fs::write(out.join("a.txt"), "a").unwrap();
+        assert_eq!(walk(&out).unwrap(), [out.join("a.txt")]);
+        assert_eq!(name_of(Path::new("out/a.txt")).unwrap(), "out/a.txt");
+        assert!(name_of(Path::new("out/a\rid\r")).is_err());
+        assert!(name_of(Path::new("a\x1b")).is_err());
+    }
 }

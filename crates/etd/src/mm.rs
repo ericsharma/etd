@@ -203,11 +203,14 @@ async fn answer<R: tokio::io::AsyncRead + Unpin>(reader: &mut FrameReader<R>) ->
 }
 
 /// Paths as one line for a prompt: each shell-quoted when it needs it, a
-/// space after each, no Enter.
+/// space after each. No control characters, which would be keys (Enter,
+/// Escape): a delivery has none (`files::checked`), and a path that has one
+/// anyway loses it here.
 pub fn typed_paths(paths: &[String]) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+~@%:,=".contains(c);
     paths
         .iter()
+        .map(|p| p.chars().filter(|c| !c.is_control()).collect::<String>())
         .map(|p| if !p.is_empty() && p.chars().all(safe) { format!("{p} ") } else { format!("'{}' ", p.replace('\'', "'\\''")) })
         .collect()
 }
@@ -256,6 +259,9 @@ mod tests {
     fn typed_paths_quote_only_when_needed() {
         let paths = ["/h/etd-downloads/a.png".to_string(), "/h/etd-downloads/notes (2).md".to_string(), "/h/it's".to_string()];
         assert_eq!(typed_paths(&paths), "/h/etd-downloads/a.png '/h/etd-downloads/notes (2).md' '/h/it'\\''s' ");
+        // Never a key: no Enter, Escape or Ctrl-C from a file's name.
+        let paths = ["/h/foo'\rid\r".to_string(), "/h/a\nb".to_string(), "/h/\x1b[Ac\x03".to_string()];
+        assert_eq!(typed_paths(&paths), "'/h/foo'\\''id' /h/ab '/h/[Ac' ");
     }
 
     /// A login PATH without ~/.local/bin (bash on macOS) still finds mm.

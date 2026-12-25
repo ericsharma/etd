@@ -286,9 +286,17 @@ pub fn downloads(env: &Env) -> anyhow::Result<PathBuf> {
     })
 }
 
-/// A name part from the sender: no `..`, no separators, not empty.
+/// `text` for a terminal: a control character is shown as its escape (`\r`,
+/// `\u{1b}`), so a file's name cannot move the cursor or press a key.
+pub fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+}
+
+/// A name part from the sender: no `..`, no separators, not empty, and no
+/// control characters (the path can be typed into a session, where `\r` is
+/// Enter: Board #242).
 fn checked(part: &str) -> anyhow::Result<&str> {
-    if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\', '\0']) {
+    if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\']) || part.chars().any(char::is_control) {
         bail!("bad file name from the sender: {part:?}");
     }
     Ok(part)
@@ -468,8 +476,10 @@ mod tests {
     fn plan_refuses_bad_collections_and_creates_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        for bad in ["../x", "a//b", "/abs", "a/./b", "a\\b"] {
-            assert!(plan(&["ok.txt".to_string(), bad.to_string()], d).is_err(), "{bad} was allowed");
+        // Control characters: a delivered path is typed into a session, where
+        // they would be keys (Enter, Escape, Ctrl-C).
+        for bad in ["../x", "a//b", "/abs", "a/./b", "a\\b", "a'\rid\r", "a\nb", "a\x1b[Ab", "a\x03", "dir/a\rb", "a\u{9b}b"] {
+            assert!(plan(&["ok.txt".to_string(), bad.to_string()], d).is_err(), "{bad:?} was allowed");
         }
         for names in [&["notes", "notes/a.txt"][..], &["x/notes/a.txt", "x/notes", "first.txt"], &["a", "a"]] {
             let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
@@ -500,6 +510,12 @@ mod tests {
         assert_eq!((mode(&a.path), mode(&root)), (0o600, 0o700));
         drop((a, b));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn printable_shows_control_characters_as_text() {
+        assert_eq!(printable("/h/é (2).md"), "/h/é (2).md");
+        assert_eq!(printable("a\r\n\x1b[2Jb\x03"), "a\\r\\n\\u{1b}[2Jb\\u{3}");
     }
 
     /// One disk holding the store and downloads needs room for two copies.
