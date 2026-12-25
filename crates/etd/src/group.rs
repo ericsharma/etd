@@ -1,0 +1,190 @@
+//! Children in their own process group, stopped with all they started.
+//!
+//! A command etd runs can start others: `/bin/sh -c` a git, git an ssh, a
+//! login profile a daemon. Killing only the first one leaves the rest
+//! running, holding `.git/index.lock` or finishing a copy after a rollback
+//! (Board #263). So each runs in a process group of its own and is stopped as
+//! one: on its time limit SIGTERM, then SIGKILL after a grace; dropped before
+//! its end (its caller gave up), SIGKILL at once.
+use std::io;
+use std::process::{ExitStatus, Output};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+
+/// How long a stopped group usually has between SIGTERM and SIGKILL.
+pub const GRACE: Duration = Duration::from_secs(2);
+
+/// A child that leads its own process group. Until it ends on its own
+/// (`wait`) or is stopped (`stop`), dropping it kills the whole group.
+pub struct Group {
+    child: Child,
+    /// The group's id (the child's pid) while the child is not reaped: until
+    /// then no other process can have it.
+    id: Option<libc::pid_t>,
+}
+
+impl Group {
+    pub fn spawn(cmd: &mut Command) -> io::Result<Group> {
+        let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
+        let id = child.id().map(|pid| pid as libc::pid_t);
+        Ok(Group { child, id })
+    }
+
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// Waits for the child to end. What it started and left running stays:
+    /// it ended on its own.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        self.id = None;
+        Ok(status)
+    }
+
+    /// SIGTERM to the group, and SIGKILL to what is left of it after `grace`.
+    pub async fn stop(&mut self, grace: Duration) {
+        let Some(id) = self.id else {
+            return;
+        };
+        signal(id, libc::SIGTERM);
+        let ended = async {
+            let _ = self.child.wait().await;
+            // The group outlives its leader while what it started runs.
+            while signal(id, 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(grace, ended).await.is_err() {
+            signal(id, libc::SIGKILL);
+            // Reaped here, else by tokio once dropped.
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+        }
+        self.id = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            signal(id, libc::SIGKILL);
+        }
+    }
+}
+
+/// Sends `sig` to the group `id`; true when the group has a process.
+fn signal(id: libc::pid_t, sig: libc::c_int) -> bool {
+    // SAFETY: a plain system call.
+    unsafe { libc::killpg(id, sig) == 0 }
+}
+
+/// `cmd`'s output, of the pipes it sets. After `limit` the group is stopped
+/// (`Group::stop`) and the error is `TimedOut`.
+pub async fn run_with_group_timeout(cmd: &mut Command, limit: Duration, grace: Duration) -> io::Result<Output> {
+    let mut group = Group::spawn(cmd)?;
+    let (stdout, stderr) = (group.child.stdout.take(), group.child.stderr.take());
+    let ran = tokio::time::timeout(limit, async {
+        // The pipes first: until they close, the child is not reaped and the
+        // group id stays its own.
+        let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
+        Ok(Output { status: group.wait().await?, stdout, stderr })
+    })
+    .await;
+    match ran {
+        Ok(output) => output,
+        Err(_) => {
+            group.stop(grace).await;
+            Err(io::Error::new(io::ErrorKind::TimedOut, format!("no end in {limit:?}: stopped")))
+        }
+    }
+}
+
+async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// The process id a test script wrote to `path` (`echo $! > path`).
+    pub async fn pid_in(path: &Path) -> i32 {
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path).ok().filter(|s| s.ends_with('\n')).and_then(|s| s.trim().parse().ok()) {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `pid` ends within 5 s. Killed, an orphan is a zombie until init or
+    /// launchd reaps it.
+    pub async fn ends(pid: i32) -> bool {
+        for _ in 0..100 {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    use super::testing::{ends, pid_in};
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    }
+
+    #[tokio::test]
+    async fn output_of_a_command_that_ends() {
+        let out = run_with_group_timeout(&mut sh("echo out; echo err >&2; exit 3"), Duration::from_secs(20), GRACE).await.unwrap();
+        assert_eq!((out.status.code(), &out.stdout[..], &out.stderr[..]), (Some(3), &b"out\n"[..], &b"err\n"[..]));
+    }
+
+    /// One that ignores SIGTERM gets SIGKILL after the grace, and so does
+    /// what it started.
+    #[tokio::test]
+    async fn sigkill_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("trap '' TERM; sleep 60 & echo $! > {}; wait", pidfile.display());
+        let begun = Instant::now();
+        let e = run_with_group_timeout(&mut sh(&script), Duration::from_millis(300), Duration::from_millis(300)).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        let pid = pid_in(&pidfile).await;
+        assert!(ends(pid).await, "sleep {pid} still runs");
+    }
+
+    /// One that ends on its own may leave something running on purpose (a
+    /// daemon it started): that stays.
+    #[tokio::test]
+    async fn what_an_ended_command_left_running_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 60 >/dev/null 2>&1 & echo $! > {}", pidfile.display());
+        run_with_group_timeout(&mut sh(&script), Duration::from_secs(20), GRACE).await.unwrap();
+        let pid = pid_in(&pidfile).await;
+        // SAFETY: signal 0 only asks whether the process is there.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "sleep {pid} was stopped");
+        // SAFETY: a plain system call, to the process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}

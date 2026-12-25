@@ -10,6 +10,7 @@ use anyhow::{bail, Context};
 use manymux::proto::{self as mp, tag, FrameReader};
 use tokio::process::{ChildStdin, Command};
 
+use crate::group::{run_with_group_timeout, GRACE};
 use crate::tmux::Env;
 
 fn command(env: &Env, program: &str) -> Command {
@@ -38,10 +39,14 @@ fn mm(env: &Env) -> Command {
     }
 }
 
+/// Longest `mm hosts`: a node that hangs must not hold etd's answer.
+const HOSTS_LIMIT: Duration = Duration::from_secs(10);
+
 /// `mm hosts`: the machines the node here watches (`mm add <host>`).
 pub async fn machines(env: &Env) -> anyhow::Result<Vec<String>> {
-    let output =
-        mm(env).arg("hosts").stdin(std::process::Stdio::null()).output().await.context("run `mm hosts` (is manymux installed?)")?;
+    let mut cmd = mm(env);
+    cmd.arg("hosts").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = run_with_group_timeout(&mut cmd, HOSTS_LIMIT, GRACE).await.context("run `mm hosts` (is manymux installed?)")?;
     if !output.status.success() {
         bail!("mm hosts: {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
     }

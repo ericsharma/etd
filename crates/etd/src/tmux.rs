@@ -13,30 +13,36 @@ use et_proto::{SessionInfo, TmuxInstall, TmuxStatus};
 use tokio::process::Command;
 use tracing::warn;
 
+use crate::group::{run_with_group_timeout, GRACE};
+
 pub type Env = HashMap<String, String>;
 
 const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
 const ENV_MARKER: &str = "__ETD_ENV__";
+/// Longest tmux command: a server that hangs must not hold etd's answer.
+const TMUX_LIMIT: Duration = Duration::from_secs(10);
 
 /// The login shell's environment, else this process's own.
 pub async fn login_env() -> Env {
     let own: Env = std::env::vars().collect();
-    let shell = own.get("SHELL").cloned().or_else(passwd_shell).unwrap_or_else(|| "/bin/sh".into());
+    let shell = login_shell(&own);
     // The marker skips anything a profile prints before `env` runs.
     let script = format!("printf '\\n{ENV_MARKER}\\n'; env -0");
-    let run = Command::new(&shell).args(["-l", "-c", &script]).stdin(Stdio::null()).stderr(Stdio::null()).output();
-    let output = match tokio::time::timeout(LOGIN_ENV_TIMEOUT, run).await {
-        Ok(Ok(output)) if output.status.success() => output.stdout,
-        Ok(Ok(output)) => {
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-l", "-c", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // A profile can start others: stopped with the shell (Board #263).
+    let output = match run_with_group_timeout(&mut cmd, LOGIN_ENV_TIMEOUT, GRACE).await {
+        Ok(output) if output.status.success() => output.stdout,
+        Ok(output) => {
             warn!("{shell} -l exited with {}; using etd's own environment", output.status);
             return own;
         }
-        Ok(Err(e)) => {
-            warn!("{shell} -l failed: {e}; using etd's own environment");
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            warn!("{shell} -l took over {LOGIN_ENV_TIMEOUT:?}; using etd's own environment");
             return own;
         }
-        Err(_) => {
-            warn!("{shell} -l took over {LOGIN_ENV_TIMEOUT:?}; using etd's own environment");
+        Err(e) => {
+            warn!("{shell} -l failed: {e}; using etd's own environment");
             return own;
         }
     };
@@ -50,6 +56,11 @@ pub async fn login_env() -> Env {
     } else {
         own
     }
+}
+
+/// `$SHELL`, else the user database's. `SHELL=""` counts as none.
+fn login_shell(own: &Env) -> String {
+    own.get("SHELL").filter(|s| !s.is_empty()).cloned().or_else(passwd_shell).unwrap_or_else(|| "/bin/sh".into())
 }
 
 /// The login shell from the user database. Service managers (launchd) may
@@ -126,7 +137,9 @@ pub async fn find(env: &Env) -> TmuxStatus {
     }) else {
         return TmuxStatus::NotFound(format!("no executable tmux in:\n{}", tried.join("\n")));
     };
-    let version = match Command::new(&path).arg("-V").env_clear().envs(env).output().await {
+    let mut cmd = Command::new(&path);
+    cmd.arg("-V").env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let version = match run_with_group_timeout(&mut cmd, TMUX_LIMIT, GRACE).await {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Ok(o) => return TmuxStatus::NotFound(format!("{path} -V: {}", o.status)),
         Err(e) => return TmuxStatus::NotFound(format!("{path} -V: {e}")),
@@ -146,8 +159,9 @@ pub async fn find(env: &Env) -> TmuxStatus {
             continue;
         }
         let install = TmuxInstall { path: path.clone(), version: version.clone(), tmpdir: Some(dir) };
-        let ok = command(env, &install).arg("list-sessions").stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-        if ok.map(|s| s.success()).unwrap_or(false) {
+        let mut cmd = command(env, &install);
+        cmd.arg("list-sessions").stdout(Stdio::null()).stderr(Stdio::null());
+        if run_with_group_timeout(&mut cmd, TMUX_LIMIT, GRACE).await.is_ok_and(|o| o.status.success()) {
             return TmuxStatus::Found(install);
         }
     }
@@ -156,8 +170,14 @@ pub async fn find(env: &Env) -> TmuxStatus {
 
 /// Sessions on the server. Empty when no server is running.
 pub async fn list_sessions(env: &Env, tmux: &TmuxInstall) -> anyhow::Result<Vec<SessionInfo>> {
+    sessions(env, tmux, TMUX_LIMIT).await
+}
+
+async fn sessions(env: &Env, tmux: &TmuxInstall, limit: Duration) -> anyhow::Result<Vec<SessionInfo>> {
     let format = "#{session_id} #{session_windows} #{session_attached} #{session_name}";
-    let output = command(env, tmux).args(["list-sessions", "-F", format]).output().await.context("run tmux")?;
+    let mut cmd = command(env, tmux);
+    cmd.args(["list-sessions", "-F", format]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = run_with_group_timeout(&mut cmd, limit, GRACE).await.context("run tmux")?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         if ["no server running", "error connecting to", "No such file or directory"].iter().any(|s| err.contains(s)) {
@@ -184,6 +204,23 @@ fn parse_sessions(text: &str) -> Vec<SessionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tmux that hangs (a stopped server, Board #263) gives an error in time.
+    #[tokio::test]
+    async fn a_tmux_that_hangs_is_stopped() {
+        let bin = tempfile::tempdir().unwrap();
+        crate::testing::script(bin.path(), "tmux", "sleep 60");
+        let install = TmuxInstall { path: bin.path().join("tmux").display().to_string(), version: "tmux 3.5".into(), tmpdir: None };
+        let env = Env::from([("PATH".to_string(), std::env::var("PATH").unwrap())]);
+        let ran = tokio::time::timeout(Duration::from_secs(5), sessions(&env, &install, Duration::from_millis(300))).await;
+        assert!(ran.expect("no answer in 5 s").is_err());
+    }
+
+    #[test]
+    fn an_empty_shell_is_none() {
+        assert_eq!(login_shell(&Env::from([("SHELL".to_string(), "/bin/zsh".to_string())])), "/bin/zsh");
+        assert!(!login_shell(&Env::from([("SHELL".to_string(), String::new())])).is_empty());
+    }
 
     #[test]
     fn sessions_keep_spaces_in_names() {

@@ -10,9 +10,15 @@ use iroh::endpoint::RecvStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::group::Group;
 use crate::tmux::Env;
 
 pub const EXEC_TIMEOUT: Duration = Duration::from_secs(120);
+/// From SIGTERM to SIGKILL for a script past its time: git removes its locks.
+const EXEC_GRACE: Duration = Duration::from_secs(5);
+/// Longest wait for more of an upload: a sender that stops must not keep
+/// the temporary file.
+const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 
 /// The user's home directory, from the login environment.
 pub fn home(env: &Env) -> anyhow::Result<PathBuf> {
@@ -21,6 +27,10 @@ pub fn home(env: &Env) -> anyhow::Result<PathBuf> {
 
 /// `/bin/sh -c` in the home directory, stderr joined to stdout, with a time limit.
 pub async fn exec(env: &Env, script: &str) -> Response {
+    exec_within(env, script, EXEC_TIMEOUT).await
+}
+
+async fn exec_within(env: &Env, script: &str, limit: Duration) -> Response {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
@@ -31,20 +41,21 @@ pub async fn exec(env: &Env, script: &str) -> Response {
         .env("ETD_VERSION", env!("CARGO_PKG_VERSION"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     if let Ok(home) = home(env) {
         cmd.current_dir(home);
     }
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let mut group = match Group::spawn(&mut cmd) {
+        Ok(group) => group,
         Err(e) => return Response::Error(format!("start /bin/sh: {e}")),
     };
-    let mut stdout = child.stdout.take().expect("piped");
+    let mut stdout = group.child().stdout.take().expect("piped");
     let mut output = Vec::new();
     let mut truncated = false;
     let run = async {
         let mut buf = vec![0u8; 64 * 1024];
+        // Read to the end, also past the cap: a script whose output nobody
+        // reads blocks, and one whose pipe is closed dies half done.
         loop {
             match stdout.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -57,14 +68,16 @@ pub async fn exec(env: &Env, script: &str) -> Response {
                 }
             }
         }
-        child.wait().await
+        group.wait().await
     };
-    match tokio::time::timeout(EXEC_TIMEOUT, run).await {
+    match tokio::time::timeout(limit, run).await {
         Ok(Ok(status)) => Response::ExecResult { output, exit_code: status.code(), truncated },
         Ok(Err(e)) => Response::Error(format!("wait: {e}")),
-        // Dropping the child kills it.
+        // Stopped with all it started: a git left running would hold
+        // `.git/index.lock` (Board #263).
         Err(_) => {
-            let notice = format!("\netd: killed after {EXEC_TIMEOUT:?}\n");
+            group.stop(EXEC_GRACE).await;
+            let notice = format!("\netd: killed after {limit:?}\n");
             // The notice counts toward the cap: cut the output to make room.
             let keep = MAX_EXEC_OUTPUT - notice.len();
             if output.len() > keep {
@@ -97,13 +110,13 @@ pub fn resolve(home: &Path, path: &str) -> anyhow::Result<PathBuf> {
 
 /// Reads `len` bytes from `recv` into `path`, through a temporary file.
 pub async fn upload(env: &Env, path: &str, len: u64, recv: &mut RecvStream) -> Response {
-    match try_upload(env, path, len, recv).await {
+    match try_upload(env, path, len, recv, UPLOAD_IDLE).await {
         Ok(path) => Response::Uploaded { path: path.display().to_string() },
         Err(e) => Response::Error(format!("{e:#}")),
     }
 }
 
-async fn try_upload<R: AsyncRead + Unpin>(env: &Env, path: &str, len: u64, recv: &mut R) -> anyhow::Result<PathBuf> {
+async fn try_upload<R: AsyncRead + Unpin>(env: &Env, path: &str, len: u64, recv: &mut R, idle: Duration) -> anyhow::Result<PathBuf> {
     if len > MAX_UPLOAD {
         bail!("upload too large: {len} bytes (max {MAX_UPLOAD})");
     }
@@ -131,9 +144,10 @@ async fn try_upload<R: AsyncRead + Unpin>(env: &Env, path: &str, len: u64, recv:
         let mut buf = vec![0u8; 64 * 1024];
         while left > 0 {
             let want = buf.len().min(left as usize);
-            let n = match recv.read(&mut buf[..want]).await {
-                Ok(n) if n > 0 => n,
-                Ok(_) | Err(_) => bail!("stream ended after {} of {len} bytes", len - left),
+            let n = match tokio::time::timeout(idle, recv.read(&mut buf[..want])).await {
+                Ok(Ok(n)) if n > 0 => n,
+                Ok(_) => bail!("stream ended after {} of {len} bytes", len - left),
+                Err(_) => bail!("nothing sent for {idle:?} after {} of {len} bytes", len - left),
             };
             file.write_all(&buf[..n]).await?;
             left -= n as u64;
@@ -203,14 +217,37 @@ mod tests {
             let _ = std::fs::remove_file(&file);
             std::fs::write(&file, "old").unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-            try_upload(&env, "~/.env", 3, &mut &b"new"[..]).await.unwrap();
+            try_upload(&env, "~/.env", 3, &mut &b"new"[..], UPLOAD_IDLE).await.unwrap();
             assert_eq!(std::fs::read(&file).unwrap(), b"new");
             assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, mode);
         }
         // Cut short: the old file stays, and nothing else.
-        assert!(try_upload(&env, "~/.env", 9, &mut &b"cut"[..]).await.is_err());
+        assert!(try_upload(&env, "~/.env", 9, &mut &b"cut"[..], UPLOAD_IDLE).await.is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A sender that stops: the same, in time (Board #263).
+        let (mut sender, mut recv) = tokio::io::duplex(64);
+        sender.write_all(b"cut").await.unwrap();
+        let e = try_upload(&env, "~/.env", 9, &mut recv, Duration::from_millis(200)).await.unwrap_err();
+        assert!(e.to_string().starts_with("nothing sent"), "{e}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A script that runs too long is stopped with all it started: a git
+    /// left behind would hold `.git/index.lock` (Board #263).
+    #[tokio::test]
+    async fn a_script_that_runs_too_long_leaves_nothing_running() {
+        let env = Env::from([("PATH".to_string(), std::env::var("PATH").unwrap())]);
+        let Response::ExecResult { output, exit_code, .. } =
+            exec_within(&env, "sleep 60 & echo $!; wait", Duration::from_millis(300)).await
+        else {
+            panic!("no result");
+        };
+        let output = String::from_utf8_lossy(&output);
+        assert_eq!(exit_code, None, "{output}");
+        let pid: i32 = output.lines().next().unwrap().parse().unwrap();
+        assert!(crate::group::testing::ends(pid).await, "sleep {pid} still runs");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use et_proto::agents::{builtin, version_in, AgentOnMachine, AgentProfile, Agents
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+use crate::group::{run_with_group_timeout, GRACE};
 use crate::tmux::Env;
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,8 +71,9 @@ fn executable(path: &Path) -> bool {
 
 /// The version it prints; None if it prints none in time.
 async fn version(path: &Path, args: &[String], env: &Env) -> Option<String> {
-    let run = Command::new(path).args(args).env_clear().envs(env).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
-    let output = tokio::time::timeout(VERSION_TIMEOUT, run).await.ok()?.ok()?;
+    let mut cmd = Command::new(path);
+    cmd.args(args).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let output = run_with_group_timeout(&mut cmd, VERSION_TIMEOUT, GRACE).await.ok()?;
     version_in(&String::from_utf8_lossy(&output.stdout))
 }
 

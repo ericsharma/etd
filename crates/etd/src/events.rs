@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 
 use crate::server::State;
 use crate::tmux::Env;
-use crate::{mm, network};
+use crate::{group, mm, network};
 
 /// Longest question in a push: it goes through Apple's servers.
 const PUSHED: usize = 160;
@@ -102,23 +102,11 @@ pub async fn deliver_ask(state: &State, note: &Note, ask: &Ask) {
     deliver_with(state, note, &[("ETD_ASK", ask.id.clone()), ("ETD_CATEGORY", category.into())]).await
 }
 
-/// `cmd`'s output. After `limit` it is killed with all it started: the pushes
-/// run one after another, and one that hangs must not hold the next (Board #156).
+/// `cmd`'s output. After `limit` it is stopped with all it started: the
+/// pushes run one after another, and one that hangs must not hold the next
+/// (Board #156).
 async fn output(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
-    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;
-    let group = child.id();
-    let ended = child.wait_with_output();
-    tokio::pin!(ended);
-    match tokio::time::timeout(limit, &mut ended).await {
-        Ok(out) => out,
-        Err(_) => {
-            if let Some(group) = group {
-                // SAFETY: a plain system call; the child leads this group and is not reaped yet.
-                unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
-            }
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no end in {limit:?}: killed")))
-        }
-    }
+    group::run_with_group_timeout(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()), limit, group::GRACE).await
 }
 
 /// Runs `command` for one note. Its output goes to the log.
@@ -315,6 +303,22 @@ mod tests {
         let e = output(&mut sh("sleep 60 & sleep 60"), Duration::from_millis(200)).await.unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         assert!(begun.elapsed() < Duration::from_secs(20));
+    }
+
+    /// Dropped before its end (its caller gave up), it stops all it started.
+    #[tokio::test]
+    async fn a_push_command_given_up_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(format!("sleep 60 & echo $! > {}; wait", pidfile.display())).stdin(Stdio::null());
+        let mut ran = Box::pin(output(&mut cmd, Duration::from_secs(60)));
+        let pid = tokio::select! {
+            _ = &mut ran => panic!("ended"),
+            pid = crate::group::testing::pid_in(&pidfile) => pid,
+        };
+        drop(ran);
+        assert!(crate::group::testing::ends(pid).await, "sleep {pid} still runs");
     }
 
     #[test]

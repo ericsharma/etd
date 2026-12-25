@@ -26,10 +26,11 @@ use et_proto::repos::{origin_id, Checkout, CheckoutView, RepoView, State, AWAY};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::{timeout, Instant};
+use tokio::time::Instant;
 use tracing::{debug, info};
 
 use crate::config::Paths;
+use crate::group::run_with_group_timeout;
 use crate::tmux::Env;
 use crate::{board, wake};
 
@@ -85,20 +86,12 @@ async fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Result<St
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
-    let pid = child.id();
-    let mut out = std::pin::pin!(child.wait_with_output());
-    let out = match timeout(limit, &mut out).await {
-        Ok(out) => out.map_err(|e| format!("git: {e}"))?,
-        Err(_) => {
-            if let Some(pid) = pid {
-                // SAFETY: a signal to our own child, which was not waited for
-                // yet. Not SIGKILL: git must remove its lock files.
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-            }
-            let _ = timeout(Duration::from_secs(5), out).await;
-            return Err(format!("git {} took more than {} s", args[0], limit.as_secs()));
-        }
+    // Past its time, git and all it started (ssh, a credential helper) get
+    // SIGTERM first: git removes its lock files.
+    let out = match run_with_group_timeout(&mut cmd, limit, Duration::from_secs(5)).await {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(format!("git {} took more than {} s", args[0], limit.as_secs())),
+        Err(e) => return Err(format!("git: {e}")),
     };
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string());
@@ -531,6 +524,21 @@ pub(crate) fn table(repos: &[RepoView]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A git that runs too long is stopped with all it started (ssh, a
+    /// helper): one left behind holds `.git/*.lock` (Board #263).
+    #[tokio::test]
+    async fn a_git_that_runs_too_long_leaves_nothing_running() {
+        let bin = tempfile::tempdir().unwrap();
+        let pidfile = bin.path().join("pid");
+        crate::testing::script(bin.path(), "git", &format!("sleep 60 & echo $! > {}; wait", pidfile.display()));
+        let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap());
+        let env = Env::from([("PATH".to_string(), path)]);
+        let e = git(&env, bin.path(), &["fetch"], Duration::from_millis(300)).await.unwrap_err();
+        assert!(e.contains("took more than"), "{e}");
+        let pid = crate::group::testing::pid_in(&pidfile).await;
+        assert!(crate::group::testing::ends(pid).await, "sleep {pid} still runs");
+    }
 
     /// A home folder with `app`, a clone of an origin next to it, whose
     /// address looks like one that another machine can have too.

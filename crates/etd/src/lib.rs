@@ -10,6 +10,7 @@ pub mod events;
 pub mod expose;
 pub mod files;
 pub mod forward;
+pub mod group;
 pub mod hook;
 /// Saved paths to members; shared with the app, so it lives in et-proto.
 pub use et_proto::hints;

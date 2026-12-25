@@ -9,6 +9,7 @@ use std::time::Duration;
 use et_proto::abilities::{Abilities, Gpu};
 use tokio::process::Command;
 
+use crate::group::{run_with_group_timeout, GRACE};
 use crate::tmux::Env;
 
 /// Maximum time any single external check may take.
@@ -56,8 +57,9 @@ fn executable(path: &Path) -> bool {
 /// Runs `program` with `args` in `env` up to `limit`; stdout on exit 0.
 async fn run(program: &str, args: &[&str], env: &Env, limit: Duration) -> Option<String> {
     let path = find(program, env)?;
-    let cmd = Command::new(path).args(args).env_clear().envs(env).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
-    let out = tokio::time::timeout(limit, cmd).await.ok()?.ok()?;
+    let mut cmd = Command::new(path);
+    cmd.args(args).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = run_with_group_timeout(&mut cmd, limit, GRACE).await.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
