@@ -250,7 +250,8 @@ pub fn load_rotations(paths: &Paths) -> anyhow::Result<Vec<Rotation>> {
 ///
 /// Refused: a chain that does not pass through this machine's key (two
 /// machines changed keys at once: a fork, fixed by hand), and a chain that
-/// removes this machine. A chain that ends at a key this machine already left
+/// removes this machine or makes it managed (that one gets `NetworkMoved`,
+/// without the key). A chain that ends at a key this machine already left
 /// changes nothing (the sender is behind; it gets this machine's chain).
 pub fn apply_rotation(paths: &Paths, me: EndpointId, chain: &[Rotation], key: &[u8; 32]) -> anyhow::Result<bool> {
     let last = chain.last().context("an empty key change")?;
@@ -263,6 +264,10 @@ pub fn apply_rotation(paths: &Paths, me: EndpointId, chain: &[Rotation], key: &[
     let key = SecretKey::from_bytes(key);
     if key.public() != last.new.network.key {
         bail!("the new network key does not match the new document");
+    }
+    let managed = |network: &Network| network.member(&me).is_some_and(|m| m.managed);
+    if managed(&last.new.network) {
+        bail!("this machine is managed: it takes no network key (NetworkMoved)");
     }
     let _lock = Lock::take(paths)?;
     let local = load(paths)?.context("no network")?;
@@ -282,22 +287,31 @@ pub fn apply_rotation(paths: &Paths, me: EndpointId, chain: &[Rotation], key: &[
             chain.iter().map(|r| short(&r.old.network.key)).chain([short(&last.new.network.key)]).collect::<Vec<_>>().join(" → ")
         );
     }
+    if managed(&local.network) {
+        bail!("this machine is managed: it takes no network key");
+    }
     let mut network = last.new.network.clone();
     if network.member(&me).is_none() {
         bail!("this machine is removed from the network");
     }
-    // Keep changes made here under the old key meanwhile, except those by
-    // or about a removed member: a machine about to be revoked may have
-    // added a helper, or itself again with a high counter.
-    let removed = |id: &EndpointId| network.records.get(id).is_some_and(|r| r.state == State::Removed);
-    let mine: Vec<_> = local
+    // Keep changes made here under the old key meanwhile, except those about
+    // a removed or managed member, and those by an author that holds no key in
+    // the new document. A machine about to be revoked or made managed may have
+    // added a helper, or itself again with a high counter; a helper may have
+    // written its own record, so an author the new document does not know
+    // counts as one without the key (a real one joins again).
+    let settled = |id: &EndpointId| network.records.get(id).is_some_and(|r| matches!(r.state, State::Removed | State::Managed { .. }));
+    let trusted = |id: &EndpointId| network.member(id).is_some_and(|m| m.holds_key());
+    let (mine, dropped): (Vec<_>, Vec<_>) = local
         .network
         .records
         .iter()
-        .filter(|(id, r)| !removed(id) && !removed(&r.stamp.author))
         .filter(|(id, r)| network.records.get(*id).is_none_or(|theirs| r.stamp > theirs.stamp))
         .map(|(id, r)| (*id, r.clone()))
-        .collect();
+        .partition(|(id, r)| !settled(id) && trusted(&r.stamp.author));
+    for (id, r) in &dropped {
+        warn!("key change: not kept: the record of {} by {} under the old key", id.fmt_short(), r.stamp.author.fmt_short());
+    }
     network.records.extend(mine);
     let signed = network.sign(&key)?;
     config::write_json(&paths.rotations(), &chain)?;
@@ -655,5 +669,69 @@ mod tests {
         let mut forged = from_a.clone();
         forged.network.set(SecretKey::generate().public(), State::Member { name: "evil".into(), kind: Kind::Machine }, ma);
         assert!(apply(&a, &forged).is_err());
+    }
+
+    /// `a`, `b` and `d` in one network, each with the network key.
+    fn three() -> ([(tempfile::TempDir, Paths); 3], [EndpointId; 3]) {
+        let machines = [paths(), paths(), paths()];
+        let ids = [(); 3].map(|()| SecretKey::generate().public());
+        let a = &machines[0].1;
+        ensure(a, ids[0], "trigkey").unwrap();
+        admit(a, ids[0], ids[1], "dads-mac", Kind::Machine).unwrap();
+        admit(a, ids[0], ids[2], "gmktec", Kind::Machine).unwrap();
+        for (_, other) in &machines[1..] {
+            fs::create_dir_all(&other.config).unwrap();
+            fs::copy(a.network(), other.network()).unwrap();
+            save_key(other, &load_key(a).unwrap().unwrap()).unwrap();
+        }
+        (machines, ids)
+    }
+
+    /// A machine made managed still holds the old key until it hears of it:
+    /// what it wrote meanwhile must not make it a full member again, nor
+    /// bring in a machine of its own.
+    #[test]
+    fn a_managed_machine_cannot_undo_it_under_the_old_key() {
+        let ([(_da, a), (_db, b), (_dd, d)], [ma, mb, md]) = three();
+        let id = || SecretKey::generate().public();
+        let (rogue, rogue2, phone) = (id(), id(), id());
+        // d, still on the old key, has a change of its own.
+        admit(&d, md, phone, "iPad", Kind::Device).unwrap();
+        // b writes records with high counters, and d takes them.
+        let from_b = change(&b, |network| {
+            for _ in 0..10 {
+                network.set(rogue, State::Member { name: "rogue".into(), kind: Kind::Machine }, mb);
+            }
+            // The rogue's own record: its author is in no other document.
+            network.set(rogue2, State::Member { name: "rogue2".into(), kind: Kind::Machine }, rogue2);
+            let relays = vec!["https://relay.example".parse().unwrap()];
+            network.set(mb, State::MemberAt { name: "dads-mac".into(), kind: Kind::Machine, relays }, ma);
+            Ok(())
+        })
+        .unwrap();
+        assert!(apply(&d, &from_b).unwrap());
+
+        assert_eq!(manage(&a, ma, &["dads-mac"]).unwrap().len(), 1);
+        let chain = load_rotations(&a).unwrap();
+        let key = load_key(&a).unwrap().unwrap().to_bytes();
+        assert!(apply_rotation(&d, md, &chain, &key).unwrap());
+
+        let after = load(&d).unwrap().unwrap().network;
+        assert!(after.member(&mb).unwrap().managed, "b stays managed");
+        assert!(after.member(&rogue).is_none(), "admitted by b");
+        assert!(after.member(&rogue2).is_none(), "admitted by nobody the new document knows");
+        assert!(after.member(&phone).is_some(), "d's own change stays");
+        // And a, which gets d's document, keeps b managed too.
+        apply(&a, &load(&d).unwrap().unwrap()).unwrap();
+        assert_eq!(load(&a).unwrap().unwrap().network, after);
+
+        // b is sent no key; one that comes all the same is not kept.
+        let old = load_key(&b).unwrap().unwrap().to_bytes();
+        let err = apply_rotation(&b, mb, &chain, &key).unwrap_err();
+        assert!(format!("{err:#}").contains("managed"), "{err:#}");
+        assert_eq!(load_key(&b).unwrap().unwrap().to_bytes(), old);
+        assert!(apply_moved(&b, mb, &chain).unwrap());
+        assert!(apply_rotation(&b, mb, &chain, &key).is_err(), "nor after it moved");
+        assert!(load_key(&b).unwrap().is_none());
     }
 }
