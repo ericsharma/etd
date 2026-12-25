@@ -369,21 +369,26 @@ async fn strangers_are_bounded() {
         let (stranger, to) = (stranger.clone(), a.endpoint.id());
         async move { stranger.connect(to, ALPN).await.unwrap() }
     };
-    let closed = |conn: Connection| async move { tokio::time::timeout(Duration::from_secs(5), conn.closed()).await };
+    // A silent one is closed after the time to pair (10 s). What is refused at
+    // once closes before it: no time limit here, which a busy machine misses.
+    let silent = connect().await;
 
-    // The largest frame's length, and nothing after it: closed at once, not
-    // after the time to pair (10 s).
+    // The largest frame's length, and nothing after it.
     let conn = connect().await;
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     send.write_all(&(et_proto::MAX_FRAME as u32).to_be_bytes()).await.unwrap();
-    let why = closed(conn).await.expect("refused at its length");
-    assert!(format!("{why}").contains("not paired"), "{why}");
+    tokio::select! {
+        why = conn.closed() => assert!(format!("{why}").contains("not paired"), "{why}"),
+        why = silent.closed() => panic!("the frame was not refused at its length ({why})"),
+    }
+    silent.close(0u32.into(), b"");
 
-    // Sixteen that say nothing: the next one is closed at once.
+    // Seventeen silent ones: one is refused, whichever the server takes last.
     let mut silent = tokio::task::JoinSet::new();
-    (0..16).for_each(|_| _ = silent.spawn(connect()));
+    (0..17).for_each(|_| _ = silent.spawn(connect()));
     let silent = silent.join_all().await;
-    let why = closed(connect().await).await.expect("one too many");
+    let mut ends: tokio::task::JoinSet<_> = silent.iter().cloned().map(|conn| async move { conn.closed().await }).collect();
+    let why = ends.join_next().await.unwrap().unwrap();
     assert!(format!("{why}").contains("busy"), "{why}");
     // A member is served meanwhile.
     let conn = member.connect(a.endpoint.id(), ALPN).await.unwrap();
