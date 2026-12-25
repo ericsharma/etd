@@ -353,8 +353,7 @@ fn contexts(entries: &[(Entry, PathBuf)], wanted: &BTreeSet<(String, String)>) -
             continue;
         }
         let Ok(bytes) = std::fs::read(file) else { continue };
-        // As the app counts turns: an interrupt is not one.
-        let turns: Vec<send::Turn> = send::turns(&bytes).into_iter().filter(|t| !t.prompt.starts_with("[Request interrupted")).collect();
+        let turns = send::turns(&bytes);
         for (i, turn) in turns.iter().enumerate() {
             if !wanted.contains(&(key.clone(), turn.id.clone())) {
                 continue;

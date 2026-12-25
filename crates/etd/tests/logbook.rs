@@ -539,7 +539,7 @@ impl Reader for Agents {
         self.0.lock().unwrap().0.clone()
     }
 
-    fn resumed(&mut self, _: &str) -> Option<Transcript> {
+    fn resumed(&mut self, _: &[String]) -> Option<Transcript> {
         self.0.lock().unwrap().1.clone()
     }
 }
@@ -552,13 +552,15 @@ type Sent = (String, String, Vec<u8>);
 struct Wire {
     endpoint: Endpoint,
     seen: Arc<std::sync::Mutex<Vec<Sent>>>,
+    /// It takes no lines of this transcript.
+    refused: Arc<std::sync::Mutex<String>>,
 }
 
 impl Wire {
     async fn start(book: &MemoryLookup) -> Self {
         let endpoint = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
         book.add_endpoint_info(local_addr(&endpoint));
-        let wire = Self { endpoint, seen: Arc::default() };
+        let wire = Self { endpoint, seen: Arc::default(), refused: Arc::default() };
         tokio::spawn({
             let wire = wire.clone();
             async move {
@@ -568,9 +570,14 @@ impl Wire {
                     let Ok(Some(Request::LogAppend { session_id, meta, offset, bytes })) = read_frame(&mut recv).await else {
                         panic!("LogAppend")
                     };
-                    let at = reached.entry(session_id.clone()).or_default();
-                    *at = (*at).max(offset + bytes.len() as u64);
-                    write_frame(&mut send, &Response::LogAck { offset: *at }).await.unwrap();
+                    let answer = if *wire.refused.lock().unwrap() == session_id {
+                        Response::Error("a disk fault".into())
+                    } else {
+                        let at = reached.entry(session_id.clone()).or_default();
+                        *at = (*at).max(offset + bytes.len() as u64);
+                        Response::LogAck { offset: *at }
+                    };
+                    write_frame(&mut send, &answer).await.unwrap();
                     send.finish().unwrap();
                     wire.seen.lock().unwrap().push((session_id, meta.mm_session, bytes));
                 }
@@ -740,4 +747,104 @@ async fn the_archives_own_paused_sessions_count_at_once() {
     assert_eq!(store.lock().await.paused_for("gmktec"), ["claude", "guide"]);
     let text = std::fs::read_to_string(dir.path().join(format!("logbook/gmktec/{X}.jsonl"))).unwrap();
     assert!(text.starts_with("{\"n\":1}\n") && !text.contains("hunter2"), "{text}");
+}
+
+// ---- One transcript in trouble (Board #272) ----
+
+/// Its id leaves no room for `-r2`: the archive is not asked every tick for
+/// what it cannot get.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_transcript_with_a_long_id_is_given_up() {
+    let book = MemoryLookup::new();
+    let (wire, net) = (Wire::start(&book).await, gmktec(&book).await);
+    let dir = tempfile::tempdir().unwrap();
+    let (x, id) = (dir.path().join("x.jsonl"), "x".repeat(63));
+    std::fs::write(&x, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+    let agents = Agents::default();
+    agents.run(1, &id, &x, None);
+    let mut capture = agents.capture(dir.path());
+    capture.tick(&in_session("claude", 1), &wire.list(&[]), &net).await;
+    std::fs::write(&x, "{\"n\":3}\n").unwrap();
+    capture.tick(&in_session("claude", 1), &wire.list(&[]), &net).await;
+    let asked = wire.seen.lock().unwrap().len();
+    for _ in 0..3 {
+        capture.tick(&in_session("claude", 1), &wire.list(&[]), &net).await;
+    }
+    assert_eq!(wire.seen.lock().unwrap().len(), asked, "not asked again");
+    agents.end();
+    capture.tick(&[], &wire.list(&[]), &net).await;
+    assert!(capture.tick(&[], &wire.list(&[]), &net).await.is_empty(), "dropped when it ends");
+}
+
+/// The archive answers that it cannot take one transcript: the others go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transcript_the_archive_refuses_does_not_stop_the_others() {
+    let book = MemoryLookup::new();
+    let (wire, net) = (Wire::start(&book).await, gmktec(&book).await);
+    *wire.refused.lock().unwrap() = X.into();
+    let dir = tempfile::tempdir().unwrap();
+    let (x, y) = (dir.path().join("x.jsonl"), dir.path().join("y.jsonl"));
+    std::fs::write(&x, "{\"x\":1}\n").unwrap();
+    std::fs::write(&y, "{\"y\":1}\n").unwrap();
+    let agents = Agents::default();
+    agents.run(1, Y, &y, Some((X, &x)));
+    let mut capture = agents.capture(dir.path());
+    capture.tick(&in_session("claude", 1), &wire.list(&[]), &net).await;
+    append(&y, "{\"y\":2}\n");
+    capture.tick(&in_session("claude", 1), &wire.list(&[]), &net).await;
+    assert_eq!(wire.text(), "{\"y\":1}\n{\"y\":2}\n");
+    assert_eq!(wire.seen.lock().unwrap().iter().filter(|(id, ..)| id == X).count(), 1, "X rests");
+}
+
+/// Replaced twice while an archive was away, with a restart of etd between:
+/// it hears of each earlier transcript that it ended, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_that_was_away_hears_that_each_replaced_transcript_ended() {
+    let book = MemoryLookup::new();
+    let net = gmktec(&book).await;
+    let dir = tempfile::tempdir().unwrap();
+    let x = dir.path().join("x.jsonl");
+    let archive = |name: &str| {
+        let store = Arc::new(tokio::sync::Mutex::new(Store::open(&dir.path().join(name)).unwrap()));
+        (store.clone(), Archive::Here { store, appended: Arc::default() })
+    };
+    let (first, here) = archive("first");
+    let agents = Agents::default();
+    agents.run(1, X, &x, None);
+    for text in ["{\"n\":111}\n", "{\"n\":22}\n", "{\"n\":3}\n"] {
+        std::fs::write(&x, text).unwrap();
+        let mut capture = agents.capture(dir.path());
+        for _ in 0..3 {
+            capture.tick(&in_session("claude", 1), std::slice::from_ref(&here), &net).await;
+        }
+    }
+    let states = |store: &Store| store.entries().map(|e| (e.session_id.replace(X, "x"), e.meta.status.clone())).collect::<Vec<_>>();
+    let ended = |id: &str| (id.to_string(), "gone".to_string());
+    let all = [ended("x"), ended("x-r2"), ("x-r3".to_string(), "busy".to_string())];
+    assert_eq!(states(&*first.lock().await), all);
+
+    // `Here` is by name, and the name is this machine's: another name is another archive.
+    let (second, there) = archive("second");
+    let other = Net { me: "other".into(), ..net.clone() };
+    let mut capture = agents.capture(dir.path());
+    capture.tick(&in_session("claude", 1), std::slice::from_ref(&there), &other).await;
+    assert_eq!(states(&*second.lock().await), all);
+}
+
+/// A line too long for one frame: the archive notes that it is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_too_long_to_send_leaves_a_gap_line() {
+    let book = MemoryLookup::new();
+    let net = gmktec(&book).await;
+    let dir = tempfile::tempdir().unwrap();
+    let x = dir.path().join("x.jsonl");
+    // Two bytes per letter: a cut anywhere could be inside one.
+    let long = format!("{{\"long\":\"{}\"}}\n", "é".repeat(8 * 1024 * 1024));
+    std::fs::write(&x, format!("{{\"n\":1}}\n{long}{{\"n\":2}}\n")).unwrap();
+    let store = Arc::new(tokio::sync::Mutex::new(Store::open(&dir.path().join("logbook")).unwrap()));
+    let agents = Agents::default();
+    agents.run(1, X, &x, None);
+    agents.capture(dir.path()).tick(&in_session("claude", 1), &[Archive::Here { store, appended: Arc::default() }], &net).await;
+    let text = std::fs::read_to_string(dir.path().join(format!("logbook/gmktec/{X}.jsonl"))).unwrap();
+    assert_eq!(text, format!("{{\"n\":1}}\n{{\"type\":\"etd-gap\",\"skipped\":{}}}\n{{\"n\":2}}\n", long.len()));
 }

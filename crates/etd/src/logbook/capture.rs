@@ -6,7 +6,7 @@
 //! its parent's parent, and so on. Not `MM_SESSION`: an agent whose session
 //! ended keeps it (L0: orphans on mac-mini). An agent in no live session is
 //! not recorded.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -30,10 +30,16 @@ use crate::tmux::Env;
 
 /// Most bytes in one `LogAppend`, unless one line is longer.
 pub const BATCH: usize = 256 * 1024;
-/// A line longer than this goes in pieces (the frame limit is 16 MiB).
+/// A line longer than this does not go (the frame limit is 16 MiB): the
+/// archive writes a gap line in its place.
 const LONGEST: usize = 15 * 1024 * 1024;
-/// After an archive did not answer, leave it this long.
+/// After an archive did not answer, leave it this long; after it did not
+/// take one transcript, only that transcript.
 const BACKOFF: Duration = Duration::from_secs(30);
+/// How long the git facts of a directory hold: an agent changes its branch.
+const GIT_FRESH: Duration = Duration::from_secs(60);
+/// A `git` that takes longer (a network disk that is away) is stopped.
+const GIT_LIMIT: Duration = Duration::from_secs(10);
 /// A transcript that ended is dropped after this, even if an archive never
 /// got all of it (that archive has the rest when the source comes back:
 /// only live transcripts are sent).
@@ -127,35 +133,57 @@ pub fn owner(pid: u32, leaders: &HashMap<u32, String>, parents: &HashMap<u32, u3
     None
 }
 
-/// Up to `BATCH` bytes of `path` from `from`, cut after the last newline.
-/// A line longer than `BATCH` comes whole (up to `LONGEST`). Empty: no
-/// whole line yet.
-pub fn whole_lines(path: &Path, from: u64) -> std::io::Result<Vec<u8>> {
+/// Up to `BATCH` bytes of `path` from `from`, cut after the last newline:
+/// `(start, bytes)`. A line longer than `BATCH` comes whole, one longer than
+/// `LONGEST` not at all: `start` is after it. `bytes` empty: no whole line
+/// after `start` yet.
+pub fn whole_lines(path: &Path, from: u64) -> std::io::Result<(u64, Vec<u8>)> {
     lines_from(path, from, BATCH)
 }
 
 /// `whole_lines` with at most about `max` bytes (`max` < `LONGEST`).
-pub fn lines_from(path: &Path, from: u64, max: usize) -> std::io::Result<Vec<u8>> {
+pub fn lines_from(path: &Path, from: u64, max: usize) -> std::io::Result<(u64, Vec<u8>)> {
     let mut file = fs::File::open(path)?;
-    file.seek(SeekFrom::Start(from))?;
-    let mut buf = Vec::new();
-    (&mut file).take(max as u64).read_to_end(&mut buf)?;
-    if let Some(end) = buf.iter().rposition(|&b| b == b'\n') {
-        buf.truncate(end + 1);
-        return Ok(buf);
+    let mut start = from;
+    loop {
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::new();
+        (&mut file).take(max as u64).read_to_end(&mut buf)?;
+        if let Some(end) = buf.iter().rposition(|&b| b == b'\n') {
+            buf.truncate(end + 1);
+            return Ok((start, buf));
+        }
+        if buf.len() < max {
+            return Ok((start, Vec::new()));
+        }
+        // One long line: read on to its end.
+        let mut rest = Vec::new();
+        (&mut file).take(LONGEST.saturating_sub(max) as u64).read_to_end(&mut rest)?;
+        if let Some(end) = rest.iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&rest[..=end]);
+            return Ok((start, buf));
+        }
+        let read = start + (buf.len() + rest.len()) as u64;
+        match line_end(&mut file, read)? {
+            Some(end) => start = end,
+            None => return Ok((start, Vec::new())),
+        }
     }
-    if buf.len() < max {
-        return Ok(Vec::new());
+}
+
+/// The offset after the next newline of `file`, which is at `at`.
+pub fn line_end(file: &mut fs::File, mut at: u64) -> std::io::Result<Option<u64>> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
+            return Ok(Some(at + i as u64 + 1));
+        }
+        at += n as u64;
     }
-    // One long line: read on to its end.
-    let mut rest = Vec::new();
-    (&mut file).take(LONGEST.saturating_sub(max) as u64).read_to_end(&mut rest)?;
-    match rest.iter().position(|&b| b == b'\n') {
-        Some(end) => buf.extend_from_slice(&rest[..=end]),
-        None if buf.len() + rest.len() >= LONGEST => buf.extend_from_slice(&rest),
-        None => return Ok(Vec::new()),
-    }
-    Ok(buf)
 }
 
 /// What one archive has of one transcript.
@@ -164,8 +192,55 @@ struct Sent {
     /// None until the archive said where it is.
     offset: Option<u64>,
     meta: Option<LogMeta>,
-    /// The archive was told the key before a replacement (`Tracked::retired`) ended.
-    retired: bool,
+}
+
+/// The archive answered that it does not take this transcript, or its file
+/// cannot be read: only this transcript waits. Without it, an error means
+/// that the archive cannot be reached.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The keys of a transcript whose file was replaced (`Capture::rekey`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RekeyedFile")]
+struct Rekeyed {
+    /// `<id>-r2`, `-r3`…: what it goes to the archives as now.
+    key: String,
+    /// The keys before.
+    retired: Vec<Retired>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Retired {
+    key: String,
+    /// The archives that heard that it ended.
+    #[serde(default)]
+    told: BTreeSet<String>,
+}
+
+/// Before etd 0.0.45, only the key was kept.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RekeyedFile {
+    Key(String),
+    Keys { key: String, retired: Vec<Retired> },
+}
+
+impl From<RekeyedFile> for Rekeyed {
+    fn from(file: RekeyedFile) -> Self {
+        match file {
+            RekeyedFile::Key(key) => Self { key, retired: Vec::new() },
+            RekeyedFile::Keys { key, retired } => Self { key, retired },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -174,20 +249,22 @@ struct Tracked {
     /// The session id the archives know this transcript by: the agent's,
     /// or `<id>-r2`, `-r3`… after the file was replaced by a shorter one.
     key: String,
-    /// The key before the last replacement: each archive hears once that
-    /// it ended.
-    retired: Option<String>,
+    /// The file was replaced, and its id is too long for another key: nothing
+    /// more of it goes out.
+    given_up: bool,
     meta: LogMeta,
     /// By archive name.
     sent: HashMap<String, Sent>,
     gone_since: Option<Instant>,
     /// Per archive: it was told the name with this index in `Names`, then.
     told: HashMap<String, (usize, Instant)>,
+    /// Archives that did not take it, until when to leave them.
+    resting: HashMap<String, Instant>,
 }
 
 impl Tracked {
     fn new(path: PathBuf, key: String, meta: LogMeta, gone_since: Option<Instant>) -> Self {
-        Self { path, key, retired: None, meta, sent: HashMap::new(), gone_since, told: HashMap::new() }
+        Self { path, key, given_up: false, meta, sent: HashMap::new(), gone_since, told: HashMap::new(), resting: HashMap::new() }
     }
 }
 
@@ -264,6 +341,9 @@ pub struct TranscriptStatus {
     pub paused: bool,
 }
 
+/// The repository of a directory, and its branch.
+type GitFacts = (Option<String>, Option<String>);
+
 pub struct Capture {
     readers: Vec<Box<dyn Reader>>,
     env: Env,
@@ -275,11 +355,11 @@ pub struct Capture {
     owners: HashMap<u32, u32>,
     /// Archives that did not answer, until when to leave them.
     resting: HashMap<String, Instant>,
-    /// Git facts per directory: (repo, branch).
-    git: HashMap<String, (Option<String>, Option<String>)>,
-    /// Session id → the key it goes to the archives as, for transcripts
-    /// that were replaced; kept in `rekeyed_file` across restarts.
-    rekeyed: BTreeMap<String, String>,
+    /// Git facts per directory, and when they were read.
+    git: HashMap<String, (Instant, GitFacts)>,
+    /// By session id, for transcripts that were replaced; kept in
+    /// `rekeyed_file` across restarts.
+    rekeyed: BTreeMap<String, Rekeyed>,
     rekeyed_file: Option<PathBuf>,
     /// By session id, of every transcript seen in a session here.
     names: BTreeMap<String, Names>,
@@ -331,8 +411,30 @@ impl Capture {
         }
     }
 
+    fn save_rekeyed(&self) {
+        if let Some(file) = &self.rekeyed_file {
+            if let Err(e) = config::write_json(file, &self.rekeyed) {
+                warn!("logbook: {e:#}");
+            }
+        }
+    }
+
     fn key_of(&self, id: &str) -> String {
-        self.rekeyed.get(id).cloned().unwrap_or_else(|| id.to_string())
+        self.rekeyed.get(id).map_or_else(|| id.to_string(), |r| r.key.clone())
+    }
+
+    async fn git_facts(&mut self, cwd: &str) -> GitFacts {
+        if let Some((_, known)) = self.git.get(cwd).filter(|(read, _)| read.elapsed() < GIT_FRESH) {
+            return known.clone();
+        }
+        let mut found = git_facts(&self.env, cwd).await;
+        // The directory is gone (a worktree at the end of its task), or git
+        // is slow: what was known is still the best answer.
+        if let Some((_, known)) = self.git.get(cwd).filter(|_| found.0.is_none()) {
+            found = known.clone();
+        }
+        self.git.insert(cwd.into(), (Instant::now(), found.clone()));
+        found
     }
 
     /// One round. `sessions`: this machine's manymux sessions (name, leader
@@ -425,9 +527,11 @@ impl Capture {
         if self.tracked.contains_key(&agent.session_id) {
             self.enter(&agent, &mm_session, leader, None);
         }
+        let (repo, branch) = self.git_facts(&agent.cwd).await;
         if let Some(tracked) = self.tracked.get_mut(&agent.session_id) {
             tracked.meta.status = agent.status;
             tracked.meta.cwd = agent.cwd;
+            (tracked.meta.repo, tracked.meta.branch) = (repo, branch);
             tracked.gone_since = None;
             if tracked.meta.mm_session != mm_session {
                 info!("logbook: {} in {mm_session}, not in {} any more", agent.session_id, tracked.meta.mm_session);
@@ -439,14 +543,6 @@ impl Capture {
             }
             return;
         }
-        let (repo, branch) = match self.git.get(&agent.cwd) {
-            Some(known) => known.clone(),
-            None => {
-                let found = git_facts(&self.env, &agent.cwd).await;
-                self.git.insert(agent.cwd.clone(), found.clone());
-                found
-            }
-        };
         let mut previous = self.last.insert(mm_session.clone(), agent.session_id.clone()).filter(|p| *p != agent.session_id);
         info!("logbook: {} in {mm_session}: {}", agent.agent, agent.session_id);
         let meta = LogMeta {
@@ -461,7 +557,7 @@ impl Capture {
         // Back-fill: a resumed agent writes a new transcript, without the
         // one it goes on from. Send that one too, as ended.
         // It belongs to the session it ran in, if that is known (`sync`).
-        let resumed = self.resumed(&agent).await;
+        let resumed = self.resumed(&agent);
         self.enter(&agent, &meta.mm_session, leader, resumed.as_ref().map(|(id, _)| id.as_str()));
         if let Some((earlier, path)) = resumed {
             if !self.tracked.contains_key(&earlier) {
@@ -479,18 +575,10 @@ impl Capture {
     }
 
     /// The transcript `agent` goes on from, from its command line.
-    async fn resumed(&mut self, agent: &Live) -> Option<(String, PathBuf)> {
-        let out = Command::new("ps")
-            .args(["-o", "args=", "-p", &agent.pid.to_string()])
-            .env_clear()
-            .envs(&self.env)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .ok()?;
-        let command_line = String::from_utf8_lossy(&out.stdout);
+    fn resumed(&mut self, agent: &Live) -> Option<(String, PathBuf)> {
+        let args = args(agent.pid).unwrap_or_default();
         let reader = self.readers.iter_mut().find(|r| r.agent() == agent.agent)?;
-        reader.resumed(command_line.trim()).filter(|(id, _)| *id != agent.session_id)
+        reader.resumed(&args).filter(|(id, _)| *id != agent.session_id)
     }
 
     /// Sends what `archive` does not have of transcript `id`. True when it
@@ -501,6 +589,12 @@ impl Capture {
             return false;
         }
         let tracked = self.tracked.get_mut(id).expect("a tracked id");
+        if tracked.given_up {
+            return true;
+        }
+        if tracked.resting.get(&name).is_some_and(|until| Instant::now() < *until) {
+            return false;
+        }
         let mut meta = tracked.meta.clone();
         if let Some((told, _)) = tracked.told.get(&name).copied().filter(|(_, at)| list.asked > *at) {
             tracked.told.remove(&name);
@@ -523,7 +617,15 @@ impl Capture {
             None => (0, false),
         };
         let tracked = self.tracked.get_mut(id).expect("a tracked id");
-        let result = sync_one(tracked, &meta, &name, archive, net, paused).await;
+        let mut none = Vec::new();
+        let retired = self.rekeyed.get_mut(id).map_or(&mut none, |r| &mut r.retired);
+        let untold = |retired: &[Retired]| retired.iter().filter(|r| !r.told.contains(&name)).count();
+        let before = untold(retired);
+        let result = sync_one(tracked, retired, &meta, &name, archive, net, paused).await;
+        if untold(retired) != before {
+            self.save_rekeyed();
+        }
+        let tracked = self.tracked.get_mut(id).expect("a tracked id");
         // Only if it heard the name: a file that is away sends nothing.
         let heard = tracked.sent.get(&name).and_then(|s| s.meta.as_ref()).is_some_and(|m| m.mm_session == meta.mm_session);
         if matches!(result, Ok(Some(_))) && heard && tracked.told.get(&name).is_none_or(|(told, _)| *told < index) {
@@ -533,6 +635,12 @@ impl Capture {
             Ok(Some(done)) => done,
             Ok(None) => {
                 self.rekey(id);
+                false
+            }
+            Err(e) if e.is::<Refused>() => {
+                warn!("logbook: {name}: {id}: {e:#}; again in {BACKOFF:?}");
+                tracked.resting.insert(name.clone(), Instant::now() + BACKOFF);
+                tracked.sent.remove(&name);
                 false
             }
             Err(e) => {
@@ -557,27 +665,27 @@ impl Capture {
         let n = tracked.key.strip_prefix(id).and_then(|r| r.strip_prefix("-r")).and_then(|n| n.parse::<u32>().ok()).unwrap_or(1);
         let key = format!("{id}-r{}", n + 1);
         if !et_proto::logbook::valid_session_id(&key) {
-            debug!("logbook: {id} was replaced, and {key} is not a session id: not sent again");
+            warn!("logbook: {id} was replaced by a shorter file, and {key} is too long for an id: nothing more of it is sent");
+            tracked.given_up = true;
             return;
         }
         info!("logbook: {id} was replaced by a shorter file: sending it as {key}");
         let old = std::mem::replace(&mut tracked.key, key.clone());
         tracked.meta.previous = Some(old.clone());
-        tracked.retired = Some(old);
         tracked.sent.clear();
-        self.rekeyed.insert(id.to_string(), key);
-        if let Some(file) = &self.rekeyed_file {
-            if let Err(e) = config::write_json(file, &self.rekeyed) {
-                warn!("logbook: {e:#}");
-            }
-        }
+        let entry = self.rekeyed.entry(id.to_string()).or_insert_with(|| Rekeyed { key: String::new(), retired: Vec::new() });
+        entry.key = key;
+        entry.retired.push(Retired { key: old, told: BTreeSet::new() });
+        self.save_rekeyed();
     }
 }
 
 /// Sends what `archive` lacks of `tracked`, as `meta`. Some(true) when it has
 /// all of it; None when the archive has more than the file (it was replaced).
+/// `retired`: its keys before.
 async fn sync_one(
     tracked: &mut Tracked,
+    retired: &mut [Retired],
     meta: &LogMeta,
     name: &str,
     archive: &Archive,
@@ -591,12 +699,12 @@ async fn sync_one(
     };
     let id = tracked.key.as_str();
     let sent = tracked.sent.entry(name.to_string()).or_default();
-    if let Some(old) = tracked.retired.as_deref().filter(|_| !sent.retired) {
+    for old in retired.iter_mut().filter(|r| !r.told.contains(name)) {
         // Only the status: offset 0 is behind the archive, so nothing is
         // written; `previous: None` keeps the old one's link.
         let gone = LogMeta { status: "gone".into(), previous: None, ..meta.clone() };
-        append(archive, net, old, &gone, 0, Vec::new()).await?;
-        sent.retired = true;
+        append(archive, net, &old.key, &gone, 0, Vec::new()).await?;
+        old.told.insert(name.to_string());
     }
     let mut offset = match sent.offset {
         Some(offset) => offset,
@@ -618,14 +726,17 @@ async fn sync_one(
         }
     } else {
         while offset < size {
-            let bytes = whole_lines(&tracked.path, offset)?;
-            if bytes.is_empty() {
+            let (start, bytes) = whole_lines(&tracked.path, offset).map_err(|e| Refused(format!("{}: {e}", tracked.path.display())))?;
+            if bytes.is_empty() && start == offset {
                 break;
             }
-            let reached = append(archive, net, id, meta, offset, bytes).await?;
+            if start > offset {
+                warn!("logbook: {id}: a line of {} bytes is too long to send", start - offset);
+            }
+            let reached = append(archive, net, id, meta, start, bytes).await?;
             sent.meta = Some(meta.clone());
             if reached <= offset {
-                bail!("the archive did not take {id} at {offset}");
+                bail!(Refused(format!("the archive did not take it at {offset}")));
             }
             offset = reached;
         }
@@ -649,11 +760,12 @@ fn ends_with_newline(path: &Path, size: u64) -> bool {
     size > 0 && read().unwrap_or(false)
 }
 
-/// One `LogAppend`; the archive's offset.
+/// One `LogAppend`; the archive's offset. An answer that is no: `Refused`.
 async fn append(archive: &Archive, net: &Net, id: &str, meta: &LogMeta, offset: u64, bytes: Vec<u8>) -> anyhow::Result<u64> {
     match archive {
         Archive::Here { store, appended } => {
-            let reached = store.lock().await.append(&net.me, id, meta.clone(), offset, &bytes, config::now_secs())?;
+            let taken = store.lock().await.append(&net.me, id, meta.clone(), offset, &bytes, config::now_secs());
+            let reached = taken.map_err(|e| Refused(format!("{e:#}")))?;
             appended.notify_waiters();
             Ok(reached)
         }
@@ -668,20 +780,53 @@ async fn append(archive: &Archive, net: &Net, id: &str, meta: &LogMeta, offset: 
             };
             match tokio::time::timeout(Duration::from_secs(30), asked).await.context("timed out")?? {
                 Response::LogAck { offset } => Ok(offset),
-                Response::Error(e) => bail!("{e}"),
+                Response::Error(e) => bail!(Refused(e)),
                 other => bail!("unexpected answer: {other:?}"),
             }
         }
     }
 }
 
+/// What process `pid` was started with, each argument by itself. `ps` joins
+/// them with spaces: then a prompt about `--resume <id>` looks like the flag.
+#[cfg(not(target_os = "macos"))]
+fn args(pid: u32) -> Option<Vec<String>> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(bytes.strip_suffix(b"\0")?.split(|&b| b == 0).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect())
+}
+
+#[cfg(target_os = "macos")]
+fn args(pid: u32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, libc::c_int::try_from(pid).ok()?];
+    // macOS's limit for arguments and environment together (`ARG_MAX`).
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut size: libc::size_t = buf.len();
+    // SAFETY: `mib` has three numbers, and the kernel writes at most `size`
+    // bytes into `buf` and the length into `size`.
+    let done = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    buf.truncate(size);
+    (done == 0).then(|| parse_procargs(&buf)).flatten()
+}
+
+/// `KERN_PROCARGS2`: the number of arguments, the program's path, NULs up to
+/// a word's end, then the arguments and the environment, each with a NUL.
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
+    let (count, rest) = buf.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|&b| b == 0)?..];
+    let rest = &rest[rest.iter().position(|&b| b != 0)?..];
+    Some(rest.split(|&b| b == 0).take(count).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect())
+}
+
 /// The repository of `cwd` (its `origin` URL, else its root) and the branch.
-async fn git_facts(env: &Env, cwd: &str) -> (Option<String>, Option<String>) {
+async fn git_facts(env: &Env, cwd: &str) -> GitFacts {
     let git = |args: &'static [&'static str]| {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(cwd).args(args).env_clear().envs(env).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.kill_on_drop(true);
         async move {
-            let out = cmd.output().await.ok().filter(|o| o.status.success())?;
+            let out = tokio::time::timeout(GIT_LIMIT, cmd.output()).await.ok()?.ok().filter(|o| o.status.success())?;
             Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
         }
     };
@@ -756,20 +901,82 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
         fs::write(&path, "one\ntwo\nthr").unwrap();
-        assert_eq!(whole_lines(&path, 0).unwrap(), b"one\ntwo\n");
-        assert_eq!(whole_lines(&path, 4).unwrap(), b"two\n");
-        assert!(whole_lines(&path, 8).unwrap().is_empty(), "half a line waits");
+        assert_eq!(whole_lines(&path, 0).unwrap(), (0, b"one\ntwo\n".to_vec()));
+        assert_eq!(whole_lines(&path, 4).unwrap(), (4, b"two\n".to_vec()));
+        assert!(whole_lines(&path, 8).unwrap().1.is_empty(), "half a line waits");
         fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"ee\n").unwrap();
-        assert_eq!(whole_lines(&path, 8).unwrap(), b"three\n");
+        assert_eq!(whole_lines(&path, 8).unwrap(), (8, b"three\n".to_vec()));
         // Many lines: one batch is at most BATCH bytes.
         let line = format!("{}\n", "x".repeat(999));
         fs::write(&path, line.repeat(600)).unwrap();
-        let first = whole_lines(&path, 0).unwrap();
+        let (_, first) = whole_lines(&path, 0).unwrap();
         assert!(first.len() <= BATCH && first.len().is_multiple_of(1000) && !first.is_empty());
         // One line longer than BATCH comes whole.
         let long = format!("{}\nnext\n", "y".repeat(BATCH + 10));
         fs::write(&path, &long).unwrap();
-        assert_eq!(whole_lines(&path, 0).unwrap().len(), BATCH + 11);
+        assert_eq!(whole_lines(&path, 0).unwrap().1.len(), BATCH + 11);
+        // One too long for a frame: skipped, once its end is there.
+        let longer = "z".repeat(LONGEST);
+        fs::write(&path, &longer).unwrap();
+        assert_eq!(whole_lines(&path, 0).unwrap(), (0, Vec::new()));
+        fs::write(&path, format!("{longer}\nnext\n")).unwrap();
+        assert_eq!(whole_lines(&path, 0).unwrap(), (LONGEST as u64 + 1, b"next\n".to_vec()));
+    }
+
+    #[test]
+    fn the_arguments_of_a_process_stay_apart() {
+        let mut child = std::process::Command::new("sleep").args(["30"]).spawn().unwrap();
+        // The child is there a moment before its arguments are.
+        let started = Instant::now();
+        let found = loop {
+            match args(child.id()) {
+                None if started.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(10)),
+                found => break found,
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found.unwrap()[1..], ["30"]);
+        assert_eq!(args(u32::MAX), None);
+        // macOS.
+        let mut buf = 3i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/bin/claude\0\0\0\0claude\0fix --resume x\0-c\0HOME=/h\0");
+        assert_eq!(parse_procargs(&buf).unwrap(), ["claude", "fix --resume x", "-c"]);
+        assert_eq!(parse_procargs(b"abc"), None);
+    }
+
+    /// The branch changes while the agent runs; its directory can go away.
+    #[tokio::test]
+    async fn git_facts_are_read_again_after_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cwd = repo.display().to_string();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        fs::create_dir(&repo).unwrap();
+        git(&["init", "-q", "-b", "one"]);
+        git(&["remote", "add", "origin", "git@example.com:x/y"]);
+        let mut capture = Capture::new(Vec::new(), std::env::vars().collect());
+        let known = |branch: &str| (Some("git@example.com:x/y".to_string()), Some(branch.to_string()));
+        assert_eq!(capture.git_facts(&cwd).await, known("one"));
+        git(&["symbolic-ref", "HEAD", "refs/heads/two"]);
+        assert_eq!(capture.git_facts(&cwd).await, known("one"), "not again at once");
+        let later = |capture: &mut Capture| {
+            let read = &mut capture.git.get_mut(&cwd).unwrap().0;
+            *read = read.checked_sub(GIT_FRESH).unwrap();
+        };
+        later(&mut capture);
+        assert_eq!(capture.git_facts(&cwd).await, known("two"));
+        fs::remove_dir_all(&repo).unwrap();
+        later(&mut capture);
+        assert_eq!(capture.git_facts(&cwd).await, known("two"), "the last that was known");
+    }
+
+    #[test]
+    fn keys_of_an_older_etd_are_read() {
+        let old: BTreeMap<String, Rekeyed> = serde_json::from_str(r#"{"a":"a-r2"}"#).unwrap();
+        assert_eq!(old["a"], Rekeyed { key: "a-r2".into(), retired: Vec::new() });
+        let text = serde_json::to_string(&old).unwrap();
+        assert_eq!(serde_json::from_str::<BTreeMap<String, Rekeyed>>(&text).unwrap(), old);
     }
 
     #[test]

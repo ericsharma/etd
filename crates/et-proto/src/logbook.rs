@@ -78,6 +78,13 @@ pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// A machine's name as the archive takes it: a folder there, and the part
+/// before the `/` in `<machine>/<session>`. Wider than what `etd join` takes
+/// (`network::unique_name`): the first machine of a network has its host name.
+pub fn valid_machine_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.starts_with('.') && !name.contains(|c: char| c == '/' || c.is_control())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +94,13 @@ mod tests {
         assert!(valid_session_id("23eba963-d720-4ef2-be81-4c77fa6c9f7b"));
         for bad in ["", "../x", "a/b", "a b", ".", &"x".repeat(65)] {
             assert!(!valid_session_id(bad), "{bad:?}");
+        }
+    }
+    #[test]
+    fn machine_names_are_folder_names() {
+        assert!(["trigkey", "Dads-M6.local", "a_b"].iter().all(|n| valid_machine_name(n)));
+        for bad in ["", ".", "..", ".x", "a/b", "a\n", &"x".repeat(256)] {
+            assert!(!valid_machine_name(bad), "{bad:?}");
         }
     }
 }

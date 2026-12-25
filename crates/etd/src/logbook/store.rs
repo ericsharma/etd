@@ -9,8 +9,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use et_proto::logbook::{valid_session_id, LogEntry, LogMeta};
+use et_proto::logbook::{valid_machine_name, valid_session_id, LogEntry, LogMeta};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::config;
 
@@ -49,34 +50,29 @@ fn ai_title(line: &[u8]) -> Option<String> {
 }
 
 /// Whole lines of `path` from `from`, at most about `max` bytes (a longer
-/// line comes whole): `(start, bytes)`. `from` inside a line: from the next
-/// line start. `bytes` empty: nothing whole after `start` yet.
+/// line comes whole, one too long for a frame not at all): `(start, bytes)`.
+/// `from` inside a line: from the next line start; past the end (the file was
+/// cut): from the end. `bytes` empty: nothing whole after `start` yet.
 pub fn read_lines(path: &Path, from: u64, max: usize) -> std::io::Result<(u64, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut start = from;
     if from > 0 {
         let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if from > len {
+            return Ok((len, Vec::new()));
+        }
         file.seek(SeekFrom::Start(from - 1))?;
         let mut before = [0u8; 1];
         file.read_exact(&mut before)?;
         if before[0] != b'\n' {
-            // Find the end of this line.
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut at = from;
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    return Ok((at, Vec::new()));
-                }
-                if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
-                    start = at + i as u64 + 1;
-                    break;
-                }
-                at += n as u64;
+            match super::capture::line_end(&mut file, from)? {
+                Some(end) => start = end,
+                None => return Ok((len, Vec::new())),
             }
         }
     }
-    Ok((start, super::capture::lines_from(path, start, max)?))
+    super::capture::lines_from(path, start, max)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -86,6 +82,44 @@ struct Index {
     /// `<machine>/<manymux session>` not to record.
     #[serde(default)]
     paused: BTreeSet<String>,
+    /// In `paused` only because the session had another name when it was
+    /// paused: its name → the one before.
+    #[serde(default)]
+    renamed: BTreeMap<String, String>,
+}
+
+impl Index {
+    /// The paused session `old` is called `new` now: still not recorded. The
+    /// old name stays paused, for the conversations that ended under it.
+    fn carry_pause(&mut self, old: &str, new: &str) {
+        if old == new || !self.paused.contains(old) {
+            return;
+        }
+        self.paused.insert(new.into());
+        // Its old name again: the present one is what counts.
+        if self.renamed.get(old).is_some_and(|before| before == new) {
+            self.renamed.remove(old);
+        }
+        self.renamed.insert(new.into(), old.into());
+    }
+
+    /// The owner's word on `<machine>/<session>`. Recorded again: so are the
+    /// names it had before, unless the owner paused one of those itself since.
+    /// True if anything changed.
+    fn set_paused(&mut self, session: String, paused: bool) -> bool {
+        if paused {
+            self.renamed.remove(&session);
+            self.renamed.retain(|_, before| *before != session);
+            return self.paused.insert(session);
+        }
+        let mut lifted = false;
+        let mut name = Some(session);
+        while let Some(session) = name {
+            lifted |= self.paused.remove(&session);
+            name = self.renamed.remove(&session);
+        }
+        lifted
+    }
 }
 
 #[derive(Debug)]
@@ -95,13 +129,20 @@ pub struct Store {
 }
 
 /// Written in place of the bytes a source skipped (a session that must not
-/// be recorded): readers see that something is missing, and how much.
+/// be recorded, or a line too long to send), or that this archive lost:
+/// readers see that something is missing, and how much.
 fn gap_line(skipped: u64) -> String {
     format!("{{\"type\":\"etd-gap\",\"skipped\":{skipped}}}\n")
 }
 
 fn make_dir(dir: &Path) -> anyhow::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("make {}", dir.display()))
+}
+
+/// How much of the file `path`, shorter than the index says, is whole lines.
+fn whole_part(path: &Path) -> std::io::Result<u64> {
+    let bytes = fs::read(path)?;
+    Ok(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |end| end as u64 + 1))
 }
 
 impl Store {
@@ -137,13 +178,15 @@ impl Store {
         if !valid_session_id(session_id) {
             bail!("not a session id: {session_id:?}");
         }
-        // Network names of machines are letters, digits, '.', '_', '-'.
-        if machine.is_empty() || machine.starts_with('.') || machine.contains('/') {
+        if !valid_machine_name(machine) {
             bail!("not a machine name: {machine:?}");
         }
+        let Some(end) = offset.checked_add(bytes.len() as u64) else {
+            bail!("no transcript is that long: {} bytes at {offset}", bytes.len());
+        };
         let path = self.path(machine, session_id);
         let key = format!("{machine}/{session_id}");
-        let entry = self.index.entries.entry(key).or_insert_with(|| Entry {
+        let entry = self.index.entries.entry(key.clone()).or_insert_with(|| Entry {
             machine: machine.into(),
             session_id: session_id.into(),
             meta: meta.clone(),
@@ -156,9 +199,9 @@ impl Store {
         });
         // Not recorded, and it has another name now: still not recorded.
         let session = format!("{machine}/{}", meta.mm_session);
-        if self.index.paused.contains(&format!("{machine}/{}", entry.meta.mm_session)) {
-            self.index.paused.insert(session.clone());
-        }
+        let before = format!("{machine}/{}", entry.meta.mm_session);
+        self.index.carry_pause(&before, &session);
+        let entry = self.index.entries.get_mut(&key).expect("just made");
         // A session paused here: its source learns it within a minute
         // (`LogInfo`); until then the archive drops the lines itself.
         let paused = self.index.paused.contains(&session);
@@ -173,26 +216,36 @@ impl Store {
         // Behind the archive: the source resends what it is not sure of.
         if offset >= entry.offset {
             let (skipped, kept) = match paused {
-                true => (offset + bytes.len() as u64 - entry.offset, &[][..]),
+                true => (end - entry.offset, &[][..]),
                 false => (offset - entry.offset, bytes),
             };
             if skipped > 0 || !kept.is_empty() {
-                let mut text = Vec::with_capacity(kept.len() + 48);
+                make_dir(path.parent().expect("a machine folder"))?;
+                let mut file = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
+                let mut text = Vec::with_capacity(kept.len() + 96);
+                let len = file.metadata()?.len();
+                let mut size = entry.bytes;
+                if len > size {
+                    // Bytes written before a crash, but not in the index: the
+                    // source sends them again, so drop them here.
+                    file.set_len(size)?;
+                } else if len < size {
+                    // Lines were lost here. Not asked for again: some of
+                    // them may be of a time when the session was paused.
+                    let whole = whole_part(&path)?;
+                    warn!("logbook: {} has {len} bytes, not {size}: the rest is lost", path.display());
+                    file.set_len(whole)?;
+                    text.extend_from_slice(gap_line(size - whole).as_bytes());
+                    size = whole;
+                }
                 if skipped > 0 {
                     text.extend_from_slice(gap_line(skipped).as_bytes());
                 }
                 text.extend_from_slice(kept);
-                make_dir(path.parent().expect("a machine folder"))?;
-                let mut file = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
-                // Bytes written before a crash, but not in the index: the
-                // source sends them again, so drop them here.
-                if file.metadata()?.len() != entry.bytes {
-                    file.set_len(entry.bytes)?;
-                }
                 file.write_all(&text)?;
                 file.sync_data()?;
-                entry.offset = offset + bytes.len() as u64;
-                entry.bytes += text.len() as u64;
+                entry.offset = end;
+                entry.bytes = size + text.len() as u64;
                 entry.last = now;
                 if let Some(title) = kept.split(|&b| b == b'\n').rev().find_map(ai_title) {
                     entry.title = Some(title);
@@ -220,12 +273,22 @@ impl Store {
     }
 
     pub fn set_paused(&mut self, machine: &str, session: &str, paused: bool, now: u64) -> anyhow::Result<()> {
-        let key = format!("{machine}/{session}");
-        let changed = if paused { self.index.paused.insert(key) } else { self.index.paused.remove(&key) };
-        if changed {
-            for entry in self.index.entries.values_mut().filter(|e| e.machine == machine && e.meta.mm_session == session) {
+        if !valid_machine_name(machine) {
+            bail!("not a machine name: {machine:?}");
+        }
+        if session.is_empty() || session.chars().any(char::is_control) {
+            bail!("not a session name: {session:?}");
+        }
+        let before = self.index.paused.clone();
+        let changed = self.index.set_paused(format!("{machine}/{session}"), paused);
+        let Index { entries, paused: now_paused, .. } = &mut self.index;
+        for entry in entries.values_mut() {
+            let name = format!("{}/{}", entry.machine, entry.meta.mm_session);
+            if before.contains(&name) != now_paused.contains(&name) {
                 entry.changed = now;
             }
+        }
+        if changed || paused {
             self.save()?;
         }
         Ok(())
@@ -320,6 +383,75 @@ mod tests {
         assert_eq!(fs::read_to_string(store.path("gmktec", ID)).unwrap(), "one\ntwo\n");
     }
 
+    /// The file lost its end (a disk fault, a restored backup): no null
+    /// bytes in its place, and no resend, which would bring lines back that
+    /// were not recorded.
+    #[test]
+    fn a_file_shorter_than_the_index_gets_a_gap_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.append("gmktec", ID, meta("busy"), 0, b"one\ntwo\nthree\n", 1).unwrap();
+        let path = store.path("gmktec", ID);
+        fs::write(&path, "one\ntw").unwrap();
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 14, b"four\n", 2).unwrap(), 19);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "one\n{\"type\":\"etd-gap\",\"skipped\":10}\nfour\n");
+        assert_eq!(store.entry("gmktec", ID).unwrap().bytes, text.len() as u64);
+        // The whole file is away.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 19, b"five\n", 3).unwrap(), 24);
+        let again = fs::read_to_string(&path).unwrap();
+        assert_eq!(again, format!("{{\"type\":\"etd-gap\",\"skipped\":{}}}\nfive\n", text.len()));
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 24, b"six\n", 4).unwrap(), 28);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{again}six\n"));
+    }
+
+    #[test]
+    fn an_offset_beyond_all_files_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        assert!(store.append("gmktec", ID, meta("busy"), u64::MAX, b"x\n", 1).is_err());
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 0, b"x\n", 2).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_pause_needs_a_machine_and_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        for (machine, session) in [("a/b", "c"), ("", "c"), ("..", "c"), ("a", ""), ("a", "c\nd")] {
+            assert!(store.set_paused(machine, session, true, 1).is_err(), "{machine:?} {session:?}");
+        }
+        assert!(store.paused_for("a").is_empty());
+    }
+
+    /// Renamed while paused, then recorded again: its old name does not stay
+    /// behind, for the next session that gets it.
+    #[test]
+    fn recording_a_renamed_session_again_ends_the_pause_of_its_old_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let named = |name: &str| LogMeta { mm_session: name.into(), ..meta("busy") };
+        store.append("gmktec", ID, named("claude"), 0, b"one\n", 1).unwrap();
+        store.set_paused("gmktec", "claude", true, 2).unwrap();
+        store.append("gmktec", ID, named("guide"), 4, b"", 3).unwrap();
+        store.append("gmktec", ID, named("help"), 4, b"", 3).unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.paused_for("gmktec"), ["claude", "guide", "help"]);
+        store.set_paused("gmktec", "help", false, 4).unwrap();
+        assert!(store.paused_for("gmktec").is_empty(), "{:?}", store.paused_for("gmktec"));
+        // There and back again: the present name is the one that counts.
+        store.set_paused("gmktec", "help", true, 5).unwrap();
+        store.append("gmktec", ID, named("x"), 4, b"", 6).unwrap();
+        store.append("gmktec", ID, named("help"), 4, b"", 7).unwrap();
+        store.set_paused("gmktec", "x", false, 8).unwrap();
+        assert_eq!(store.paused_for("gmktec"), ["help"]);
+        // The owner pauses the old name itself, for another session.
+        store.append("gmktec", ID, named("y"), 4, b"", 9).unwrap();
+        store.set_paused("gmktec", "help", true, 10).unwrap();
+        store.set_paused("gmktec", "y", false, 11).unwrap();
+        assert_eq!(store.paused_for("gmktec"), ["help"]);
+    }
+
     #[test]
     fn refuses_names_that_leave_the_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -399,5 +531,6 @@ mod tests {
         assert_eq!(read_lines(&path, 2, 1024).unwrap(), (5, b"bbbb\n".to_vec()), "from inside a line");
         assert_eq!(read_lines(&path, 7, 1024).unwrap(), (10, Vec::new()), "only half a line after");
         assert_eq!(read_lines(&path, 11, 1024).unwrap(), (12, Vec::new()), "inside the last, unfinished line: the end");
+        assert_eq!(read_lines(&path, 40, 1024).unwrap(), (12, Vec::new()), "past the end: the end");
     }
 }

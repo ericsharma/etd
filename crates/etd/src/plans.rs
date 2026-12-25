@@ -97,6 +97,15 @@ fn fence(line: &str) -> Option<(char, usize, &str)> {
     (n >= 3).then(|| (ch, n, &rest[n..]))
 }
 
+/// The fence of the code block that `md` leaves open, if any.
+pub(crate) fn open_fence(md: &str) -> Option<(char, usize)> {
+    md.lines().fold(None, |open, line| match (open, fence(line)) {
+        (None, Some((ch, n, info))) if ch == '~' || !info.contains('`') => Some((ch, n)),
+        (Some((ch, n)), Some((c, m, rest))) if c == ch && m >= n && rest.trim().is_empty() => None,
+        _ => open,
+    })
+}
+
 /// The lines of `md`, those of fenced code blocks blank: an example table
 /// in one is no work.
 fn outside_code(md: &str) -> Vec<&str> {

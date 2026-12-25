@@ -31,9 +31,9 @@ pub trait Reader: Send {
     fn agent(&self) -> &'static str;
     /// The running agents of this user that have a transcript.
     fn live(&mut self) -> Vec<Live>;
-    /// The transcript that an agent started with this command line goes on
+    /// The transcript that an agent started with these arguments goes on
     /// from (`claude --resume <id>`): its session id and file.
-    fn resumed(&mut self, _command_line: &str) -> Option<(String, PathBuf)> {
+    fn resumed(&mut self, _args: &[String]) -> Option<(String, PathBuf)> {
         None
     }
 }
@@ -103,8 +103,8 @@ impl Reader for Claude {
         "claude"
     }
 
-    fn resumed(&mut self, command_line: &str) -> Option<(String, PathBuf)> {
-        let id = resume_id(command_line)?;
+    fn resumed(&mut self, args: &[String]) -> Option<(String, PathBuf)> {
+        let id = resume_id(args)?;
         let path = self.transcript(&id)?;
         Some((id, path))
     }
@@ -145,13 +145,14 @@ impl Reader for Claude {
     }
 }
 
-/// The session id after `--resume` (or `-r`) in a `claude` command line.
-fn resume_id(command_line: &str) -> Option<String> {
-    let mut words = command_line.split_whitespace();
-    while let Some(word) = words.next() {
-        let id = match word {
-            "--resume" | "-r" => words.next(),
-            _ => word.strip_prefix("--resume="),
+/// The session id after `--resume` (or `-r`) in the arguments of a `claude`.
+/// After `--` is only the prompt.
+fn resume_id(args: &[String]) -> Option<String> {
+    let mut args = args.iter().map(String::as_str).take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        let id = match arg {
+            "--resume" | "-r" => args.next(),
+            _ => arg.strip_prefix("--resume="),
         };
         if let Some(id) = id.filter(|id| valid_session_id(id)) {
             return Some(id.to_string());
@@ -179,12 +180,16 @@ mod tests {
     #[test]
     fn resumed_session_ids() {
         let id = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
-        assert_eq!(resume_id(&format!("claude --resume {id}")).as_deref(), Some(id));
-        assert_eq!(resume_id(&format!("/nix/store/x/claude --model opus -r {id} --verbose")).as_deref(), Some(id));
-        assert_eq!(resume_id(&format!("claude --resume={id}")).as_deref(), Some(id));
-        assert_eq!(resume_id("claude --continue"), None);
-        assert_eq!(resume_id("claude --resume"), None);
-        assert_eq!(resume_id("claude --resume ../x"), None);
+        let resumes = |args: &[&str]| resume_id(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(resumes(&["claude", "--resume", id]).as_deref(), Some(id));
+        assert_eq!(resumes(&["/nix/store/x/claude", "--model", "opus", "-r", id, "--verbose"]).as_deref(), Some(id));
+        assert_eq!(resumes(&["claude", &format!("--resume={id}")]).as_deref(), Some(id));
+        assert_eq!(resumes(&["claude", "--continue"]), None);
+        assert_eq!(resumes(&["claude", "--resume"]), None);
+        assert_eq!(resumes(&["claude", "--resume", "../x"]), None);
+        // A prompt that only speaks of it.
+        assert_eq!(resumes(&["claude", &format!("why does claude --resume {id} fail?")]), None);
+        assert_eq!(resumes(&["claude", "--", "--resume", id]), None);
     }
 
     #[test]

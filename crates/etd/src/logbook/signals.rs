@@ -125,7 +125,7 @@ fn unix_time(iso: &str) -> Option<u64> {
 }
 
 /// Not a turn of its own in the app (`Transcript.parse`).
-fn not_a_turn(text: &str) -> bool {
+pub(super) fn not_a_turn(text: &str) -> bool {
     ["<command-", "<local-command", "[Request interrupted"].iter().any(|p| text.starts_with(p))
 }
 
