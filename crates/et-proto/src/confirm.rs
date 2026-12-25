@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::board::{Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Who};
+use crate::signed::SignedAsk;
 
 /// How long a pending change waits for the app's answer.
 pub const CONFIRM_WAIT: u64 = 10 * 60;
@@ -57,16 +58,16 @@ pub struct ConfirmView {
     pub asked: u64,
 }
 
-/// What etd sends on to the Board's machine: the ask, and `app` when the
-/// owner asked from the app (a device) through a machine that does not keep
-/// the Board. Only a machine's etd sets it; the Board's machine trusts it
-/// from a machine, never from the local socket.
+/// A Board request on the wire: the ask, and the device's signature when the
+/// owner asks from the app. A machine that does not keep the Board sends both
+/// on; the Board's machine then goes by the signature, not by what the
+/// machine says (Board #235).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Routed {
     #[serde(flatten)]
     pub ask: Ask,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub app: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<SignedAsk>,
 }
 
 impl Op {
@@ -347,11 +348,9 @@ mod tests {
     }
 
     #[test]
-    fn routed_carries_app() {
-        let routed = Routed { ask: Ask { by: owner(), op: Op::Overview }, app: true };
-        let json = serde_json::to_string(&routed).unwrap();
-        assert_eq!(serde_json::from_str::<Routed>(&json).unwrap(), routed);
-        let plain: Routed = serde_json::from_str(&serde_json::to_string(&routed.ask).unwrap()).unwrap();
-        assert!(!plain.app, "an Ask alone is not from the app");
+    fn an_ask_alone_is_not_signed() {
+        let ask = Ask { by: owner(), op: Op::Overview };
+        let plain: Routed = serde_json::from_str(&serde_json::to_string(&ask).unwrap()).unwrap();
+        assert_eq!(plain, Routed { ask, signed: None });
     }
 }

@@ -849,6 +849,10 @@ pub struct Board {
     /// Locks on shared machine resources, by name (`locks.rs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub locks: BTreeMap<String, crate::locks::Lock>,
+    /// The devices' signed requests of the last minutes, `(nonce, at)`: each
+    /// counts once (`signed.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed: Vec<(u64, u64)>,
 }
 
 fn err(error: impl Into<String>) -> Outcome {

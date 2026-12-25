@@ -6,7 +6,9 @@
 //! Who asks: the app is the owner; on a machine, a shell inside Claude Code
 //! (`CLAUDECODE`) is the agent `<machine>/<MM_SESSION>`, any other shell the
 //! owner, but its owner-only changes wait for the app's Confirm (`gate`,
-//! Board #41). The Board's machine takes an agent's machine from the connection.
+//! Board #41). The app through another machine is the app only by its
+//! device's signature (et-proto `signed`, Board #235). The Board's machine
+//! takes an agent's machine from the connection.
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -14,8 +16,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use et_proto::board::{Action, ActivityEvent, Ask, Board, Caller, Change, Cleanup, Message, NewTask, Op, Push, Reply, Status, Task, Who};
-use et_proto::confirm::Routed;
+use et_proto::confirm::{owner, Routed};
 use et_proto::network::Kind;
+use et_proto::signed::SignedAsk;
 use et_proto::waiting::Waited;
 use et_proto::{read_frame, write_frame, Note, Request, Response};
 use iroh::{Endpoint, EndpointId};
@@ -1026,8 +1029,8 @@ async fn exec_on(here: &Here<'_>, store: &Store, machine: &str, script: &str, wa
 pub enum Source<'a> {
     /// The local socket: `etd task` on this machine.
     Socket,
-    /// A member over iroh, by its network name.
-    Peer { name: &'a str, kind: Kind },
+    /// A member over iroh, by the connection's id and its network name.
+    Peer { id: EndpointId, name: &'a str, kind: Kind },
 }
 
 /// Answers a Board request here, or sends it on to the Board's machine.
@@ -1042,38 +1045,69 @@ pub async fn handle(endpoint: &Endpoint, paths: &Paths, connections: &Connection
 }
 
 async fn route(endpoint: &Endpoint, paths: &Paths, connections: &Connections, from: Source<'_>, json: &str) -> anyhow::Result<String> {
-    let Routed { mut ask, app } = serde_json::from_str(json).context("not a Board request")?;
+    let Routed { mut ask, signed } = serde_json::from_str(json).context("not a Board request")?;
     let own = own_name(paths, endpoint.id())?;
-    // The agent's machine: this one for the socket, the asker for a machine.
-    // A device is the owner, whatever it says, and the app (Board #41). The
-    // socket never is the app, whatever it says: an agent can unset
-    // CLAUDECODE. A machine's etd says when it sends on a device's request.
-    let (machine, app) = match from {
-        Source::Socket => (own.clone(), false),
-        Source::Peer { kind: Kind::Device, .. } => {
-            ask.by = Caller::You { project: String::new() };
-            (own.clone(), true)
-        }
-        Source::Peer { name, kind: Kind::Machine } => (name.to_string(), app),
-    };
     let hub = hub(paths).context(
         "no machine keeps the Board: there is no Logbook archive in the network (`etd logbook archive on` on one) and ETD_BOARD is not set",
     )?;
     if hub == own {
+        // The agent's machine: this one for the socket, the asker for a
+        // machine. A device is the owner, whatever it says, and the app
+        // (Board #41). The socket never is the app, whatever it says: an
+        // agent can unset CLAUDECODE. Nor is a machine, which an agent there
+        // can speak for: only the device's signature on what it sent through
+        // that machine says that the app asks (Board #235).
+        let (machine, app) = match from {
+            Source::Socket => (own.as_str(), false),
+            Source::Peer { kind: Kind::Device, .. } => {
+                ask.by = owner();
+                (own.as_str(), true)
+            }
+            Source::Peer { id, name, kind: Kind::Machine } => {
+                if let Some(signed) = &signed {
+                    ask = from_device(endpoint, paths, signed, id).await?;
+                }
+                (name, signed.is_some())
+            }
+        };
         let here = Here { endpoint, paths, connections, own: &own };
-        let reply = gate(&here, ask, &machine, app).await;
-        if let Source::Peer { name, kind: Kind::Machine } = from {
+        let reply = gate(&here, ask, machine, app).await;
+        if let Source::Peer { name, kind: Kind::Machine, .. } = from {
             came_back(&store(paths), name).await;
         }
         return Ok(serde_json::to_string(&reply)?);
     }
-    // One hop only: a machine sends here what it thinks is the Board's machine.
-    if matches!(from, Source::Peer { kind: Kind::Machine, .. }) {
-        bail!("{own} does not keep the Board; {hub} does");
-    }
+    let signed = match from {
+        Source::Socket => None,
+        Source::Peer { kind: Kind::Device, .. } => {
+            ask.by = owner();
+            signed
+        }
+        // One hop only: a machine sends here what it thinks is the Board's machine.
+        Source::Peer { kind: Kind::Machine, .. } => bail!("{own} does not keep the Board; {hub} does"),
+    };
     let wait = if starts(&ask.op) { FORWARD_START_TIMEOUT } else { FORWARD_TIMEOUT };
     // The Board's machine takes the agent's machine (this one) from the connection.
-    forward(endpoint, paths, connections, &hub, &serde_json::to_string(&Routed { ask, app })?, wait).await
+    forward(endpoint, paths, connections, &hub, &serde_json::to_string(&Routed { ask, signed })?, wait).await
+}
+
+/// What a device asked through machine `through`, by its signature, once.
+async fn from_device(endpoint: &Endpoint, paths: &Paths, signed: &SignedAsk, through: EndpointId) -> anyhow::Result<Ask> {
+    let doc = network::load(paths)?.context("no network yet")?;
+    let now = config::now_secs();
+    let ask = signed.open(&doc.network, &endpoint.id(), &through, now).map_err(anyhow::Error::msg)?;
+    let store = store(paths);
+    store.ready().await?;
+    let mut board = store.board.lock().await;
+    if !board.first_use(signed, now) {
+        bail!("this request was here before: nothing changed");
+    }
+    // Whatever the app's word decides, now or once the task is in review:
+    // saved first, so a copy sent after a restart is refused too.
+    if ask.op.owner_only() || matches!(ask.op, Op::Confirm { .. } | Op::Change { .. }) {
+        store.write(&board).context("the Board was not saved")?;
+    }
+    Ok(ask)
 }
 
 /// An op that starts an agent or merges, before the Board's machine answers.

@@ -15,7 +15,7 @@ use etd::local::Connections;
 use etd::{local, pair, server};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, SecretKey};
 
 #[path = "../src/testing.rs"]
 mod testing;
@@ -51,12 +51,26 @@ async fn socket(endpoint: &Endpoint, paths: &Paths) -> Arc<Connections> {
     connections
 }
 
+/// The key of the owner's phone.
+fn phone() -> SecretKey {
+    SecretKey::from_bytes(&[3; 32])
+}
+
+/// What the app sends to machine `to`: signed by the phone.
+fn signed(to: &Endpoint, op: Op) -> String {
+    let ask = Ask { by: Caller::You { project: String::new() }, op };
+    et_proto::signed::sign(&serde_json::to_string(&ask).unwrap(), &phone(), &to.id(), etd::config::now_secs()).unwrap()
+}
+
 /// The owner in the app: a device's request to this machine's etd, as
 /// `etd task` gets it (an error answer is an error).
 async fn app(endpoint: &Endpoint, paths: &Paths, connections: &Connections, op: Op) -> anyhow::Result<Reply> {
-    let ask = Ask { by: Caller::You { project: String::new() }, op };
-    let from = Source::Peer { name: "phone", kind: Kind::Device };
-    let Response::Board { json } = board::handle(endpoint, paths, connections, from, &serde_json::to_string(&ask)?).await else {
+    from_phone(endpoint, paths, connections, &signed(endpoint, op)).await
+}
+
+async fn from_phone(endpoint: &Endpoint, paths: &Paths, connections: &Connections, json: &str) -> anyhow::Result<Reply> {
+    let from = Source::Peer { id: phone().public(), name: "phone", kind: Kind::Device };
+    let Response::Board { json } = board::handle(endpoint, paths, connections, from, json).await else {
         anyhow::bail!("not a Board answer")
     };
     match serde_json::from_str::<Reply>(&json)? {
@@ -129,7 +143,7 @@ async fn agents_and_the_owner_share_one_board() {
         by: agent("pretend"),
         op: Op::Tell { to: "laptop".parse().unwrap(), task: Some(1), text: "done, thanks".into(), wake: false },
     };
-    let from = Source::Peer { name: "phone", kind: Kind::Device };
+    let from = Source::Peer { id: phone().public(), name: "phone", kind: Kind::Device };
     let Response::Board { json } =
         board::handle(&laptop, &laptop_paths, &laptop_connections, from, &serde_json::to_string(&ask).unwrap()).await
     else {
@@ -143,7 +157,7 @@ async fn agents_and_the_owner_share_one_board() {
     assert_eq!(messages[0].from, Who::You);
 
     // A machine that asks a machine without the Board: refused, not sent on again.
-    let from = Source::Peer { name: "hub", kind: Kind::Machine };
+    let from = Source::Peer { id: hub.id(), name: "hub", kind: Kind::Machine };
     let Response::Board { json } =
         board::handle(&laptop, &laptop_paths, &laptop_connections, from, &serde_json::to_string(&ask).unwrap()).await
     else {
@@ -746,11 +760,45 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     let forged = r#"{"by":{"kind":"you"},"op":{"op":"confirm","id":1,"yes":true},"app":true}"#;
     let Response::Board { json } = board::handle(&hub, &hub_paths, &hub_connections, Source::Socket, forged).await else { panic!() };
     assert!(json.contains("only the app"), "{json}");
-    assert!(!auto().await);
-    let Reply::Changed { task } = app(&laptop, &laptop_paths, &laptop_connections, Op::Confirm { id: 1, yes: true }).await.unwrap() else {
-        panic!()
+    // Nor can a machine's etd, or who holds its key (Board #235).
+    let laptop_says = |json: String| {
+        let (laptop, hub) = (&laptop, &hub);
+        async move {
+            let conn = laptop.connect(local_addr(hub), ALPN).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            et_proto::write_frame(&mut send, &et_proto::Request::Board { json }).await.unwrap();
+            send.finish().unwrap();
+            let Some(Response::Board { json }) = et_proto::read_frame::<Response>(&mut recv).await.unwrap() else { panic!() };
+            serde_json::from_str::<Reply>(&json).unwrap()
+        }
     };
+    let refused = |reply: Reply, why: &str| assert!(matches!(&reply, Reply::Error { error } if error.contains(why)), "{why}: {reply:?}");
+    refused(laptop_says(forged.into()).await, "only the app");
+    let on = laptop_says(r#"{"by":{"kind":"you"},"op":{"op":"autopilot_set","on":true},"app":true}"#.into()).await;
+    assert_eq!(on, Reply::Pending { id: 2, what: "Autopilot on (from a shell on laptop)".into() });
+    confirm_push(&mut pushes);
+    assert!(!autopilot_on().await);
+    assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 2, yes: false }).await.unwrap(), Reply::Ok);
+    // Its own signature is not a device's, and the phone's is only for the
+    // machine that the phone asked.
+    let confirm = || Op::Confirm { id: 1, yes: true };
+    let ask = serde_json::to_string(&Ask { by: owner(), op: confirm() }).unwrap();
+    let own = et_proto::signed::sign(&ask, laptop.secret_key(), &laptop.id(), etd::config::now_secs()).unwrap();
+    refused(laptop_says(own).await, "not signed by a device");
+    refused(laptop_says(signed(&laptop, confirm())).await, "not signed by a device");
+    etd::network::admit(&hub_paths, hub.id(), phone().public(), "phone", Kind::Device).unwrap();
+    refused(laptop_says(signed(&hub, confirm())).await, "signature on this request is not valid");
+    // An app that does not sign yet is a shell there.
+    let err = from_phone(&laptop, &laptop_paths, &laptop_connections, &ask).await.unwrap_err().to_string();
+    assert!(err.contains("only the app"), "{err}");
+    assert!(!auto().await);
+
+    let json = signed(&laptop, confirm());
+    let Reply::Changed { task } = from_phone(&laptop, &laptop_paths, &laptop_connections, &json).await.unwrap() else { panic!() };
     assert!(task.auto);
+    refused(laptop_says(json).await, "was here before");
+    let saved: et_proto::board::Board = serde_json::from_slice(&std::fs::read(hub_paths.board()).unwrap()).unwrap();
+    assert_eq!(saved.signed.len(), 1, "a restart does not forget it");
     let out = cli.await.unwrap().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{stderr}");
@@ -761,7 +809,7 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     // Deny: nothing; the shell says so and fails.
     let cli = tokio::spawn(shell(&["autopilot", "on"], "30"));
     wait_pending().await;
-    assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 2, yes: false }).await.unwrap(), Reply::Ok);
+    assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 3, yes: false }).await.unwrap(), Reply::Ok);
     let out = cli.await.unwrap().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stderr.contains("denied on the phone: nothing changed"), "{stderr}");
@@ -831,7 +879,7 @@ async fn machines_and_task_needs_end_to_end() {
         Abilities { os: "linux".into(), cpu: "x86_64".into(), cores: 2, memory_mb: 2048, nix: true, checked: now, ..Default::default() };
     let vps_op =
         Op::Capacity { five_hour: None, weekly: None, error: NO_LOGIN.into(), limited_until: 0, projects: vec![], abilities: Some(vps) };
-    let from = Source::Peer { name: "vps", kind: Kind::Machine };
+    let from = Source::Peer { id: SecretKey::from_bytes(&[2; 32]).public(), name: "vps", kind: Kind::Machine };
     let req = serde_json::to_string(&Ask { by: owner(), op: vps_op }).unwrap();
     let Response::Board { json } = board::handle(&hub, &paths, &connections, from, &req).await else { panic!() };
     assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), Reply::Ok);
@@ -1171,7 +1219,7 @@ async fn a_start_waits_for_a_machine_that_is_off() {
     let report =
         || Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until: 0, projects: vec![], abilities: None };
     let json = serde_json::to_string(&Ask { by: owner(), op: report() }).unwrap();
-    let from = || Source::Peer { name: "laptop", kind: Kind::Machine };
+    let from = || Source::Peer { id: SecretKey::from_bytes(&[2; 32]).public(), name: "laptop", kind: Kind::Machine };
     tokio::join!(
         board::handle(&hub, &hub_paths, &hub_connections, from(), &json),
         board::handle(&hub, &hub_paths, &hub_connections, from(), &json),

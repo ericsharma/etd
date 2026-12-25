@@ -683,7 +683,12 @@ impl RemoteHost {
     /// in, `board::Reply` as JSON out. Any machine answers; one that does not
     /// keep the Board sends it on to the one that does. The app's own
     /// `Codable` types read the reply, so a new field needs no binding change.
+    /// Signed with the device key: that machine cannot ask for the owner on
+    /// its own word (Board #235).
     pub async fn board(&self, json: String) -> Result<String, LinkError> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let json = et_proto::signed::sign(&json, self.shared.endpoint.secret_key(), &self.conn.remote_id(), now)
+            .map_err(|e| invalid(format!("{e:#}")))?;
         match self.call(Request::Board { json }).await? {
             Response::Board { json } => Ok(json),
             other => Err(unexpected(other)),

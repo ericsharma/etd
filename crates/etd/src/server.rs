@@ -724,7 +724,7 @@ async fn serve_stream(
         Request::LanBookmarks => Response::LanBookmarks(state.lan_bookmarks().to_vec()),
         Request::Board { json } => {
             let name = member_name(state, peer);
-            let from = crate::board::Source::Peer { name: &name, kind };
+            let from = crate::board::Source::Peer { id: peer, name: &name, kind };
             crate::board::handle(state.endpoint(), &state.paths, state.connections(), from, &json).await
         }
         Request::Ping => Response::Pong,
