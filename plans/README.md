@@ -24,8 +24,6 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJE
 - CI runs no tests (`.github/workflows/release.yml` only builds, on a tag).
 - `auto` on a task for a named agent does nothing and gives no warning
   (`crates/et-proto/src/autopilot.rs:302`).
-- One machine that is off makes `network::push` send the member list to all
-  machines again, up to every 5 minutes (`crates/etd/src/network.rs:340`).
 
 ## Findings considered and rejected
 

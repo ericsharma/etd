@@ -90,6 +90,11 @@ impl Paths {
         self.config.join("network.key")
     }
 
+    /// The secret of a key change that is being written (`network::settle`).
+    pub fn network_key_next(&self) -> PathBuf {
+        self.config.join("network.key.next")
+    }
+
     /// The network's key changes, oldest first, to send to machines that
     /// missed one.
     pub fn rotations(&self) -> PathBuf {

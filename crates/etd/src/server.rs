@@ -1,7 +1,6 @@
 //! The iroh side: pair devices, accept paired devices, serve et/1 streams.
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,13 +40,6 @@ const PAIR_TRIES: usize = 5;
 const PAIR_TRIES_ALL: usize = 60;
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 
-/// How often the network document goes to the other machines even when
-/// nothing changed here (one that was down catches up).
-const RESEND_EVERY: u32 = 150; // × WATCH_EVERY = 5 minutes
-/// After a send to some machine failed: try again this soon, then twice as
-/// long each time, up to `RESEND_EVERY`.
-const RETRY_FIRST: u32 = 5; // × WATCH_EVERY = 10 seconds
-
 #[derive(Debug)]
 pub struct State {
     paths: Paths,
@@ -67,6 +59,8 @@ pub struct State {
     /// Connections to the other machines, for requests sent on to them
     /// (`etd-ssh`, and `Agent`/`ExecOn` for another machine).
     connections: Arc<local::Connections>,
+    /// What each other machine has of the network document.
+    peers: Arc<network::Peers>,
     /// This machine's Logbook archive, if it is one.
     logbook: logbook::Local,
     /// This machine's own relays (`$ETD_RELAYS`). Unset or empty: n0's.
@@ -122,6 +116,7 @@ impl State {
             notify: OnceLock::new(),
             foreground: Mutex::default(),
             connections,
+            peers: Arc::default(),
             logbook: logbook::Local::default(),
             relays: OnceLock::new(),
             forward: OnceLock::new(),
@@ -445,25 +440,19 @@ pub fn serve(endpoint: Endpoint, state: Arc<State>) -> Router {
     Router::builder(endpoint).accept(ALPN, Handler(state.clone())).accept(UDP_ALPN, crate::udp::Handler(state)).spawn()
 }
 
-/// Every `WATCH_EVERY`: applies revokes, sends a changed network document to
-/// the other machines (and every 5 minutes anyway), writes `status.json`.
+/// Every `WATCH_EVERY`: applies revokes, sends the network document to the
+/// machines that lack it, writes `status.json`.
 pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
-    let mut sent: Option<Signed> = None;
-    let mut ticks = 0u32;
+    let mut listed: Option<Signed> = None;
     // manymux's machine list follows the network only when asked: until a
     // user's machines are in the network, that list may hold ssh names.
     let manage_mm_hosts = std::env::var("ETD_MANYMUX_HOSTS").is_ok_and(|v| v == "1");
-    // A machine that missed the document (down, or restarting for a join)
-    // gets it again soon, not only at the 5-minute resend.
-    let failed = Arc::new(AtomicBool::new(false));
-    let mut retry_at: Option<u32> = None;
-    let mut backoff = RETRY_FIRST;
     // A machine that was offline catches up at once: ask the others. After
     // a sleep too: that also makes it reachable again, because the relay
     // dropped it and iroh would notice only at its next ping (up to 15 s).
     let catch_up = || {
-        let (endpoint, paths) = (endpoint.clone(), state.paths.clone());
-        tokio::spawn(async move { network::pull(&endpoint, &paths).await });
+        let (endpoint, state) = (endpoint.clone(), state.clone());
+        tokio::spawn(async move { network::pull(&endpoint, &state.paths, &state.connections).await });
     };
     catch_up();
     let mut look = wake::Look::default();
@@ -472,10 +461,6 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
             info!("awake again: new connections to the other machines");
             state.connections.close_slept().await;
             catch_up();
-        }
-        if failed.swap(false, Ordering::Relaxed) {
-            retry_at = Some(ticks.wrapping_add(backoff));
-            backoff = (backoff * 2).min(RESEND_EVERY);
         }
         // This machine's record lists its relays (none on n0's): after a
         // join, and when ETD_RELAYS changed. The others and the devices
@@ -488,7 +473,7 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
         match network::load(&state.paths) {
             Ok(Some(signed)) => {
                 state.apply_revokes(&signed.network);
-                if sent.as_ref() != Some(&signed) && manage_mm_hosts {
+                if listed.as_ref() != Some(&signed) && manage_mm_hosts {
                     let me = endpoint.id();
                     // Only machines this one may reach: a managed machine
                     // watches none of the owner's (plans/003, D5).
@@ -499,26 +484,12 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
                         _ => {}
                     }
                 }
-                let changed = sent.as_ref() != Some(&signed);
-                let retry_due = retry_at == Some(ticks);
-                if changed || retry_due || ticks.is_multiple_of(RESEND_EVERY) {
-                    if changed {
-                        backoff = RETRY_FIRST;
-                    }
-                    retry_at = None;
-                    let (endpoint, doc, failed, paths) = (endpoint.clone(), signed.clone(), failed.clone(), state.paths.clone());
-                    tokio::spawn(async move {
-                        if !network::push(&endpoint, &paths, &doc).await {
-                            failed.store(true, Ordering::Relaxed);
-                        }
-                    });
-                    sent = Some(signed);
-                }
+                network::send_due(&endpoint, &state.paths, &state.connections, &state.peers, &signed);
+                listed = Some(signed);
             }
             Ok(None) => {}
             Err(e) => warn!("network: {e:#}"),
         }
-        ticks = ticks.wrapping_add(1);
         let status = Status {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -776,14 +747,9 @@ async fn serve_stream(
         Request::Network => match network::load(&state.paths) {
             Ok(Some(signed)) => {
                 // A machine asks at its start. If it missed a key change, the
-                // document alone is no use to it: send it the change as well.
+                // document alone is no use to it: `watch` sends it the change.
                 if kind == Kind::Machine {
-                    let (endpoint, paths) = (state.endpoint().clone(), state.paths.clone());
-                    tokio::spawn(async move {
-                        if let Err(e) = network::push_to(&endpoint, &paths, peer).await {
-                            debug!("network not sent to {}: {e:#}", peer.fmt_short());
-                        }
-                    });
+                    state.peers.asked(peer, managed);
                 }
                 Response::NetworkDoc(signed)
             }

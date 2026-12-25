@@ -412,3 +412,42 @@ async fn strangers_are_bounded() {
     }
     assert!(paired);
 }
+
+/// A machine that is off is tried again by itself: the machines that have
+/// the document do not get it each time (Board #273).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_is_off_brings_the_others_no_resends() {
+    let book = MemoryLookup::new();
+    let a = Machine::start("trigkey", &book).await;
+    let up = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
+    book.add_endpoint_info(local_addr(&up));
+    // Counts the documents that come to `up`.
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (endpoint, seen) = (up.clone(), got.clone());
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let conn = incoming.await.unwrap();
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let reply = match read_frame::<Request>(&mut recv).await {
+                        Ok(Some(Request::NetworkUpdate { network })) => {
+                            seen.lock().unwrap().push(network);
+                            Response::Pong
+                        }
+                        _ => Response::Error("not here".into()),
+                    };
+                    let _ = write_frame(&mut send, &reply).await;
+                    let _ = send.finish();
+                }
+            });
+        }
+    });
+    network::admit(&a.paths, a.endpoint.id(), up.id(), "gmktec", Kind::Machine).unwrap();
+    network::admit(&a.paths, a.endpoint.id(), SecretKey::generate().public(), "off", Kind::Machine).unwrap();
+    let doc = network::load(&a.paths).unwrap().unwrap();
+    eventually("gmktec has the document", &[&a], |_| got.lock().unwrap().contains(&doc)).await;
+    // The first retry to `off` is after 10 s.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(got.lock().unwrap().iter().filter(|d| **d == doc).count(), 1);
+}

@@ -3,17 +3,22 @@
 //!
 //! Every read-change-write holds `network.lock`, so the daemon and a CLI
 //! command (`etd revoke`) cannot overwrite each other's change.
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use et_proto::network::{Kind, Network, Rotation, Signed, State};
+use et_proto::network::{verify_chain, Kind, Network, Rotation, Signed, State};
 use et_proto::{private, read_frame, write_frame, Request, Response, Ticket, ALPN};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use iroh::endpoint::Connection;
+use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, RelayUrl, SecretKey, Signature};
 use tracing::{debug, info, warn};
 
 use crate::config::{self, Paths};
+use crate::local::Connections;
 
 /// An exclusive lock on `network.lock` until dropped (closing the file
 /// releases it).
@@ -28,6 +33,9 @@ impl Lock {
         // SAFETY: flock on a file descriptor we own; it is released on close.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             bail!("lock {}: {}", paths.network_lock().display(), std::io::Error::last_os_error());
+        }
+        if let Err(e) = settle(paths) {
+            debug!("network key: {e:#}");
         }
         Ok(Self { _file: file })
     }
@@ -92,21 +100,27 @@ pub fn change(paths: &Paths, f: impl FnOnce(&mut Network) -> anyhow::Result<()>)
 
 /// `change`, for a caller that holds the lock.
 fn change_locked(paths: &Paths, f: impl FnOnce(&mut Network) -> anyhow::Result<()>) -> anyhow::Result<Signed> {
-    let signed = load(paths)?.context("no network yet; start etd once")?;
-    let key = load_key(paths)?.context("this machine has no network key, so it cannot change the network")?;
-    let mut network = signed.network;
-    f(&mut network)?;
-    let signed = network.sign(&key)?;
+    let signed = changed(paths, f)?;
     save(paths, &signed)?;
     Ok(signed)
 }
 
+/// The network with a change, signed, not saved yet.
+fn changed(paths: &Paths, f: impl FnOnce(&mut Network) -> anyhow::Result<()>) -> anyhow::Result<Signed> {
+    let signed = load(paths)?.context("no network yet; start etd once")?;
+    let key = load_key(paths)?.context("this machine has no network key, so it cannot change the network")?;
+    let mut network = signed.network;
+    f(&mut network)?;
+    network.sign(&key)
+}
+
 /// Writes `relays` into this machine's own record if it lists others.
-/// True if the document changed (it then goes to the other machines).
+/// True if the document changed (it then goes to the other machines). A
+/// managed machine changes nothing: it holds no key.
 pub fn set_own_relays(paths: &Paths, me: EndpointId, relays: &[RelayUrl]) -> anyhow::Result<bool> {
     let _lock = Lock::take(paths)?;
     let Some(signed) = load(paths)? else { return Ok(false) };
-    if signed.network.member(&me).is_none_or(|m| m.relays == relays) {
+    if signed.network.member(&me).is_none_or(|m| m.relays == relays || !m.holds_key()) {
         return Ok(false);
     }
     change_locked(paths, |network| {
@@ -152,6 +166,30 @@ pub fn unique_name(network: &Network, wanted: &str, kind: Kind) -> anyhow::Resul
     Ok((2..).map(|n| format!("{wanted} {n}")).find(|name| !taken(name)).expect("an unused number"))
 }
 
+/// Two machines can admit one each at the same moment, under one name. The
+/// one with the older record keeps it, the others get `<name>-2`, … Every
+/// machine that merges the two finds the same: also the stamp of the new
+/// record is the same, with the author of the one before.
+fn part_names(network: &mut Network) {
+    let mut machines: Vec<_> = network.machines().map(|m| (network.records[&m.id].stamp, m.id, m.name.to_string())).collect();
+    machines.sort();
+    let mut kept = BTreeSet::new();
+    for (stamp, id, name) in machines {
+        if kept.insert(name.clone()) {
+            continue;
+        }
+        let taken = |name: &str| network.members().any(|m| m.name == name);
+        let numbered = |n: u32| {
+            let end = format!("-{n}");
+            name.chars().take(MAX_NAME - end.len()).chain(end.chars()).collect::<String>()
+        };
+        let free = (2..).map(numbered).find(|name| !taken(name)).expect("an unused number");
+        warn!("two machines are called {name}: {} is {free} now", id.fmt_short());
+        kept.insert(free.clone());
+        network.rename(id, free, stamp.author);
+    }
+}
+
 /// Adds a member that redeemed an invite. Returns the new document.
 pub fn admit(paths: &Paths, me: EndpointId, id: EndpointId, name: &str, kind: Kind) -> anyhow::Result<Signed> {
     change(paths, |network| {
@@ -171,7 +209,7 @@ pub fn revoke(paths: &Paths, me: EndpointId, who: &str) -> anyhow::Result<Vec<(E
     let _lock = Lock::take(paths)?;
     let mut removed = Vec::new();
     let mut a_machine = false;
-    let signed = change_locked(paths, |network| {
+    let signed = changed(paths, |network| {
         let found: Vec<(EndpointId, String, Kind)> = network.find(who).iter().map(|m| (m.id, m.name.to_string(), m.kind)).collect();
         if found.is_empty() {
             bail!("no member matches {who:?}; see `etd members`");
@@ -189,6 +227,8 @@ pub fn revoke(paths: &Paths, me: EndpointId, who: &str) -> anyhow::Result<Vec<(E
     })?;
     if a_machine {
         new_key_locked(paths, signed)?;
+    } else {
+        save(paths, &signed)?;
     }
     Ok(removed)
 }
@@ -205,7 +245,7 @@ pub fn manage(paths: &Paths, me: EndpointId, who: &[&str]) -> anyhow::Result<Vec
     let _lock = Lock::take(paths)?;
     let mut made = Vec::new();
     let mut a_machine = false;
-    let signed = change_locked(paths, |network| {
+    let signed = changed(paths, |network| {
         for one in who {
             let found: Vec<(EndpointId, String, bool)> =
                 network.find(one).iter().map(|m| (m.id, m.name.to_string(), m.holds_key())).collect();
@@ -229,25 +269,100 @@ pub fn manage(paths: &Paths, me: EndpointId, who: &[&str]) -> anyhow::Result<Vec
     })?;
     if a_machine {
         new_key_locked(paths, signed)?;
+    } else {
+        save(paths, &signed)?;
     }
     Ok(made)
 }
 
-/// Moves the network to a new key after `signed`: one more step in
-/// `rotations.json`, the new secret and the new document saved. The caller
+/// Saves `signed` under a new network key, as one more key change. The caller
 /// holds the lock.
 fn new_key_locked(paths: &Paths, signed: Signed) -> anyhow::Result<()> {
     let key = SecretKey::generate();
+    let mut chain = load_rotations(paths)?;
+    chain.truncate(chain.iter().rposition(|r| r.new.network.key == signed.network.key).map_or(0, |last| last + 1));
     let mut network = signed.network.clone();
     network.key = key.public();
-    let rotation = Rotation { old: signed, new: network.sign(&key)? };
-    let mut chain = load_rotations(paths)?;
-    chain.push(rotation.clone());
+    chain.push(Rotation { old: signed, new: network.sign(&key)? });
+    move_to(paths, &chain, &key)
+}
+
+/// Moves this machine to the last key of `chain`, whose secret is `key`. Three
+/// files change; the write of `rotations.json` decides. etd stopped before
+/// it: nothing changed. After it: `settle` does the rest at the next lock.
+fn move_to(paths: &Paths, chain: &[Rotation], key: &SecretKey) -> anyhow::Result<()> {
+    private::write(&paths.network_key_next(), &key.to_bytes())?;
     config::write_json(&paths.rotations(), &chain)?;
-    save_key(paths, &key)?;
-    save(paths, &rotation.new)?;
-    info!("network key changed: {} → {}", short(&rotation.old.network.key), short(&rotation.new.network.key));
+    settle(paths)
+}
+
+/// Finishes a key change that was cut off (`move_to`), if there is one. The
+/// caller holds the lock.
+fn settle(paths: &Paths) -> anyhow::Result<()> {
+    let Some(local) = load(paths)? else { return Ok(()) };
+    let next = config::load_key(&paths.network_key_next())?;
+    let is_next = next.is_some();
+    // Before etd 0.0.45 the new key went straight to its own file.
+    let key = match next {
+        Some(next) => Some(next),
+        None => load_key(paths)?,
+    };
+    if let Some(key) = key.filter(|key| key.public() != local.network.key) {
+        match load_rotations(paths)?.last() {
+            Some(last) if last.new.network.key == key.public() => {
+                let network = moved(&local.network, &last.new.network);
+                save_key(paths, &key)?;
+                save(paths, &network.sign(&key)?)?;
+                info!("network key changed: {} → {}", short(&local.network.key), short(&key.public()));
+            }
+            _ if is_next => warn!("a network key change was cut off before it took place: nothing changed"),
+            _ => {}
+        }
+    }
+    if is_next {
+        fs::remove_file(paths.network_key_next())?;
+    }
     Ok(())
+}
+
+/// The document `new` under a new key, with the changes made here (`local`)
+/// under the old one meanwhile. Except those about a removed or managed
+/// member, and those by an author that holds no key in the new document. A
+/// machine about to be revoked or made managed may have added a helper, or
+/// itself again with a high counter; a helper may have written its own record,
+/// so an author the new document does not know counts as one without the key
+/// (a real one joins again).
+fn moved(local: &Network, new: &Network) -> Network {
+    let settled = |id: &EndpointId| new.records.get(id).is_some_and(|r| matches!(r.state, State::Removed | State::Managed { .. }));
+    let trusted = |id: &EndpointId| new.member(id).is_some_and(|m| m.holds_key());
+    let (mine, dropped): (Vec<_>, Vec<_>) = local
+        .records
+        .iter()
+        .filter(|(id, r)| new.records.get(*id).is_none_or(|theirs| r.stamp > theirs.stamp))
+        .map(|(id, r)| (*id, r.clone()))
+        .partition(|(id, r)| !settled(id) && trusted(&r.stamp.author));
+    for (id, r) in &dropped {
+        warn!("key change: not kept: the record of {} by {} under the old key", id.fmt_short(), r.stamp.author.fmt_short());
+    }
+    let mut network = new.clone();
+    network.records.extend(mine);
+    part_names(&mut network);
+    network
+}
+
+/// The key changes `ours`, and `incoming` (checked) after them. `incoming`
+/// can start later than ours do: what is before stays, for a machine that
+/// was off all the time.
+fn joined(mut ours: Vec<Rotation>, incoming: &[Rotation]) -> Vec<Rotation> {
+    let from = incoming[0].old.network.key;
+    let before = match ours.iter().position(|r| r.old.network.key == from) {
+        Some(at) => at,
+        None if ours.last().is_some_and(|r| r.new.network.key == from) => ours.len(),
+        None => 0,
+    };
+    ours.truncate(before);
+    ours.extend_from_slice(incoming);
+    ours
 }
 
 /// The network's key changes, oldest first (empty if it never changed).
@@ -255,9 +370,10 @@ pub fn load_rotations(paths: &Paths) -> anyhow::Result<Vec<Rotation>> {
     Ok(config::read_json(&paths.rotations())?.unwrap_or_default())
 }
 
-/// Key changes from another machine (`NetworkRotate`): `chain` is every key
-/// change of the network, `key` the secret half of the last new key. This
-/// machine moves from its key to the last one. True if its copy changed.
+/// Key changes from another machine (`NetworkRotate`): `chain` is the key
+/// changes this machine lacks (from an older etd: all of the network), `key`
+/// the secret half of the last new key. This machine moves from its key to
+/// the last one. True if its copy changed.
 ///
 /// Refused: a chain that does not pass through this machine's key (two
 /// machines changed keys at once: a fork, fixed by hand), and a chain that
@@ -265,13 +381,7 @@ pub fn load_rotations(paths: &Paths) -> anyhow::Result<Vec<Rotation>> {
 /// without the key). A chain that ends at a key this machine already left
 /// changes nothing (the sender is behind; it gets this machine's chain).
 pub fn apply_rotation(paths: &Paths, me: EndpointId, chain: &[Rotation], key: &[u8; 32]) -> anyhow::Result<bool> {
-    let last = chain.last().context("an empty key change")?;
-    for (i, step) in chain.iter().enumerate() {
-        step.verify()?;
-        if i > 0 && chain[i - 1].new.network.key != step.old.network.key {
-            bail!("the key changes do not follow each other");
-        }
-    }
+    let last = verify_chain(chain)?;
     let key = SecretKey::from_bytes(key);
     if key.public() != last.new.network.key {
         bail!("the new network key does not match the new document");
@@ -301,34 +411,10 @@ pub fn apply_rotation(paths: &Paths, me: EndpointId, chain: &[Rotation], key: &[
     if managed(&local.network) {
         bail!("this machine is managed: it takes no network key");
     }
-    let mut network = last.new.network.clone();
-    if network.member(&me).is_none() {
+    if last.new.network.member(&me).is_none() {
         bail!("this machine is removed from the network");
     }
-    // Keep changes made here under the old key meanwhile, except those about
-    // a removed or managed member, and those by an author that holds no key in
-    // the new document. A machine about to be revoked or made managed may have
-    // added a helper, or itself again with a high counter; a helper may have
-    // written its own record, so an author the new document does not know
-    // counts as one without the key (a real one joins again).
-    let settled = |id: &EndpointId| network.records.get(id).is_some_and(|r| matches!(r.state, State::Removed | State::Managed { .. }));
-    let trusted = |id: &EndpointId| network.member(id).is_some_and(|m| m.holds_key());
-    let (mine, dropped): (Vec<_>, Vec<_>) = local
-        .network
-        .records
-        .iter()
-        .filter(|(id, r)| network.records.get(*id).is_none_or(|theirs| r.stamp > theirs.stamp))
-        .map(|(id, r)| (*id, r.clone()))
-        .partition(|(id, r)| !settled(id) && trusted(&r.stamp.author));
-    for (id, r) in &dropped {
-        warn!("key change: not kept: the record of {} by {} under the old key", id.fmt_short(), r.stamp.author.fmt_short());
-    }
-    network.records.extend(mine);
-    let signed = network.sign(&key)?;
-    config::write_json(&paths.rotations(), &chain)?;
-    save_key(paths, &key)?;
-    save(paths, &signed)?;
-    info!("network key changed: {} → {}", short(&current), short(&last.new.network.key));
+    move_to(paths, &joined(load_rotations(paths)?, chain), &key)?;
     Ok(true)
 }
 
@@ -338,13 +424,7 @@ pub fn apply_rotation(paths: &Paths, me: EndpointId, chain: &[Rotation], key: &[
 /// deletes any network key it still has from before it was made managed.
 /// True if its copy changed.
 pub fn apply_moved(paths: &Paths, me: EndpointId, chain: &[Rotation]) -> anyhow::Result<bool> {
-    let last = chain.last().context("an empty key change")?;
-    for (i, step) in chain.iter().enumerate() {
-        step.verify()?;
-        if i > 0 && chain[i - 1].new.network.key != step.old.network.key {
-            bail!("the key changes do not follow each other");
-        }
-    }
+    let last = verify_chain(chain)?;
     let _lock = Lock::take(paths)?;
     let local = load(paths)?.context("no network")?;
     let current = local.network.key;
@@ -369,7 +449,7 @@ pub fn apply_moved(paths: &Paths, me: EndpointId, chain: &[Rotation]) -> anyhow:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).context("deleting the old network key"),
     }
-    config::write_json(&paths.rotations(), &chain)?;
+    config::write_json(&paths.rotations(), &joined(load_rotations(paths)?, chain))?;
     save(paths, &last.new)?;
     info!("network key changed: {} → {} (managed: no key here)", short(&current), short(&last.new.network.key));
     Ok(true)
@@ -392,7 +472,10 @@ fn apply_locked(paths: &Paths, incoming: &Signed) -> anyhow::Result<bool> {
     // A merge makes a document nobody signed yet: sign it with our copy of
     // the network key. A machine without it keeps the newer of the two.
     let signed = match load_key(paths)? {
-        Some(key) => network.sign(&key)?,
+        Some(key) => {
+            part_names(&mut network);
+            network.sign(&key)?
+        }
         None if incoming.network.counter() > signed.network.counter() => incoming.clone(),
         None => return Ok(false),
     };
@@ -440,35 +523,117 @@ pub async fn join(endpoint: &Endpoint, paths: &Paths, url: &str, name: &str) -> 
     Ok(signed)
 }
 
-/// Sends `signed` to every other machine of the network. Errors are logged:
-/// a machine that is down gets it on its next contact.
-/// True if every machine got it.
-pub async fn push(endpoint: &Endpoint, paths: &Paths, signed: &Signed) -> bool {
-    let me = endpoint.id();
-    // It holds no key, so it has no changes of its own to send, and the
-    // owner's machines refuse its requests.
-    if signed.network.member(&me).is_some_and(|m| m.managed) {
-        return true;
+/// After a machine did not take the document: the first wait, then twice as
+/// long each time, up to `RETRY_MAX`.
+const RETRY_FIRST: Duration = Duration::from_secs(10);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+/// The longest one send may take, with the dial.
+const SEND_LIMIT: Duration = Duration::from_secs(60);
+
+/// What each other machine has of the network. Each is sent to by itself: one
+/// that is off brings the others nothing.
+#[derive(Debug, Default)]
+pub struct Peers(Mutex<HashMap<EndpointId, Peer>>);
+
+#[derive(Debug, Default)]
+struct Peer {
+    /// The signature of the document it took last.
+    has: Option<Signature>,
+    /// The signature of the document sent last, taken or not. A newer one
+    /// does not wait for `next`.
+    tried: Option<Signature>,
+    sending: bool,
+    /// After a failed send: not before, and how long that wait was.
+    next: Option<Instant>,
+    wait: Duration,
+    /// It was reached and said no (a key fork, say).
+    refused: bool,
+}
+
+impl Peers {
+    /// The machines that lack `signed`, to send it to now. Each counts as
+    /// being sent to until `done`.
+    fn due(&self, me: EndpointId, signed: &Signed, now: Instant) -> Vec<EndpointId> {
+        let mut peers = self.0.lock().unwrap();
+        // A managed machine holds no key, so it has no changes of its own to
+        // send, and the owner's machines refuse its requests.
+        let managed = signed.network.member(&me).is_none_or(|m| m.managed);
+        let machines: Vec<EndpointId> = signed.network.machines().map(|m| m.id).filter(|id| *id != me && !managed).collect();
+        peers.retain(|id, _| machines.contains(id));
+        machines
+            .into_iter()
+            .filter(|id| {
+                let peer = peers.entry(*id).or_default();
+                let new = peer.tried.as_ref() != Some(&signed.signature);
+                let due =
+                    !peer.sending && peer.has.as_ref() != Some(&signed.signature) && (new || peer.next.is_none_or(|next| now >= next));
+                peer.sending |= due;
+                due
+            })
+            .collect()
     }
-    let mut tasks = tokio::task::JoinSet::new();
-    for id in signed.network.machines().map(|m| m.id).filter(|id| *id != me) {
-        let endpoint = endpoint.clone();
-        let signed = signed.clone();
-        let paths = paths.clone();
-        tasks.spawn(async move {
-            match push_one(&endpoint, &paths, id, signed).await {
-                Ok(()) => {
-                    debug!("network sent to {}", id.fmt_short());
-                    true
-                }
-                Err(e) => {
-                    warn!("network not sent to {}: {e:#}", id.fmt_short());
-                    false
-                }
+
+    /// The send of `signed` to `id` ended.
+    fn done(&self, id: EndpointId, signed: &Signed, sent: &anyhow::Result<()>, now: Instant) {
+        let mut peers = self.0.lock().unwrap();
+        let Some(peer) = peers.get_mut(&id) else { return };
+        peer.sending = false;
+        let again = peer.tried.replace(signed.signature).as_ref() == Some(&signed.signature);
+        match sent {
+            Ok(()) => (peer.has, peer.next, peer.refused) = (Some(signed.signature), None, false),
+            Err(e) => {
+                peer.wait = if again && !peer.wait.is_zero() { (peer.wait * 2).min(RETRY_MAX) } else { RETRY_FIRST };
+                peer.next = Some(now + peer.wait);
+                peer.refused = e.is::<Refused>();
             }
+        }
+    }
+
+    /// Machine `id` asks for the document: it is on, and may have missed a
+    /// key change, which comes only with a send. So the next look sends to it,
+    /// unless it said no before: then the wait stays, or two machines with a
+    /// key fork would ask each other all the time. A managed machine gets it
+    /// only if it lacks something: it must not make this machine work.
+    pub fn asked(&self, id: EndpointId, managed: bool) {
+        let mut peers = self.0.lock().unwrap();
+        let Some(peer) = peers.get_mut(&id) else { return };
+        if !managed {
+            peer.has = None;
+        }
+        if !peer.refused {
+            peer.next = None;
+        }
+    }
+}
+
+/// The other machine answered, and did not take it.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Sends `signed` to every other machine that lacks it, in the background.
+/// Errors are logged: a machine that is off gets it later.
+pub fn send_due(endpoint: &Endpoint, paths: &Paths, connections: &Arc<Connections>, peers: &Arc<Peers>, signed: &Signed) {
+    for id in peers.due(endpoint.id(), signed, Instant::now()) {
+        let (endpoint, paths, connections, peers, signed) =
+            (endpoint.clone(), paths.clone(), connections.clone(), peers.clone(), signed.clone());
+        tokio::spawn(async move {
+            let sending = async { send_one(&connections.to(&endpoint, id).await?, &paths, id, &signed).await };
+            let sent = tokio::time::timeout(SEND_LIMIT, sending).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+            match &sent {
+                Ok(()) => debug!("network sent to {}", id.fmt_short()),
+                Err(e) => warn!("network not sent to {}: {e:#}", id.fmt_short()),
+            }
+            peers.done(id, &signed, &sent, Instant::now());
         });
     }
-    tasks.join_all().await.into_iter().all(|sent| sent)
 }
 
 /// Where to dial member `id`: its relays from this machine's document (none
@@ -480,31 +645,39 @@ pub fn addr_of(paths: &Paths, id: EndpointId) -> EndpointAddr {
     }
 }
 
-/// Sends this machine's document (and the last key change) to one machine.
-pub async fn push_to(endpoint: &Endpoint, paths: &Paths, id: EndpointId) -> anyhow::Result<()> {
-    let signed = load(paths)?.context("no network")?;
-    push_one(endpoint, paths, id, signed).await
+/// Sends the document to one machine; first the key changes that it lacks, if
+/// it has an older key.
+async fn send_one(conn: &Connection, paths: &Paths, id: EndpointId, signed: &Signed) -> anyhow::Result<()> {
+    let update = || Request::NetworkUpdate { network: signed.clone() };
+    let refused = match call(conn, update()).await {
+        Err(e) if e.is::<Refused>() => e,
+        sent => return sent,
+    };
+    let theirs = match ask(conn, Request::Network).await? {
+        Response::NetworkDoc(theirs) => theirs.network.key,
+        other => bail!(Refused(format!("{other:?}"))),
+    };
+    if theirs == signed.network.key {
+        return Err(refused);
+    }
+    let chain = lacking(&load_rotations(paths)?, &theirs, &signed.network.key).with_context(|| {
+        Refused(format!("it has the network key {}, which is none before {}", short(&theirs), short(&signed.network.key)))
+    })?;
+    if load(paths)?.and_then(|s| s.network.member(&id).map(|m| m.managed)).unwrap_or(false) {
+        // Managed: the key changes, never the key.
+        call(conn, Request::NetworkMoved { chain }).await?;
+    } else {
+        let key = key_for(paths, id)?.with_context(|| format!("{} is not a machine of the network now", id.fmt_short()))?;
+        call(conn, Request::NetworkRotate { chain, key }).await?;
+    }
+    call(conn, update()).await
 }
 
-async fn push_one(endpoint: &Endpoint, paths: &Paths, id: EndpointId, signed: Signed) -> anyhow::Result<()> {
-    let conn = tokio::time::timeout(std::time::Duration::from_secs(15), endpoint.connect(signed.network.addr(id), ALPN))
-        .await
-        .context("timed out")??;
-    // A machine that has not moved to the current key gets the key changes
-    // first; for one that has, they change nothing.
-    let chain = load_rotations(paths)?;
-    if chain.last().is_some_and(|r| r.new.network.key == signed.network.key) {
-        if load(paths)?.and_then(|s| s.network.member(&id).map(|m| m.managed)).unwrap_or(false) {
-            // Managed: the key changes, never the key.
-            call(&conn, Request::NetworkMoved { chain }).await?;
-        } else {
-            let key = key_for(paths, id)?.with_context(|| format!("{} is not a machine of the network now", id.fmt_short()))?;
-            call(&conn, Request::NetworkRotate { chain, key }).await?;
-        }
-    }
-    call(&conn, Request::NetworkUpdate { network: signed }).await?;
-    conn.close(0u32.into(), b"sent");
-    Ok(())
+/// The key changes from key `from` to key `to`. None: `from` is not before it.
+fn lacking(chain: &[Rotation], from: &PublicKey, to: &PublicKey) -> Option<Vec<Rotation>> {
+    let first = chain.iter().position(|r| r.old.network.key == *from)?;
+    let last = chain.iter().rposition(|r| r.new.network.key == *to)?;
+    chain.get(first..=last).map(<[Rotation]>::to_vec).filter(|chain| !chain.is_empty())
 }
 
 /// The network key's secret, for machine `id`: only if `id` is a machine of
@@ -519,45 +692,42 @@ fn key_for(paths: &Paths, id: EndpointId) -> anyhow::Result<Option<[u8; 32]>> {
     Ok((machine && key.public() == current.network.key).then(|| key.to_bytes()))
 }
 
-async fn call(conn: &iroh::endpoint::Connection, request: Request) -> anyhow::Result<()> {
+async fn ask(conn: &Connection, request: Request) -> anyhow::Result<Response> {
     let (mut send, mut recv) = conn.open_bi().await?;
     write_frame(&mut send, &request).await?;
     send.finish()?;
-    match read_frame::<Response>(&mut recv).await? {
-        Some(Response::Pong) => Ok(()),
-        Some(other) => bail!("{other:?}"),
-        None => bail!("no answer"),
+    read_frame::<Response>(&mut recv).await?.context("no answer")
+}
+
+async fn call(conn: &Connection, request: Request) -> anyhow::Result<()> {
+    match ask(conn, request).await? {
+        Response::Pong => Ok(()),
+        Response::Error(e) => bail!(Refused(e)),
+        other => bail!(Refused(format!("{other:?}"))),
     }
 }
 
 /// Asks every other machine for its document and applies it (at start, so a
 /// machine that was offline catches up at once, not when one sends to it).
-pub async fn pull(endpoint: &Endpoint, paths: &Paths) {
+pub async fn pull(endpoint: &Endpoint, paths: &Paths, connections: &Arc<Connections>) {
     let me = endpoint.id();
     let Ok(Some(signed)) = load(paths) else {
         return;
     };
     let mut tasks = tokio::task::JoinSet::new();
-    for addr in signed.network.machines().filter(|m| m.id != me).map(|m| m.addr()) {
-        let (endpoint, paths, id) = (endpoint.clone(), paths.clone(), addr.id);
+    for id in signed.network.machines().map(|m| m.id).filter(|id| *id != me) {
+        let (endpoint, paths, connections) = (endpoint.clone(), paths.clone(), connections.clone());
         tasks.spawn(async move {
             let pulled = async {
-                let conn =
-                    tokio::time::timeout(std::time::Duration::from_secs(15), endpoint.connect(addr, ALPN)).await.context("timed out")??;
-                let (mut send, mut recv) = conn.open_bi().await?;
-                write_frame(&mut send, &Request::Network).await?;
-                send.finish()?;
-                let reply = read_frame::<Response>(&mut recv).await?;
-                conn.close(0u32.into(), b"pulled");
-                match reply {
+                let conn = connections.to(&endpoint, id).await?;
+                match tokio::time::timeout(SEND_LIMIT, ask(&conn, Request::Network)).await.context("timed out")?? {
                     // Another key: that machine sends the key change itself
                     // (it answers a machine's `Network` with a push).
-                    Some(Response::NetworkDoc(doc)) => apply(&paths, &doc).or_else(|e| {
+                    Response::NetworkDoc(doc) => apply(&paths, &doc).or_else(|e| {
                         debug!("document of {} not applied: {e:#}", id.fmt_short());
                         Ok(false)
                     }),
-                    Some(other) => bail!("{other:?}"),
-                    None => bail!("no answer"),
+                    other => bail!("{other:?}"),
                 }
             };
             match pulled.await {
@@ -749,5 +919,145 @@ mod tests {
         assert!(apply_moved(&b, mb, &chain).unwrap());
         assert!(apply_rotation(&b, mb, &chain, &key).is_err(), "nor after it moved");
         assert!(load_key(&b).unwrap().is_none());
+    }
+    /// Machine `a` revokes a machine: the network has one more key.
+    fn new_key(a: &Paths, me: EndpointId) -> [u8; 32] {
+        admit(a, me, SecretKey::generate().public(), "spare", Kind::Machine).unwrap();
+        revoke(a, me, "spare").unwrap();
+        load_key(a).unwrap().unwrap().to_bytes()
+    }
+
+    /// A machine that gets only the key changes it lacks keeps those from
+    /// before, for a machine that was off all the time.
+    #[test]
+    fn later_key_changes_go_after_the_earlier_ones() {
+        let ([(_da, a), (_db, b), (_dd, d)], [ma, mb, md]) = three();
+        manage(&a, ma, &["gmktec"]).unwrap();
+        let first = load_key(&a).unwrap().unwrap().to_bytes();
+        assert!(apply_rotation(&b, mb, &load_rotations(&a).unwrap(), &first).unwrap());
+        new_key(&a, ma);
+        let last = new_key(&a, ma);
+        let chain = load_rotations(&a).unwrap();
+        assert_eq!(chain.len(), 3);
+        assert!(apply_rotation(&b, mb, &chain[1..], &last).unwrap());
+        assert_eq!(load_rotations(&b).unwrap(), chain);
+        // So with a managed machine, also when what comes overlaps.
+        assert!(apply_moved(&d, md, &chain[..2]).unwrap());
+        assert!(apply_moved(&d, md, &chain[1..]).unwrap());
+        assert_eq!(load_rotations(&d).unwrap(), chain);
+        assert_eq!(load(&d).unwrap().unwrap(), load(&a).unwrap().unwrap());
+    }
+
+    /// etd stopped after it wrote the new key, before the new document.
+    #[test]
+    fn a_key_change_that_was_cut_off_is_finished() {
+        let ([(_da, a), ..], [ma, ..]) = three();
+        admit(&a, ma, SecretKey::generate().public(), "spare", Kind::Machine).unwrap();
+        let before = fs::read(a.network()).unwrap();
+        revoke(&a, ma, "spare").unwrap();
+        let after = load(&a).unwrap().unwrap();
+        fs::write(a.network(), before).unwrap();
+        let phone = SecretKey::generate().public();
+        let signed = admit(&a, ma, phone, "iPhone", Kind::Device).unwrap();
+        assert_eq!(signed.network.key, after.network.key);
+        assert!(signed.network.find("spare").is_empty());
+        assert_eq!(
+            key_for(&a, load(&a).unwrap().unwrap().network.find("gmktec")[0].id).unwrap().map(|k| SecretKey::from_bytes(&k).public()),
+            Some(after.network.key)
+        );
+    }
+
+    #[test]
+    fn a_managed_machine_leaves_its_relays_to_the_others() {
+        let ([(_da, a), (_db, b), _], [ma, mb, _]) = three();
+        manage(&a, ma, &["dads-mac"]).unwrap();
+        assert!(apply_moved(&b, mb, &load_rotations(&a).unwrap()).unwrap());
+        assert!(!set_own_relays(&b, mb, &["https://relay.example".parse().unwrap()]).unwrap());
+    }
+
+    /// Two machines admit a machine each at the same time, under one name.
+    #[test]
+    fn machines_that_got_one_name_at_once_end_with_two() {
+        let ([(_da, a), (_db, b), (_dd, d)], [ma, mb, _]) = three();
+        let (x, y) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let from_a = admit(&a, ma, x, "mini", Kind::Machine).unwrap();
+        let from_b = admit(&b, mb, y, "mini", Kind::Machine).unwrap();
+        assert!(apply(&a, &from_b).unwrap() && apply(&b, &from_a).unwrap());
+        assert!(apply(&d, &from_a).unwrap() && apply(&d, &from_b).unwrap());
+        let docs = [&a, &b, &d].map(|p| load(p).unwrap().unwrap().network);
+        assert!(docs[0] == docs[1] && docs[0] == docs[2], "each finds the same names");
+        let mut names = [x, y].map(|id| docs[0].member(&id).unwrap().name.to_string());
+        names.sort();
+        assert_eq!(names, ["mini", "mini-2"]);
+        assert!(!apply(&a, &load(&b).unwrap().unwrap()).unwrap(), "and it stays so");
+    }
+    /// etd stopped before `rotations.json` was written: the revoke did not
+    /// take place, and can be run again.
+    #[test]
+    fn a_key_change_that_did_not_take_place_leaves_nothing() {
+        let ([(_da, a), ..], [ma, ..]) = three();
+        let before = load(&a).unwrap().unwrap();
+        private::write(&a.network_key_next(), &SecretKey::generate().to_bytes()).unwrap();
+        set_own_relays(&a, ma, &[]).unwrap();
+        assert!(!a.network_key_next().exists());
+        assert_eq!(load(&a).unwrap().unwrap(), before);
+        assert_eq!(load_key(&a).unwrap().unwrap().public(), before.network.key);
+        assert_eq!(revoke(&a, ma, "gmktec").unwrap().len(), 1);
+        assert_ne!(load(&a).unwrap().unwrap().network.key, before.network.key);
+    }
+
+    #[test]
+    fn only_the_key_changes_that_a_machine_lacks() {
+        let ([(_da, a), ..], [ma, ..]) = three();
+        let mut keys = vec![load(&a).unwrap().unwrap().network.key];
+        for _ in 0..3 {
+            keys.push(SecretKey::from_bytes(&new_key(&a, ma)).public());
+        }
+        let chain = load_rotations(&a).unwrap();
+        assert_eq!(lacking(&chain, &keys[0], &keys[3]).unwrap(), chain);
+        assert_eq!(lacking(&chain, &keys[2], &keys[3]).unwrap(), chain[2..]);
+        assert_eq!(lacking(&chain, &keys[0], &keys[2]).unwrap(), chain[..2]);
+        assert_eq!(lacking(&chain, &keys[3], &keys[3]), None);
+        assert_eq!(lacking(&chain, &keys[3], &keys[1]), None, "it is ahead");
+        assert_eq!(lacking(&chain, &SecretKey::generate().public(), &keys[3]), None);
+    }
+
+    #[test]
+    fn each_machine_has_its_own_wait() {
+        let ([(_da, a), ..], [ma, mb, md]) = three();
+        let (peers, now) = (Peers::default(), Instant::now());
+        let at = |secs: u64| now + Duration::from_secs(secs);
+        let doc = load(&a).unwrap().unwrap();
+        let mut both = vec![mb, md];
+        both.sort();
+        assert_eq!(peers.due(ma, &doc, now), both);
+        assert!(peers.due(ma, &doc, now).is_empty(), "being sent");
+        let off = || Err(anyhow::anyhow!("off"));
+        peers.done(mb, &doc, &Ok(()), now);
+        peers.done(md, &doc, &off(), now);
+        assert!(peers.due(ma, &doc, at(9)).is_empty());
+        assert_eq!(peers.due(ma, &doc, at(10)), [md]);
+        peers.done(md, &doc, &off(), at(10));
+        assert!(peers.due(ma, &doc, at(29)).is_empty(), "20 s now");
+        // It is on again, and asks.
+        peers.asked(md, false);
+        assert_eq!(peers.due(ma, &doc, at(12)), [md]);
+        // It says no: its asking does not end the wait.
+        peers.done(md, &doc, &Err(Refused("a fork".into()).into()), at(12));
+        peers.asked(md, false);
+        assert!(peers.due(ma, &doc, at(13)).is_empty());
+        // One that has the document gets it again only if it holds the key.
+        peers.asked(mb, true);
+        assert!(peers.due(ma, &doc, at(13)).is_empty());
+        peers.asked(mb, false);
+        assert_eq!(peers.due(ma, &doc, at(13)), [mb]);
+        // A new document goes to both at once, but not to one being sent to.
+        // The late end of the older send does not count for the new one.
+        let doc2 = admit(&a, ma, SecretKey::generate().public(), "iPhone", Kind::Device).unwrap();
+        assert_eq!(peers.due(ma, &doc2, at(14)), [md]);
+        peers.done(md, &doc2, &Ok(()), at(14));
+        peers.done(mb, &doc, &off(), at(15));
+        assert_eq!(peers.due(ma, &doc2, at(15)), [mb]);
+        assert!(Peers::default().due(SecretKey::generate().public(), &doc2, now).is_empty(), "not a member");
     }
 }

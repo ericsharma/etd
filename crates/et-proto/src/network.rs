@@ -110,12 +110,31 @@ impl Rotation {
         if same != self.old.network || self.new.network.key == self.old.network.key {
             bail!("a key change must keep the document and change the key");
         }
-        Ok(())
+        in_range(&self.new.network)
     }
+}
+
+/// Checks key changes, oldest first: each one, and that each goes on from the
+/// one before. The last one.
+pub fn verify_chain(chain: &[Rotation]) -> anyhow::Result<&Rotation> {
+    for step in chain {
+        step.verify()?;
+    }
+    if chain.windows(2).any(|pair| pair[0].new.network.key != pair[1].old.network.key) {
+        bail!("the key changes do not follow each other");
+    }
+    chain.last().context("an empty key change")
 }
 
 /// Counters above this are refused: `set` must always find a higher one.
 const MAX_COUNTER: u64 = u64::MAX / 2;
+
+fn in_range(network: &Network) -> anyhow::Result<()> {
+    if network.counter() > MAX_COUNTER {
+        bail!("a document with a counter out of range");
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member<'a> {
@@ -220,6 +239,16 @@ impl Network {
         Ok(true)
     }
 
+    /// Gives member `id` another name (a new record, by `author`).
+    pub fn rename(&mut self, id: EndpointId, new_name: String, author: EndpointId) {
+        let Some(mut state) = self.records.get(&id).map(|r| r.state.clone()) else { return };
+        match &mut state {
+            State::Member { name, .. } | State::MemberAt { name, .. } | State::Managed { name, .. } => *name = new_name,
+            State::Removed => return,
+        }
+        self.set(id, state, author);
+    }
+
     /// Whether member `from` may make requests of member `to`: a managed
     /// member reaches only managed members, any other member reaches all.
     /// False for an id that is not a member.
@@ -266,9 +295,7 @@ impl Network {
         if other.key != self.key {
             bail!("a document of another network");
         }
-        if other.counter() > MAX_COUNTER {
-            bail!("a document with a counter out of range");
-        }
+        in_range(other)?;
         let mut changed = false;
         for (id, theirs) in &other.records {
             let newer = self.records.get(id).is_none_or(|ours| theirs.stamp > ours.stamp);
@@ -469,5 +496,20 @@ mod tests {
         assert!(matches!(doc.records[&a].state, State::Member { .. }));
         let signed = doc.sign(&net).unwrap();
         signed.verify().unwrap();
+    }
+    #[test]
+    fn a_key_change_with_a_counter_out_of_range_is_refused() {
+        let ((k1, a), (k2, _), (_, b)) = (id(1), id(2), id(3));
+        let change = |counter: u64| {
+            let mut old = Network::new(&k1, "net", a, "trigkey");
+            old.records.insert(b, Record { state: State::Removed, stamp: Stamp { counter, author: a } });
+            let mut new = old.clone();
+            new.key = k2.public();
+            Rotation { old: old.sign(&k1).unwrap(), new: new.sign(&k2).unwrap() }
+        };
+        assert!(change(MAX_COUNTER).verify().is_ok());
+        // `set` would find no higher one.
+        assert!(change(MAX_COUNTER + 1).verify().is_err());
+        assert!(change(u64::MAX).verify().is_err());
     }
 }
