@@ -62,6 +62,11 @@ impl Board {
         }
     }
 
+    /// A wake waits for the machine of `agent`.
+    pub(crate) fn wake_waits(&self, agent: &str) -> bool {
+        self.wakes.iter().any(|w| w.agent() == agent)
+    }
+
     /// Something waits for `machine`.
     pub fn waits_for(&self, machine: &str) -> bool {
         self.wakes.iter().any(|w| w.machine == machine)
@@ -89,6 +94,14 @@ impl Board {
             let agent = wake.agent();
             let at_prompt = self.agents.get(&agent).is_some_and(|a| WAKEABLE.contains(&a.state.as_str()));
             if at_prompt && self.unread(&agent) {
+                // It has `START_GRACE` to report from now, not from the
+                // revision that this wake is about (Board #254).
+                for task in self.tasks.iter_mut().filter(|t| t.budget.is_some()) {
+                    match &mut task.status {
+                        Status::Doing { by, since } if by.to_string() == agent => *since = now,
+                        _ => {}
+                    }
+                }
                 out.push(Waited { action: Action::Wake { machine: wake.machine, session: wake.session }, since: wake.since });
             }
         }

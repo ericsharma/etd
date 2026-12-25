@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::abilities::Abilities;
-use crate::board::{session_ok, Action, Board, Note, Status, Task, Who, GONE};
+use crate::board::{session_ok, Action, Board, Note, Status, Task, Who, AGENT_FRESH, GONE, WAKEABLE};
 
 /// Error string sent by a machine that has no Claude login (it still sends its
 /// abilities and repositories, and takes no Autopilot tasks; Board #118).
@@ -33,8 +33,8 @@ pub const LOSE_IT_SECS: u64 = 90 * 60;
 pub const LOSE_IT_LEFT: f64 = 40.0;
 /// A capacity report older than this says nothing: that machine starts nothing.
 pub const REPORT_FRESH: u64 = 20 * 60;
-/// An Autopilot session that no hook reported this long after its start
-/// did not start.
+/// An Autopilot session that no hook reported this long after its start, or
+/// after it was woken for a revision, did not start.
 pub const START_GRACE: u64 = 10 * 60;
 /// A standing approval's `per_day` counts starts in this window.
 const DAY: u64 = 24 * 3600;
@@ -504,7 +504,8 @@ impl Board {
     }
 
     /// Started agents that never reported (in `START_GRACE`), and running
-    /// Autopilot tasks whose session ended without delivering: blocked, so
+    /// Autopilot tasks whose session ended without delivering, or was not
+    /// seen for a day (no `SessionEnd` comes after a power loss): blocked, so
     /// the slot frees and the owner sees it. A start that never reported is
     /// also ended (`Action::End`): a session stuck at a prompt must not wake
     /// up later beside the task's next agent.
@@ -524,14 +525,27 @@ impl Board {
                     }
                     "the session did not start (no hook reported it in 10 min); etd ended it"
                 }
-                Status::Doing { by, since } if t.budget.is_some() => match self.agents.get(&by.to_string()) {
-                    Some(a) if a.state == GONE && a.seen >= *since => {
-                        "the Autopilot session ended without delivering (its transcript has the work)"
+                Status::Doing { by: Who::Agent(name), since } if t.budget.is_some() => {
+                    let graced = now.saturating_sub(*since) >= START_GRACE;
+                    match self.agents.get(name) {
+                        Some(a) if a.state == GONE && a.seen >= *since => {
+                            "the Autopilot session ended without delivering (its transcript has the work)"
+                        }
+                        // As a claim lapses (`Board::change`).
+                        Some(a) if now.saturating_sub(a.seen.max(*since)) >= AGENT_FRESH => {
+                            "the Autopilot session was not seen for a day: it died, or its machine is off (its transcript has the work)"
+                        }
+                        Some(a) if a.seen >= *since => continue,
+                        // Revised since it was last seen (Board #254). At
+                        // work, it reads that at its next stop; one on a
+                        // machine that is off is woken when that is back.
+                        Some(a) if a.state != GONE && !a.state.is_empty() && !WAKEABLE.contains(&a.state.as_str()) => continue,
+                        Some(_) if self.wake_waits(name) => continue,
+                        Some(_) if graced => "the Autopilot session was not woken for the revision (no hook reported it in 10 min)",
+                        None if graced => "the Autopilot session did not start (no hook reported it in 10 min)",
+                        _ => continue,
                     }
-                    Some(a) if a.seen >= *since => continue,
-                    _ if now.saturating_sub(*since) >= START_GRACE => "the Autopilot session did not start (no hook reported it in 10 min)",
-                    _ => continue,
-                },
+                }
                 _ => continue,
             };
             stuck.push((t.id, why));
@@ -1191,6 +1205,83 @@ mod tests {
         let (actions, _) = board.dispatch(NOW + START_GRACE);
         assert!(matches!(&board.tasks[1].status, Status::Blocked { why } if why.contains("did not start")));
         assert_eq!(actions, vec![Action::End { machine: "trigkey".into(), session: format!("task-{b}") }], "it must not wake up later");
+    }
+
+    /// Board #254: a revision reaches an agent at work at its next stop, and
+    /// one on a machine that sleeps when that is back: neither is a start
+    /// that failed.
+    #[test]
+    fn revise_on_working_or_queued_wake_agent_not_blocked_after_start_grace() {
+        let revised = |state: &str| {
+            let mut board = Board::default();
+            board.autopilot.on = true;
+            report(&mut board, "laptop", 10.0, 10.0, NOW);
+            let id = add(&mut board, "Fix it", "");
+            change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+            assert_eq!(board.dispatch(NOW).0.len(), 1);
+            seen_in(&mut board, "laptop", "task-1", "", "working", NOW + 10);
+            change(&mut board, agent("task-1", ""), "laptop", id, Change::Deliver { note: "abc1234".into() }, NOW + 20);
+            seen_in(&mut board, "laptop", "task-1", "", state, NOW + 30);
+            let action = change(&mut board, you(), "trigkey", id, Change::Revise { text: "and the test".into() }, NOW + 100).action;
+            (board, action)
+        };
+        let late = NOW + 100 + START_GRACE;
+
+        // At work on a long turn, or at a permission prompt.
+        for state in ["working", "needs-you"] {
+            let (mut board, action) = revised(state);
+            assert_eq!(action, None);
+            board.dispatch(late);
+            assert_eq!(board.tasks[0].status.word(), "doing", "{state}: {:?}", board.tasks[0].status);
+        }
+
+        // At its prompt, on a machine that sleeps: the wake waits.
+        let (mut board, action) = revised("done");
+        assert!(matches!(action, Some(Action::Wake { .. })));
+        board.wait_wake("laptop", "task-1", NOW + 100);
+        board.dispatch(late);
+        assert_eq!(board.tasks[0].status.word(), "doing", "{:?}", board.tasks[0].status);
+        // The machine is back: the agent has the grace to report from now.
+        let back = NOW + 8 * 3600;
+        assert_eq!(board.back("laptop", back).len(), 1);
+        board.dispatch(back);
+        assert_eq!(board.tasks[0].status.word(), "doing", "{:?}", board.tasks[0].status);
+        board.dispatch(back + START_GRACE);
+        assert!(matches!(&board.tasks[0].status, Status::Blocked { why } if why.contains("was not woken")), "{:?}", board.tasks[0].status);
+
+        // Awake, and the typed line did nothing: blocked, as before.
+        let (mut board, _) = revised("done");
+        board.dispatch(late - 1);
+        assert_eq!(board.tasks[0].status.word(), "doing");
+        board.dispatch(late);
+        assert!(matches!(&board.tasks[0].status, Status::Blocked { why } if why.contains("was not woken")), "{:?}", board.tasks[0].status);
+    }
+
+    /// Board #254: a power loss or a SIGKILL sends no `SessionEnd`.
+    #[test]
+    fn crashed_autopilot_agent_frees_slot_after_agent_fresh() {
+        use crate::board::AGENT_FRESH;
+        let mut board = Board::default();
+        board.autopilot.on = true;
+        report(&mut board, "trigkey", 10.0, 10.0, NOW);
+        let id = add(&mut board, "Fix it", "");
+        change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+        board.dispatch(NOW);
+        seen_in(&mut board, "trigkey", "task-1", "", "working", NOW + 10);
+        board.dispatch(NOW + 10 + AGENT_FRESH - 1);
+        assert_eq!(board.running_on("trigkey"), [id]);
+        board.dispatch(NOW + 10 + AGENT_FRESH);
+        assert!(
+            matches!(&board.tasks[0].status, Status::Blocked { why } if why.contains("not seen for a day")),
+            "{:?}",
+            board.tasks[0].status
+        );
+        assert!(board.running_on("trigkey").is_empty(), "the slot is free");
+
+        // The owner took it over by hand: never blocked for want of a hook.
+        change(&mut board, you(), "trigkey", id, Change::Claim, NOW + 2 * AGENT_FRESH);
+        board.dispatch(NOW + 4 * AGENT_FRESH);
+        assert_eq!(board.tasks[0].status, Status::Doing { by: Who::You, since: NOW + 2 * AGENT_FRESH });
     }
 
     #[test]
