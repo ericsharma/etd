@@ -41,7 +41,6 @@
               ./Cargo.toml
               ./Cargo.lock
               ./crates
-              ./vendor
             ];
           };
           cargoLock = {
