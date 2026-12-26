@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use et_link::{
-    ControlEvent, ControlTarget, LanBookmark, LinkError, LogKey, LogSelection, MmEventKind, MmOutput, PathKind, ReportProgress,
+    ControlEvent, ControlTarget, LanBookmark, LinkError, LogKey, LogSelection, MmEventKind, MmOutput, MmSize, PathKind, ReportProgress,
     SendProgress,
 };
 use et_proto::network::{Kind, Network};
@@ -325,24 +325,33 @@ async fn a_managed_device_sees_only_managed_members() {
     network.set(mac, et_proto::network::State::member("dads-mac".into(), Kind::Machine, vec![relay]), hub);
     network.manage(mac, hub).unwrap();
 
-    // `network()` asks for the document, then for the archives.
-    let read = |network: Network| {
+    // `network()` asks for the document, then for the archives; a managed
+    // device does not ask for those (no machine has any for it).
+    let read = |network: Network, archives: bool| {
         let doc = network.sign(&key).unwrap();
         let pair = &pair;
         async move {
             let machine = async {
-                for answer in [Response::NetworkDoc(doc), Response::Machines(vec!["hub".into()])] {
-                    let (_, mut send, _recv) = pair.stream().await;
+                let mut asked = Vec::new();
+                for answer in [Response::NetworkDoc(doc), Response::Machines(vec!["hub".into()])].into_iter().take(1 + archives as usize) {
+                    let (request, mut send, _recv) = pair.stream().await;
+                    asked.push(request);
                     write_frame(&mut send, &answer).await.unwrap();
                     send.finish().unwrap();
                 }
+                asked
             };
-            let (got, ()) = tokio::join!(soon("the network", pair.host.network()), machine);
+            let (got, asked) = tokio::join!(soon("the network", pair.host.network()), machine);
+            assert_eq!(asked[0], Request::Network);
+            assert_eq!(asked.get(1), archives.then_some(&Request::LogArchives));
+            // Nothing else was asked: the next stream is the next call's.
+            let (next, _) = pair.asked(pair.host.ping(), &[Response::Pong]).await;
+            assert_eq!(next, Request::Ping);
             got.unwrap()
         }
     };
     let names = |n: &et_link::NetworkInfo| n.members.iter().map(|m| (m.name.clone(), m.is_machine)).collect::<BTreeSet<_>>();
-    let all = read(network.clone()).await;
+    let all = read(network.clone(), true).await;
     assert_eq!(
         (all.name.as_str(), all.key.as_str(), all.archive.as_slice()),
         ("home", key.public().to_string().as_str(), &["hub".to_string()][..])
@@ -355,7 +364,9 @@ async fn a_managed_device_sees_only_managed_members() {
     );
 
     network.manage(app, hub).unwrap();
-    assert_eq!(names(&read(network.clone()).await), [("iPhone".into(), false), ("dads-mac".into(), true)].into());
+    let managed = read(network.clone(), false).await;
+    assert_eq!(names(&managed), [("iPhone".into(), false), ("dads-mac".into(), true)].into());
+    assert!(managed.archive.is_empty());
 
     // A document that the network key did not sign is not shown.
     let mut forged = network.sign(&key).unwrap();
@@ -370,6 +381,7 @@ async fn an_attached_session() {
     let pair = Pair::new().await;
     let (session, mut node) = pair.attach().await;
     assert_eq!((session.cols(), session.rows(), session.read_only()), (80, 24, false));
+    assert_eq!(session.current_size(), MmSize { cols: 80, rows: 24 });
 
     session.resize(120, 40).await.unwrap();
     session.rename("new name".into()).await.unwrap();
@@ -434,4 +446,6 @@ async fn an_attached_session() {
         .collect();
     assert_eq!(events, kinds.map(|(_, kind)| kind));
     assert_eq!(got[10..], [MmOutput::Exit { code: 7 }]);
+    // The size the session took, not the one asked for.
+    assert_eq!((session.current_size(), session.cols(), session.rows()), (MmSize { cols: 100, rows: 30 }, 100, 30));
 }

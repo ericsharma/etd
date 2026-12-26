@@ -325,3 +325,70 @@ async fn a_refused_upload_says_why() {
     });
     assert!(matches!(&end, Err(LinkError::Remote { message }) if message == "outside home"), "{end:?}");
 }
+
+/// `abort` ends a stream at once: a call that waits on it returns, and so
+/// does each one after; the machine sees it reset both ways (tmux's stdin
+/// closes, so it detaches). The same for a LAN connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_ends_the_stream_at_once() {
+    let pair = Pair::new().await;
+    let aborted = |end: Result<(), LinkError>| matches!(&end, Err(LinkError::Closed { message }) if message == "aborted");
+
+    let (control, down, mut up) = pair.control().await;
+    let waiting = tokio::spawn({
+        let control = control.clone();
+        async move { control.next().await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    soon("the abort", control.abort()).await;
+    let end = soon("the waiting next", waiting).await.unwrap();
+    assert!(aborted(end.clone()), "{end:?}");
+    for end in [control.next().await.map(|_| ()), control.write(b"list-windows\n".to_vec()).await] {
+        assert!(aborted(end.clone()), "{end:?}");
+    }
+    assert!(soon("the reset", up.read_to_end(1024)).await.is_err(), "not a clean end");
+    assert!(soon("the stop", down.stopped()).await.unwrap().is_some());
+
+    let machine = async {
+        let (_, mut send, recv) = pair.stream().await;
+        write_frame(&mut send, &Response::Connected).await.unwrap();
+        (send, recv)
+    };
+    let (lan, (down, mut up)) = soon("the LAN", async { tokio::join!(pair.host.connect_lan("nas".into(), 80), machine) }).await;
+    let lan = lan.unwrap();
+    let waiting = tokio::spawn({
+        let lan = lan.clone();
+        async move { lan.read().await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    soon("the abort", lan.abort()).await;
+    let end = soon("the waiting read", waiting).await.unwrap();
+    assert!(aborted(end.clone()), "{end:?}");
+    for end in [lan.read().await.map(|_| ()), lan.write(b"GET /".to_vec()).await] {
+        assert!(aborted(end.clone()), "{end:?}");
+    }
+    assert!(soon("the reset", up.read_to_end(1024)).await.is_err(), "not a clean end");
+    assert!(soon("the stop", down.stopped()).await.unwrap().is_some());
+
+    // The connection itself stays.
+    let (_, pong) = pair.asked(pair.host.ping(), &[Response::Pong]).await;
+    pong.unwrap();
+}
+
+/// More than etd takes is refused here, before a byte is sent: from memory,
+/// or a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_large_an_upload_is_not_sent() {
+    let pair = Pair::new().await;
+    let too_large = et_proto::MAX_UPLOAD + 1;
+    let end = pair.host.upload("~/x".into(), vec![0; too_large as usize]).await;
+    assert!(matches!(end, Err(LinkError::Invalid { .. })), "{end:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("clip.mov");
+    std::fs::File::create(&file).unwrap().set_len(too_large).unwrap();
+    let end = pair.host.upload_file(file.display().to_string(), "~/x".into(), Arc::new(Quiet)).await;
+    assert!(matches!(end, Err(LinkError::Invalid { .. })), "{end:?}");
+    // No stream for either: the next one is the next call's.
+    let (asked, _) = pair.asked(pair.host.ping(), &[Response::Pong]).await;
+    assert_eq!(asked, et_proto::Request::Ping);
+}

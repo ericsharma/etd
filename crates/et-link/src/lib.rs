@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use et_proto::relays;
-use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, Ticket, ALPN};
+use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, Ticket, ALPN, MAX_UPLOAD};
 use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, WriteError};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::{watch, Mutex};
 
 mod agentcfg;
 mod agents;
@@ -34,6 +35,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Seconds after its end in which an invite is still tried: this device's
 /// clock may be ahead, and the machine decides by its own.
 const CLOCK_SKEW: u64 = 60;
+/// What an upload reads at a time, of a file or of the app's bytes.
+const UPLOAD_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, uniffi::Error)]
 pub enum LinkError {
@@ -200,8 +203,8 @@ impl Shared {
     /// Moves the endpoint to `wanted`, the relays of the paired network (a
     /// ticket's, or a network document's). n0's relays leave the relay map
     /// (a failover puts them back while none of ours answers); n0's address
-    /// lookup stays, so members still on n0's are found by id. Back to n0's
-    /// takes a new `Link::start` with no relays.
+    /// lookup stays, so members still on n0's are found by id. Back to n0's:
+    /// `reset`.
     ///
     /// Only relays that `start` takes: the app saves these.
     async fn adopt(&self, wanted: impl IntoIterator<Item = RelayUrl>) {
@@ -238,16 +241,45 @@ impl Shared {
         *current = wanted;
     }
 
-    /// Learns every member's relays, and the network's.
+    /// Back to n0's relays, as a `Link::start` with no relays: ours leave the
+    /// relay map, and their failover check stops.
+    async fn reset(&self) {
+        let mut current = self.relays.lock().await;
+        if current.is_empty() {
+            return;
+        }
+        drop(self.failover.lock().unwrap().take());
+        for url in current.iter() {
+            self.endpoint.remove_relay(url).await;
+        }
+        for url in relays::n0_relays() {
+            self.endpoint.insert_relay(url.clone(), Arc::new(RelayConfig::from(url))).await;
+        }
+        current.clear();
+    }
+
+    /// True if this device is a managed member of `network` (plans/003): it
+    /// may reach only the managed members.
+    fn managed(&self, network: &et_proto::network::Network) -> bool {
+        network.member(&self.endpoint.id()).is_some_and(|m| m.managed)
+    }
+
+    /// Learns the relays of every member this device may reach, and the
+    /// network's.
     async fn learn(&self, network: &et_proto::network::Network) {
-        let members = network.members().filter(|m| !m.relays.is_empty()).map(|m| (m.id, m.relays.to_vec())).collect();
+        let (me, managed) = (self.endpoint.id(), self.managed(network));
+        let members = network
+            .members()
+            .filter(|m| !m.relays.is_empty() && (!managed || network.may_reach(&me, &m.id)))
+            .map(|m| (m.id, m.relays.to_vec()))
+            .collect();
         *self.members.lock().unwrap() = members;
         self.adopt(network.relays()).await;
     }
 
-    /// The address to dial `id` at: `given` (the app's saved relay) and the
+    /// The address to dial `id` at: `given` (the app's saved relays) and the
     /// relays the network lists for it. Without either, the lookup finds it.
-    async fn addr(&self, id: EndpointId, given: Option<RelayUrl>) -> EndpointAddr {
+    async fn addr(&self, id: EndpointId, given: Vec<RelayUrl>) -> EndpointAddr {
         let listed = self.members.lock().unwrap().get(&id).cloned().unwrap_or_default();
         let mut addr = EndpointAddr::new(id);
         for url in listed.into_iter().chain(given) {
@@ -316,10 +348,42 @@ impl Link {
     /// document are added, so a saved URL that changed still works. On n0's
     /// relays an id alone is looked up.
     pub async fn connect(&self, endpoint_id: String, relay_url: Option<String>) -> Result<Arc<RemoteHost>, LinkError> {
+        self.connect_via(endpoint_id, relay_url.into_iter().collect(), None).await
+    }
+
+    /// `connect` with all of the machine's relays (`NetworkMember::relay_urls`),
+    /// and at most `timeout_ms` to reach it: then `Unreachable`. None: as long
+    /// as iroh tries.
+    pub async fn connect_via(
+        &self,
+        endpoint_id: String,
+        relay_urls: Vec<String>,
+        timeout_ms: Option<u32>,
+    ) -> Result<Arc<RemoteHost>, LinkError> {
         let id: EndpointId = endpoint_id.parse().map_err(invalid)?;
-        let given = relay_url.map(|u| u.parse::<RelayUrl>()).transpose().map_err(invalid)?;
+        let given = relay_urls.iter().map(|u| u.parse::<RelayUrl>()).collect::<Result<_, _>>().map_err(invalid)?;
         let addr = self.shared.addr(id, given).await;
-        Ok(Arc::new(self.dial(addr).await?))
+        let host = match timeout_ms {
+            Some(ms) => tokio::time::timeout(Duration::from_millis(ms.into()), self.dial(addr))
+                .await
+                .map_err(|_| LinkError::Unreachable { message: format!("no answer in {ms} ms") })??,
+            None => self.dial(addr).await?,
+        };
+        Ok(Arc::new(host))
+    }
+
+    /// The device's network changed (Wi-Fi to cellular, say: iOS's
+    /// `NWPathMonitor`). The link looks for paths to each machine now, not
+    /// when the old ones time out.
+    pub async fn network_changed(&self) {
+        self.endpoint.network_change().await;
+    }
+
+    /// Back to n0's relays without a new `start`: for a device whose network
+    /// left its own relays. `relays()` is empty after; save that. A ticket or
+    /// network document with relays of its own moves the link to them again.
+    pub async fn use_n0_relays(&self) {
+        self.shared.reset().await;
     }
 
     /// Remember the paths that worked to each machine in the file at `path`
@@ -555,20 +619,21 @@ impl RemoteHost {
     }
 
     /// Writes `data` to `path` (absolute or `~/…`, inside home). Returns the
-    /// absolute path written.
+    /// absolute path written. More than 32 MiB is `Invalid`, and not sent.
     pub async fn upload(&self, path: String, data: Vec<u8>) -> Result<String, LinkError> {
-        let (mut send, mut recv) = self.open(&Request::Upload { path, len: data.len() as u64 }).await?;
-        match send.write_all(&data).await {
-            // Refused before its end (too large, outside home): the answer
-            // says why.
-            Ok(()) | Err(WriteError::Stopped(_)) => {}
-            Err(e) => return Err(stream_error(e.into())),
+        self.upload_from(path, data.len() as u64, data.as_slice(), None).await
+    }
+
+    /// `upload` of the local file `path` to `remote_path`, read as it goes:
+    /// the app does not hold it in memory. `progress`: bytes sent of its size.
+    pub async fn upload_file(&self, path: String, remote_path: String, progress: Arc<dyn SendProgress>) -> Result<String, LinkError> {
+        let local = |e: std::io::Error| invalid(format!("{path}: {e}"));
+        let file = tokio::fs::File::open(&path).await.map_err(local)?;
+        let meta = file.metadata().await.map_err(local)?;
+        if !meta.is_file() {
+            return Err(invalid(format!("{path}: not a file")));
         }
-        let _ = send.finish();
-        match self.next_answer(&mut recv).await? {
-            Response::Uploaded { path } => Ok(path),
-            other => Err(unexpected(other)),
-        }
+        self.upload_from(remote_path, meta.len(), file, Some(progress.as_ref())).await
     }
 
     /// Starts `tmux -C`. Replaces `openControlChannel`.
@@ -579,9 +644,12 @@ impl RemoteHost {
         };
         let (send, mut recv) = self.open(&Request::Control { target }).await?;
         match self.next_answer(&mut recv).await? {
-            Response::ControlStarted => {
-                Ok(Arc::new(ControlStream { conn: self.conn.clone(), send: Mutex::new(Some(send)), recv: Mutex::new(recv) }))
-            }
+            Response::ControlStarted => Ok(Arc::new(ControlStream {
+                conn: self.conn.clone(),
+                send: Mutex::new(Some(send)),
+                recv: Mutex::new(recv),
+                abort: Abort::default(),
+            })),
             other => Err(unexpected(other)),
         }
     }
@@ -593,7 +661,9 @@ impl RemoteHost {
     pub async fn connect_lan(&self, host: String, port: u16) -> Result<Arc<LanStream>, LinkError> {
         let (send, mut recv) = self.open(&Request::Connect { host, port }).await?;
         match self.next_answer(&mut recv).await? {
-            Response::Connected => Ok(Arc::new(LanStream { send: Mutex::new(Some(send)), recv: Mutex::new(recv) })),
+            Response::Connected => {
+                Ok(Arc::new(LanStream { send: Mutex::new(Some(send)), recv: Mutex::new(recv), abort: Abort::default() }))
+            }
             other => Err(unexpected(other)),
         }
     }
@@ -664,7 +734,7 @@ impl RemoteHost {
                 // A managed device (plans/003) sees only what it may reach:
                 // the owner's machines refuse it. Any other: every member.
                 let me = self.shared.endpoint.id();
-                let managed = signed.network.member(&me).is_some_and(|m| m.managed);
+                let managed = self.shared.managed(&signed.network);
                 let members = signed
                     .network
                     .members()
@@ -676,7 +746,10 @@ impl RemoteHost {
                         relay_urls: m.relays.iter().map(|u| u.to_string()).collect(),
                     })
                     .collect();
-                let archive = self.archive_names().await;
+                // A managed device has no archive: the owner's machines refuse
+                // it, and a managed machine is never one (docs/SECURITY.md).
+                // Not asked, so not waited for.
+                let archive = if managed { Vec::new() } else { self.archive_names().await };
                 Ok(NetworkInfo { name: signed.network.name.clone(), key: signed.network.key.to_string(), members, archive })
             }
             other => Err(unexpected(other)),
@@ -801,6 +874,54 @@ impl RemoteHost {
 }
 
 impl RemoteHost {
+    /// `Upload` of the first `len` bytes of `data` to `path`.
+    async fn upload_from(
+        &self,
+        path: String,
+        len: u64,
+        mut data: impl AsyncRead + Unpin,
+        progress: Option<&dyn SendProgress>,
+    ) -> Result<String, LinkError> {
+        if len > MAX_UPLOAD {
+            return Err(invalid(format!("{len} bytes; the limit is {MAX_UPLOAD}")));
+        }
+        let (mut send, mut recv) = self.open(&Request::Upload { path, len }).await?;
+        let mut buf = vec![0u8; UPLOAD_CHUNK];
+        let tell = |done| {
+            if let Some(progress) = progress {
+                progress.on_progress(done, len);
+            }
+        };
+        let mut done = 0;
+        tell(0);
+        while done < len {
+            let want = buf.len().min((len - done) as usize);
+            let n = match data.read(&mut buf[..want]).await {
+                Ok(n) if n > 0 => n,
+                // The machine keeps nothing of a reset upload.
+                read => {
+                    let _ = send.reset(0u32.into());
+                    let why = read.err().map_or("it got shorter while it was sent".into(), |e| e.to_string());
+                    return Err(invalid(format!("read the file: {why}")));
+                }
+            };
+            match send.write_all(&buf[..n]).await {
+                Ok(()) => {}
+                // Refused before its end (outside home, say): the answer
+                // says why.
+                Err(WriteError::Stopped(_)) => break,
+                Err(e) => return Err(stream_error(e.into())),
+            }
+            done += n as u64;
+            tell(done);
+        }
+        let _ = send.finish();
+        match self.next_answer(&mut recv).await? {
+            Response::Uploaded { path } => Ok(path),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// A new stream with `request` on it.
     async fn open(&self, request: &Request) -> Result<(SendStream, RecvStream), LinkError> {
         let (mut send, recv) = self.conn.open_bi().await.map_err(|e| closed(&e))?;
@@ -841,32 +962,77 @@ pub enum ControlEvent {
     },
 }
 
+/// `abort` of a stream: what waits on it ends at once.
+#[derive(Debug)]
+struct Abort(watch::Sender<bool>);
+
+impl Default for Abort {
+    fn default() -> Self {
+        Self(watch::Sender::new(false))
+    }
+}
+
+impl Abort {
+    fn set(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// `work`, unless the stream is aborted first (or was).
+    async fn unless<T>(&self, work: impl std::future::Future<Output = Result<T, LinkError>>) -> Result<T, LinkError> {
+        let mut aborted = self.0.subscribe();
+        tokio::select! {
+            biased;
+            _ = aborted.wait_for(|a| *a) => Err(LinkError::Closed { message: "aborted".into() }),
+            done = work => done,
+        }
+    }
+
+    /// Resets `send` and stops `recv`: both ends know at once, without a
+    /// clean end.
+    async fn end(&self, send: &Mutex<Option<SendStream>>, recv: &Mutex<RecvStream>) {
+        self.set();
+        if let Some(mut send) = send.lock().await.take() {
+            let _ = send.reset(0u32.into());
+        }
+        let _ = recv.lock().await.stop(0u32.into());
+    }
+}
+
 /// A running `tmux -C`. Read with `next`, write with `write`.
 #[derive(uniffi::Object)]
 pub struct ControlStream {
     conn: Connection,
     send: Mutex<Option<SendStream>>,
     recv: Mutex<RecvStream>,
+    abort: Abort,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ControlStream {
     /// The next event. After `Exit`, or when the stream ends, an error.
     pub async fn next(&self) -> Result<ControlEvent, LinkError> {
-        let mut recv = self.recv.lock().await;
-        match read_frame::<ControlFrame>(&mut recv).await.map_err(stream_error)? {
-            Some(ControlFrame::Stdout(bytes)) => Ok(ControlEvent::Stdout { bytes }),
-            Some(ControlFrame::Stderr(line)) => Ok(ControlEvent::Stderr { line }),
-            Some(ControlFrame::Exit(code)) => Ok(ControlEvent::Exit { code }),
-            None => Err(eof(&self.conn, LinkError::Closed { message: "control stream ended".into() })),
-        }
+        self.abort
+            .unless(async {
+                let mut recv = self.recv.lock().await;
+                match read_frame::<ControlFrame>(&mut recv).await.map_err(stream_error)? {
+                    Some(ControlFrame::Stdout(bytes)) => Ok(ControlEvent::Stdout { bytes }),
+                    Some(ControlFrame::Stderr(line)) => Ok(ControlEvent::Stderr { line }),
+                    Some(ControlFrame::Exit(code)) => Ok(ControlEvent::Exit { code }),
+                    None => Err(eof(&self.conn, LinkError::Closed { message: "control stream ended".into() })),
+                }
+            })
+            .await
     }
 
     /// Bytes for tmux's stdin (commands, each ending in a newline).
     pub async fn write(&self, bytes: Vec<u8>) -> Result<(), LinkError> {
-        let mut send = self.send.lock().await;
-        let send = send.as_mut().ok_or_else(|| LinkError::Closed { message: "control stream finished".into() })?;
-        send.write_all(&bytes).await.map_err(|e| stream_error(e.into()))
+        self.abort
+            .unless(async {
+                let mut send = self.send.lock().await;
+                let send = send.as_mut().ok_or_else(|| LinkError::Closed { message: "control stream finished".into() })?;
+                send.write_all(&bytes).await.map_err(|e| stream_error(e.into()))
+            })
+            .await
     }
 
     /// Closes tmux's stdin: tmux detaches, the session keeps running. Read
@@ -875,6 +1041,13 @@ impl ControlStream {
         if let Some(mut send) = self.send.lock().await.take() {
             let _ = send.finish();
         }
+    }
+
+    /// Ends the stream now: a `next` or `write` that waits returns `Closed`,
+    /// and so does each one after. tmux detaches as after `finish`; no `Exit`
+    /// comes. For a screen that is gone, or a machine that does not answer.
+    pub async fn abort(&self) {
+        self.abort.end(&self.send, &self.recv).await;
     }
 }
 
@@ -891,29 +1064,38 @@ pub struct LanBookmark {
 pub struct LanStream {
     send: Mutex<Option<SendStream>>,
     recv: Mutex<RecvStream>,
+    abort: Abort,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl LanStream {
     /// Up to 64 KiB from the LAN side. Empty: that side closed.
     pub async fn read(&self) -> Result<Vec<u8>, LinkError> {
-        let mut recv = self.recv.lock().await;
-        let mut buf = vec![0u8; 64 * 1024];
-        match recv.read(&mut buf).await {
-            Ok(Some(n)) => {
-                buf.truncate(n);
-                Ok(buf)
-            }
-            Ok(None) => Ok(Vec::new()),
-            Err(e) => Err(stream_error(e.into())),
-        }
+        self.abort
+            .unless(async {
+                let mut recv = self.recv.lock().await;
+                let mut buf = vec![0u8; 64 * 1024];
+                match recv.read(&mut buf).await {
+                    Ok(Some(n)) => {
+                        buf.truncate(n);
+                        Ok(buf)
+                    }
+                    Ok(None) => Ok(Vec::new()),
+                    Err(e) => Err(stream_error(e.into())),
+                }
+            })
+            .await
     }
 
     /// Bytes to the LAN side.
     pub async fn write(&self, bytes: Vec<u8>) -> Result<(), LinkError> {
-        let mut send = self.send.lock().await;
-        let send = send.as_mut().ok_or_else(|| LinkError::Closed { message: "LAN stream finished".into() })?;
-        send.write_all(&bytes).await.map_err(|e| stream_error(e.into()))
+        self.abort
+            .unless(async {
+                let mut send = self.send.lock().await;
+                let send = send.as_mut().ok_or_else(|| LinkError::Closed { message: "LAN stream finished".into() })?;
+                send.write_all(&bytes).await.map_err(|e| stream_error(e.into()))
+            })
+            .await
     }
 
     /// No more bytes from the app. `read` still returns what the LAN side
@@ -922,6 +1104,13 @@ impl LanStream {
         if let Some(mut send) = self.send.lock().await.take() {
             let _ = send.finish();
         }
+    }
+
+    /// Ends the connection now, both ways: a `read` or `write` that waits
+    /// returns `Closed`, and so does each one after. For a web view whose
+    /// request was cancelled.
+    pub async fn abort(&self) {
+        self.abort.end(&self.send, &self.recv).await;
     }
 }
 
@@ -997,5 +1186,40 @@ mod tests {
         assert_eq!(link.relays().await, ["https://relay.example/"]);
         assert!(watched());
         parse_relays(link.relays().await).unwrap();
+
+        // Back to n0's, without a new start.
+        link.use_n0_relays().await;
+        assert!(link.relays().await.is_empty());
+        assert!(!watched(), "no failover on n0's own relays");
+        link.shared.adopt(urls(&["https://relay.example"])).await;
+        assert_eq!(link.relays().await, ["https://relay.example/"], "a network on its own relays again");
+    }
+
+    /// The relays dialled: all that the app gives, then the ones the network
+    /// lists. A managed device learns only those of members it may reach.
+    #[tokio::test]
+    async fn relays_to_dial() {
+        use et_proto::network::{Kind, Network, State};
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let link = Link::from_endpoint(endpoint);
+        let url = |u: &str| u.parse::<RelayUrl>().unwrap();
+        let (key, hub, mac) = (SecretKey::generate(), SecretKey::generate().public(), SecretKey::generate().public());
+        let me = link.endpoint.id();
+        let mut network = Network::new(&key, "home", hub, "hub");
+        network.set(hub, State::member("hub".into(), Kind::Machine, vec![url("https://hub.example")]), hub);
+        network.set(mac, State::member("dads-mac".into(), Kind::Machine, vec![url("https://mac.example")]), hub);
+        network.set(me, State::member("iPhone".into(), Kind::Device, vec![]), hub);
+        network.manage(mac, hub).unwrap();
+
+        let dialled = |addr: EndpointAddr| addr.relay_urls().map(|u| u.to_string()).collect::<Vec<_>>();
+        link.shared.learn(&network).await;
+        let given = vec![url("https://one.example"), url("https://two.example"), url("https://hub.example")];
+        assert_eq!(dialled(link.shared.addr(hub, given).await), ["https://hub.example/", "https://one.example/", "https://two.example/"]);
+        assert_eq!(dialled(link.shared.addr(mac, vec![]).await), ["https://mac.example/"]);
+
+        network.manage(me, hub).unwrap();
+        link.shared.learn(&network).await;
+        assert!(dialled(link.shared.addr(hub, vec![]).await).is_empty(), "the owner's machines refuse it");
+        assert_eq!(dialled(link.shared.addr(mac, vec![]).await), ["https://mac.example/"]);
     }
 }
