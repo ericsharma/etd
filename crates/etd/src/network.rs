@@ -160,9 +160,13 @@ pub fn unique_name(network: &Network, wanted: &str, kind: Kind) -> anyhow::Resul
         bail!("a name must not contain control characters");
     }
     // manymux writes a session on another machine as `<machine>/<session>`,
-    // and manymux's hosts.toml and etd-ssh take the name as one word.
-    if kind == Kind::Machine && !wanted.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-        bail!("a machine name may have only letters, digits, '.', '_' and '-': {wanted:?}");
+    // and manymux's hosts.toml and etd-ssh take the name as one word. The
+    // Board starts no task on a machine whose name `session_ok` refuses.
+    if kind == Kind::Machine && !et_proto::board::session_ok(wanted) {
+        bail!(
+            "a machine name may have only letters, digits, '.', '_' and '-', and starts with a letter, a digit or '_': \
+             {wanted:?}; give this machine another name (etd join --name …)"
+        );
     }
     if !taken(wanted) {
         return Ok(wanted.into());
@@ -806,6 +810,30 @@ mod tests {
         assert!(revoke(&paths, me, "trigkey").is_err(), "not this machine");
         assert_eq!(revoke(&paths, me, "iPhone 2").unwrap().len(), 1);
         assert!(load(&paths).unwrap().unwrap().network.member(&p2).is_none());
+    }
+
+    /// The Board starts no task on a machine whose name `session_ok` refuses,
+    /// so none joins under such a name (Board #292).
+    #[test]
+    fn a_machine_joins_only_under_a_name_the_board_can_use() {
+        let (_dir, paths) = paths();
+        let me = SecretKey::generate().public();
+        ensure(&paths, me, "trigkey").unwrap();
+        for bad in [".", "..", ".hidden", "-x", "--help", "mac/mini", "two words", "a;b", "é"] {
+            let id = SecretKey::generate().public();
+            let err = admit(&paths, me, id, bad, Kind::Machine).unwrap_err();
+            assert!(format!("{err:#}").contains("starts with a letter"), "{bad}: {err:#}");
+            assert!(load(&paths).unwrap().unwrap().network.member(&id).is_none(), "{bad}");
+        }
+        for ok in ["mac-mini", "_box", "9front", "a.b-c_d", &"m".repeat(MAX_NAME)] {
+            assert!(et_proto::board::session_ok(ok), "{ok}");
+            let id = SecretKey::generate().public();
+            let signed = admit(&paths, me, id, ok, Kind::Machine).unwrap();
+            assert_eq!(signed.network.member(&id).unwrap().name, ok);
+        }
+        // No task starts on a device: its name is free text.
+        let phone = SecretKey::generate().public();
+        assert!(admit(&paths, me, phone, ".my iPhone", Kind::Device).is_ok());
     }
 
     /// The network key goes only to a machine of the network as it is on

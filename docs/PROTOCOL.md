@@ -147,7 +147,7 @@ Any request can get `Error(message)` instead.
 
 ### Joining (`Join`, `Pair`)
 
-`Join` redeems an invite secret for a member of `kind`. The invite's kind must match: a device invite cannot make a machine. A machine name must be unique in the network (manymux and `etd-ssh` address machines by name); a device with a taken name gets " 2", " 3"… A name has at most 64 characters: a device's longer name is cut, a machine's is refused. `Joined` carries the signed document and, for a machine only, the network key. `Pair` is the app's form of `Join` with `kind: Device`; it answers `Paired`. The connection continues as a member.
+`Join` redeems an invite secret for a member of `kind`. The invite's kind must match: a device invite cannot make a machine. A machine name must be unique in the network (manymux and `etd-ssh` address machines by name); a device with a taken name gets " 2", " 3"… A name has at most 64 characters: a device's longer name is cut, a machine's is refused. A machine name has only letters, digits, `.`, `_` and `-`, and starts with a letter, a digit or `_` (the Board's `session_ok`); another one is refused. `Joined` carries the signed document and, for a machine only, the network key. `Pair` is the app's form of `Join` with `kind: Device`; it answers `Paired`. The connection continues as a member.
 
 ### tmux (`Control`)
 
