@@ -30,6 +30,7 @@ pub mod proxy;
 pub mod repos;
 pub mod server;
 pub mod service;
+pub mod sweep;
 #[cfg(test)]
 mod testing;
 pub mod text;

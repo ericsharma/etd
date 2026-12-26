@@ -434,6 +434,8 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         tokio::spawn(events::follow(state.clone()));
         // The Logbook: agents' transcripts to the archives (logbook/).
         tokio::spawn(logbook::run(state.clone()));
+        // Agents whose session ended without its hook: gone on the Board (sweep.rs).
+        tokio::spawn(crate::sweep::run(state.clone()));
     } else {
         info!("no manymux (mm) here: no pushes for manymux sessions from this machine");
     }
