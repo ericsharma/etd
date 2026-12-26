@@ -5,7 +5,7 @@
 //!
 //! Each transcript is read once: `overview.json` keeps how far it is read
 //! and what was found, and the next ask reads only the new lines.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -18,8 +18,8 @@ use tracing::warn;
 
 use super::ask::Asking;
 use super::jsonl::{self, Kind, Reading};
-use super::on_an_archive;
 use super::store::{Entry, Store};
+use super::{on_an_archive, page};
 use crate::config::{self, Paths};
 use crate::server::State;
 use crate::text::{cut, span};
@@ -224,9 +224,27 @@ async fn overview(logbook: PathBuf, entries: Vec<(Entry, PathBuf)>) -> anyhow::R
 pub async fn serve(state: &State, since: u64) -> Response {
     let made = async {
         on_an_archive(state.paths())?;
-        overview(state.paths().logbook(), super::transcripts(state, since).await?).await
+        let all = overview(state.paths().logbook(), super::transcripts(state, since).await?).await?;
+        anyhow::Ok(Overview { sessions: page::newest(all.sessions, "sessions", |s| s.last)? })
     };
     super::answer(made.await, |json| Response::Overview { json })
+}
+
+/// A page of it (`LogPage`), by key. Only the page's transcripts are read.
+pub(super) async fn on_a_page(state: &State, since: u64, after: &str, limit: u32) -> anyhow::Result<(Overview, Option<String>)> {
+    let mut entries = super::transcripts(state, since).await?;
+    entries.retain(|(e, _)| e.key().as_str() > after);
+    // One more, which says that there is another page.
+    entries.truncate(page::most(limit) + 1);
+    let mut sessions = overview(state.paths().logbook(), entries).await?.sessions;
+    sessions.sort_by(|a, b| a.key.cmp(&b.key));
+    let (sessions, next) = page::first(sessions, limit, |s| s.key.clone())?;
+    Ok((Overview { sessions }, next))
+}
+
+/// Forgets the transcripts that are not in `keys` (all on the archive).
+pub(super) fn forget(logbook: &Path, keys: &BTreeSet<String>) -> anyhow::Result<usize> {
+    super::forget::<Seen>(&cache_path(logbook), keys)
 }
 
 /// `etd logbook overview [--json]`.

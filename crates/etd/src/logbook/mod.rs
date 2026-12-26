@@ -19,6 +19,7 @@ pub(crate) mod jsonl;
 pub(crate) mod model;
 pub mod options;
 pub mod overview;
+mod page;
 mod processes;
 pub mod reader;
 pub(crate) mod results;
@@ -29,7 +30,8 @@ pub mod signals;
 pub mod store;
 pub mod watcher;
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +47,7 @@ use crate::server::State;
 use crate::{mm, network};
 use capture::{Archive, Capture, Net, TranscriptStatus};
 pub use options::{save_settings, settings, Redact, Settings};
+pub use store::Keep;
 use store::{Entry, Store};
 
 /// How often the capture looks for new lines.
@@ -73,6 +76,57 @@ pub(crate) async fn transcripts(state: &State, since: u64) -> anyhow::Result<Vec
     let store = store.lock().await;
     let entries = store.entries().filter(|e| e.changed.max(e.last) >= since);
     Ok(entries.map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect())
+}
+
+/// Forgets in the cache `file` (transcript key → what was found in it) the
+/// transcripts that are not in `keys`: how many.
+fn forget<T: Serialize + serde::de::DeserializeOwned>(file: &Path, keys: &BTreeSet<String>) -> anyhow::Result<usize> {
+    if !file.exists() {
+        return Ok(0);
+    }
+    let _file = config::FileLock::take(file)?;
+    let mut all: BTreeMap<String, T> = config::read_json(file)?.unwrap_or_default();
+    let before = all.len();
+    all.retain(|key, _| keys.contains(key));
+    if all.len() < before {
+        config::write_json(file, &all)?;
+    }
+    Ok(before - all.len())
+}
+
+/// Removes from this machine's archive what is past its settings
+/// (retention.rs): transcripts, what was found in them, and old reports.
+pub(crate) async fn clean(paths: &Paths, local: &Local, now: u64) -> anyhow::Result<()> {
+    let settings = settings(paths);
+    if !settings.archive {
+        return Ok(());
+    }
+    let (store, logbook) = (local.get(paths).await?, paths.logbook());
+    tokio::task::spawn_blocking(move || {
+        let (pruned, bytes, keys) = {
+            let mut store = store.blocking_lock();
+            let (pruned, bytes) = store.prune(settings.keep, now)?;
+            (pruned, bytes, store.keys())
+        };
+        if pruned > 0 {
+            info!("logbook: removed {pruned} transcript(s), {} (etd logbook keep)", et_proto::files::mb(bytes));
+        }
+        let forgot = [
+            ("overview", overview::forget(&logbook, &keys)),
+            ("signals", signals::forget(&logbook, &keys)),
+            ("digests and reports", watcher::clean(&logbook, &keys)),
+            ("meta runs", crate::meta::clean(&logbook)),
+        ];
+        for (what, forgot) in forgot {
+            match forgot {
+                Ok(0) => {}
+                Ok(n) => debug!("logbook: cleaned up {n} of the {what}"),
+                Err(e) => warn!("logbook: clean up the {what}: {e:#}"),
+            }
+        }
+        Ok(())
+    })
+    .await?
 }
 
 /// This machine's archive, opened at first use, and what the capture last

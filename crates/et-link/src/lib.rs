@@ -8,6 +8,7 @@
 //! - [`ControlStream`]: `tmux -C` bytes; it backs the app's `ControlChannel`.
 //! - [`RemoteHost::send_files`]: files to a machine's `~/etd-downloads/`.
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -422,7 +423,7 @@ impl Link {
         if let Some(hints) = self.hints.get() {
             hints.watch(conn.clone());
         }
-        Ok(RemoteHost { conn, shared: self.shared.clone() })
+        Ok(RemoteHost { conn, shared: self.shared.clone(), no_pages: AtomicBool::new(false) })
     }
 
     /// `start`, on an endpoint that the caller has set up for `relays`: the
@@ -583,6 +584,8 @@ pub struct SharedFile {
 pub struct RemoteHost {
     conn: Connection,
     shared: Arc<Shared>,
+    /// Its etd does not know `LogPage` (before 0.0.46).
+    no_pages: AtomicBool,
 }
 
 #[uniffi::export(async_runtime = "tokio")]

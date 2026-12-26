@@ -7,10 +7,11 @@
 //! so the app can jump to it. Each transcript is read once:
 //! `signals.json` keeps how far it is read, the scan's state, and what was
 //! found.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use anyhow::Context;
 use et_proto::time::parse_time;
 use et_proto::Response;
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,8 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::jsonl::{self, Event, Kind, Outcome, Part, Reading, Said};
-use super::on_an_archive;
 use super::store::{Entry, Store};
+use super::{on_an_archive, page};
 use crate::config::{self, Paths};
 use crate::server::State;
 use crate::text::cut;
@@ -300,9 +301,36 @@ pub async fn serve(state: &State, since: u64) -> Response {
     let made = async {
         on_an_archive(state.paths())?;
         let (logbook, entries) = (state.paths().logbook(), super::transcripts(state, since).await?);
-        anyhow::Ok(flat(tokio::task::spawn_blocking(move || scan(&logbook, &entries)).await??))
+        let all = flat(tokio::task::spawn_blocking(move || scan(&logbook, &entries)).await??);
+        anyhow::Ok(Signals { signals: page::newest(all.signals, "signals", |s| s.time)? })
     };
     super::answer(made.await, |json| Response::Signals { json })
+}
+
+/// A page of them (`LogPage`), by key and then as they were found: a
+/// transcript's signals only grow at their end. The cursor: `<key>#<index>`.
+pub(super) async fn on_a_page(state: &State, since: u64, after: &str, limit: u32) -> anyhow::Result<(Signals, Option<String>)> {
+    let (key, index) = match after {
+        "" => ("", None),
+        _ => {
+            let (key, index) = after.rsplit_once('#').with_context(|| format!("not a page of the signals: {after:?}"))?;
+            (key, Some(index.parse::<usize>().with_context(|| format!("not a page of the signals: {after:?}"))?))
+        }
+    };
+    let (logbook, mut entries) = (state.paths().logbook(), super::transcripts(state, since).await?);
+    entries.retain(|(e, _)| e.key().as_str() >= key);
+    let found = tokio::task::spawn_blocking(move || scan(&logbook, &entries)).await??;
+    let rest = found.into_iter().flat_map(|(of, signals)| {
+        let from = index.filter(|_| of == key).map_or(0, |last| last + 1);
+        signals.into_iter().enumerate().skip(from)
+    });
+    let (signals, next) = page::first(rest, limit, |(index, s)| format!("{}#{index}", s.key))?;
+    Ok((Signals { signals: signals.into_iter().map(|(_, s)| s).collect() }, next))
+}
+
+/// Forgets the transcripts that are not in `keys` (all on the archive).
+pub(super) fn forget(logbook: &Path, keys: &BTreeSet<String>) -> anyhow::Result<usize> {
+    super::forget::<Scan>(&cache_path(logbook), keys)
 }
 
 /// `etd meta signals`: counts by kind, then the last signals.

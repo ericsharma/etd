@@ -2,10 +2,13 @@
 //! transcripts on an archive machine, followed live, "do not record", the
 //! report, and "Send to session". Call these on a `RemoteHost` connected to
 //! an archive (`NetworkInfo.archive`, first name).
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use et_proto::logbook::{LogListKind, LogPage};
 use et_proto::{read_frame, Request, Response};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use serde_json::Value;
 use tokio::sync::{watch, Mutex};
 
 use crate::{eof, stream_error, unexpected, Delivered, LinkError, RemoteHost, SendProgress};
@@ -155,10 +158,70 @@ impl LogStream {
     }
 }
 
+impl RemoteHost {
+    /// All pages of `list`. None: the etd there is older than 0.0.46, and
+    /// answers a whole list only.
+    async fn log_pages(&self, list: LogListKind, since: u64) -> Result<Option<Vec<LogPage>>, LinkError> {
+        if self.no_pages.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let mut pages = Vec::new();
+        let mut after = None;
+        loop {
+            match self.call(Request::LogPage { list, since, after: after.clone(), limit: 0 }).await? {
+                Response::LogPage { page, next } => {
+                    pages.push(page);
+                    if next.is_none() {
+                        return Ok(Some(pages));
+                    }
+                    if next == after {
+                        return Err(LinkError::Protocol { message: format!("the same page of the Logbook again: {next:?}") });
+                    }
+                    after = next;
+                }
+                // What etd says to a request that it cannot read.
+                Response::Error(why) if pages.is_empty() && why.contains("does not know this request") => {
+                    self.no_pages.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                other => return Err(unexpected(other)),
+            }
+        }
+    }
+}
+
+/// The JSON pages as one: `{"<field>":[…]}`, sorted by `order`, then by key.
+fn joined<K: Ord>(pages: Vec<LogPage>, field: &str, order: impl Fn(&Value) -> K) -> Result<String, LinkError> {
+    let mut all: Vec<Value> = Vec::new();
+    for page in pages {
+        let (LogPage::Overview { json } | LogPage::Signals { json }) = page else {
+            return Err(unexpected(Response::LogPage { page, next: None }));
+        };
+        let bad = |e: String| LinkError::Protocol { message: format!("a page of the Logbook: {e}") };
+        match serde_json::from_str::<Value>(&json).map_err(|e| bad(e.to_string()))?[field].take() {
+            Value::Array(items) => all.extend(items),
+            _ => return Err(bad(format!("no {field}"))),
+        }
+    }
+    let key = |item: &Value| item["key"].as_str().unwrap_or_default().to_string();
+    all.sort_by_cached_key(|item| (order(item), key(item)));
+    Ok(serde_json::json!({ field: all }).to_string())
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl RemoteHost {
     /// The transcripts that changed at or after `since` (Unix seconds; 0 = all).
     pub async fn logbook_sessions(&self, since: u64) -> Result<Vec<LogEntry>, LinkError> {
+        if let Some(pages) = self.log_pages(LogListKind::Sessions, since).await? {
+            let mut all = Vec::new();
+            for page in pages {
+                match page {
+                    LogPage::Sessions(list) => all.extend(list.into_iter().map(LogEntry::from)),
+                    other => return Err(unexpected(Response::LogPage { page: other, next: None })),
+                }
+            }
+            return Ok(all);
+        }
         match self.call(Request::LogSessions { since }).await? {
             Response::LogList(list) => Ok(list.into_iter().map(LogEntry::from).collect()),
             Response::Error(message) => Err(LinkError::Remote { message }),
@@ -203,6 +266,10 @@ impl RemoteHost {
     /// PLAN-logbook-v2 §4.5: one headline, last prompt and last reply per
     /// transcript that changed at or after `since` (JSON).
     pub async fn logbook_overview(&self, since: u64) -> Result<String, LinkError> {
+        if let Some(pages) = self.log_pages(LogListKind::Overview, since).await? {
+            // The newest first.
+            return joined(pages, "sessions", |s| std::cmp::Reverse(s["last"].as_u64()));
+        }
         match self.call(Request::LogOverview { since }).await? {
             Response::Overview { json } => Ok(json),
             Response::Error(message) => Err(LinkError::Remote { message }),
@@ -212,6 +279,10 @@ impl RemoteHost {
 
     /// PLAN-logbook-v2 §4.3: the friction signals at or after `since` (JSON).
     pub async fn logbook_signals(&self, since: u64) -> Result<String, LinkError> {
+        if let Some(pages) = self.log_pages(LogListKind::Signals, since).await? {
+            // The oldest first.
+            return joined(pages, "signals", |s| s["time"].as_u64());
+        }
         match self.call(Request::LogSignals { since }).await? {
             Response::Signals { json } => Ok(json),
             Response::Error(message) => Err(LinkError::Remote { message }),

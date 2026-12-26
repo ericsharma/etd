@@ -300,6 +300,17 @@ pub enum Request {
     NetworkMoved {
         chain: Vec<network::Rotation>,
     },
+    /// Logbook, to an archive (any member; since 0.0.46): what
+    /// `LogSessions`, `LogOverview` or `LogSignals` answers for `since`, one
+    /// page at a time, so that it never grows past a frame. `after`: the
+    /// last page's `next` (None: the first page). `limit`: at most this many
+    /// (0: as many as the archive puts on a page). `LogPage`.
+    LogPage {
+        list: logbook::LogListKind,
+        since: u64,
+        after: Option<String>,
+        limit: u32,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -470,6 +481,12 @@ pub enum Response {
     /// `Answer`: typed and sent, or not typed because the agent has moved on.
     Answered {
         typed: bool,
+    },
+    /// `next`: ask for the page after this one with it (None: this is the
+    /// last page).
+    LogPage {
+        page: logbook::LogPage,
+        next: Option<String>,
     },
 }
 
@@ -685,6 +702,7 @@ mod tests {
         let (session, ask_id, text) = (String::new(), String::new(), String::new());
         assert_eq!(index(&Request::Answer { session, ask_id, text }), 44);
         assert_eq!(index(&Request::NetworkMoved { chain: Vec::new() }), 46);
+        assert_eq!(index(&Request::LogPage { list: logbook::LogListKind::Sessions, since: 0, after: None, limit: 0 }), 47);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }

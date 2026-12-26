@@ -1,5 +1,6 @@
 //! What the runs made (reports, findings): one JSON file each,
 //! `<folder>/<id>.json`, where the id is the time it was made.
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context};
@@ -7,6 +8,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::config;
+
+/// Reports, and runs, that an archive keeps: about three months of nights.
+pub(crate) const KEPT: usize = 90;
 
 pub(crate) struct Results {
     pub dir: PathBuf,
@@ -52,6 +56,16 @@ impl Results {
 
     pub fn save(&self, id: &str, made: &impl Serialize) -> anyhow::Result<()> {
         config::write_json(&self.path(id), made)
+    }
+
+    /// Removes all but the newest `keep` and those in `used`: how many.
+    pub fn prune(&self, keep: usize, used: &BTreeSet<u64>) -> anyhow::Result<usize> {
+        let mut removed = 0;
+        for id in self.ids()?.into_iter().skip(keep).filter(|id| !used.contains(id)) {
+            std::fs::remove_file(self.path(&id.to_string())).with_context(|| format!("remove {} {id}", self.what))?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// The time of a new one: now, but later than all before it.

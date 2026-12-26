@@ -24,10 +24,12 @@ use tracing::{debug, info};
 use crate::config::Paths;
 use crate::local;
 use crate::ops;
+use crate::retention;
 use crate::tmux::Env;
 
-/// A delivery must leave this much free on the disk.
-const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+/// A delivery, a move and the Logbook's archive must leave this much free on
+/// the disk.
+pub(crate) const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
 /// A sender from which nothing comes for this long is gone, though its
 /// connection is open.
 const IDLE: Duration = Duration::from_secs(60);
@@ -344,15 +346,48 @@ pub fn unshare(paths: &Paths, downloads: &Path, path: &str) -> anyhow::Result<()
     } else {
         std::fs::remove_file(&full)?;
     }
+    keep_logged(paths, |l| l.path != path && Path::new(&l.path) != full).map(drop)
+}
+
+/// Removes the log lines that `keep` is not true for: how many.
+fn keep_logged(paths: &Paths, mut keep: impl FnMut(&Logged) -> bool) -> anyhow::Result<usize> {
     // Held across the read and the rename, so no delivery logged meanwhile is lost.
     let _log = DELIVERIES.lock().unwrap_or_else(|e| e.into_inner());
-    let keep: Vec<Logged> = logged(paths).into_iter().filter(|l| l.path != path && Path::new(&l.path) != full).collect();
-    let mut text = String::new();
-    for l in keep {
-        text.push_str(&serde_json::to_string(&l)?);
-        text.push('\n');
+    let mut all = logged(paths);
+    let before = all.len();
+    all.retain(|l| keep(l));
+    if all.len() < before {
+        let mut text = String::new();
+        for l in &all {
+            text.push_str(&serde_json::to_string(l)?);
+            text.push('\n');
+        }
+        et_proto::private::write(&paths.deliveries(), text.as_bytes())?;
     }
-    Ok(et_proto::private::write(&paths.deliveries(), text.as_bytes())?)
+    Ok(before - all.len())
+}
+
+/// Removes the log lines of deliveries that are gone, and what a stopped etd
+/// was about to send (`Staged`): how many (retention.rs).
+pub fn clean(paths: &Paths, _now: u64) -> anyhow::Result<usize> {
+    let gone = |path: &Path| {
+        // With its folder gone too it can be on a disk that is not there now.
+        let folder = path.parent().is_some_and(|dir| dir.is_dir());
+        folder && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let mut removed = keep_logged(paths, |l| !gone(Path::new(&l.path)))?;
+    for (name, path) in retention::entries(&staging(paths)) {
+        let pid = name.split_once('-').and_then(|(pid, _)| pid.parse().ok());
+        if pid.is_some_and(|pid| !crate::logbook::reader::alive(pid)) {
+            removed += usize::from(retention::remove(&path)?);
+        }
+    }
+    Ok(removed)
+}
+
+/// Where a `Staged` file is, in a folder `<pid>-<n>`.
+fn staging(paths: &Paths) -> PathBuf {
+    paths.state.join("logbook-send")
 }
 
 /// Writes `bytes` as `name` in `downloads`, mode 0600, under the first free
@@ -386,7 +421,7 @@ impl Staged {
     pub fn new(paths: &Paths, name: &str, bytes: &[u8]) -> anyhow::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = paths.state.join("logbook-send");
+        let root = staging(paths);
         et_proto::private::make_dir(&root)?;
         // Made by an older etd, maybe open to others.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
@@ -608,6 +643,30 @@ mod tests {
         assert_eq!(shared(&paths, "gmktec").len(), 1);
         gone(&d.join("out")).unwrap();
         assert!(!d.join("out").exists() && shared(&paths, "gmktec").is_empty());
+    }
+
+    #[test]
+    fn the_log_forgets_what_is_gone_and_a_stopped_etds_file_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, d) = (Paths::at(dir.path().join("etd")), dir.path().join("in"));
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("here.txt"), "a").unwrap();
+        let away = dir.path().join("disk/away.txt");
+        log_delivery(&paths, &[d.join("here.txt"), d.join("gone.txt"), away], "trigkey", None).unwrap();
+        // A process that has ended, and this one.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let left = staging(&paths).join(format!("{}-0", child.id()));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("logbook.md"), "text").unwrap();
+        let staged = Staged::new(&paths, "now.md", b"text").unwrap();
+
+        assert_eq!(clean(&paths, 0).unwrap(), 2);
+        let names = |l: &Logged| Path::new(&l.path).file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(logged(&paths).iter().map(names).collect::<Vec<_>>(), ["here.txt", "away.txt"], "its disk may come back");
+        assert!(!left.exists() && staged.path.exists());
+        assert_eq!(clean(&paths, 0).unwrap(), 0);
     }
 
     #[test]

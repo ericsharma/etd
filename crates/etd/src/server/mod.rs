@@ -429,6 +429,8 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         let _ = state.proxy.set(proxy.clone());
         tokio::spawn(crate::proxy::run(proxy, state.clone()));
     }
+    // Old transcripts, backups and what stopped half way (retention.rs).
+    tokio::spawn(crate::retention::run(state.clone()));
     // Pushes for manymux sessions (events.rs): follow this machine's node.
     if has_mm {
         tokio::spawn(events::follow(state.clone()));

@@ -1,10 +1,11 @@
 //! An archive's settings (`logbook.json`) and the commands that set them.
-use anyhow::bail;
+use anyhow::{bail, ensure, Context};
 use et_proto::agents::builtin;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::model::{self, WRITERS};
+use super::store::{Keep, Store};
 use crate::config::{self, Paths};
 use crate::tmux::Env;
 
@@ -16,6 +17,8 @@ pub struct Settings {
     /// An archive makes a report every night (watcher/; on unless
     /// `etd logbook schedule off`).
     pub nightly: bool,
+    /// How much an archive keeps (`etd logbook keep`); all, unless set.
+    pub keep: Keep,
     pub redact: Redact,
     /// The agent that writes the reports and the findings: the id of its
     /// profile, one of `WRITERS`. None: the first of them that is installed.
@@ -38,7 +41,7 @@ pub enum Redact {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { archive: false, nightly: true, redact: Redact::default(), writer: None }
+        Self { archive: false, nightly: true, keep: Keep::default(), redact: Redact::default(), writer: None }
     }
 }
 
@@ -105,6 +108,55 @@ pub fn writer_cli(paths: &Paths, env: &Env, to: Option<&str>) -> anyhow::Result<
     Ok(())
 }
 
+/// `etd logbook keep [all | [<N>d] [<N>GB]]`: how much this archive keeps.
+pub fn keep_cli(paths: &Paths, words: &[&str]) -> anyhow::Result<()> {
+    let mut settings = settings(paths);
+    if !words.is_empty() {
+        settings.keep = parse_keep(words)?;
+        save_settings(paths, &settings)?;
+    }
+    let Keep { days, gb } = settings.keep;
+    let limits: Vec<String> =
+        days.map(|d| format!("the last {d} day(s)")).into_iter().chain(gb.map(|gb| format!("the newest {gb} GB"))).collect();
+    if limits.is_empty() {
+        println!("This archive keeps all transcripts. A limit: etd logbook keep 180d 20GB");
+        return Ok(());
+    }
+    println!("This archive keeps the transcripts of {}.", limits.join(", and at most "));
+    let entries = Store::read_entries(&paths.logbook())?;
+    let expired = settings.keep.expired(&entries, config::now_secs());
+    if !expired.is_empty() {
+        let bytes = expired.iter().map(|e| e.bytes).sum();
+        println!(
+            "{} of {} transcripts ({}) are past that: the running etd removes them within {} hours.\n\
+             To keep them: etd logbook keep all",
+            expired.len(),
+            entries.len(),
+            et_proto::files::mb(bytes),
+            crate::retention::EVERY.as_secs() / 3600,
+        );
+    }
+    Ok(())
+}
+
+fn parse_keep(words: &[&str]) -> anyhow::Result<Keep> {
+    if words == ["all"] {
+        return Ok(Keep::default());
+    }
+    let mut keep = Keep::default();
+    for word in words {
+        let digits = word.trim_end_matches(|c: char| !c.is_ascii_digit());
+        let place = match word[digits.len()..].to_ascii_lowercase().as_str() {
+            "d" => &mut keep.days,
+            "g" | "gb" => &mut keep.gb,
+            _ => anyhow::bail!("{word}: give days (180d), a size (20GB), both, or all"),
+        };
+        let n = digits.parse().ok().filter(|n| *n > 0).with_context(|| format!("{word}: a number from 1, then d or GB"))?;
+        ensure!(place.replace(n).is_none(), "{word}: only one of each");
+    }
+    Ok(keep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +185,18 @@ mod tests {
         assert_eq!((s.writer.as_deref(), s.redact), (Some("codex"), Redact::Archive));
         writer_cli(&paths, &env, Some("auto")).unwrap();
         assert_eq!(settings(&paths).writer, None);
+    }
+
+    #[test]
+    fn a_limit_is_days_or_a_size() {
+        assert_eq!(parse_keep(&["180d"]).unwrap(), Keep { days: Some(180), gb: None });
+        assert_eq!(parse_keep(&["20GB", "30d"]).unwrap(), Keep { days: Some(30), gb: Some(20) });
+        assert_eq!(parse_keep(&["all"]).unwrap(), Keep::default());
+        for bad in [&["0d"][..], &["d"], &["20"], &["1d", "2d"], &["all", "1d"], &["-1d"], &["5TB"], &["99999999999d"]] {
+            assert!(parse_keep(bad).is_err(), "{bad:?}");
+        }
+        // Settings of an older etd: no limit.
+        let old: Settings = serde_json::from_str(r#"{"archive":true}"#).unwrap();
+        assert_eq!((old.archive, old.nightly, old.keep), (true, true, Keep::default()));
     }
 }

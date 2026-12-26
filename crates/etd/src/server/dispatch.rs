@@ -216,6 +216,7 @@ pub(super) async fn serve_stream(
         }
         Request::LogArchives => logbook::serve::archive_names(state).await,
         Request::LogSessions { since } => logbook::serve::sessions(state, since).await,
+        Request::LogPage { list, since, after, limit } => logbook::serve::page(state, list, since, after, limit).await,
         Request::LogRead { machine, session_id, from } => {
             return logbook::serve::follow(state, &machine, &session_id, from, send, recv).await
         }
@@ -290,6 +291,7 @@ fn request_summary(request: &Request) -> String {
         | Request::LogInfo
         | Request::LogArchives
         | Request::LogSessions { .. }
+        | Request::LogPage { .. }
         | Request::LogRead { .. }
         | Request::LogPause { .. }
         | Request::Report { .. }

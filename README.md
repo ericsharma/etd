@@ -44,14 +44,14 @@ On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do 
 | `etd manage <name>…` | Make members managed (a relative's Mac and its app): you reach them, they reach none of your machines. See [docs/SECURITY.md](docs/SECURITY.md). |
 | `etd send <path>… <machine>[:<session>]` | Send files to another machine. With a session, etd types the file paths into it. |
 | `etd move [<machine>/]<session> <machine>` | A Claude Code session goes on on another machine after its current turn: same conversation, branch, uncommitted changes and new files, in a new worktree there. The other machine needs a checkout of the same origin: `~/<name>`, one deeper in its home folder (`~/work/<name>`), or the folder that `--repo <folder>` names. `--dry-run` checks both machines and says what a move would do (the worktree there, the same account or a copy, the size, the options of claude that go along, each problem), and stops nothing. With another Claude account there, it goes on as a copy of the conversation. Changes inside a submodule do not move: commit them first, else the move stops before the session does. The files on the old machine stay. |
-| `etd files` | List the files that every machine received. |
+| `etd files` | List the files that every machine received; `etd files rm <path>` deletes one here. |
 | `etd expose`, `etd forward` | Open ports of this machine to the members while you want them; use another machine's ports here. See [expose](#ports-open-while-you-want-them-etd-expose) and [forward](#ports-of-another-machine-here-etd-forward). |
 | `etd board`, `etd task`, `etd tell`, `etd inbox` | The Board: tasks and messages for you and your agents. See [below](#the-board-tasks-and-messages-for-you-and-your-agents). |
 | `etd autopilot`, `etd machines`, `etd agent` | Idle machines take approved tasks, what each machine can do, and an agent that starts another one. See [Autopilot](#autopilot-idle-machines-take-approved-tasks) and [child agents](#child-agents-an-agent-gives-a-part-of-its-work-to-another-one). |
 | `etd lock run <name> -- <command>` | One agent at a time on a shared resource. See [below](#locks-one-agent-at-a-time-on-a-shared-resource). |
 | `etd hook install` | Claude Code hooks that show the Board to each agent. |
 | `etd agents` | List the AI agent CLIs on this machine, and what E.T. can do with each. |
-| `etd logbook`, `etd meta` | An archive of your agents' transcripts, with reports and overviews; and the meta agent, which finds what to improve in their instruction files. |
+| `etd logbook`, `etd meta` | An archive of your agents' transcripts (`etd logbook keep 180d`: a limit), with reports and overviews; and the meta agent, which finds what to improve in their instruction files. |
 | `etd repos` | Show how the checkouts of one repository on your machines stand to origin. See [below](#one-repository-on-many-machines-etd-repos). |
 | `etd status` | Show this machine's id, addresses, and connections. |
 | `etd install`, `etd uninstall` | Set up the services, or stop and remove them. `etd install` again keeps the settings of the installed service. |

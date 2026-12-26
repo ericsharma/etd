@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
+use et_proto::files::enough_space;
 use et_proto::logbook::{valid_machine_name, valid_session_id, LogEntry, LogMeta};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -17,6 +18,8 @@ use tracing::warn;
 use super::jsonl;
 use super::options::{settings, Redact};
 use crate::config::{self, Paths};
+use crate::files::FREE_MARGIN;
+use crate::retention::DAY;
 use crate::secrets;
 
 /// One transcript on the archive.
@@ -56,6 +59,35 @@ pub(super) fn key(machine: &str, session_id: &str) -> String {
     format!("{machine}/{session_id}")
 }
 
+/// How much an archive keeps (`etd logbook keep`). None: no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keep {
+    /// Transcripts with lines in this many days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    /// The newest transcripts, up to this many GB together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gb: Option<u32>,
+}
+
+impl Keep {
+    /// The transcripts past the limits, the newest first. One with lines in
+    /// the last day never goes for its size: its session may still run.
+    pub fn expired<'a>(&self, entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Vec<&'a Entry> {
+        let mut all: Vec<&Entry> = entries.into_iter().collect();
+        all.sort_by_key(|e| std::cmp::Reverse(e.last));
+        let oldest = self.days.map(|days| now.saturating_sub(u64::from(days) * DAY));
+        let most = self.gb.map(|gb| u64::from(gb) * 1_000_000_000);
+        let mut size = 0u64;
+        all.retain(|e| {
+            size = size.saturating_add(e.bytes);
+            let too_much = most.is_some_and(|most| size > most) && now.saturating_sub(e.last) > DAY;
+            too_much || oldest.is_some_and(|oldest| e.last < oldest)
+        });
+        all
+    }
+}
+
 /// Whole lines of `path` from `from`, at most about `max` bytes (a longer
 /// line comes whole, one too long for a frame not at all): `(start, bytes)`.
 /// `from` inside a line: from the next line start; past the end (the file was
@@ -82,7 +114,7 @@ pub fn read_lines(path: &Path, from: u64, max: usize) -> std::io::Result<(u64, V
     super::capture::lines_from(path, start, max)
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Index {
     /// By `<machine>/<session id>`.
     entries: BTreeMap<String, Entry>,
@@ -93,6 +125,11 @@ struct Index {
     /// paused: its name → the one before.
     #[serde(default)]
     renamed: BTreeMap<String, String>,
+    /// Transcripts that `prune` removed: how far each was read in its
+    /// source's file. The source still has the file: without this it would
+    /// send all of it again, with what was not recorded.
+    #[serde(default)]
+    pruned: BTreeMap<String, u64>,
 }
 
 impl Index {
@@ -135,6 +172,8 @@ pub struct Store {
     index: Index,
     /// Where the settings are, read at each append (`Redact::Archive`).
     settings: Option<Paths>,
+    /// New lines must leave this much free on the disk.
+    margin: u64,
 }
 
 /// Written in place of the bytes a source skipped (a session that must not
@@ -159,7 +198,7 @@ impl Store {
         make_dir(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let index = config::read_json(&Self::index_path(dir))?.unwrap_or_default();
-        Ok(Self { dir: dir.into(), index, settings: None })
+        Ok(Self { dir: dir.into(), index, settings: None, margin: FREE_MARGIN })
     }
 
     pub fn with_settings(self, paths: Paths) -> Self {
@@ -214,11 +253,30 @@ impl Store {
         let redact = self.settings.as_ref().is_some_and(|paths| settings(paths).redact == Redact::Archive);
         let path = self.path(machine, session_id);
         let key = key(machine, session_id);
+        if let Some(&reached) = self.index.pruned.get(&key) {
+            // It comes back only with new lines that are recorded.
+            let paused = self.index.paused.contains(&format!("{machine}/{}", meta.mm_session));
+            if offset < reached {
+                return Ok(reached);
+            }
+            if paused || bytes.is_empty() {
+                if end > reached {
+                    self.index.pruned.insert(key, end);
+                    self.save()?;
+                }
+                return Ok(end);
+            }
+        }
+        // The source keeps what does not fit here, and sends it again later.
+        if !bytes.is_empty() {
+            enough_space((&self.dir, bytes.len() as u64), (&self.dir, 0), self.margin)?;
+        }
+        let pruned = self.index.pruned.remove(&key).unwrap_or(0);
         let entry = self.index.entries.entry(key.clone()).or_insert_with(|| Entry {
             machine: machine.into(),
             session_id: session_id.into(),
             meta: meta.clone(),
-            offset: 0,
+            offset: pruned,
             bytes: 0,
             first: now,
             last: now,
@@ -268,6 +326,10 @@ impl Store {
                     text.extend_from_slice(gap_line(size - whole).as_bytes());
                     size = whole;
                 }
+                // The lines before these were pruned here.
+                if entry.bytes == 0 && entry.offset > 0 {
+                    text.extend_from_slice(gap_line(entry.offset).as_bytes());
+                }
                 if skipped > 0 {
                     text.extend_from_slice(gap_line(skipped).as_bytes());
                 }
@@ -295,6 +357,40 @@ impl Store {
 
     fn save(&self) -> anyhow::Result<()> {
         config::write_json(&Self::index_path(&self.dir), &self.index)
+    }
+
+    /// Removes the transcripts past `keep`: how many, and their bytes.
+    pub fn prune(&mut self, keep: Keep, now: u64) -> anyhow::Result<(usize, u64)> {
+        let expired: Vec<(String, u64, u64)> =
+            keep.expired(self.entries(), now).into_iter().map(|e| (e.key(), e.offset, e.bytes)).collect();
+        if !expired.is_empty() {
+            let before = self.index.clone();
+            for (key, offset, _) in &expired {
+                self.index.entries.remove(key);
+                self.index.pruned.insert(key.clone(), *offset);
+            }
+            if let Err(e) = self.save() {
+                self.index = before;
+                return Err(e);
+            }
+        }
+        // After the index: a stop in between leaves a file, not an entry
+        // without one. So also those of an earlier run.
+        for (machine, session_id) in self.index.pruned.keys().filter_map(|key| key.split_once('/')) {
+            let path = self.path(machine, session_id);
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => warn!("logbook: remove {}: {e}", path.display()),
+                Err(_) => {}
+                // Only an empty folder goes.
+                Ok(()) => drop(fs::remove_dir(self.dir.join(machine))),
+            }
+        }
+        Ok((expired.len(), expired.iter().map(|(_, _, bytes)| bytes).sum()))
+    }
+
+    /// The keys of the transcripts here.
+    pub fn keys(&self) -> BTreeSet<String> {
+        self.index.entries.keys().cloned().collect()
     }
 
     /// The manymux sessions of `machine` that are not recorded.
@@ -573,6 +669,86 @@ mod tests {
         store.set_paused("trigkey", "claude", true, 40).unwrap();
         let since = store.list(35);
         assert_eq!((since.len(), since[0].paused), (1, true));
+    }
+
+    const OTHER: &str = "516c17a0-0000-4ef2-be81-4c77fa6c9f7b";
+
+    #[test]
+    fn old_transcripts_go_and_recent_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.append("gmktec", ID, meta("gone"), 0, b"old\n", DAY).unwrap();
+        store.append("trigkey", OTHER, meta("busy"), 0, b"new\n", 40 * DAY).unwrap();
+        let now = 41 * DAY;
+        assert_eq!(store.prune(Keep::default(), now).unwrap(), (0, 0), "no limit: all stays");
+        assert_eq!(store.prune(Keep { days: Some(41), gb: None }, now).unwrap(), (0, 0));
+        assert_eq!(store.prune(Keep { days: Some(30), gb: None }, now).unwrap(), (1, 4));
+        assert!(!dir.path().join("gmktec").exists(), "the file and its empty folder");
+        assert_eq!(fs::read_to_string(store.path("trigkey", OTHER)).unwrap(), "new\n");
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.list(0).iter().map(|e| e.machine.as_str()).collect::<Vec<_>>(), ["trigkey"]);
+        assert_eq!(store.keys().into_iter().collect::<Vec<_>>(), [format!("trigkey/{OTHER}")]);
+    }
+
+    #[test]
+    fn too_many_bytes_the_oldest_go_first_but_not_todays() {
+        let entry = |id: &str, gb: u64, last: u64| Entry {
+            machine: "m".into(),
+            session_id: id.into(),
+            meta: meta("gone"),
+            offset: 0,
+            bytes: gb * 1_000_000_000,
+            first: 0,
+            last,
+            changed: last,
+            title: None,
+        };
+        let all = [entry("a", 1, DAY), entry("b", 2, 10 * DAY), entry("c", 2, 20 * DAY), entry("d", 9, 30 * DAY)];
+        let expired = |days, gb, all: &[Entry]| -> Vec<String> {
+            Keep { days, gb }.expired(all, 30 * DAY).iter().map(|e| e.session_id.clone()).collect()
+        };
+        assert_eq!(expired(None, Some(13), &all), ["a"]);
+        assert_eq!(expired(None, Some(5), &all), ["c", "b", "a"], "today's stays, whatever its size");
+        assert_eq!(expired(Some(15), Some(100), &all), ["b", "a"], "either limit is enough");
+        assert!(expired(None, None, &all).is_empty());
+    }
+
+    /// The source still has the file: it does not come back by itself, and
+    /// what was not recorded never does.
+    #[test]
+    fn a_pruned_transcript_goes_on_after_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.append("gmktec", ID, meta("idle"), 0, b"one\n", 1).unwrap();
+        store.prune(Keep { days: Some(1), gb: None }, 9 * DAY).unwrap();
+        // etd on the source starts again, and asks how far the archive is.
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.append("gmktec", ID, meta("idle"), 0, b"", 9 * DAY).unwrap(), 4);
+        assert_eq!(store.append("gmktec", ID, meta("idle"), 0, b"one\n", 9 * DAY).unwrap(), 4);
+        assert!(store.list(0).is_empty(), "nothing new: it stays away");
+        store.set_paused("gmktec", "claude", true, 9 * DAY).unwrap();
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 4, b"secret\n", 9 * DAY).unwrap(), 11);
+        store.set_paused("gmktec", "claude", false, 9 * DAY).unwrap();
+        assert!(store.list(0).is_empty());
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 11, b"two\n", 9 * DAY).unwrap(), 15);
+        let text = fs::read_to_string(store.path("gmktec", ID)).unwrap();
+        assert_eq!(text, "{\"type\":\"etd-gap\",\"skipped\":11}\ntwo\n");
+        assert_eq!(store.entry("gmktec", ID).unwrap().bytes, text.len() as u64);
+        // Pruned no more: the next clean-up leaves it.
+        assert_eq!(store.prune(Keep { days: Some(1), gb: None }, 9 * DAY).unwrap(), (0, 0));
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 15, b"three\n", 9 * DAY).unwrap(), 21);
+        assert_eq!(fs::read_to_string(store.path("gmktec", ID)).unwrap(), format!("{text}three\n"));
+    }
+
+    #[test]
+    fn a_full_disk_takes_no_lines_but_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.margin = u64::MAX / 2;
+        let err = store.append("gmktec", ID, meta("busy"), 0, b"one\n", 1).unwrap_err();
+        assert!(err.to_string().contains("not enough space"), "{err:#}");
+        assert!(store.list(0).is_empty());
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 0, b"", 1).unwrap(), 0, "the source sends from here later");
     }
 
     #[test]

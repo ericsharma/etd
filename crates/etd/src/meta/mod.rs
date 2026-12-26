@@ -34,7 +34,7 @@ use tracing::info;
 use crate::agentcfg::{self, Snapshot};
 use crate::config;
 use crate::logbook::model::Model;
-use crate::logbook::results::Results;
+use crate::logbook::results::{Results, KEPT};
 use crate::logbook::run::{self, going_on, join_or_start, Progress, Run};
 use crate::logbook::signals::{self, Signal};
 use crate::logbook::store::Entry;
@@ -47,7 +47,7 @@ pub use decisions::{decision, Decision};
 pub use followup::followup;
 use followup::with_followup;
 pub use fresh::{fresh, pending_machines};
-use prompt::{contexts, prompt};
+use prompt::{contexts, prompt, wanted};
 use settle::settle;
 pub use types::{Evidence, Finding, Followup, MetaRun, Proposal, Target, Undo};
 
@@ -76,6 +76,15 @@ pub fn latest(logbook: &Path) -> anyhow::Result<Option<MetaRun>> {
 
 fn load(logbook: &Path, id: &str) -> anyhow::Result<MetaRun> {
     runs(logbook).load(id)
+}
+
+/// Removes old runs, but none with a finding that was applied (`followup`
+/// says what became of it): how many.
+pub(crate) fn clean(logbook: &Path) -> anyhow::Result<usize> {
+    let decided = decisions(logbook)?;
+    let applied = decided.iter().filter(|d| d.decision == "applied");
+    let used: BTreeSet<u64> = applied.filter_map(|d| followup::run_of(logbook, d.run.as_deref(), &d.finding)).collect();
+    runs(logbook).prune(KEPT, &used)
 }
 
 /// The digests' text, by key (the watcher's stage 1).
@@ -109,8 +118,7 @@ pub async fn build(
     if all.is_empty() {
         bail!("no signals in the last {} days: nothing to learn from", WINDOW / 86_400);
     }
-    let wanted: BTreeSet<(String, String)> =
-        all.iter().filter(|s| s.kind != "tool-error" && s.turn != "leading").map(|s| (s.key.clone(), s.turn.clone())).collect();
+    let wanted = wanted(&all);
     let contexts = tokio::task::spawn_blocking(move || contexts(&entries, &wanted)).await?;
     progress("Signals", 1, 1);
     let decided = decisions(logbook)?;

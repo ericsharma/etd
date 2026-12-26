@@ -11,11 +11,21 @@ use crate::logbook::store::Entry;
 /// The finding a decision is about: in its run, else the newest run that
 /// has it.
 fn finding_of(logbook: &Path, run: Option<&str>, id: &str) -> Option<Finding> {
-    let in_run = |run: &MetaRun| run.findings.iter().find(|f| f.id == id).cloned();
-    if let Some(found) = run.and_then(|r| load(logbook, r).ok()).and_then(|r| in_run(&r)) {
-        return Some(found);
-    }
-    runs(logbook).ids().ok()?.into_iter().find_map(|id| in_run(&load(logbook, &id.to_string()).ok()?))
+    found(logbook, run, id).map(|(_, finding)| finding)
+}
+
+/// The id of that run.
+pub(super) fn run_of(logbook: &Path, run: Option<&str>, id: &str) -> Option<u64> {
+    found(logbook, run, id)?.0.parse().ok()
+}
+
+fn found(logbook: &Path, run: Option<&str>, id: &str) -> Option<(String, Finding)> {
+    let in_run = |run: String| {
+        let made = load(logbook, &run).ok()?;
+        Some((run, made.findings.into_iter().find(|f| f.id == id)?))
+    };
+    let newest = || runs(logbook).ids().ok()?.into_iter().find_map(|run| in_run(run.to_string()));
+    run.and_then(|run| in_run(run.into())).or_else(newest)
 }
 
 /// Each applied proposal: its finding's signal kinds on its machines, in

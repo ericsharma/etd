@@ -408,6 +408,13 @@ impl Capture {
         self.rekeyed = read(&rekeyed);
         self.rekeyed_file = Some(rekeyed);
         self.names = read(&names);
+        // A transcript that is gone is never sent again: its key goes too.
+        let gone: Vec<&String> = self.names.iter().filter(|(_, n)| !n.path.exists()).map(|(id, _)| id).collect();
+        let before = self.rekeyed.len();
+        self.rekeyed.retain(|id, _| !gone.contains(&id));
+        if self.rekeyed.len() < before {
+            self.save_rekeyed();
+        }
         self.names.retain(|_, n| n.path.exists() && !n.names.is_empty());
         self.names_file = Some(names);
         self
@@ -982,6 +989,23 @@ mod tests {
         fs::remove_dir_all(&repo).unwrap();
         later(&mut capture);
         assert_eq!(capture.git_facts(&cwd).await, known("two"), "the last that was known");
+    }
+
+    #[test]
+    fn the_key_of_a_transcript_that_is_gone_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rekeyed, names) = (dir.path().join("rekeyed.json"), dir.path().join("names.json"));
+        let here = dir.path().join("here.jsonl");
+        fs::write(&here, "").unwrap();
+        // One that is here, one that is gone, and one whose file is not known.
+        fs::write(&rekeyed, r#"{"here":"here-r2","gone":"gone-r2","unknown":"unknown-r2"}"#).unwrap();
+        let ran = |path: &Path| Names { path: path.into(), names: vec![Name { name: "work".into(), other: false }], ..Default::default() };
+        let known = BTreeMap::from([("here", ran(&here)), ("gone", ran(&dir.path().join("gone.jsonl")))]);
+        config::write_json(&names, &known).unwrap();
+        let capture = Capture::new(Vec::new(), Env::default()).remember_in(rekeyed.clone(), names);
+        assert_eq!((capture.key_of("here"), capture.key_of("gone")), ("here-r2".into(), "gone".into()));
+        let kept: BTreeMap<String, Rekeyed> = config::read_json(&rekeyed).unwrap().unwrap();
+        assert_eq!(kept.into_keys().collect::<Vec<_>>(), ["here", "unknown"]);
     }
 
     #[test]

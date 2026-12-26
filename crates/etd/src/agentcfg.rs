@@ -25,6 +25,7 @@ use tracing::{debug, info};
 use crate::config::{self, Paths};
 use crate::local::Connections;
 use crate::network;
+use crate::retention;
 use crate::secrets;
 use crate::tmux::Env;
 
@@ -504,6 +505,26 @@ fn backups(paths: &Paths) -> PathBuf {
     paths.data.join("config-backups")
 }
 
+/// The newest backups stay, however old they are.
+const BACKUPS: usize = 20;
+
+/// Removes old backups: how many (retention.rs).
+pub fn clean(paths: &Paths, now: u64) -> anyhow::Result<usize> {
+    let dir = backups(paths);
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let _writing = config::FileLock::take(&dir.join("write"))?;
+    // `<time>`, or `<time>-<n>` for another one in the same second.
+    let time = |name: &str| name.split('-').next().and_then(|time| time.parse::<u64>().ok());
+    let all = retention::entries(&dir).filter(|(_, path)| path.is_dir()).filter_map(|(name, path)| Some((time(&name)?, path)));
+    let mut removed = 0;
+    for path in retention::old_backups(all.collect(), BACKUPS, now) {
+        removed += usize::from(retention::remove(&path)?);
+    }
+    Ok(removed)
+}
+
 /// `ConfigWrite`: `ConfigWritten { backup }`.
 pub async fn write(env: &Env, paths: &Paths, path: &str, base: &str, content: &str) -> Response {
     let (backups, now) = (backups(paths), config::now_secs());
@@ -906,6 +927,25 @@ mod tests {
         // A bare name that is a file.
         let err = write_file(h, &b, "~/.claude/projects/-srv-app/memory/b.md", "", "@key.txt", 1).unwrap_err().to_string();
         assert!(err.contains("memory/key.txt, which is not"), "{err}");
+    }
+
+    #[test]
+    fn old_backups_go_but_not_the_newest() {
+        let home = home_dir();
+        let paths = Paths::at(home.path().join("etd"));
+        let file = "~/.codex/AGENTS.md";
+        put(&home.path().join(".codex/AGENTS.md"), "rules 0");
+        let day = retention::DAY;
+        // Two in one second, then one each day.
+        for (n, at) in [day, day].into_iter().chain((2..=BACKUPS as u64 + 4).map(|d| d * day)).enumerate() {
+            let base = sha256_hex(format!("rules {n}").as_bytes());
+            write_file(home.path(), &backups(&paths), file, &base, &format!("rules {}", n + 1), at).unwrap();
+        }
+        assert_eq!(clean(&paths, 50 * day).unwrap(), 0, "all are of the last 90 days");
+        assert_eq!(clean(&paths, 200 * day).unwrap(), 5);
+        let left: Vec<u64> = retention::entries(&backups(&paths)).filter_map(|(name, _)| name.parse().ok()).collect();
+        assert_eq!((left.len(), left.iter().min()), (BACKUPS, Some(&(5 * day))));
+        assert_eq!(clean(&Paths::at(home.path().join("none")), 0).unwrap(), 0);
     }
 
     #[test]

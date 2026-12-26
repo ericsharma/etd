@@ -75,3 +75,83 @@ async fn new_requests_on_the_wire() {
     let Response::Error(e) = ask(settings).await else { panic!("settings are refused") };
     assert!(e.contains("not an agent instruction file"), "{e}");
 }
+
+/// The three lists in pages (`LogPage`), and what is cleaned up is gone from
+/// them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lists_come_in_pages() {
+    use et_proto::logbook::{LogListKind, LogMeta, LogPage};
+
+    let book = MemoryLookup::new();
+    let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (paths, other_paths) = (Paths::at(dir.path().into()), Paths::at(other_dir.path().into()));
+    let bind = || Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind();
+    let (endpoint, other) = (bind().await.unwrap(), bind().await.unwrap());
+    book.add_endpoint_info(local_addr(&endpoint));
+    network::ensure(&paths, endpoint.id(), "trigkey").unwrap();
+    let settings = etd::logbook::Settings { archive: true, ..Default::default() };
+    etd::logbook::save_settings(&paths, &settings).unwrap();
+    let _router = server::serve(endpoint.clone(), server::State::new(paths.clone(), Default::default()));
+    let url = pair::invite_url(&paths, &local_addr(&endpoint), "trigkey", Kind::Machine).unwrap();
+    network::join(&other, &other_paths, &url, "gmktec").await.unwrap();
+    let conn = other.connect(local_addr(&endpoint), ALPN).await.unwrap();
+    let ask = |request: Request| {
+        let conn = conn.clone();
+        async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &request).await.unwrap();
+            send.finish().unwrap();
+            read_frame::<Response>(&mut recv).await.unwrap().unwrap()
+        }
+    };
+
+    // Three transcripts, two interrupts in each.
+    let line = |uuid: &str, text: &str| {
+        let line = serde_json::json!({"type": "user", "uuid": uuid, "timestamp": "2026-10-28T18:35:26.783Z", "message": {"content": text}});
+        format!("{line}\n")
+    };
+    for id in ["s1", "s2", "s3"] {
+        let bytes = [line("p", "go"), line("a", "[Request interrupted by user]"), line("b", "[Request interrupted by user]")].concat();
+        let meta = LogMeta { agent: "claude".into(), mm_session: "work".into(), status: "gone".into(), ..Default::default() };
+        let append = Request::LogAppend { session_id: id.into(), meta, offset: 0, bytes: bytes.into_bytes() };
+        assert!(matches!(ask(append).await, Response::LogAck { .. }));
+    }
+    // All pages of a list, `limit` at a time: what each has.
+    let pages = |list: LogListKind, limit: u32| {
+        let ask = &ask;
+        async move {
+            let (mut all, mut after) = (Vec::new(), None);
+            loop {
+                let Response::LogPage { page, next } = ask(Request::LogPage { list, since: 0, after, limit }).await else {
+                    panic!("a page")
+                };
+                let of = |json: String, field: &str, what: fn(&serde_json::Value) -> String| -> Vec<String> {
+                    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    json[field].as_array().unwrap().iter().map(what).collect()
+                };
+                all.push(match page {
+                    LogPage::Sessions(list) => list.iter().map(|e| format!("{}/{}", e.machine, e.session_id)).collect(),
+                    LogPage::Overview { json } => of(json, "sessions", |s| s["key"].as_str().unwrap().into()),
+                    LogPage::Signals { json } => {
+                        of(json, "signals", |s| format!("{} {}", s["key"].as_str().unwrap(), s["uuid"].as_str().unwrap()))
+                    }
+                });
+                match next {
+                    Some(next) => after = Some(next),
+                    None => return all,
+                }
+            }
+        }
+    };
+    for list in [LogListKind::Sessions, LogListKind::Overview] {
+        assert_eq!(pages(list, 2).await, [vec!["gmktec/s1", "gmktec/s2"], vec!["gmktec/s3"]], "{list:?}");
+        assert_eq!(pages(list, 0).await.len(), 1, "{list:?}");
+    }
+    let signals = [vec!["gmktec/s1 a", "gmktec/s1 b", "gmktec/s2 a"], vec!["gmktec/s2 b", "gmktec/s3 a", "gmktec/s3 b"]];
+    assert_eq!(pages(LogListKind::Signals, 3).await, signals);
+    let bad = ask(Request::LogPage { list: LogListKind::Signals, since: 0, after: Some("x".into()), limit: 0 }).await;
+    assert!(matches!(&bad, Response::Error(e) if e.contains("not a page")), "{bad:?}");
+    // An app that asks for the whole list gets it.
+    let Response::Signals { json } = ask(Request::LogSignals { since: 0 }).await else { panic!("signals") };
+    assert_eq!(json.matches("\"interrupt\"").count(), 6);
+}

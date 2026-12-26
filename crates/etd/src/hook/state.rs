@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Paths};
+use crate::retention;
 
 pub(super) const STOP_BLOCKS: usize = 3;
 
@@ -45,9 +46,32 @@ fn set(mark: Option<PathBuf>, on: bool) {
     }
 }
 
+const TOLD: &str = "told-shared";
+const STALE: &str = "autopilot-stale";
+const SPENT: &str = "autopilot";
+
+/// Removes the marks and the budgets of sessions that said nothing for a
+/// long time: how many.
+pub(super) fn clean(paths: &Paths, now: u64) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for kind in [TOLD, STALE, SPENT] {
+        for (name, path) in retention::entries(&paths.state.join(kind)) {
+            // A lock is as old as its file: it goes with that one.
+            let held = name.ends_with(".lock") && path.with_extension("json").exists();
+            if !held && retention::untouched(&path, retention::OLD, now) {
+                removed += usize::from(retention::remove(&path)?);
+                if name.ends_with(".json") {
+                    retention::remove(&path.with_extension("lock"))?;
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// It knows that another agent works in its folder.
 fn told_file(paths: &Paths, session_id: &str) -> Option<PathBuf> {
-    mark(paths, "told-shared", session_id)
+    mark(paths, TOLD, session_id)
 }
 
 pub(super) fn was_told(paths: &Paths, session_id: &str) -> bool {
@@ -60,7 +84,7 @@ pub(super) fn note_told(paths: &Paths, session_id: &str, told: bool) {
 
 /// An Autopilot session that was not started for its task's current run.
 pub(super) fn stale_file(paths: &Paths, session_id: &str) -> Option<PathBuf> {
-    mark(paths, "autopilot-stale", session_id)
+    mark(paths, STALE, session_id)
 }
 
 pub(super) fn mark_stale(paths: &Paths, session_id: &str) {
@@ -126,7 +150,7 @@ pub(super) struct Spent {
 
 impl Spent {
     fn file(paths: &Paths, task: u32) -> PathBuf {
-        paths.state.join("autopilot").join(format!("task-{task}.json"))
+        paths.state.join(SPENT).join(format!("task-{task}.json"))
     }
 
     #[cfg(test)]

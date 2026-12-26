@@ -322,6 +322,15 @@ async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, conn
         send(&mut stream, &reply).await?;
         return Ok(stream.shutdown().await?);
     }
+    // `etd files rm`: here only.
+    if let Request::Unshare { path } = request {
+        let env = crate::tmux::login_env().await;
+        let own = paths.clone();
+        let removed = tokio::task::spawn_blocking(move || crate::files::unshare(&own, &crate::files::downloads(&env)?, &path)).await?;
+        let reply = removed.map_or_else(|e| Response::Error(format!("{e:#}")), |()| Response::Pong);
+        send(&mut stream, &reply).await?;
+        return Ok(stream.shutdown().await?);
+    }
     // `etd task` and the rest: here, or on to the Board's machine.
     if let Request::Board { json } = request {
         let reply = crate::board::handle(endpoint, paths, connections, crate::board::Source::Socket, &json).await;

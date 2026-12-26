@@ -4,13 +4,13 @@
 //! into a session (reports: watcher/).
 use std::time::Duration;
 
-use et_proto::logbook::LogSelection;
+use et_proto::logbook::{LogListKind, LogPage, LogSelection};
 use et_proto::{write_frame, Response};
 use iroh::endpoint::{RecvStream, SendStream};
 use tracing::{debug, info};
 
 use super::capture::Net;
-use super::{on_an_archive, send, store};
+use super::{on_an_archive, overview, page, send, signals, store};
 use crate::config;
 use crate::secrets;
 use crate::server::State;
@@ -42,9 +42,38 @@ pub async fn archive_names(state: &State) -> Response {
 pub async fn sessions(state: &State, since: u64) -> Response {
     let list = async {
         on_an_archive(state.paths())?;
-        anyhow::Ok(state.logbook().get(state.paths()).await?.lock().await.list(since))
+        let list = state.logbook().get(state.paths()).await?.lock().await.list(since);
+        page::newest(list, "transcripts", |e| e.last)
     };
     list.await.map(Response::LogList).unwrap_or_else(|e| Response::Error(format!("{e:#}")))
+}
+
+/// `LogPage`: a page of one of the lists.
+pub async fn page(state: &State, list: LogListKind, since: u64, after: Option<String>, limit: u32) -> Response {
+    let after = after.unwrap_or_default();
+    let made = async {
+        on_an_archive(state.paths())?;
+        anyhow::Ok(match list {
+            LogListKind::Sessions => {
+                let list = state.logbook().get(state.paths()).await?.lock().await.list(since);
+                let key = |e: &et_proto::logbook::LogEntry| store::key(&e.machine, &e.session_id);
+                let (list, next) = page::first(list.into_iter().filter(|e| key(e) > after), limit, key)?;
+                (LogPage::Sessions(list), next)
+            }
+            LogListKind::Overview => {
+                let (overview, next) = overview::on_a_page(state, since, &after, limit).await?;
+                (LogPage::Overview { json: serde_json::to_string(&overview)? }, next)
+            }
+            LogListKind::Signals => {
+                let (signals, next) = signals::on_a_page(state, since, &after, limit).await?;
+                (LogPage::Signals { json: serde_json::to_string(&signals)? }, next)
+            }
+        })
+    };
+    match made.await {
+        Ok((page, next)) => Response::LogPage { page, next },
+        Err(e) => Response::Error(format!("{e:#}")),
+    }
 }
 
 /// `LogPause`.
@@ -149,8 +178,8 @@ pub async fn markdown(state: &State, selection: &LogSelection) -> anyhow::Result
                     .ok_or_else(|| anyhow::anyhow!("no transcript {machine}/{session_id} here"))?;
                 (store.path(machine, session_id), entry)
             };
-            let text = tokio::fs::read(&path).await?;
-            let doc = send::markdown(&entry, &text, turn_ids, redact)?;
+            let ids = turn_ids.clone();
+            let doc = tokio::task::spawn_blocking(move || send::markdown(&entry, &path, &ids, redact)).await??;
             let short: String = session_id.chars().take(8).collect();
             Ok((format!("logbook-{machine}-{short}-{}.md", config::now_secs()), doc))
         }

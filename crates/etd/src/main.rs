@@ -28,6 +28,7 @@ usage:
                                send files or folders to ~/etd-downloads/ on another machine
                                of the network; prints the paths there
   etd files                    list the files sent to every machine of the network
+  etd files rm <path>…         delete files or folders sent to this machine
   etd expose [<preset|rule>…|off]
                                let members reach ports through this machine, while etd runs (no
                                restart): rules as ETD_FORWARD (`127.0.0.1:47989`, `udp/…`,
@@ -47,6 +48,9 @@ usage:
                                show the last progress report of an archive; --refresh makes
                                a new one with a headless agent (1 to 3 min)
   etd logbook schedule [on|off] the nightly report of an archive (03:00 local; on by default)
+  etd logbook keep [all|[<N>d] [<N>GB]]
+                               how much an archive keeps: transcripts of the last N days, the
+                               newest N GB, or both; older ones are deleted (all unless set)
   etd logbook writer [auto|<agent>]
                                who writes an archive's reports and findings: claude, codex,
                                gemini or grok (auto: the first one installed)
@@ -349,6 +353,25 @@ async fn files(paths: &Paths) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `etd files rm <path>…`, through the running etd.
+async fn remove_files(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
+    let socket = etd::local::socket_path(paths);
+    for file in files {
+        // The daemon runs in another folder. Not `canonicalize`: of a link,
+        // the link goes.
+        let path = std::path::absolute(file)?.to_str().context("not a UTF-8 path")?.to_string();
+        let mut stream =
+            tokio::net::UnixStream::connect(&socket).await.with_context(|| format!("etd is not running here ({})", socket.display()))?;
+        etd::local::send(&mut stream, &et_proto::Request::Unshare { path: path.clone() }).await?;
+        match etd::local::receive::<_, et_proto::Response>(&mut stream).await?.context("etd closed the connection")? {
+            et_proto::Response::Pong => println!("deleted {}", printable(&path)),
+            et_proto::Response::Error(e) => bail!("{e}"),
+            other => bail!("unexpected answer: {other:?}"),
+        }
+    }
+    Ok(())
+}
+
 fn size(bytes: u64) -> String {
     match bytes {
         0..1_000 => format!("{bytes} B"),
@@ -643,12 +666,17 @@ async fn main() -> anyhow::Result<()> {
         ["forward", to, rest @ ..] if !rest.is_empty() => forward(&paths, to, rest).await,
         ["send", rest @ ..] if rest.len() >= 2 => send(&paths, rest).await,
         ["files"] => files(&paths).await,
+        ["files", "rm", rest @ ..] if !rest.is_empty() => remove_files(&paths, rest).await,
         ["agents"] => agents().await,
         ["logbook"] => logbook_status(&paths),
         ["logbook", "report"] => logbook_report(&paths, false).await,
         ["logbook", "report", "--refresh"] => logbook_report(&paths, true).await,
         ["logbook", "schedule"] => etd::logbook::watcher::schedule_cli(&paths, None),
         ["logbook", "schedule", on @ ("on" | "off")] => etd::logbook::watcher::schedule_cli(&paths, Some(*on == "on")),
+        ["logbook", "keep", rest @ ..] => {
+            etd::logbook::on_an_archive(&paths)?;
+            etd::logbook::options::keep_cli(&paths, rest)
+        }
         ["logbook", "redact"] => etd::logbook::options::redact_cli(&paths, None),
         ["logbook", "redact", to] => etd::logbook::options::redact_cli(&paths, Some(to)),
         ["logbook", "writer"] => etd::logbook::options::writer_cli(&paths, &etd::tmux::login_env().await, None),

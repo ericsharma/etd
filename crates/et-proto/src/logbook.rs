@@ -59,6 +59,32 @@ pub struct LogEntry {
     pub title: Option<String>,
 }
 
+/// Which list `LogPage` answers a page of.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LogListKind {
+    /// As `LogSessions`.
+    Sessions,
+    /// As `LogOverview`.
+    Overview,
+    /// As `LogSignals`.
+    Signals,
+}
+
+/// One page of a list, in the order of the transcripts' `machine/session id`:
+/// a transcript that changes meanwhile keeps its place, so none is left out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LogPage {
+    Sessions(Vec<LogEntry>),
+    /// `{"sessions":[…]}`, as `Overview`.
+    Overview {
+        json: String,
+    },
+    /// `{"signals":[…]}`, as `Signals`; each transcript's oldest first.
+    Signals {
+        json: String,
+    },
+}
+
 /// What `LogSend` sends.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LogSelection {

@@ -53,9 +53,11 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::config::{self, Paths};
+use crate::files::FREE_MARGIN;
 use crate::group::run_until;
 use crate::logbook::claude::{Claude, Live, Reader};
 use crate::ops::sh_word;
+use crate::retention::{self, DAY};
 use crate::tmux::Env;
 use crate::{board, files, local, logbook, mm, repos};
 
@@ -98,8 +100,10 @@ const GRACE: Duration = Duration::from_secs(2);
 /// The longest `work.json` for `check`, where it is one argument of a shell
 /// (Linux takes 128 KiB).
 const WORDS: usize = 100_000;
-/// Free space the target keeps.
-const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+/// No move takes this long: what is left of one after it is of no use.
+const ABANDONED: u64 = DAY;
+/// How long `etd move --status` knows a move that is over.
+const REMEMBERED: u64 = 30 * DAY;
 /// How deep in the home folder the target looks for a checkout (`~/src/o/app`).
 const NESTED: usize = 3;
 
@@ -255,6 +259,43 @@ fn progress(paths: &Paths, session: &str) -> anyhow::Result<Progress> {
         ));
     }
     Ok(p)
+}
+
+/// The id in `name`: 16 hex digits, and perhaps ` (2)` (`files::claim`).
+fn id_of(name: &str) -> Option<&str> {
+    let id = name.split_once(" (").map_or(name, |(id, _)| id);
+    (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+}
+
+/// Removes what is left of moves whose other machine was never reached again
+/// (`out-<id>`, `move-<id>`: they hold the conversation; `in-<id>.json`), and
+/// how far old moves were: how many (retention.rs). The worktree, the branch
+/// and the transcript on either machine stay: a session may use them.
+pub fn clean(paths: &Paths, now: u64) -> anyhow::Result<usize> {
+    let mut removed = 0;
+    for (name, path) in retention::entries(&dir(paths)) {
+        let folder = name.strip_prefix("out-").or_else(|| name.strip_prefix("move-")).is_some_and(|id| id_of(id).is_some());
+        let record = name.strip_prefix("in-").and_then(|n| n.strip_suffix(".json")).and_then(id_of);
+        if folder {
+            if retention::untouched(&path, ABANDONED, now) {
+                removed += usize::from(retention::remove(&path)?);
+            }
+        } else if let Some(id) = record {
+            // A step that still runs holds the lock.
+            if retention::untouched(&path, ABANDONED, now) {
+                if let Some(_lock) = config::FileLock::try_take(&path)? {
+                    forget(paths, id)?;
+                    removed += 1;
+                }
+            }
+        } else if let Some(session) = name.strip_suffix(".json") {
+            if retention::untouched(&path, REMEMBERED, now) && progress(paths, session).map_or(true, |p| p.state != "running") {
+                removed += usize::from(retention::remove(&path)?);
+                retention::remove(&path.with_extension("lock"))?;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 // ---- commands ----
@@ -2056,6 +2097,38 @@ async fn follow(paths: &Paths, own: &str, machine: &str, session: &str) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_left_of_old_moves_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let moves = super::dir(&paths);
+        let id = "00112233aabbccdd";
+        for folder in [format!("out-{id}/move-{id}"), format!("move-{id}"), format!("move-{id} (2)"), "move-house".into(), "out-x".into()] {
+            std::fs::create_dir_all(moves.join(&folder)).unwrap();
+            std::fs::write(moves.join(folder).join("transcript.jsonl"), "{}").unwrap();
+        }
+        config::write_json(&moves.join(format!("in-{id}.json")), &Taken::default()).unwrap();
+        drop(lock(&paths, id).unwrap());
+        for (session, state, pid) in [("fix", "done", 0), ("run", "running", std::process::id())] {
+            let progress = Progress { session: session.into(), state: state.into(), pid, ..Default::default() };
+            config::write_json(&progress_file(&paths, session), &progress).unwrap();
+        }
+        let left = || -> BTreeSet<String> { retention::entries(&moves).map(|(name, _)| name).collect() };
+        let (all, now) = (left(), config::now_secs());
+        assert_eq!(clean(&paths, now + DAY / 2).unwrap(), 0);
+        assert_eq!(left(), all, "a move may still run");
+        // A step of the move runs: its record stays.
+        let held = lock(&paths, id).unwrap();
+        assert_eq!(clean(&paths, now + 2 * DAY).unwrap(), 3);
+        assert!(moves.join(format!("in-{id}.json")).exists());
+        drop(held);
+        assert_eq!(clean(&paths, now + 2 * DAY).unwrap(), 1);
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(left(), names(&["fix.json", "run.json", "move-house", "out-x"]));
+        assert_eq!(clean(&paths, now + 31 * DAY).unwrap(), 1);
+        assert_eq!(left(), names(&["run.json", "move-house", "out-x"]), "not one that runs, and nothing that is no move's");
+    }
 
     #[test]
     fn flags_stop_at_the_prompt() {

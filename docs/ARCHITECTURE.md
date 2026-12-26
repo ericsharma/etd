@@ -34,4 +34,12 @@ Keep `etd` and `etd-ssh` in the same directory.
 | The log | the journal (`journalctl --user -u etd`), `~/Library/Logs/etd.log` on macOS, or `$ETD_LOG_FILE` |
 | Who manages etd | `etd status --json` → `manager`: `nix`, `cli`, `app` or `manual` |
 
+**What goes by itself** (`retention.rs`; 5 minutes after the start, then every 6 hours; the log says what went):
+
+- What is left of a move after 24 hours: `moves/out-<id>/`, `move-<id>/`, `in-<id>.json`. How far a move was: after 30 days. Worktrees, branches and transcripts stay.
+- Lines of `deliveries.jsonl` whose file is gone, and the files that a stopped etd was about to send (`logbook-send/`).
+- After 90 days: `config-backups/` (the newest 20 stay), the backups of `~/.claude/settings.json` that `etd hook install` made (the newest 5 stay), and the hooks' marks (`told-shared/`, `autopilot-stale/`, `autopilot/`).
+- On an archive: reports and meta runs but the newest 90 (a run with an applied finding stays), and what was found in transcripts that are gone.
+- **Transcripts stay**, unless you set a limit on the archive: `etd logbook keep 180d 20GB` (either is enough to remove one; `all`: no limit). It says at once how many are past the limit.
+
 One etd runs per state directory: it holds a lock on `etd.lock` there, and a second etd with the same files stops at start. All variables: [PROTOCOL.md](PROTOCOL.md#environment).

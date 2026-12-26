@@ -3,8 +3,9 @@
 //! the agent's text replies until the next prompt (tool calls, tool output and
 //! thinking left out), as the app's `Transcript.parse` reads it.
 use std::fmt::Write;
+use std::path::Path;
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 
 use super::jsonl::{self, Kind, Said, GAP};
 use super::store::Entry;
@@ -22,31 +23,62 @@ pub struct Turn {
     pub timestamp: Option<String>,
 }
 
-/// The exchanges of `agent`'s transcript, oldest first. As the app counts them: a
-/// background task's note is one, a slash command or an interrupt is not.
-/// Where lines are missing (`etd-gap`), the reply says so.
-pub fn turns(agent: &str, jsonl: &[u8]) -> Vec<Turn> {
-    let mut turns: Vec<Turn> = Vec::new();
-    for event in jsonl::events(agent, jsonl).into_iter().filter(|e| !e.aside()) {
-        let text = if event.kind == Kind::Gap { GAP.into() } else { event.text() };
-        if text.is_empty() {
-            continue;
-        }
-        match event.kind {
-            Kind::User if event.starts_turn() => {
-                turns.push(Turn { note: event.said == Said::Note, id: event.id, prompt: text, reply: String::new(), timestamp: event.time })
+/// The exchanges of a transcript that is read in parts.
+#[derive(Default)]
+struct Turns {
+    /// What the next part's lines can say again.
+    lines: jsonl::Reading,
+    /// The exchange that is being read.
+    now: Option<Turn>,
+}
+
+impl Turns {
+    /// Takes in whole JSONL lines; `each` gets the exchanges that end in them.
+    fn read(&mut self, agent: &str, jsonl: &[u8], each: &mut impl FnMut(Turn)) {
+        for event in self.lines.events(agent, jsonl).filter(|e| !e.aside()) {
+            let text = if event.kind == Kind::Gap { GAP.into() } else { event.text() };
+            if text.is_empty() {
+                continue;
             }
-            Kind::Assistant | Kind::Gap => {
-                if let Some(last) = turns.last_mut() {
-                    if !last.reply.is_empty() {
-                        last.reply.push_str("\n\n");
-                    }
-                    last.reply.push_str(&text);
+            match event.kind {
+                Kind::User if event.starts_turn() => {
+                    let next =
+                        Turn { note: event.said == Said::Note, id: event.id, prompt: text, reply: String::new(), timestamp: event.time };
+                    self.now.replace(next).into_iter().for_each(&mut *each);
                 }
+                Kind::Assistant | Kind::Gap => {
+                    if let Some(now) = &mut self.now {
+                        if !now.reply.is_empty() {
+                            now.reply.push_str("\n\n");
+                        }
+                        now.reply.push_str(&text);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
+}
+
+/// Gives `each` the exchanges of `agent`'s transcript `file` (`bytes` of it: what
+/// the archive's index knows), oldest first. The memory holds one at a time.
+/// As the app counts them: a background task's note is one, a slash command
+/// or an interrupt is not. Where lines are missing (`etd-gap`), the reply
+/// says so.
+pub fn each_turn(agent: &str, file: &Path, bytes: u64, mut each: impl FnMut(Turn)) -> std::io::Result<()> {
+    let mut turns = Turns::default();
+    jsonl::read_on(file, 0, bytes, |lines| turns.read(agent, lines, &mut each))?;
+    turns.now.into_iter().for_each(each);
+    Ok(())
+}
+
+/// The exchanges of a transcript with the lines `jsonl`.
+#[cfg(test)]
+pub(super) fn turns(agent: &str, jsonl: &[u8]) -> Vec<Turn> {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), jsonl).unwrap();
+    let mut turns = Vec::new();
+    each_turn(agent, file.path(), jsonl.len() as u64, |turn| turns.push(turn)).unwrap();
     turns
 }
 
@@ -76,21 +108,26 @@ fn agent_name(agent: &str) -> String {
     }
 }
 
-/// The Markdown file for exchanges `ids` of the transcript `entry` (its
-/// bytes: `jsonl`), in the transcript's order. `redact`: without the secrets
-/// that etd knows.
-pub fn markdown(entry: &Entry, jsonl: &[u8], ids: &[String], redact: bool) -> anyhow::Result<String> {
+/// The Markdown file for exchanges `ids` of the transcript `entry` (in
+/// `file`), in the transcript's order. `redact`: without the secrets that etd
+/// knows.
+pub fn markdown(entry: &Entry, file: &Path, ids: &[String], redact: bool) -> anyhow::Result<String> {
     if ids.is_empty() {
         bail!("no exchanges chosen");
     }
     if ids.iter().any(String::is_empty) {
         bail!("an exchange needs an id");
     }
-    let all = turns(&entry.meta.agent, jsonl);
-    if let Some(missing) = ids.iter().find(|id| !all.iter().any(|t| &t.id == *id)) {
+    let mut chosen: Vec<Turn> = Vec::new();
+    each_turn(&entry.meta.agent, file, entry.bytes, |turn| {
+        if ids.contains(&turn.id) {
+            chosen.push(turn);
+        }
+    })
+    .with_context(|| format!("read {}", file.display()))?;
+    if let Some(missing) = ids.iter().find(|id| !chosen.iter().any(|t| &t.id == *id)) {
         bail!("exchange {missing} is not in {}/{}", entry.machine, entry.session_id);
     }
-    let chosen: Vec<&Turn> = all.iter().filter(|t| ids.contains(&t.id)).collect();
     // Each text alone: a key without an end takes only its own with it.
     let clean = |text: &str| if redact { secrets::redact(text).into_owned() } else { text.into() };
     let m = &entry.meta;
@@ -142,6 +179,49 @@ mod tests {
         r#"{"type":"user","uuid":"p2","message":{"role":"user","content":[{"type":"text","text":"Thanks. Now deploy."}]}}"#,
         "\n",
     );
+
+    /// `markdown` of a transcript with the lines `jsonl`.
+    fn markdown(entry: &Entry, jsonl: &[u8], ids: &[String], redact: bool) -> anyhow::Result<String> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), jsonl).unwrap();
+        super::markdown(&Entry { bytes: jsonl.len() as u64, ..entry.clone() }, file.path(), ids, redact)
+    }
+
+    /// Longer than what is read at a time: an exchange goes on over the cut.
+    #[test]
+    fn a_long_transcript_is_read_in_parts() {
+        let reply = |n: usize| format!("{n} {}", "word ".repeat(jsonl::PART / 25));
+        let mut lines = String::new();
+        for n in 0..3 {
+            lines += &format!("{}\n", serde_json::json!({"type": "user", "uuid": format!("p{n}"), "message": {"content": "go"}}));
+            for part in 0..3 {
+                let block = serde_json::json!([{"type": "text", "text": reply(part)}]);
+                lines += &format!("{}\n", serde_json::json!({"type": "assistant", "message": {"content": block}}));
+            }
+        }
+        assert!(lines.len() > jsonl::PART);
+        let turns = turns("claude", lines.as_bytes());
+        assert_eq!(turns.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["p0", "p1", "p2"]);
+        let whole = [0, 1, 2].map(|n| reply(n).trim().to_string()).join("\n\n");
+        assert!(turns.iter().all(|t| t.reply == whole || t.reply == [0, 1, 2].map(reply).join("\n\n")));
+    }
+
+    /// Gemini CLI writes a message again when its tools have run, also when
+    /// that is in the next part.
+    #[test]
+    fn a_message_written_again_after_the_cut_is_said_once() {
+        let message = serde_json::json!({"id": "m2", "type": "gemini", "content": "On it."});
+        let lines = [
+            serde_json::json!({"id": "m1", "type": "user", "content": "Fix the build"}),
+            message.clone(),
+            serde_json::json!({"$set": {"lastUpdated": "x".repeat(jsonl::PART)}}),
+            message,
+            serde_json::json!({"id": "m3", "type": "gemini", "content": "Fixed."}),
+        ];
+        let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let turns = turns("gemini", lines.as_bytes());
+        assert_eq!(turns.iter().map(|t| t.reply.as_str()).collect::<Vec<_>>(), ["On it.\n\nFixed."]);
+    }
 
     #[test]
     fn exchanges_without_tools_commands_or_subagents() {

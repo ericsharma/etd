@@ -929,6 +929,27 @@ pub fn edit(mut settings: serde_json::Value, add: bool) -> anyhow::Result<serde_
     Ok(settings)
 }
 
+/// The newest backups of the settings stay, however old they are.
+const BACKUPS: usize = 5;
+const BACKUP: &str = "json.etd-backup-";
+
+/// Removes old marks of the hooks, and old backups of the settings that
+/// `install` made: how many (retention.rs).
+pub fn clean(paths: &Paths, now: u64) -> anyhow::Result<usize> {
+    Ok(state::clean(paths, now)? + clean_backups(&settings_file()?, now)?)
+}
+
+fn clean_backups(settings: &Path, now: u64) -> anyhow::Result<usize> {
+    let (Some(dir), Some(name)) = (settings.parent(), settings.file_stem().and_then(|n| n.to_str())) else { return Ok(0) };
+    let start = format!("{name}.{BACKUP}");
+    let all = crate::retention::entries(dir).filter_map(|(name, path)| Some((name.strip_prefix(&start)?.parse().ok()?, path)));
+    let mut removed = 0;
+    for path in crate::retention::old_backups(all.collect(), BACKUPS, now) {
+        removed += usize::from(crate::retention::remove(&path)?);
+    }
+    Ok(removed)
+}
+
 /// `etd hook install` / `etd hook uninstall`.
 pub fn install(add: bool) -> anyhow::Result<()> {
     install_in(&settings_file()?, add)
@@ -946,7 +967,7 @@ fn install_in(file: &Path, add: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     if file.exists() {
-        let backup = file.with_extension(format!("json.etd-backup-{}", config::now_secs()));
+        let backup = file.with_extension(format!("{BACKUP}{}", config::now_secs()));
         std::fs::copy(file, &backup).with_context(|| format!("back up {}", file.display()))?;
         println!("backup: {}", backup.display());
     }
@@ -972,6 +993,35 @@ fn install_in(file: &Path, add: bool) -> anyhow::Result<()> {
 mod tests {
     use super::state::{stale_file, stops, STOP_BLOCKS};
     use super::*;
+
+    #[test]
+    fn old_marks_and_backups_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("etd"));
+        note_told(&paths, "abc", true);
+        mark_stale(&paths, "abc");
+        Spent::change(&paths, 7, |spent| spent.calls = 1);
+        let now = config::now_secs();
+        assert_eq!(super::state::clean(&paths, now + 80 * crate::retention::DAY).unwrap(), 0);
+        assert!(was_told(&paths, "abc") && is_stale(&paths, "abc") && Spent::load(&paths, 7).calls == 1);
+        assert_eq!(super::state::clean(&paths, now + 100 * crate::retention::DAY).unwrap(), 3);
+        assert!(!was_told(&paths, "abc") && !is_stale(&paths, "abc"));
+        assert_eq!(std::fs::read_dir(paths.state.join("autopilot")).unwrap().count(), 0, "with its lock");
+
+        let settings = dir.path().join("settings.json");
+        for name in ["settings.json", "settings.json.etd-backup-x", "other.json.etd-backup-1"] {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        for at in 1..=BACKUPS + 2 {
+            std::fs::write(settings.with_extension(format!("{BACKUP}{at}")), "{}").unwrap();
+        }
+        assert_eq!(clean_backups(&settings, now).unwrap(), 2);
+        let left = |at: usize| settings.with_extension(format!("{BACKUP}{at}")).exists();
+        assert!(!left(1) && !left(2) && left(3) && left(BACKUPS + 2));
+        for name in ["settings.json", "settings.json.etd-backup-x", "other.json.etd-backup-1"] {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
+    }
 
     #[test]
     fn install_keeps_other_hooks_and_is_idempotent() {

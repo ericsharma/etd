@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use tracing::warn;
+
 use super::settle::{FINDINGS, PROPOSALS};
 use super::Decision;
 use crate::agentcfg::{self, Snapshot};
@@ -14,7 +16,7 @@ use crate::logbook::store::Entry;
 use crate::text::{self, cut};
 
 /// Signals with the turns around them in the prompt (the newest).
-const WITH_CONTEXT: usize = 60;
+pub(super) const WITH_CONTEXT: usize = 60;
 /// Tool errors in the prompt, one line each (the newest).
 const TOOL_ERRORS: usize = 40;
 /// Characters of instruction files in the prompt.
@@ -27,7 +29,36 @@ fn ago(now: u64, then: u64) -> String {
     }
 }
 
-/// The turns around each signal: (key, turn) → text.
+/// The signals of one kind.
+struct OfKind<'a> {
+    kind: &'a str,
+    /// All there are.
+    count: usize,
+    /// Those that the prompt has, the newest first.
+    shown: Vec<&'a Signal>,
+}
+
+/// What the prompt shows of `signals` (oldest first).
+fn shown(signals: &[Signal]) -> Vec<OfKind<'_>> {
+    let mut by_kind: BTreeMap<&str, Vec<&Signal>> = BTreeMap::new();
+    for s in signals {
+        by_kind.entry(&s.kind).or_default().push(s);
+    }
+    let limit = |kind| if kind == "tool-error" { TOOL_ERRORS } else { WITH_CONTEXT };
+    by_kind
+        .into_iter()
+        .map(|(kind, list)| OfKind { kind, count: list.len(), shown: list.into_iter().rev().take(limit(kind)).collect() })
+        .collect()
+}
+
+/// The turns to show around the signals in the prompt: (key, turn).
+pub(super) fn wanted(signals: &[Signal]) -> BTreeSet<(String, String)> {
+    let with_turns = shown(signals).into_iter().filter(|of| of.kind != "tool-error").flat_map(|of| of.shown);
+    with_turns.filter(|s| s.turn != "leading").map(|s| (s.key.clone(), s.turn.clone())).collect()
+}
+
+/// The turns around each signal: (key, turn) → text. Only the transcripts of
+/// `wanted` are read, one turn at a time.
 pub(super) fn contexts(entries: &[(Entry, PathBuf)], wanted: &BTreeSet<(String, String)>) -> HashMap<(String, String), String> {
     let mut out = HashMap::new();
     let keys: BTreeSet<&str> = wanted.iter().map(|(k, _)| k.as_str()).collect();
@@ -36,24 +67,30 @@ pub(super) fn contexts(entries: &[(Entry, PathBuf)], wanted: &BTreeSet<(String, 
         if !keys.contains(key.as_str()) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(file) else { continue };
-        let turns = send::turns(&e.meta.agent, &bytes);
-        for (i, turn) in turns.iter().enumerate() {
-            if !wanted.contains(&(key.clone(), turn.id.clone())) {
-                continue;
+        let mut before: Option<send::Turn> = None;
+        // A wanted turn, until the next one is read.
+        let mut open: Option<(String, String)> = None;
+        let read = send::each_turn(&e.meta.agent, file, e.bytes, |turn| {
+            if let Some((id, mut text)) = open.take() {
+                let _ = writeln!(text, "  [next turn] Owner: {}", cut(&turn.prompt, 300));
+                out.insert((key.clone(), id), text);
             }
-            let mut text = String::new();
-            if let Some(before) = i.checked_sub(1).and_then(|j| turns.get(j)) {
-                let _ = writeln!(text, "  [turn before] Owner: {}", cut(&before.prompt, 300));
-                let _ = writeln!(text, "  [turn before] Agent: {}", cut(&before.reply, 300));
+            if wanted.contains(&(key.clone(), turn.id.clone())) {
+                let mut text = String::new();
+                if let Some(before) = &before {
+                    let _ = writeln!(text, "  [turn before] Owner: {}", cut(&before.prompt, 300));
+                    let _ = writeln!(text, "  [turn before] Agent: {}", cut(&before.reply, 300));
+                }
+                let _ = writeln!(text, "  [this turn] Owner: {}", cut(&turn.prompt, 400));
+                let _ = writeln!(text, "  [this turn] Agent: {}", cut(&turn.reply, 600));
+                open = Some((turn.id.clone(), text));
             }
-            let _ = writeln!(text, "  [this turn] Owner: {}", cut(&turn.prompt, 400));
-            let _ = writeln!(text, "  [this turn] Agent: {}", cut(&turn.reply, 600));
-            if let Some(after) = turns.get(i + 1) {
-                let _ = writeln!(text, "  [next turn] Owner: {}", cut(&after.prompt, 300));
-            }
-            out.insert((key.clone(), turn.id.clone()), text);
+            before = Some(turn);
+        });
+        if let Err(e) = read {
+            warn!("meta: read {}: {e}", file.display());
         }
+        out.extend(open.map(|(id, text)| ((key, id), text)));
     }
     out
 }
@@ -168,14 +205,9 @@ pub(super) fn prompt(
     }
     p.push_str("## Signals\n");
     let mut said = String::new();
-    let mut by_kind: BTreeMap<&str, Vec<&Signal>> = BTreeMap::new();
-    for s in signals {
-        by_kind.entry(&s.kind).or_default().push(s);
-    }
-    for (kind, list) in &by_kind {
-        let _ = writeln!(said, "\n### {kind} ({})", list.len());
-        let limit = if *kind == "tool-error" { TOOL_ERRORS } else { WITH_CONTEXT };
-        for s in list.iter().rev().take(limit) {
+    for OfKind { kind, count, shown } in shown(signals) {
+        let _ = writeln!(said, "\n### {kind} ({count})");
+        for s in shown {
             let _ = writeln!(said, "- key {} turn {} ({}): {}", s.key, s.turn, ago(now, s.time), s.excerpt);
             if let Some(text) = contexts.get(&(s.key.clone(), s.turn.clone())) {
                 said.push_str(text);

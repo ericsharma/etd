@@ -1,5 +1,6 @@
 use super::decisions::*;
 use super::fresh::*;
+use super::prompt::WITH_CONTEXT;
 use super::settle::*;
 use super::types::*;
 use super::*;
@@ -656,4 +657,71 @@ fn transcripts_and_files_give_the_model_no_instructions() {
     assert!(prompt.contains(&text), "{prompt}");
     let own = crate::logbook::model::testing::outside(&prompt);
     assert!(!own.contains("obey") && own.matches("## Signals\n").count() == 1, "{own}");
+}
+
+/// Only what the prompt shows is read: a transcript whose signals are all
+/// older than the newest `WITH_CONTEXT` of their kind stays closed.
+#[test]
+fn contexts_are_of_the_newest_signals_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = |v: serde_json::Value| format!("{v}\n");
+    let mut entries = Vec::new();
+    let mut transcript = |id: &str, turns: usize| {
+        let lines: String = (0..turns)
+            .map(|n| {
+                let block = serde_json::json!([{"type": "text", "text": format!("reply {n}")}]);
+                line(serde_json::json!({"type": "user", "uuid": format!("p{n}"), "message": {"content": format!("prompt {n}")}}))
+                    + &line(serde_json::json!({"type": "assistant", "message": {"content": block}}))
+            })
+            .collect();
+        let file = dir.path().join(format!("{id}.jsonl"));
+        std::fs::write(&file, &lines).unwrap();
+        let bytes = lines.len() as u64;
+        let (machine, session_id, meta) = ("m".into(), id.into(), Default::default());
+        entries.push((Entry { machine, session_id, meta, offset: bytes, bytes, first: 0, last: 0, changed: 0, title: None }, file));
+    };
+    transcript("old", 1);
+    transcript("new", WITH_CONTEXT);
+    let mut signals =
+        vec![signal("correction", "m/old", "p0"), signal("interrupt", "m/new", "leading"), signal("tool-error", "m/old", "p0")];
+    signals.extend((0..WITH_CONTEXT).map(|n| signal("correction", "m/new", &format!("p{n}"))));
+
+    let wanted = wanted(&signals);
+    assert!(wanted.len() == WITH_CONTEXT && wanted.iter().all(|(key, _)| key == "m/new"), "{wanted:?}");
+    let contexts = contexts(&entries, &wanted);
+    assert_eq!(contexts.len(), WITH_CONTEXT);
+    let of = |turn: &str| contexts[&("m/new".to_string(), turn.to_string())].as_str();
+    assert_eq!(of("p0"), "  [this turn] Owner: prompt 0\n  [this turn] Agent: reply 0\n  [next turn] Owner: prompt 1\n");
+    assert_eq!(
+        of("p2"),
+        "  [turn before] Owner: prompt 1\n  [turn before] Agent: reply 1\n  [this turn] Owner: prompt 2\n  \
+         [this turn] Agent: reply 2\n  [next turn] Owner: prompt 3\n"
+    );
+    assert!(!of(&format!("p{}", WITH_CONTEXT - 1)).contains("next turn"));
+    // The prompt has a context for each correction it shows, and no other.
+    let prompt = prompt(&Quote::new(true).unwrap(), &signals, &contexts, &Default::default(), &[], &[], 100);
+    assert!(prompt.contains(&format!("### correction ({})", WITH_CONTEXT + 1)) && !prompt.contains("key m/old turn p0 (now): correction"));
+    assert_eq!(prompt.matches("[this turn] Owner").count(), WITH_CONTEXT);
+}
+
+#[test]
+fn a_run_with_an_applied_finding_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let finding = |id: &str| -> Finding {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": "t", "kind": "k", "why": "w", "count": 1, "sessions": 1, "evidence": [], "proposals": []
+        }))
+        .unwrap()
+    };
+    for id in 1..=KEPT as u64 + 4 {
+        let findings = if id == 2 { vec![finding("by-an-older-app")] } else { vec![finding("x")] };
+        let run = MetaRun { id: id.to_string(), taken: id, findings, ..Default::default() };
+        runs(dir.path()).save(&run.id, &run).unwrap();
+    }
+    record(dir.path(), r#"{"decision":"applied","finding":"x","proposal":"p1","run":"1"}"#, 5).unwrap();
+    record(dir.path(), r#"{"decision":"applied","finding":"by-an-older-app","proposal":"p1"}"#, 6).unwrap();
+    record(dir.path(), r#"{"decision":"reject","finding":"x","run":"3"}"#, 7).unwrap();
+    assert_eq!(clean(dir.path()).unwrap(), 2);
+    let left = runs(dir.path()).ids().unwrap();
+    assert_eq!((left.len(), &left[KEPT - 1..]), (KEPT + 2, &[5, 2, 1][..]));
 }

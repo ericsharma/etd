@@ -31,7 +31,7 @@ use tokio::sync::watch;
 use tracing::info;
 
 use super::model::Model;
-use super::results::Results;
+use super::results::{Results, KEPT};
 use super::run::{self, going_on, join_or_start, Progress, Run};
 use super::store::{Entry, Store};
 use super::{on_an_archive, settings};
@@ -116,6 +116,15 @@ fn reports(logbook: &Path) -> Results {
 /// The newest report.
 pub fn latest(logbook: &Path) -> anyhow::Result<Option<Report>> {
     reports(logbook).latest()
+}
+
+/// Removes old reports, and the digests of transcripts that are not in `keys`
+/// (all on the archive): how many.
+pub(super) fn clean(logbook: &Path, keys: &BTreeSet<String>) -> anyhow::Result<usize> {
+    // A report that is being made writes the digests: at the next clean-up.
+    let Some(_running) = config::FileLock::try_take(&dir(logbook).join("run"))? else { return Ok(0) };
+    let digests = super::forget::<digest::Digest>(&dir(logbook).join("digests.json"), keys)?;
+    Ok(digests + reports(logbook).prune(KEPT, &BTreeSet::new())?)
 }
 
 /// Makes a report from the transcripts in `entries` (with their files) and

@@ -112,6 +112,33 @@ async fn etd_send_files_and_folders() {
     assert!(rows[0].contains("gmktec") && rows[0].contains("trigkey") && rows[0].ends_with("notes (2).md"), "{text}");
     assert!(text.contains(&format!("{}/", d.join("out").display())), "{text}");
 
+    // `etd files rm` on gmktec: the file and its line go. The path is taken
+    // from the folder where the command runs, not the daemon's.
+    let own = local::socket_path(&gmktec.paths);
+    let _own = local::spawn(gmktec.endpoint.clone(), gmktec.paths.clone(), Default::default());
+    for _ in 0..50 {
+        if own.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rm = |file: &str| {
+        let mut command = Command::new(ETD);
+        command.args(["files", "rm", file]).env("ETD_HOME", gmktec.dir.path()).env("ETD_SOCKET", &own).env("ETD_DOWNLOADS", &d);
+        command.current_dir(&d).output().unwrap()
+    };
+    // The daemon in this process reads its own environment.
+    std::env::set_var("ETD_DOWNLOADS", &d);
+    let gone = rm("notes (2).md");
+    assert!(gone.status.success(), "etd files rm: {}", String::from_utf8_lossy(&gone.stderr));
+    assert!(!d.join("notes (2).md").exists() && d.join("notes.md").exists());
+    let log = std::fs::read_to_string(gmktec.paths.deliveries()).unwrap();
+    assert!(!log.contains("notes (2).md") && log.contains("notes.md"), "{log}");
+    let not_there = rm(&notes_s);
+    std::env::remove_var("ETD_DOWNLOADS");
+    assert!(!not_there.status.success() && Path::new(&notes_s).exists());
+    assert!(String::from_utf8_lossy(&not_there.stderr).contains("is not in"), "{}", String::from_utf8_lossy(&not_there.stderr));
+
     // A name that is not a machine of the network.
     let wrong = etd_send(hub.dir.path(), &socket, &[&notes_s, "laptop"]);
     assert!(!wrong.status.success());

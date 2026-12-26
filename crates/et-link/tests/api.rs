@@ -7,6 +7,7 @@ use et_link::{
     ControlEvent, ControlTarget, LanBookmark, LinkError, LogKey, LogSelection, MmEventKind, MmOutput, MmSize, PathKind, ReportProgress,
     SendProgress,
 };
+use et_proto::logbook::{LogListKind, LogPage};
 use et_proto::network::{Kind, Network};
 use et_proto::{logbook, write_frame, ControlFrame, Request, Response, Target};
 use iroh::SecretKey;
@@ -183,8 +184,9 @@ async fn the_logbook() {
     let title = Some("Fix it".to_string());
     let entry =
         logbook::LogEntry { machine: "hub".into(), session_id: "s1".into(), meta, bytes: 30, first: 10, last: 20, paused: true, title };
-    let (asked, got) = pair.asked(host.logbook_sessions(7), &[Response::LogList(vec![entry])]).await;
-    assert_eq!(asked, Request::LogSessions { since: 7 });
+    let page = Response::LogPage { page: LogPage::Sessions(vec![entry]), next: None };
+    let (asked, got) = pair.asked(host.logbook_sessions(7), &[page]).await;
+    assert_eq!(asked, Request::LogPage { list: LogListKind::Sessions, since: 7, after: None, limit: 0 });
     let key = LogKey { machine: "hub".into(), session_id: "s1".into() };
     let wanted = et_link::LogEntry {
         key: key.clone(),
@@ -221,10 +223,6 @@ async fn the_logbook() {
     let (asked, got) = pair.asked(host.logbook_pause("hub".into(), "work".into(), true), &[Response::Pong]).await;
     assert_eq!(asked, Request::LogPause { machine: "hub".into(), mm_session: "work".into(), paused: true });
     got.unwrap();
-    let (asked, got) = pair.asked(host.logbook_overview(5), &[Response::Overview { json: json() }]).await;
-    assert_eq!((asked, got.unwrap()), (Request::LogOverview { since: 5 }, json()));
-    let (asked, got) = pair.asked(host.logbook_signals(6), &[Response::Signals { json: json() }]).await;
-    assert_eq!((asked, got.unwrap()), (Request::LogSignals { since: 6 }, json()));
     let (asked, got) = pair.asked(host.grouping(json()), &[Response::Pong]).await;
     assert_eq!(asked, Request::Grouping { change_json: json() });
     got.unwrap();
@@ -309,6 +307,77 @@ async fn what_a_machine_refuses_is_remote() {
         host.grouping(json()),
         host.logbook_send(LogSelection::Turns { key: key(), turn_ids: vec![] }, "hub".into(), String::new(), quiet()),
     );
+}
+
+/// The archive's lists come in pages, in the order of their keys; the app
+/// gets one list, in the order it had before there were pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_logbooks_lists_come_in_pages() {
+    let pair = Pair::new().await;
+    let host = &pair.host;
+    // Answers each `LogPage` with the next of `pages`: the cursors asked for.
+    let play = |pages: Vec<LogPage>| {
+        let (pair, last) = (&pair, pages.len());
+        async move {
+            let mut asked = Vec::new();
+            for (n, page) in pages.into_iter().enumerate() {
+                let (request, mut send, _recv) = pair.stream().await;
+                let Request::LogPage { after, .. } = request else { panic!("{request:?}") };
+                asked.push(after);
+                let next = (n + 1 < last).then(|| format!("c{}", n + 1));
+                write_frame(&mut send, &Response::LogPage { page, next }).await.unwrap();
+                send.finish().unwrap();
+            }
+            asked
+        }
+    };
+    let cursors = [None, Some("c1".to_string())];
+    let overview = |json: &str| LogPage::Overview { json: json.into() };
+    let pages = vec![
+        overview(r#"{"sessions":[{"key":"a/1","last":5},{"key":"a/2","last":9}]}"#),
+        overview(r#"{"sessions":[{"key":"b/1","last":7},{"key":"b/2","last":9}]}"#),
+    ];
+    let (got, asked) = tokio::join!(host.logbook_overview(0), play(pages));
+    let newest_first = r#"{"sessions":[{"key":"a/2","last":9},{"key":"b/2","last":9},{"key":"b/1","last":7},{"key":"a/1","last":5}]}"#;
+    assert_eq!((got.unwrap().as_str(), asked), (newest_first, cursors.to_vec()));
+
+    let signals = |json: &str| LogPage::Signals { json: json.into() };
+    let pages = vec![
+        signals(r#"{"signals":[{"key":"a/1","time":3,"uuid":"x"},{"key":"a/1","time":3,"uuid":"b"}]}"#),
+        signals(r#"{"signals":[{"key":"a/1","time":8,"uuid":"c"},{"key":"b/1","time":1,"uuid":"d"}]}"#),
+    ];
+    let (got, asked) = tokio::join!(host.logbook_signals(0), play(pages));
+    let got: serde_json::Value = serde_json::from_str(&got.unwrap()).unwrap();
+    let order: Vec<&str> = got["signals"].as_array().unwrap().iter().map(|s| s["uuid"].as_str().unwrap()).collect();
+    assert_eq!((order, asked), (vec!["d", "x", "b", "c"], cursors.to_vec()), "the oldest first");
+
+    let (got, _) = tokio::join!(host.logbook_overview(0), play(vec![signals(r#"{"signals":[]}"#)]));
+    assert!(matches!(got, Err(LinkError::Protocol { .. })), "{got:?}");
+}
+
+/// An etd before 0.0.46 does not know `LogPage`: the whole lists, and it is
+/// asked for a page only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_archive_answers_whole_lists() {
+    let pair = Pair::new().await;
+    let host = &pair.host;
+    let machine = async {
+        let (request, mut send, _recv) = pair.stream().await;
+        assert!(matches!(request, Request::LogPage { .. }), "{request:?}");
+        let why = "etd 0.0.45 here does not know this request (postcard); update etd on this machine";
+        write_frame(&mut send, &Response::Error(why.into())).await.unwrap();
+        send.finish().unwrap();
+        let (request, mut send, _recv) = pair.stream().await;
+        write_frame(&mut send, &Response::LogList(vec![])).await.unwrap();
+        send.finish().unwrap();
+        request
+    };
+    let (got, asked) = tokio::join!(host.logbook_sessions(7), machine);
+    assert_eq!((got.unwrap(), asked), (vec![], Request::LogSessions { since: 7 }));
+    let (asked, got) = pair.asked(host.logbook_overview(5), &[Response::Overview { json: json() }]).await;
+    assert_eq!((asked, got.unwrap()), (Request::LogOverview { since: 5 }, json()));
+    let (asked, got) = pair.asked(host.logbook_signals(6), &[Response::Signals { json: json() }]).await;
+    assert_eq!((asked, got.unwrap()), (Request::LogSignals { since: 6 }, json()));
 }
 
 /// The network document: the archives come with it, and a managed device
