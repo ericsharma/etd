@@ -51,7 +51,7 @@ On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do 
 | `etd slot` | A checkout for each agent at work, which stays for the next one. See [below](#checkout-slots-a-folder-for-each-agent-at-work). |
 | `etd lock run <name> -- <command>` | One agent at a time on a shared resource. See [below](#locks-one-agent-at-a-time-on-a-shared-resource). |
 | `etd hook install` | Claude Code hooks that show the Board to each agent. |
-| `etd agents` | List the AI agent CLIs on this machine, and what E.T. can do with each. |
+| `etd agents` | List the AI agent CLIs on this machine, and what E.T. can do with each. `etd agents setup <codex\|gemini\|grok>`: hooks that tell you when it waits for you. See [below](#the-board-tasks-and-messages-for-you-and-your-agents). |
 | `etd logbook`, `etd meta` | An archive of your agents' transcripts (`etd logbook keep 180d`: a limit), with reports and overviews; and the meta agent, which finds what to improve in their instruction files. |
 | `etd repos` | Show how the checkouts of one repository on your machines stand to origin. See [below](#one-repository-on-many-machines-etd-repos). |
 | `etd status` | Show this machine's id, addresses, and connections. |
@@ -177,6 +177,13 @@ Plans: `etd task import` (in a repository) puts each `todo` row of a Markdown ta
 Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. An owner-only change from a shell (accept, revise, auto, priority, start, `repos fix`, `tell --wake`, `autopilot on/off/allow/revoke`, and `claim`, `done`, `drop`, `block`, `reopen` and `give` on a task in review or that an agent has: starting, doing, or waiting for its machine) waits for Confirm on your phone, since an agent can unset `CLAUDECODE`: etd prints `pending: confirm it on your phone` and waits up to 60 s; Deny, or no answer in 10 minutes, changes nothing. The push shows the start of a long text and `(+N more chars)`; `etd board` shows all of it, to read before you Confirm. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval. A message, a note or a task from a shell is not either: agents see `a shell on <machine>, not confirmed in the app` in place of `you`. To approve something, write in the app, or use `etd tell --wake` and Confirm it on your phone.
 
 `etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. An agent in a folder where another one is at work is told to take a slot ([below](#checkout-slots-a-folder-for-each-agent-at-work)), and how to land its commits; an agent that starts in a checkout with old or unfinished work is told that too. Every failure of a hook is a silent exit 0.
+
+**Other agents.** `etd agents setup codex` (or `gemini`, `grok`) shows the hooks that report the agent's state, so that its permission prompt is `needs-you` in `etd board` and on your phone, as Claude Code's is. `--write` adds them to the agent's own file (`~/.codex/hooks.json`, `~/.gemini/settings.json`, `~/.grok/hooks/etd.json`) after a backup, and keeps the other hooks there; `--undo` removes them. etd never does this by itself.
+
+- Codex runs a new hook only after you trust it: it asks at its next start (`/hooks` shows them).
+- Grok Build also runs Claude Code's hooks, so after `etd hook install` it needs no set-up of its own. In a folder that you have not trusted in Grok, no hook runs.
+- Antigravity CLI has no hook for a permission prompt: no alerts.
+- No agent says that you answered: `needs-you` stays until its turn ends or your next prompt.
 
 ### Locks: one agent at a time on a shared resource
 

@@ -175,16 +175,17 @@ async fn agents_and_the_owner_share_one_board() {
     assert!(error.contains("does not keep the Board"), "{error}");
 
     // Claude Code's hooks, as it runs them: the real binary, the laptop's etd.
-    let hook = |event: serde_json::Value| {
+    let hook_of = |agent: &'static str, event: serde_json::Value| {
         let home = laptop_files.path().to_path_buf();
         async move {
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
-                .args(["hook", "claude"])
+                .args(["hook", agent])
                 .env("ETD_HOOK_PATIENCE", "20")
                 .env("ETD_HOME", home)
                 .env("MM_SESSION", "work")
                 .env_remove("ETD_SOCKET")
                 .env_remove("ETD_BOARD")
+                .env_remove("CLAUDECODE")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -197,6 +198,7 @@ async fn agents_and_the_owner_share_one_board() {
             String::from_utf8(out.stdout).unwrap()
         }
     };
+    let hook = |event| hook_of("claude", event);
     let start = hook(serde_json::json!({ "hook_event_name": "SessionStart", "session_id": "0123456789", "cwd": "/" })).await;
     let start: serde_json::Value = serde_json::from_str(&start).unwrap();
     let text = start["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
@@ -243,6 +245,20 @@ async fn agents_and_the_owner_share_one_board() {
             ("end", laptop_work(), "gone".to_string())
         ]
     );
+
+    // Codex, Gemini CLI and Grok Build: a permission prompt is needs-you too.
+    for (agent, begins, asks, kind, ends) in [
+        ("codex", "UserPromptSubmit", "PermissionRequest", None, "Interrupt"),
+        ("gemini", "BeforeAgent", "Notification", Some("ToolPermission"), "AfterAgent"),
+        ("grok", "UserPromptSubmit", "Notification", Some("permission_prompt"), "StopCancelled"),
+    ] {
+        for (event, state) in [(begins, "working"), (asks, "needs-you"), (ends, "done"), ("SessionEnd", "gone")] {
+            let input = serde_json::json!({ "hook_event_name": event, "notification_type": kind, "session_id": "0123456789", "cwd": "/", "transcript_path": null });
+            assert_eq!(hook_of(agent, input).await, "", "{agent} {event}");
+            let sent = activities.try_recv().unwrap_or_else(|e| panic!("{agent} {event}: {e}"));
+            assert_eq!((sent.agent, sent.state.as_str()), (laptop_work(), state), "{agent} {event}");
+        }
+    }
     let Reply::Overview { agents, .. } = board::ask_as(&hub_paths, Caller::You { project: String::new() }, Op::Overview).await.unwrap()
     else {
         panic!()

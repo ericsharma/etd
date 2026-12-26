@@ -23,6 +23,7 @@
 //!
 //! `etd hook install` adds the hooks to Claude Code's `settings.json` and
 //! keeps everything else there; `etd hook uninstall` takes them out.
+pub mod others;
 mod state;
 
 use std::path::{Path, PathBuf};
@@ -41,13 +42,28 @@ use crate::group::run_with_group_timeout;
 use state::{is_stale, mark_stale, note_stop, note_told, stop_allowed, was_told, Spent};
 
 const LIMIT: Duration = Duration::from_secs(3);
-/// The events `etd hook install` registers.
-const EVENTS: [&str; 6] = ["SessionStart", "UserPromptSubmit", "Stop", "Notification", "SessionEnd", "PostToolUse"];
 /// What runs: nothing, and no error in Claude Code, where etd is not installed.
 const COMMAND: &str = "command -v etd >/dev/null 2>&1 && etd hook claude || true";
 /// After each tool call, only in an Autopilot session: a shell test, no etd
 /// process, for every other agent.
 const AUTOPILOT_COMMAND: &str = "[ -n \"$ETD_AUTOPILOT\" ] && command -v etd >/dev/null 2>&1 && etd hook claude || true";
+/// A hook in an agent's settings.
+struct Hook {
+    event: &'static str,
+    command: &'static str,
+    /// In the agent's own unit.
+    timeout: u32,
+}
+
+/// What `etd hook install` registers.
+const HOOKS: [Hook; 6] = [
+    Hook { event: "SessionStart", command: COMMAND, timeout: 5 },
+    Hook { event: "UserPromptSubmit", command: COMMAND, timeout: 5 },
+    Hook { event: "Stop", command: COMMAND, timeout: 5 },
+    Hook { event: "Notification", command: COMMAND, timeout: 5 },
+    Hook { event: "SessionEnd", command: COMMAND, timeout: 5 },
+    Hook { event: "PostToolUse", command: AUTOPILOT_COMMAND, timeout: 5 },
+];
 /// Longest `git status` for a folder that others are in too.
 const GIT_LIMIT: Duration = Duration::from_millis(800);
 
@@ -84,15 +100,20 @@ struct Event {
     source: String,
 }
 
-/// `etd hook claude`: never an error.
-pub async fn claude(paths: &Paths) {
+/// What the agent tells its hook, on standard input.
+async fn read_input<T: serde::de::DeserializeOwned>() -> Option<T> {
     let mut input = String::new();
     let mut stdin = tokio::io::stdin().take(1 << 20);
     let read = stdin.read_to_string(&mut input);
     if !matches!(tokio::time::timeout(patient(LIMIT), read).await, Ok(Ok(_))) {
-        return;
+        return None;
     }
-    let Ok(event) = serde_json::from_str::<Event>(&input) else { return };
+    serde_json::from_str(&input).ok()
+}
+
+/// `etd hook claude`: never an error.
+pub async fn claude(paths: &Paths) {
+    let Some(event) = read_input::<Event>().await else { return };
     let left = Left::default();
     if let Some(out) = answer(paths, &event, Autopilot::from_env().as_ref(), &left, patient(LIMIT)).await {
         println!("{out}");
@@ -333,7 +354,7 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
         // Only a prompt that waits for an answer is needs-you. "Waiting for
         // your input" is an agent done at its prompt: it stays done (and can be woken).
         "Notification" => {
-            if asks(event) {
+            if asks(&event.notification_type, &event.message) {
                 seen(paths, &by, "needs-you", false).await?;
             }
             Ok(None)
@@ -349,14 +370,16 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
 
 /// A `Notification` for a prompt that waits for the owner: a permission, a
 /// question (an MCP server's, a background agent's). Not `idle_prompt`: the
-/// agent is done.
-fn asks(event: &Event) -> bool {
-    match event.notification_type.as_str() {
+/// agent is done. `ToolPermission` is Gemini CLI's.
+fn asks(kind: &str, message: &str) -> bool {
+    match kind {
         "" => {
-            let m = event.message.to_lowercase();
+            let m = message.to_lowercase();
             m.contains("permission") || m.contains("needs your")
         }
-        kind => matches!(kind, "permission_prompt" | "worker_permission_prompt" | "elicitation_dialog" | "agent_needs_input"),
+        kind => {
+            matches!(kind, "permission_prompt" | "worker_permission_prompt" | "elicitation_dialog" | "agent_needs_input" | "ToolPermission")
+        }
     }
 }
 
@@ -895,33 +918,38 @@ fn settings_file() -> anyhow::Result<PathBuf> {
     Ok(dir.join("settings.json"))
 }
 
-/// A command `etd hook install` wrote (no version wrote another one), or
-/// `etd hook claude` alone. Not one of the owner's that has it inside.
-fn is_ours(command: &str) -> bool {
+/// A command that etd wrote for one of `hooks` (no version wrote another
+/// one), or `etd hook claude` alone. Not one of the owner's that has it inside.
+fn is_ours(command: &str, hooks: &[Hook]) -> bool {
     let words: Vec<&str> = command.split_whitespace().collect();
     let plain = matches!(words[..], [etd, "hook", "claude"] if Path::new(etd).file_name().is_some_and(|name| name == "etd"));
-    plain || [COMMAND, AUTOPILOT_COMMAND].contains(&command.trim())
+    plain || hooks.iter().any(|hook| hook.command == command.trim())
 }
 
-/// `settings` with etd's hooks added (`add`) or taken out, all else kept.
-pub fn edit(mut settings: serde_json::Value, add: bool) -> anyhow::Result<serde_json::Value> {
-    let Some(root) = settings.as_object_mut() else { bail!("settings.json is not a JSON object") };
+/// Claude Code's `settings` with etd's hooks added (`add`) or taken out, all
+/// else kept.
+pub fn edit(settings: serde_json::Value, add: bool) -> anyhow::Result<serde_json::Value> {
+    edit_hooks(settings, &HOOKS, add)
+}
+
+/// The same with the hooks `ours` in any agent's settings.
+fn edit_hooks(mut settings: serde_json::Value, ours: &[Hook], add: bool) -> anyhow::Result<serde_json::Value> {
+    let Some(root) = settings.as_object_mut() else { bail!("not a JSON object") };
     let hooks = root.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    let Some(hooks) = hooks.as_object_mut() else { bail!("settings.json: hooks is not an object") };
-    for event in EVENTS {
-        let list = hooks.entry(event).or_insert_with(|| serde_json::json!([]));
-        let Some(list) = list.as_array_mut() else { bail!("settings.json: hooks.{event} is not a list") };
+    let Some(hooks) = hooks.as_object_mut() else { bail!("hooks is not an object") };
+    for Hook { event, command, timeout } in ours {
+        let list = hooks.entry(*event).or_insert_with(|| serde_json::json!([]));
+        let Some(list) = list.as_array_mut() else { bail!("hooks.{event} is not a list") };
         // Ours: a group whose commands are all etd's own.
         list.retain(|group| {
             let commands: Vec<&str> = group["hooks"].as_array().into_iter().flatten().filter_map(|h| h["command"].as_str()).collect();
-            commands.is_empty() || !commands.iter().all(|c| is_ours(c))
+            commands.is_empty() || !commands.iter().all(|c| is_ours(c, ours))
         });
         if add {
-            let command = if event == "PostToolUse" { AUTOPILOT_COMMAND } else { COMMAND };
-            list.push(serde_json::json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }));
+            list.push(serde_json::json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }));
         }
         if list.is_empty() {
-            hooks.remove(event);
+            hooks.remove(*event);
         }
     }
     if hooks.is_empty() {
@@ -937,7 +965,11 @@ const BACKUP: &str = "json.etd-backup-";
 /// Removes old marks of the hooks, and old backups of the settings that
 /// `install` made: how many (retention.rs).
 pub fn clean(paths: &Paths, now: u64) -> anyhow::Result<usize> {
-    Ok(state::clean(paths, now)? + clean_backups(&settings_file()?, now)?)
+    let mut removed = state::clean(paths, now)? + clean_backups(&settings_file()?, now)?;
+    for file in others::files(&std::env::vars().collect()) {
+        removed += clean_backups(&file, now)?;
+    }
+    Ok(removed)
 }
 
 fn clean_backups(settings: &Path, now: u64) -> anyhow::Result<usize> {
@@ -953,16 +985,17 @@ fn clean_backups(settings: &Path, now: u64) -> anyhow::Result<usize> {
 
 /// `etd hook install` / `etd hook uninstall`.
 pub fn install(add: bool) -> anyhow::Result<()> {
-    install_in(&settings_file()?, add)
+    install_hooks(&settings_file()?, &HOOKS, add)
 }
 
-fn install_in(file: &Path, add: bool) -> anyhow::Result<()> {
+/// Adds `hooks` to the settings in `file`, or takes them out.
+fn install_hooks(file: &Path, hooks: &[Hook], add: bool) -> anyhow::Result<()> {
     let before: serde_json::Value = match std::fs::read(file) {
         Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("{} is not JSON", file.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
     };
-    let after = edit(before.clone(), add)?;
+    let after = edit_hooks(before.clone(), hooks, add).with_context(|| file.display().to_string())?;
     if after == before {
         println!("{}: no change", file.display());
         return Ok(());
@@ -975,6 +1008,12 @@ fn install_in(file: &Path, add: bool) -> anyhow::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // A file for hooks only, with none left.
+    if !add && after == serde_json::json!({}) && file.file_name().is_some_and(|name| name != "settings.json") {
+        std::fs::remove_file(file)?;
+        println!("{}: etd's hooks removed", file.display());
+        return Ok(());
+    }
     let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
     et_proto::private::write(&tmp, (serde_json::to_string_pretty(&after)? + "\n").as_bytes())?;
     // The file keeps its mode; a new one is the owner's only.
@@ -983,9 +1022,10 @@ fn install_in(file: &Path, add: bool) -> anyhow::Result<()> {
     }
     std::fs::rename(&tmp, file)?;
     if add {
-        println!("{}: etd's Board hooks on {} (new Claude Code sessions)", file.display(), EVENTS.join(", "));
+        let events: Vec<&str> = hooks.iter().map(|hook| hook.event).collect();
+        println!("{}: etd's hooks on {} (new sessions)", file.display(), events.join(", "));
     } else {
-        println!("{}: etd's Board hooks removed", file.display());
+        println!("{}: etd's hooks removed", file.display());
     }
     Ok(())
 }
@@ -1303,11 +1343,11 @@ mod tests {
             let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
             settings["hooks"]["Stop"].as_array().unwrap().clone()
         };
-        install_in(&file, true).unwrap();
+        install_hooks(&file, &HOOKS, true).unwrap();
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(stop().len(), 2, "etd's own by hand is replaced: {:?}", stop());
         assert_eq!((&stop()[0], &stop()[1]["hooks"][0]["command"]), (&wrapper, &COMMAND.into()));
-        install_in(&file, false).unwrap();
+        install_hooks(&file, &HOOKS, false).unwrap();
         assert_eq!(stop(), [wrapper]);
     }
 
@@ -1387,15 +1427,14 @@ mod tests {
 
     #[test]
     fn a_prompt_that_waits_is_needs_you() {
-        let note = |kind: &str, message: &str| Event { notification_type: kind.into(), message: message.into(), ..Event::default() };
-        assert!(asks(&note("permission_prompt", "Claude needs your permission to use Bash")));
-        assert!(asks(&note("elicitation_dialog", "")));
-        assert!(asks(&note("agent_needs_input", "build needs your input")));
-        assert!(!asks(&note("idle_prompt", "Claude is waiting for your input")));
-        assert!(!asks(&note("auth_success", "")));
+        assert!(asks("permission_prompt", "Claude needs your permission to use Bash"));
+        assert!(asks("elicitation_dialog", ""));
+        assert!(asks("agent_needs_input", "build needs your input"));
+        assert!(!asks("idle_prompt", "Claude is waiting for your input"));
+        assert!(!asks("auth_success", ""));
         // An older Claude Code: only the words.
-        assert!(asks(&note("", "Claude needs your permission to use Bash")));
-        assert!(!asks(&note("", "Claude is waiting for your input")));
+        assert!(asks("", "Claude needs your permission to use Bash"));
+        assert!(!asks("", "Claude is waiting for your input"));
     }
 
     #[test]

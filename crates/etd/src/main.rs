@@ -42,6 +42,10 @@ usage:
                                here). Every user of this machine can use them while it runs
   etd agents                   list the AI agent CLIs here (Claude Code, Codex, Gemini CLI, Grok
                                Build): version, and what E.T. can do with each
+  etd agents setup <agent> [--write|--undo]
+                               the hooks with which Codex, Gemini CLI or Grok Build (codex,
+                               gemini, grok) tell etd that they wait for you: shows them;
+                               --write adds them to the agent's own file, --undo removes them
   etd logbook                  show what the Logbook sends from here (and keeps, on an archive)
   etd logbook archive on|off   make this machine keep the AI agents' transcripts of the network
   etd logbook report [--refresh]
@@ -612,6 +616,11 @@ async fn main() -> anyhow::Result<()> {
             // Now: a file or a git that does not answer must not hold claude.
             std::process::exit(0)
         }
+        // Run by those agents.
+        ["hook", "codex" | "gemini" | "grok"] => {
+            etd::hook::others::report(&paths).await;
+            std::process::exit(0)
+        }
         ["hook", "wake", session] => etd::hook::wake(session).await,
         ["hook", "end", session, above] => etd::hook::end(session, above).await,
         ["hook", "install"] => etd::hook::install(true),
@@ -673,6 +682,9 @@ async fn main() -> anyhow::Result<()> {
         ["files"] => files(&paths).await,
         ["files", "rm", rest @ ..] if !rest.is_empty() => remove_files(&paths, rest).await,
         ["agents"] => agents().await,
+        ["agents", "setup", agent, how @ ..] if how.len() < 2 => {
+            etd::hook::others::setup(agent, how.first().copied(), &tmux::login_env().await)
+        }
         ["logbook"] => logbook_status(&paths),
         ["logbook", "report"] => logbook_report(&paths, false).await,
         ["logbook", "report", "--refresh"] => logbook_report(&paths, true).await,

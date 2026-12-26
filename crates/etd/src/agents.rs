@@ -52,11 +52,7 @@ async fn on_machine(profile: &AgentProfile, env: &Env) -> AgentOnMachine {
         agent.transcript = true;
         agent.state = state.into();
     }
-    if profile.id == "claude" {
-        agent.alerts = true;
-    } else {
-        agent.setup_hint = Some(format!("{}: alerts come in a later etd", profile.name));
-    }
+    (agent.alerts, agent.setup_hint) = crate::hook::others::alerts(&profile.id, env);
     agent
 }
 
@@ -94,7 +90,11 @@ mod tests {
         script(bin.path(), "grok", "echo hello");
         // Not executable: not installed.
         fs::write(bin.path().join("gemini"), "x").unwrap();
-        let env: Env = [("PATH".to_string(), format!("/nonexistent:{}", bin.path().display()))].into();
+        let env: Env = [
+            ("PATH".to_string(), format!("/nonexistent:{}", bin.path().display())),
+            ("HOME".to_string(), bin.path().display().to_string()),
+        ]
+        .into();
 
         let info = look(&env).await;
         let by_id = |id: &str| info.agents.iter().find(|a| a.id == id).unwrap().clone();
@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(claude.path, Some(bin.path().join("claude").display().to_string()));
         let codex = by_id("codex");
         assert_eq!((codex.version.as_deref(), codex.transcript, codex.state.as_str()), (Some("0.166.0"), true, "transcript"));
-        assert!(codex.setup_hint.is_some());
+        assert_eq!((codex.alerts, codex.setup_hint.as_deref()), (false, Some("etd agents setup codex --write")));
         assert_eq!(by_id("grok").version.as_deref(), Some(""));
         assert_eq!(by_id("gemini").version, None);
     }

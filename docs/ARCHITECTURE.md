@@ -38,7 +38,7 @@ Keep `etd` and `etd-ssh` in the same directory.
 
 - What is left of a move after 24 hours: `moves/out-<id>/`, `move-<id>/`, `in-<id>.json`. How far a move was: after 30 days. The worktree, branch and transcript of a move stay.
 - Lines of `deliveries.jsonl` whose file is gone, and the files that a stopped etd was about to send (`logbook-send/`).
-- After 90 days: `config-backups/` (the newest 20 stay), the backups of `~/.claude/settings.json` that `etd hook install` made (the newest 5 stay), and the hooks' marks (`told-shared/`, `autopilot-stale/`, `autopilot/`).
+- After 90 days: `config-backups/` (the newest 20 stay), the backups that `etd hook install` and `etd agents setup` made of an agent's settings (the newest 5 of each stay), and the hooks' marks (`told-shared/`, `autopilot-stale/`, `autopilot/`).
 - Checkout slots (`~/<repo>-slot-<n>`, `board/slots.rs`) that no agent used for 3 days, with what git ignores in them. Work in one goes to a `wip/` branch first. Who has a slot: `.git/worktrees/<name>/etd-slot.json` in the repository.
 - On an archive: reports and meta runs but the newest 90 (a run with an applied finding stays), and what was found in transcripts that are gone.
 - **Transcripts stay**, unless you set a limit on the archive: `etd logbook keep 180d 20GB` (either is enough to remove one; `all`: no limit). It says at once how many are past the limit.
