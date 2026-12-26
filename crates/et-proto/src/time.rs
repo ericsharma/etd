@@ -57,6 +57,11 @@ pub fn date(secs: u64) -> String {
     format!("{:04}-{month:02}-{day:02}", yoe + era * 400 + i64::from(month <= 2))
 }
 
+/// `2027-01-05 13:07 UTC`.
+pub fn utc(secs: u64) -> String {
+    format!("{} {:02}:{:02} UTC", date(secs), secs % DAY / 3600, secs % 3600 / 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +74,12 @@ mod tests {
         assert_eq!(parse_time("2026-12-19T03:30:00+05:30"), Some(1_797_631_200));
         assert_eq!(parse_time("soon"), None);
         assert_eq!(end_of_day("2027-01-05"), Some(1_799_107_200 + 86400));
+    }
+
+    #[test]
+    fn utc_dates() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(1_761_670_500), "2025-10-28 16:55 UTC");
+        assert_eq!(utc(951_782_400), "2000-02-29 00:00 UTC");
     }
 }

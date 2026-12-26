@@ -1,5 +1,11 @@
+use super::decisions::*;
+use super::fresh::*;
+use super::settle::*;
+use super::types::*;
 use super::*;
 use crate::agentcfg::File;
+use crate::config::Paths;
+use crate::tmux::Env;
 
 fn signal(kind: &str, key: &str, turn: &str) -> Signal {
     Signal { kind: kind.into(), key: key.into(), turn: turn.into(), uuid: "u".into(), time: 100, excerpt: format!("{kind} here") }
