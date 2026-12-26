@@ -10,7 +10,7 @@ use iroh::endpoint::{RecvStream, SendStream};
 use tracing::{debug, info};
 
 use super::capture::Net;
-use super::{send, settings, store};
+use super::{on_an_archive, send, store};
 use crate::config;
 use crate::server::State;
 
@@ -19,10 +19,6 @@ const CHUNK: usize = 1024 * 1024;
 /// A follower looks at the file at least this often, even if no append
 /// woke it.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
-
-fn not_archive() -> Response {
-    Response::Error("not a Logbook archive (etd logbook archive on)".into())
-}
 
 /// `LogArchives`: from the capture's last look, else asked now.
 pub async fn archive_names(state: &State) -> Response {
@@ -43,21 +39,19 @@ pub async fn archive_names(state: &State) -> Response {
 
 /// `LogSessions`.
 pub async fn sessions(state: &State, since: u64) -> Response {
-    if !settings(state.paths()).archive {
-        return not_archive();
-    }
-    match state.logbook().get(state.paths()).await {
-        Ok(store) => Response::LogList(store.lock().await.list(since)),
-        Err(e) => Response::Error(format!("{e:#}")),
-    }
+    let list = async {
+        on_an_archive(state.paths())?;
+        anyhow::Ok(state.logbook().get(state.paths()).await?.lock().await.list(since))
+    };
+    list.await.map(Response::LogList).unwrap_or_else(|e| Response::Error(format!("{e:#}")))
 }
 
 /// `LogPause`.
 pub async fn pause(state: &State, machine: &str, mm_session: &str, paused: bool) -> Response {
-    if !settings(state.paths()).archive {
-        return not_archive();
-    }
-    let set = async { state.logbook().get(state.paths()).await?.lock().await.set_paused(machine, mm_session, paused, config::now_secs()) };
+    let set = async {
+        on_an_archive(state.paths())?;
+        state.logbook().get(state.paths()).await?.lock().await.set_paused(machine, mm_session, paused, config::now_secs())
+    };
     match set.await {
         Ok(()) => {
             info!("logbook: {machine}/{mm_session} {}", if paused { "not recorded" } else { "recorded" });
@@ -76,11 +70,8 @@ pub async fn follow(
     mut send: SendStream,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {
-    if !settings(state.paths()).archive {
-        write_frame(&mut send, &not_archive()).await?;
-        return Ok(send.finish()?);
-    }
     let found = async {
+        on_an_archive(state.paths())?;
         let store = state.logbook().get(state.paths()).await?;
         let store = store.lock().await;
         let entry = store.entry(machine, session_id).ok_or_else(|| anyhow::anyhow!("no transcript {machine}/{session_id} here"))?;
@@ -142,9 +133,7 @@ pub async fn follow(
 
 /// `LogSend`: the selection as a Markdown file, then where it goes.
 pub async fn markdown(state: &State, selection: &LogSelection) -> anyhow::Result<(String, String)> {
-    if !settings(state.paths()).archive {
-        anyhow::bail!("not a Logbook archive (etd logbook archive on)");
-    }
+    on_an_archive(state.paths())?;
     match selection {
         LogSelection::Turns { machine, session_id, turn_ids } => {
             let (path, entry) = {

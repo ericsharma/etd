@@ -29,7 +29,7 @@ use crate::config::{self, Paths};
 use crate::logbook::signals::{self, Signal};
 use crate::logbook::store::{Entry, Store};
 use crate::logbook::watcher::{going_on, join_or_start, Model, Run};
-use crate::logbook::{send, settings};
+use crate::logbook::{self, on_an_archive, send};
 use crate::server::State;
 use crate::tmux::Env;
 
@@ -348,7 +348,7 @@ fn contexts(entries: &[(Entry, PathBuf)], wanted: &BTreeSet<(String, String)>) -
     let mut out = HashMap::new();
     let keys: BTreeSet<&str> = wanted.iter().map(|(k, _)| k.as_str()).collect();
     for (e, file) in entries {
-        let key = format!("{}/{}", e.machine, e.session_id);
+        let key = e.key();
         if !keys.contains(key.as_str()) {
             continue;
         }
@@ -1040,20 +1040,12 @@ fn running() -> &'static Mutex<HashMap<PathBuf, Option<watch::Receiver<Run>>>> {
     RUNNING.get_or_init(Default::default)
 }
 
-fn not_archive() -> Response {
-    Response::Error("not a Logbook archive (etd logbook archive on)".into())
-}
-
 async fn start(state: &State) -> anyhow::Result<watch::Receiver<Run>> {
     let logbook = state.paths().logbook();
     if let Some(run) = running().lock().unwrap().get(&logbook).and_then(|run| going_on(run.as_ref())) {
         return Ok(run);
     }
-    let entries: Vec<(Entry, PathBuf)> = {
-        let store = state.logbook().get(state.paths()).await?;
-        let store = store.lock().await;
-        store.entries().map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect()
-    };
+    let entries = logbook::transcripts(state, 0).await?;
     let (endpoint, paths, connections) = (state.endpoint().clone(), state.paths().clone(), state.connections().clone());
     let model = Model { dir: dir(&logbook).join("model"), ..Model::new(state.env(), &logbook) };
     let mut all = running().lock().unwrap();
@@ -1076,16 +1068,12 @@ async fn start(state: &State) -> anyhow::Result<watch::Receiver<Run>> {
 /// `ReportProgress` frames on the way, then `Meta { json }`.
 pub async fn serve(state: &State, refresh: bool, mut send: SendStream) -> anyhow::Result<()> {
     let logbook = state.paths().logbook();
-    let reply = if !settings(state.paths()).archive {
-        not_archive()
+    let reply = if let Err(e) = on_an_archive(state.paths()) {
+        Response::Error(format!("{e:#}"))
     } else if !refresh {
         match latest(&logbook) {
             Ok(Some(run)) => {
-                let entries: Vec<(Entry, PathBuf)> = {
-                    let store = state.logbook().get(state.paths()).await?;
-                    let store = store.lock().await;
-                    store.entries().map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect()
-                };
+                let entries = logbook::transcripts(state, 0).await?;
                 // Against the files as they are now (the app reads this
                 // every minute and writes what is still to write).
                 let pending = pending_machines(&run);
@@ -1163,10 +1151,8 @@ fn record(logbook: &Path, json: &str, now: u64) -> anyhow::Result<Decision> {
 
 /// `MetaDecision`: `Pong`.
 pub async fn decision(state: &State, json: &str) -> Response {
-    if !settings(state.paths()).archive {
-        return not_archive();
-    }
-    match record(&state.paths().logbook(), json, config::now_secs()) {
+    let recorded = on_an_archive(state.paths()).and_then(|()| record(&state.paths().logbook(), json, config::now_secs()));
+    match recorded {
         Ok(d) => {
             // Not the note: it is the owner's text.
             info!("meta: {} {} {} on {}", d.decision, d.finding, d.proposal.unwrap_or_default(), d.machines.join(", "));
@@ -1225,17 +1211,9 @@ async fn snapshots_from_daemon(paths: &Paths) -> anyhow::Result<Vec<Snapshot>> {
 
 /// `etd meta run [--refresh]`.
 pub async fn cli(paths: &Paths, refresh: bool) -> anyhow::Result<()> {
-    if !settings(paths).archive {
-        bail!("not a Logbook archive (etd logbook archive on)");
-    }
+    on_an_archive(paths)?;
     let logbook = paths.logbook();
-    let entries: Vec<(Entry, PathBuf)> = Store::read_entries(&logbook)?
-        .into_iter()
-        .map(|e| {
-            let file = logbook.join(&e.machine).join(format!("{}.jsonl", e.session_id));
-            (e, file)
-        })
-        .collect();
+    let entries = Store::read_transcripts(&logbook)?;
     let run = if refresh {
         let env: Env = crate::tmux::login_env().await;
         let snapshots = snapshots_from_daemon(paths).await?;

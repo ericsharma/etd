@@ -7,8 +7,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::jsonl::{self, Event, Kind, Said};
 use et_proto::logbook::Ask;
-use serde_json::Value;
 
 /// Longest `Ask::text`.
 const LONGEST: usize = 300;
@@ -18,22 +18,19 @@ const TAIL: u64 = 1024 * 1024;
 /// Takes in one transcript line. A turn ends with an assistant text whose
 /// `stop_reason` is `end_turn`; any line of a turn after it (the owner's
 /// prompt, a background task's note, a tool) means the agent has moved on.
-pub fn follow(ask: &mut Option<Ask>, entry: &Value) {
-    let flag = |name: &str| entry.get(name).and_then(Value::as_bool) == Some(true);
-    if flag("isSidechain") {
+pub(super) fn follow(ask: &mut Option<Ask>, event: &Event) {
+    if event.sidechain() {
         return;
     }
-    let text = || super::send::text_of(entry.pointer("/message/content").unwrap_or(&Value::Null));
-    match entry.get("type").and_then(Value::as_str) {
-        Some("assistant") => {
-            let ended = entry.pointer("/message/stop_reason").and_then(Value::as_str) == Some("end_turn");
-            let id = entry.get("uuid").and_then(Value::as_str).filter(|_| ended);
-            *ask = id.and_then(|id| question(&text()).map(|(text, yes)| Ask { id: id.into(), text, yes }));
+    match event.kind {
+        Kind::Assistant => {
+            let ended = event.at("/message/stop_reason").as_str() == Some("end_turn");
+            let id = Some(event.uuid()).filter(|id| ended && !id.is_empty());
+            *ask = id.and_then(|id| question(&event.text()).map(|(text, yes)| Ask { id: id.into(), text, yes }));
         }
         // A slash command and its output do not answer anything.
-        Some("user") if !flag("isMeta") && !["<command-", "<local-command"].iter().any(|p| text().starts_with(p)) => *ask = None,
-        // Lines are missing here (the session was not recorded).
-        Some("etd-gap") => *ask = None,
+        Kind::User if !event.meta() && jsonl::said(&event.text()) != Said::Command => *ask = None,
+        Kind::Gap => *ask = None,
         _ => {}
     }
 }
@@ -47,10 +44,9 @@ pub fn waiting(transcript: &Path) -> std::io::Result<Option<Ask>> {
     file.read_to_end(&mut bytes)?;
     let mut ask = None;
     // Not at the start of the file: the first line is only a part.
-    for line in bytes.split(|&b| b == b'\n').skip(usize::from(from > 0)) {
-        if let Ok(entry) = serde_json::from_slice::<Value>(line) {
-            follow(&mut ask, &entry);
-        }
+    let whole = if from > 0 { bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len()) } else { 0 };
+    for event in jsonl::events(&bytes[whole..]) {
+        follow(&mut ask, &event);
     }
     Ok(ask)
 }
@@ -259,7 +255,7 @@ pub fn cut(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn asks(reply: &str) -> Option<(String, bool)> {
         question(reply)
@@ -343,6 +339,9 @@ mod tests {
 
     #[test]
     fn a_question_waits_until_the_next_turn() {
+        let follow = |ask: &mut Option<Ask>, entry: &Value| {
+            jsonl::events(entry.to_string().as_bytes()).for_each(|event| follow(ask, &event));
+        };
         let asks = line("assistant", Some("end_turn"), json!([{"type": "text", "text": "Done. Should I push?"}]));
         let mut ask = None;
         follow(&mut ask, &asks);

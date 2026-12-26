@@ -11,18 +11,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use et_proto::time::parse_time;
 use et_proto::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
-use super::settings;
-use super::store::{read_lines, Entry, Store};
+use super::jsonl::{self, Event, Kind, Said};
+use super::on_an_archive;
+use super::store::{Entry, Store};
 use crate::config::{self, Paths};
 use crate::server::State;
 
-/// Bytes read at a time.
-const CHUNK: usize = 4 * 1024 * 1024;
 /// Longest excerpt.
 const EXCERPT: usize = 300;
 /// Failures of one tool call in a row that make a `repeat-error`.
@@ -109,26 +109,6 @@ fn tool_summary(input: &Value) -> String {
     excerpt(what.lines().next().unwrap_or_default(), 200)
 }
 
-/// `2026-10-28T18:35:26.783Z` → Unix seconds.
-fn unix_time(iso: &str) -> Option<u64> {
-    let num = |range: std::ops::Range<usize>| iso.get(range)?.parse::<i64>().ok();
-    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
-}
-
-/// Not a turn of its own in the app (`Transcript.parse`).
-pub(super) fn not_a_turn(text: &str) -> bool {
-    ["<command-", "<local-command", "[Request interrupted"].iter().any(|p| text.starts_with(p))
-}
-
 /// An owner prompt that pushes back on what the agent did.
 fn is_correction(prompt: &str) -> bool {
     let p = prompt.trim().to_lowercase().replace('’', "'");
@@ -182,50 +162,38 @@ fn is_go_ahead(prompt: &str) -> bool {
 }
 
 impl Scan {
-    fn add(&mut self, kind: &str, key: &str, line: &Value, excerpt_text: &str) {
+    fn add(&mut self, kind: &str, key: &str, event: &Event, excerpt_text: &str) {
         self.found.push(Signal {
             kind: kind.into(),
             key: key.into(),
             turn: if self.turn.is_empty() { LEADING.into() } else { self.turn.clone() },
-            uuid: line.get("uuid").and_then(Value::as_str).unwrap_or_default().into(),
-            time: line.get("timestamp").and_then(Value::as_str).and_then(unix_time).unwrap_or(0),
+            uuid: event.uuid().into(),
+            time: event.timestamp().and_then(parse_time).unwrap_or(0),
             excerpt: excerpt(excerpt_text, EXCERPT),
         });
     }
 
     /// Takes in whole JSONL lines (Claude Code's format).
     fn read(&mut self, key: &str, jsonl: &[u8]) {
-        for line in jsonl.split(|&b| b == b'\n') {
-            let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-            if !["user", "assistant", "system", "etd-gap"].iter().any(|kind| has(format!(r#""type":"{kind}""#).as_bytes())) {
-                continue;
-            }
-            let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
-            let flag = |name: &str| entry.get(name).and_then(Value::as_bool) == Some(true);
-            if flag("isSidechain") {
-                continue;
-            }
-            let content = entry.pointer("/message/content").filter(|_| !flag("isMeta") && !flag("isCompactSummary"));
-            match (entry.get("type").and_then(Value::as_str), content) {
-                (Some("system"), _) if entry.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
-                    let trigger = entry.pointer("/compactMetadata/trigger").and_then(Value::as_str).unwrap_or("auto");
-                    self.add("compact", key, &entry, &format!("Conversation compacted ({trigger})"));
+        for event in jsonl::events(jsonl).filter(|e| !e.sidechain()) {
+            match event.kind {
+                Kind::System if event.at("/subtype") == "compact_boundary" => {
+                    let trigger = event.at("/compactMetadata/trigger").as_str().unwrap_or("auto");
+                    self.add("compact", key, &event, &format!("Conversation compacted ({trigger})"));
                 }
-                // Lines are missing here (the session was not recorded): what
-                // comes after does not go on from what was before.
-                (Some("etd-gap"), _) => {
+                Kind::Gap => {
                     self.pending.clear();
                     (self.streak, self.replied, self.last_line) = (None, false, None);
                 }
-                (Some("assistant"), Some(content)) => self.assistant(content),
-                (Some("user"), Some(content)) => self.user(key, &entry, content),
+                Kind::Assistant if !event.aside() => self.assistant(&event),
+                Kind::User if !event.aside() => self.user(key, &event),
                 _ => {}
             }
         }
     }
 
-    fn assistant(&mut self, content: &Value) {
-        for block in content.as_array().into_iter().flatten() {
+    fn assistant(&mut self, event: &Event) {
+        for block in event.blocks() {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     let text = block.get("text").and_then(Value::as_str).unwrap_or_default().trim();
@@ -245,9 +213,9 @@ impl Scan {
         }
     }
 
-    fn user(&mut self, key: &str, entry: &Value, content: &Value) {
+    fn user(&mut self, key: &str, event: &Event) {
         // Tool results.
-        for block in content.as_array().into_iter().flatten() {
+        for block in event.blocks() {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
             }
@@ -257,38 +225,37 @@ impl Scan {
             let text = result_text(block.get("content").unwrap_or(&Value::Null));
             // Not a file or a transcript that only has these words.
             if failed && text.contains("The user doesn't want to proceed with this tool use") {
-                self.add("denied", key, entry, &format!("{name}: {input}"));
+                self.add("denied", key, event, &format!("{name}: {input}"));
                 self.streak = None;
             } else if failed {
                 let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
-                self.add("tool-error", key, entry, &format!("{name}: {input} → {first}"));
+                self.add("tool-error", key, event, &format!("{name}: {input} → {first}"));
                 let count = match &self.streak {
                     Some((n, i, count)) if *n == name && *i == input => count + 1,
                     _ => 1,
                 };
                 if count == REPEATS {
-                    self.add("repeat-error", key, entry, &format!("{name} failed {REPEATS} times in a row: {input}"));
+                    self.add("repeat-error", key, event, &format!("{name} failed {REPEATS} times in a row: {input}"));
                 }
                 self.streak = Some((name, input, count));
             } else {
                 self.streak = None;
             }
         }
-        let text = super::send::text_of(content);
+        let text = event.text();
         if text.is_empty() {
             return;
         }
-        if text.starts_with("[Request interrupted by user") {
-            self.add("interrupt", key, entry, &text);
+        if jsonl::said(&text) == Said::Interrupt {
+            self.add("interrupt", key, event, &text);
+        }
+        if !jsonl::starts_turn(&text) {
             return;
         }
-        if not_a_turn(&text) {
-            return;
-        }
-        self.turn = entry.get("uuid").and_then(Value::as_str).unwrap_or_default().into();
+        self.turn = event.uuid().into();
         // A background task's note is a turn in the app too, so signals name
         // it; but nobody answered, and the agent's calls go on.
-        if super::overview::not_a_prompt(&text) {
+        if !jsonl::is_owner_prompt(&text) {
             return;
         }
         // A new turn: the signals about how the owner answered go in it.
@@ -296,11 +263,11 @@ impl Scan {
         self.replied = false;
         self.pending.clear();
         if replied && is_correction(&text) {
-            self.add("correction", key, entry, &text);
+            self.add("correction", key, event, &text);
         }
         if let Some(question) = question.filter(|q| q.ends_with('?')) {
             if is_go_ahead(&text) {
-                self.add("asked-needlessly", key, entry, &format!("{question} → {}", text.trim()));
+                self.add("asked-needlessly", key, event, &format!("{question} → {}", text.trim()));
             }
         }
     }
@@ -322,20 +289,14 @@ pub(crate) fn scan(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Resu
     let mut changed = false;
     let mut out = BTreeMap::new();
     for (e, file) in entries {
-        let key = format!("{}/{}", e.machine, e.session_id);
+        let key = e.key();
         let scan = cache.entry(key.clone()).or_default();
         if scan.offset > e.bytes || scan.reads < READS {
             *scan = Scan { reads: READS, ..Default::default() };
         }
-        while scan.offset < e.bytes {
-            let (start, bytes) = read_lines(file, scan.offset, CHUNK)?;
-            if bytes.is_empty() {
-                break;
-            }
-            scan.read(&key, &bytes);
-            scan.offset = start + bytes.len() as u64;
-            changed = true;
-        }
+        let before = scan.offset;
+        scan.offset = jsonl::read_on(file, before, e.bytes, |lines| scan.read(&key, lines))?;
+        changed |= scan.offset != before;
         out.insert(key, scan.found.clone());
     }
     if changed {
@@ -362,38 +323,19 @@ fn flat(found: BTreeMap<String, Vec<Signal>>) -> Signals {
 /// `LogSignals { since }`: `Signals { json }`, all signals of each
 /// transcript that changed at or after `since`, oldest first.
 pub async fn serve(state: &State, since: u64) -> Response {
-    if !settings(state.paths()).archive {
-        return Response::Error("not a Logbook archive (etd logbook archive on)".into());
-    }
     let made = async {
-        let entries: Vec<(Entry, PathBuf)> = {
-            let store = state.logbook().get(state.paths()).await?;
-            let store = store.lock().await;
-            store.entries().filter(|e| e.changed.max(e.last) >= since).map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect()
-        };
-        let logbook = state.paths().logbook();
-        let found = tokio::task::spawn_blocking(move || scan(&logbook, &entries)).await??;
-        anyhow::Ok(serde_json::to_string(&flat(found))?)
+        on_an_archive(state.paths())?;
+        let (logbook, entries) = (state.paths().logbook(), super::transcripts(state, since).await?);
+        anyhow::Ok(flat(tokio::task::spawn_blocking(move || scan(&logbook, &entries)).await??))
     };
-    match made.await {
-        Ok(json) => Response::Signals { json },
-        Err(e) => Response::Error(format!("{e:#}")),
-    }
+    super::answer(made.await, |json| Response::Signals { json })
 }
 
 /// `etd meta signals`: counts by kind, then the last signals.
 pub async fn cli(paths: &Paths) -> anyhow::Result<()> {
-    if !settings(paths).archive {
-        anyhow::bail!("not a Logbook archive (etd logbook archive on)");
-    }
+    on_an_archive(paths)?;
     let logbook = paths.logbook();
-    let entries: Vec<(Entry, PathBuf)> = Store::read_entries(&logbook)?
-        .into_iter()
-        .map(|e| {
-            let file = logbook.join(&e.machine).join(format!("{}.jsonl", e.session_id));
-            (e, file)
-        })
-        .collect();
+    let entries = Store::read_transcripts(&logbook)?;
     let signals = flat(tokio::task::spawn_blocking(move || scan(&logbook, &entries)).await??).signals;
     let counts = counts(&signals);
     let total: u32 = counts.values().sum();
@@ -427,10 +369,15 @@ mod tests {
     }
 
     fn scan_of(lines: &[Value]) -> Vec<Signal> {
-        let jsonl: Vec<u8> = lines.iter().flat_map(|l| format!("{l}\n").into_bytes()).collect();
-        let mut scan = Scan::default();
-        scan.read("gmktec/s", &jsonl);
-        scan.found
+        let jsonl: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let read = |jsonl: &str| {
+            let mut scan = Scan::default();
+            scan.read("gmktec/s", jsonl.as_bytes());
+            scan.found
+        };
+        let found = read(&jsonl);
+        assert_eq!(read(&jsonl::testing::spaced(&jsonl)), found, "JSON with spaces says the same");
+        found
     }
 
     fn kinds(found: &[Signal]) -> Vec<(&str, &str)> {
@@ -573,9 +520,9 @@ mod tests {
 
     #[test]
     fn iso_times() {
-        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(unix_time("2000-03-01T00:00:00.000Z"), Some(951_868_800));
-        assert_eq!(unix_time("garbage"), None);
+        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_time("2000-03-01T00:00:00.000Z"), Some(951_868_800));
+        assert_eq!(parse_time("garbage"), None);
     }
 
     #[test]

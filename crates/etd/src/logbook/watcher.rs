@@ -29,8 +29,9 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use super::settings;
-use super::store::{read_lines, Entry, Store};
+use super::jsonl::{self, Kind, Said, GAP};
+use super::store::{key, Entry, Store};
+use super::{on_an_archive, settings};
 use crate::config::{self, Paths};
 use crate::server::State;
 use crate::tmux::Env;
@@ -57,9 +58,6 @@ const NIGHTLY_RETRY: u64 = 3600;
 /// A `ReportProgress` frame at least this often, so the asker knows the
 /// report still runs (stage 2 is one call of 1–3 min).
 const HEARTBEAT: Duration = Duration::from_secs(10);
-/// A transcript is read in parts of this size: a digest's memory does not
-/// grow with the file.
-const PART: usize = 4 << 20;
 
 /// A report (et-ios `LogbookReport`): §4.4 plus `id` and `taken`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,10 +278,6 @@ pub fn load(logbook: &Path, id: &str) -> anyhow::Result<Report> {
     config::read_json(&report_path(logbook, id))?.with_context(|| format!("no report {id}"))
 }
 
-fn key(machine: &str, session_id: &str) -> String {
-    format!("{machine}/{session_id}")
-}
-
 // ---- Stage 1: digests ----
 
 /// One line for a tool call: its most telling input.
@@ -296,50 +290,59 @@ fn tool_line(name: &str, input: &Value) -> String {
     format!("- tool {name}: {what}\n")
 }
 
-/// The exchanges of a Claude transcript as text for a digest: the owner's
-/// prompts, Claude's text, each tool call as one line, no tool output.
-fn render(jsonl: &[u8]) -> String {
-    let mut out = String::new();
-    for line in jsonl.split(|&b| b == b'\n') {
-        let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-        if !has(br#""type":"user""#) && !has(br#""type":"assistant""#) {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
-        let flag = |name: &str| entry.get(name).and_then(Value::as_bool) == Some(true);
-        if flag("isSidechain") || flag("isMeta") || flag("isCompactSummary") {
-            continue;
-        }
-        let Some(content) = entry.pointer("/message/content") else { continue };
-        match entry.get("type").and_then(Value::as_str) {
-            Some("user") => {
-                let text = super::send::text_of(content);
-                if text.is_empty() || text.starts_with("<command-") || text.starts_with("<local-command") {
-                    continue;
-                }
-                let _ = write!(out, "\n## Owner\n{text}\n\n");
-            }
-            Some("assistant") => {
-                for block in content.as_array().into_iter().flatten() {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            let text = block.get("text").and_then(Value::as_str).unwrap_or_default().trim();
-                            if !text.is_empty() {
-                                let _ = writeln!(out, "Claude: {text}");
-                            }
-                        }
-                        Some("tool_use") => out.push_str(&tool_line(
-                            block.get("name").and_then(Value::as_str).unwrap_or("?"),
-                            block.get("input").unwrap_or(&Value::Null),
-                        )),
-                        _ => {}
+/// The exchanges of a transcript as text for a digest: the owner's prompts,
+/// Claude's text, each tool call as one line, no tool output.
+#[derive(Debug, Default)]
+struct Rendered {
+    text: String,
+    /// Lines are missing here. Said before what comes next: alone it is
+    /// nothing to make a digest of.
+    gap: bool,
+}
+
+impl Rendered {
+    fn read(&mut self, jsonl: &[u8]) {
+        for event in jsonl::events(jsonl).filter(|e| !e.aside()) {
+            match event.kind {
+                Kind::Gap => self.gap = true,
+                Kind::User => {
+                    let text = event.text();
+                    match jsonl::said(&text) {
+                        _ if text.is_empty() => {}
+                        Said::Prompt => self.add(&format!("\n## Owner\n{text}\n\n")),
+                        Said::Note => self.add(&format!("\n## A background task's note\n{text}\n\n")),
+                        Said::Interrupt => self.add("(The owner stopped Claude here.)\n"),
+                        Said::Command | Said::Caveat => {}
                     }
                 }
+                Kind::Assistant => {
+                    for block in event.blocks() {
+                        let field = |name: &str| block.get(name).and_then(Value::as_str);
+                        match field("type") {
+                            Some("text") => {
+                                let text = field("text").unwrap_or_default().trim();
+                                if !text.is_empty() {
+                                    self.add(&format!("Claude: {text}\n"));
+                                }
+                            }
+                            Some("tool_use") => {
+                                self.add(&tool_line(field("name").unwrap_or("?"), block.get("input").unwrap_or(&Value::Null)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Kind::System => {}
             }
-            _ => {}
         }
     }
-    out
+
+    fn add(&mut self, text: &str) {
+        if std::mem::take(&mut self.gap) {
+            self.text.push_str(&format!("\n{GAP}\n"));
+        }
+        self.text.push_str(text);
+    }
 }
 
 /// `text`, or its first `head` and last `tail` characters.
@@ -458,18 +461,9 @@ impl Model {
 /// The exchanges in `path` from `from` to `to` (whole lines), and how far
 /// that is.
 fn exchanges(path: &Path, from: u64, to: u64) -> std::io::Result<(u64, String)> {
-    let (mut at, mut out) = (from, String::new());
-    while at < to {
-        let (start, mut bytes) = read_lines(path, at, PART.min((to - at) as usize))?;
-        // Lines the index does not know yet can be dropped again (store.rs).
-        bytes.truncate(to.saturating_sub(start) as usize);
-        if bytes.is_empty() {
-            break;
-        }
-        at = start + bytes.len() as u64;
-        out.push_str(&render(&bytes));
-    }
-    Ok((at, out))
+    let mut out = Rendered::default();
+    let to = jsonl::read_on(path, from, to, |lines| out.read(lines))?;
+    Ok((to, out.text))
 }
 
 /// What a new digest starts from: the last one that still holds, how far the
@@ -505,7 +499,7 @@ async fn digests(
     let todo: Vec<(Entry, PathBuf, Option<Digest>)> = entries
         .iter()
         .filter_map(|(e, file)| {
-            let old = all.get(&key(&e.machine, &e.session_id)).cloned();
+            let old = all.get(&e.key()).cloned();
             // Also a smaller one: the archive's copy was made again.
             (old.as_ref().map_or(0, |d| d.offset) != e.bytes).then(|| (e.clone(), file.clone(), old))
         })
@@ -531,7 +525,7 @@ async fn digests(
                     (true, answer.map(|text| Digest { offset: to, text, at: config::now_secs() }))
                 }
             };
-            (key(&e.machine, &e.session_id), asked, made)
+            (e.key(), asked, made)
         });
     }
     let (mut done, mut asks, mut failed, mut first_error) = (0, 0, 0, None);
@@ -633,14 +627,7 @@ fn report_prompt(sessions: &[(&Entry, &str)], choices: &Choices, last: Option<&R
     }
     out.push_str("\n## Sessions\n");
     for (e, digest) in sessions {
-        let _ = write!(
-            out,
-            "\n### {}\n{}, status {}, last active {}",
-            key(&e.machine, &e.session_id),
-            facts(e),
-            e.meta.status,
-            ago(now.saturating_sub(e.last))
-        );
+        let _ = write!(out, "\n### {}\n{}, status {}, last active {}", e.key(), facts(e), e.meta.status, ago(now.saturating_sub(e.last)));
         if let Some(previous) = &e.meta.previous {
             let _ = write!(out, ", continues session {}", key(&e.machine, previous));
         }
@@ -755,15 +742,12 @@ pub async fn build(
     std::fs::create_dir_all(&model.dir).with_context(|| format!("make {}", model.dir.display()))?;
     let entries: Vec<(Entry, PathBuf)> = entries.into_iter().filter(|(e, _)| now.saturating_sub(e.last) <= WINDOW).collect();
     let digests = digests(model, &entries, progress).await?;
-    let sessions: Vec<(&Entry, &str)> = entries
-        .iter()
-        .filter_map(|(e, _)| Some((e, digests.get(&key(&e.machine, &e.session_id))?.text.as_str())))
-        .filter(|(_, text)| !text.is_empty())
-        .collect();
+    let sessions: Vec<(&Entry, &str)> =
+        entries.iter().filter_map(|(e, _)| Some((e, digests.get(&e.key())?.text.as_str()))).filter(|(_, text)| !text.is_empty()).collect();
     if sessions.is_empty() {
         bail!("no Claude session with exchanges in the last {} days", WINDOW / 86_400);
     }
-    let keys: BTreeSet<String> = sessions.iter().map(|(e, _)| key(&e.machine, &e.session_id)).collect();
+    let keys: BTreeSet<String> = sessions.iter().map(|(e, _)| e.key()).collect();
     progress("Report", 0, 1);
     let choices: Choices = config::read_json(&choices_path(logbook))?.unwrap_or_default();
     let prompt = report_prompt(&sessions, &choices, latest(logbook)?.as_ref(), now);
@@ -788,10 +772,6 @@ pub async fn build(
 
 // ---- The requests ----
 
-fn not_archive() -> Response {
-    Response::Error("not a Logbook archive (etd logbook archive on)".into())
-}
-
 impl Watcher {
     /// The running report, else a new one.
     async fn start(&self, state: &State) -> anyhow::Result<watch::Receiver<Run>> {
@@ -799,11 +779,7 @@ impl Watcher {
             return Ok(run);
         }
         let logbook = state.paths().logbook();
-        let entries: Vec<(Entry, PathBuf)> = {
-            let store = state.logbook().get(state.paths()).await?;
-            let store = store.lock().await;
-            store.entries().map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect()
-        };
+        let entries = super::transcripts(state, 0).await?;
         let model = Model::new(state.env(), &logbook);
         // Another Refresh may have started one meanwhile: then that one.
         Ok(join_or_start(&mut self.running.lock().unwrap(), ("Digests", 0), |runner| async move {
@@ -823,8 +799,8 @@ impl Watcher {
 /// `ReportProgress` frames on the way.
 pub async fn serve(state: &State, refresh: bool, mut send: SendStream) -> anyhow::Result<()> {
     let logbook = state.paths().logbook();
-    let reply = if !settings(state.paths()).archive {
-        not_archive()
+    let reply = if let Err(e) = on_an_archive(state.paths()) {
+        Response::Error(format!("{e:#}"))
     } else if !refresh {
         match latest(&logbook) {
             Ok(Some(report)) => Response::Report { json: serde_json::to_string(&report)? },
@@ -860,10 +836,11 @@ pub async fn serve(state: &State, refresh: bool, mut send: SendStream) -> anyhow
 /// `Grouping`: the owner accepted, rejected or edited a grouping. Kept for
 /// each next report, and shown in the last one at once.
 pub async fn grouping(state: &State, change_json: &str) -> Response {
-    if !settings(state.paths()).archive {
-        return not_archive();
-    }
-    match change(&state.paths().logbook(), change_json, config::now_secs()).await {
+    let changed = async {
+        on_an_archive(state.paths())?;
+        change(&state.paths().logbook(), change_json, config::now_secs()).await
+    };
+    match changed.await {
         Ok(()) => Response::Pong,
         Err(e) => Response::Error(format!("{e:#}")),
     }
@@ -1098,13 +1075,7 @@ pub async fn cli(paths: &Paths, env: &Env, refresh: bool) -> anyhow::Result<Opti
     if !refresh {
         return latest(&logbook);
     }
-    let entries = Store::read_entries(&logbook)?
-        .into_iter()
-        .map(|e| {
-            let file = logbook.join(&e.machine).join(format!("{}.jsonl", e.session_id));
-            (e, file)
-        })
-        .collect();
+    let entries = Store::read_transcripts(&logbook)?;
     let progress = |stage: &str, done: u32, total: u32| eprintln!("{stage} {done}/{total}");
     build(&logbook, &Model::new(env, &logbook), entries, &progress).await.map(Some)
 }
@@ -1132,6 +1103,33 @@ mod tests {
         let text = render(JSONL.as_bytes());
         assert_eq!(text, "\n## Owner\nWhy does CI fail?\n\nClaude: nixfmt.\n- tool Bash: Format the flake\n");
         assert!(render(br#"{"type":"ai-title","aiTitle":"x"}"#).is_empty());
+    }
+
+    fn render(jsonl: &[u8]) -> String {
+        let mut out = Rendered::default();
+        out.read(jsonl);
+        out.text
+    }
+
+    #[test]
+    fn digests_know_the_owners_words_from_notes_stops_and_gaps() {
+        let gap = "{\"type\":\"etd-gap\",\"skipped\":96}\n";
+        let lines = [
+            said("<task-notification>built</task-notification>"),
+            said("[Request interrupted by user]"),
+            said("Caveat: The messages below"),
+            gap.into(),
+            gap.into(),
+            said("go on"),
+            gap.into(),
+        ]
+        .concat();
+        let text = "\n## A background task's note\n<task-notification>built</task-notification>\n\n(The owner stopped Claude here.)\n\n\
+                    [Lines are missing here: they were not recorded.]\n\n## Owner\ngo on\n\n";
+        assert_eq!(render(lines.as_bytes()), text);
+        assert_eq!(render(gap.as_bytes()), "", "nothing to make a digest of");
+        assert_eq!(render(jsonl::testing::spaced(&lines).as_bytes()), text);
+        assert_eq!(render(jsonl::testing::spaced(JSONL).as_bytes()), render(JSONL.as_bytes()));
     }
 
     #[test]
@@ -1387,9 +1385,9 @@ printf '{"type":"result","is_error":false,"result":"Goal: g"}'"#;
     fn a_long_transcript_is_read_in_parts() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("t");
-        let noise = format!("{}\n", serde_json::json!({"type": "attachment", "content": "x".repeat(PART / 3)}));
+        let noise = format!("{}\n", serde_json::json!({"type": "attachment", "content": "x".repeat(jsonl::PART / 3)}));
         // One line alone is longer than a part.
-        let long = format!("{}\n", serde_json::json!({"type": "attachment", "content": "x".repeat(PART + 10)}));
+        let long = format!("{}\n", serde_json::json!({"type": "attachment", "content": "x".repeat(jsonl::PART + 10)}));
         let text = format!("{}{noise}{noise}{noise}{}{long}{}", said("one"), said("two"), said("three"));
         std::fs::write(&file, &text).unwrap();
         let to = text.len() as u64;

@@ -362,9 +362,7 @@ fn ago(secs: u64) -> String {
 
 /// `etd logbook report [--refresh]`: the report in short.
 async fn logbook_report(paths: &Paths, refresh: bool) -> anyhow::Result<()> {
-    if !etd::logbook::settings(paths).archive {
-        bail!("not a Logbook archive (etd logbook archive on)");
-    }
+    etd::logbook::on_an_archive(paths)?;
     let env = tmux::login_env().await;
     let Some(r) = etd::logbook::watcher::cli(paths, &env, refresh).await? else {
         println!("No report yet: etd logbook report --refresh");

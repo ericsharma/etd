@@ -9,6 +9,7 @@
 pub mod ask;
 pub mod capture;
 pub mod claude;
+pub(crate) mod jsonl;
 pub mod overview;
 pub mod send;
 pub mod serve;
@@ -16,10 +17,11 @@ pub mod signals;
 pub mod store;
 pub mod watcher;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use et_proto::logbook::LogMeta;
 use et_proto::{read_frame, write_frame, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -30,7 +32,7 @@ use crate::config::{self, Paths};
 use crate::server::State;
 use crate::{mm, network};
 use capture::{Archive, Capture, Net, TranscriptStatus};
-use store::Store;
+use store::{Entry, Store};
 
 /// How often the capture looks for new lines.
 const TICK: Duration = Duration::from_secs(2);
@@ -69,6 +71,29 @@ pub fn settings(paths: &Paths) -> Settings {
 
 pub fn save_settings(paths: &Paths, settings: &Settings) -> anyhow::Result<()> {
     config::write_json(&paths.logbook_settings(), settings)
+}
+
+/// An error unless this machine is an archive.
+pub fn on_an_archive(paths: &Paths) -> anyhow::Result<()> {
+    ensure!(settings(paths).archive, "not a Logbook archive (etd logbook archive on)");
+    Ok(())
+}
+
+/// An answer as JSON, or why there is none.
+pub(crate) fn answer(made: anyhow::Result<impl Serialize>, put: impl FnOnce(String) -> Response) -> Response {
+    match made.and_then(|made| Ok(serde_json::to_string(&made)?)) {
+        Ok(json) => put(json),
+        Err(e) => Response::Error(format!("{e:#}")),
+    }
+}
+
+/// The archive's transcripts that changed at or after `since`, with their
+/// files.
+pub(crate) async fn transcripts(state: &State, since: u64) -> anyhow::Result<Vec<(Entry, PathBuf)>> {
+    let store = state.logbook().get(state.paths()).await?;
+    let store = store.lock().await;
+    let entries = store.entries().filter(|e| e.changed.max(e.last) >= since);
+    Ok(entries.map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect())
 }
 
 /// This machine's archive, opened at first use, and what the capture last
@@ -115,10 +140,10 @@ pub async fn info(paths: &Paths, local: &Local, asker: &str) -> Response {
 
 /// `LogAppend` from the machine called `from`.
 pub async fn append(paths: &Paths, local: &Local, from: &str, session_id: &str, meta: LogMeta, offset: u64, bytes: &[u8]) -> Response {
-    if !settings(paths).archive {
-        return Response::Error("not a Logbook archive (etd logbook archive on)".into());
-    }
-    let appended = async { local.get(paths).await?.lock().await.append(from, session_id, meta, offset, bytes, config::now_secs()) };
+    let appended = async {
+        on_an_archive(paths)?;
+        local.get(paths).await?.lock().await.append(from, session_id, meta, offset, bytes, config::now_secs())
+    };
     match appended.await {
         Ok(offset) => {
             local.appended.notify_waiters();

@@ -417,8 +417,7 @@ fn claude_command(dir: &Path, id: &str, flags: &[String], prompt: Option<&str>) 
 
 /// The organization of the last account that wrote to the transcript.
 fn org_of(transcript: &str) -> Option<String> {
-    let line = transcript.lines().rfind(|l| l.starts_with(r#"{"type":"session-owner""#))?;
-    let json: serde_json::Value = serde_json::from_str(line).ok()?;
+    let json = crate::logbook::jsonl::from_the_end(transcript.as_bytes(), "session-owner").next()?;
     Some(json.get("organizationUuid")?.as_str()?.to_string())
 }
 

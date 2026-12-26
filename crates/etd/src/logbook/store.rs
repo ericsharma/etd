@@ -13,6 +13,7 @@ use et_proto::logbook::{valid_machine_name, valid_session_id, LogEntry, LogMeta}
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::jsonl;
 use crate::config;
 
 /// One transcript on the archive.
@@ -40,13 +41,16 @@ pub struct Entry {
     pub title: Option<String>,
 }
 
-/// The title in a Claude `ai-title` line.
-fn ai_title(line: &[u8]) -> Option<String> {
-    if !line.starts_with(br#"{"type":"ai-title""#) {
-        return None;
+impl Entry {
+    /// `machine/session id`: its name in the reports, the overview and the
+    /// signals.
+    pub fn key(&self) -> String {
+        key(&self.machine, &self.session_id)
     }
-    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
-    Some(value.get("aiTitle")?.as_str()?.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+pub(super) fn key(machine: &str, session_id: &str) -> String {
+    format!("{machine}/{session_id}")
 }
 
 /// Whole lines of `path` from `from`, at most about `max` bytes (a longer
@@ -164,12 +168,26 @@ impl Store {
         Ok(index.entries.into_values().collect())
     }
 
+    /// The same, each with its file.
+    pub fn read_transcripts(dir: &Path) -> anyhow::Result<Vec<(Entry, PathBuf)>> {
+        let with_file = |e: Entry| {
+            let file = Self::entry_path(dir, &e.machine, &e.session_id);
+            (e, file)
+        };
+        Ok(Self::read_entries(dir)?.into_iter().map(with_file).collect())
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.index.entries.values()
     }
 
+    /// Where the archive at `dir` keeps a transcript.
+    pub fn entry_path(dir: &Path, machine: &str, session_id: &str) -> PathBuf {
+        dir.join(machine).join(format!("{session_id}.jsonl"))
+    }
+
     pub fn path(&self, machine: &str, session_id: &str) -> PathBuf {
-        self.dir.join(machine).join(format!("{session_id}.jsonl"))
+        Self::entry_path(&self.dir, machine, session_id)
     }
 
     /// `LogAppend` from `machine`. Returns the source offset the archive has
@@ -185,7 +203,7 @@ impl Store {
             bail!("no transcript is that long: {} bytes at {offset}", bytes.len());
         };
         let path = self.path(machine, session_id);
-        let key = format!("{machine}/{session_id}");
+        let key = key(machine, session_id);
         let entry = self.index.entries.entry(key.clone()).or_insert_with(|| Entry {
             machine: machine.into(),
             session_id: session_id.into(),
@@ -247,7 +265,7 @@ impl Store {
                 entry.offset = end;
                 entry.bytes = size + text.len() as u64;
                 entry.last = now;
-                if let Some(title) = kept.split(|&b| b == b'\n').rev().find_map(ai_title) {
+                if let Some(title) = jsonl::title(kept) {
                     entry.title = Some(title);
                 }
                 changed = true;
@@ -295,7 +313,7 @@ impl Store {
     }
 
     pub fn entry(&self, machine: &str, session_id: &str) -> Option<&Entry> {
-        self.index.entries.get(&format!("{machine}/{session_id}"))
+        self.index.entries.get(&key(machine, session_id))
     }
 
     /// `LogSessions`: the transcripts that changed at or after `since`.

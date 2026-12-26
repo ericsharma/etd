@@ -18,13 +18,12 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use super::ask::{self, cut};
-use super::settings;
-use super::store::{read_lines, Entry, Store};
+use super::jsonl::{self, Kind};
+use super::on_an_archive;
+use super::store::{Entry, Store};
 use crate::config::{self, Paths};
 use crate::server::State;
 
-/// Bytes read at a time.
-const CHUNK: usize = 4 * 1024 * 1024;
 /// Longest `asked` / `said`.
 const LINE: usize = 200;
 /// Longest headline made from a prompt or a digest.
@@ -107,39 +106,24 @@ fn one_line(text: &str, max: usize) -> Option<String> {
     Some(cut(line, max))
 }
 
-/// A user line that is not the owner's prompt: a slash command or its
-/// output, an interrupt, a background task's note to the agent.
-pub(super) fn not_a_prompt(text: &str) -> bool {
-    ["<command-", "<local-command", "<task-notification>", "[Request interrupted by user", "Caveat:"].iter().any(|p| text.starts_with(p))
-}
-
 impl Seen {
     /// Takes in whole JSONL lines (Claude Code's format).
     fn read(&mut self, jsonl: &[u8]) {
-        for line in jsonl.split(|&b| b == b'\n') {
-            let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-            if !has(br#""type":"user""#) && !has(br#""type":"assistant""#) && !has(br#""type":"etd-gap""#) {
+        for event in jsonl::events(jsonl) {
+            ask::follow(&mut self.ask, &event);
+            if event.aside() {
                 continue;
             }
-            let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
-            ask::follow(&mut self.ask, &entry);
-            let flag = |name: &str| entry.get(name).and_then(Value::as_bool) == Some(true);
-            if flag("isSidechain") || flag("isMeta") || flag("isCompactSummary") {
-                continue;
-            }
-            let text = super::send::text_of(entry.pointer("/message/content").unwrap_or(&Value::Null));
-            if text.is_empty() {
-                continue;
-            }
-            match entry.get("type").and_then(Value::as_str) {
-                Some("user") if !not_a_prompt(&text) => {
+            let text = event.text();
+            match event.kind {
+                Kind::User if !text.is_empty() && jsonl::is_owner_prompt(&text) => {
                     self.prompts += 1;
                     self.asked = one_line(&text, LINE);
                     if self.first_prompt.is_none() {
                         self.first_prompt = one_line(&text, HEADLINE);
                     }
                 }
-                Some("assistant") => {
+                Kind::Assistant => {
                     if let Some(said) = one_line(&text, LINE) {
                         self.said = Some(said);
                     }
@@ -179,7 +163,7 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
     let mut changed = false;
     let mut sessions = Vec::with_capacity(entries.len());
     for (e, file) in entries {
-        let key = format!("{}/{}", e.machine, e.session_id);
+        let key = e.key();
         let seen = cache.entry(key.clone()).or_default();
         let live = e.meta.status != "gone";
         // The archive's copy is new (not the one read before), or read by
@@ -187,15 +171,9 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
         if seen.offset > e.bytes || (live && seen.reads < READS) {
             *seen = Seen { reads: READS, ..Default::default() };
         }
-        while seen.offset < e.bytes {
-            let (start, bytes) = read_lines(file, seen.offset, CHUNK)?;
-            if bytes.is_empty() {
-                break;
-            }
-            seen.read(&bytes);
-            seen.offset = start + bytes.len() as u64;
-            changed = true;
-        }
+        let before = seen.offset;
+        seen.offset = jsonl::read_on(file, before, e.bytes, |lines| seen.read(lines))?;
+        changed |= seen.offset != before;
         let (headline, from) = match (goals.get(&key), &e.title, &seen.first_prompt) {
             (Some(goal), _, _) => (Some(goal.clone()), Some("digest")),
             (None, Some(title), _) => (Some(title.clone()), Some("title")),
@@ -240,22 +218,11 @@ async fn overview(logbook: PathBuf, entries: Vec<(Entry, PathBuf)>) -> anyhow::R
 
 /// `LogOverview { since }`: `Overview { json }`.
 pub async fn serve(state: &State, since: u64) -> Response {
-    if !settings(state.paths()).archive {
-        return Response::Error("not a Logbook archive (etd logbook archive on)".into());
-    }
     let made = async {
-        let entries: Vec<(Entry, PathBuf)> = {
-            let store = state.logbook().get(state.paths()).await?;
-            let store = store.lock().await;
-            store.entries().filter(|e| e.changed.max(e.last) >= since).map(|e| (e.clone(), store.path(&e.machine, &e.session_id))).collect()
-        };
-        let overview = overview(state.paths().logbook(), entries).await?;
-        anyhow::Ok(serde_json::to_string(&overview)?)
+        on_an_archive(state.paths())?;
+        overview(state.paths().logbook(), super::transcripts(state, since).await?).await
     };
-    match made.await {
-        Ok(json) => Response::Overview { json },
-        Err(e) => Response::Error(format!("{e:#}")),
-    }
+    super::answer(made.await, |json| Response::Overview { json })
 }
 
 /// "3m", "2h", "5d".
@@ -270,17 +237,9 @@ fn ago(secs: u64) -> String {
 
 /// `etd logbook overview [--json]`.
 pub async fn cli(paths: &Paths, json: bool) -> anyhow::Result<()> {
-    if !settings(paths).archive {
-        anyhow::bail!("not a Logbook archive (etd logbook archive on)");
-    }
+    on_an_archive(paths)?;
     let logbook = paths.logbook();
-    let entries: Vec<(Entry, PathBuf)> = Store::read_entries(&logbook)?
-        .into_iter()
-        .map(|e| {
-            let file = logbook.join(&e.machine).join(format!("{}.jsonl", e.session_id));
-            (e, file)
-        })
-        .collect();
+    let entries = Store::read_transcripts(&logbook)?;
     let overview = overview(logbook, entries).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&overview)?);
@@ -353,6 +312,22 @@ mod tests {
         assert_eq!(seen.first_prompt.as_deref(), Some("fix the login"));
         assert_eq!(seen.asked.as_deref(), Some("run the tests"));
         assert_eq!(seen.said.as_deref(), Some("All 12 tests pass."));
+    }
+
+    #[test]
+    fn json_with_spaces_says_the_same() {
+        let mut asks: Value = serde_json::from_str(&assistant("Should I push?")).unwrap();
+        asks["uuid"] = "a1".into();
+        asks["message"]["stop_reason"] = "end_turn".into();
+        let lines = [user("fix it"), user("<command-name>/clear</command-name>"), tool_result(), asks.to_string()].join("\n");
+        let read = |lines: &str| {
+            let mut seen = Seen::default();
+            seen.read(lines.as_bytes());
+            seen
+        };
+        let seen = read(&lines);
+        assert_eq!((seen.prompts, seen.ask.is_some()), (1, true));
+        assert_eq!(read(&jsonl::testing::spaced(&lines)), seen);
     }
 
     #[test]
