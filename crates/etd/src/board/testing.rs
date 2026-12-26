@@ -138,7 +138,7 @@ impl Hub {
         board.apply(Ask { by: owner(), op: Op::Add { task } }, "hub", 1);
         board.tasks[0].branch = "task-1".into();
         let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-1".into(), project: "etd".into(), cwd: String::new() };
-        for change in [Change::Claim, Change::Deliver { note: "two".into() }] {
+        for change in [Change::Claim, Change::Deliver { note: "two".into(), tip: String::new() }] {
             board.apply(Ask { by: worker.clone(), op: Op::Change { id: 1, change } }, machine, config::now_secs());
         }
         assert_eq!(board.tasks[0].status.word(), "review");

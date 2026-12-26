@@ -176,7 +176,7 @@ async fn from_device(endpoint: &Endpoint, paths: &Paths, signed: &SignedAsk, thr
 fn starts(op: &Op) -> bool {
     match op {
         Op::Start { .. } | Op::AgentStart { .. } | Op::ReposFix { .. } | Op::Confirm { .. } => true,
-        Op::Change { change, .. } => matches!(change, Change::Accept | Change::Revise { .. }),
+        Op::Change { change, .. } => matches!(change, Change::Accept { .. } | Change::Revise { .. }),
         _ => false,
     }
 }

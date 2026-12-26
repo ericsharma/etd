@@ -42,6 +42,10 @@ const CONFLICT: i32 = 3;
 /// Exit code of the merge script when origin's main does not have the branch.
 const NOT_PUSHED: i32 = 4;
 
+/// Exit code of the merge script when the branch is not at the commit the
+/// owner looked at (et-ios PLAN-review §3.2); it prints the branch's tip.
+const MOVED: i32 = 5;
+
 /// The merge script's words once origin's main has the branch: then the tip,
 /// and `already` when it was there before.
 const MERGED: &str = "etd: in origin's main:";
@@ -65,8 +69,9 @@ const NO_ROWS: &str = "etd: plan rows not written";
 /// Nothing changes until origin has the branch; then the remote's copy goes,
 /// and `~/<project>` moves up to origin's main if it can. The worktree and
 /// the local branch go once the task is done (`clean`), not here: the owner
-/// may revise it during the merge (Board #267).
-fn merge_script(id: u32, project: &str, branch: &str, refs: &[String]) -> String {
+/// may revise it during the merge (Board #267). `looked`: the commit the
+/// owner looked at; the branch at another one exits `MOVED` before any change.
+fn merge_script(id: u32, project: &str, branch: &str, refs: &[String], looked: &str) -> String {
     let git = shell_git();
     let refs: Vec<String> = refs.iter().filter(|r| r.contains('#')).map(|r| crate::ops::sh_word(r)).collect();
     let rows = match refs.as_slice() {
@@ -77,10 +82,15 @@ fn merge_script(id: u32, project: &str, branch: &str, refs: &[String]) -> String
             refs.join(" ")
         ),
     };
+    let looked = match looked {
+        "" => String::new(),
+        looked => format!("[ \"$tip\" = \"$(git rev-parse -q --verify '{looked}^{{commit}}')\" ] || {{ echo \"$tip\"; exit {MOVED}; }}\n"),
+    };
     format!(
         "cd -- ~/{project} || exit 1\n\
          {git}\n\
          tip=$(git rev-parse -q --verify 'refs/heads/{branch}^{{commit}}') || {{ echo 'there is no branch {branch} in ~/{project}'; exit 1; }}\n\
+         {looked}\
          base= pushed=\n\
          while :; do\n\
          why=$(g fetch -q origin 2>&1) || {{ echo \"git fetch origin said: $why\"; exit {NOT_PUSHED}; }}\n\
@@ -142,9 +152,17 @@ fn merged_note(machine: &str, project: &str, branch: &str, output: &str) -> Stri
 /// task goes back to its agent to rebase; on any other failure it stays in
 /// review with git's reason, and nothing changed. The script takes a while:
 /// its result is only for the review that the owner accepted, of the delivery
-/// at `at` (Board #267).
-pub(super) async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: &str, branch: &str, at: u64) -> Reply {
-    if !et_proto::board::session_ok(project) || !et_proto::board::session_ok(branch) {
+/// at `at` (Board #267). A branch that is not at `tip`, the commit the owner
+/// looked at, is not merged, and the Board does not change.
+pub(super) async fn merge(
+    here: &Here<'_>,
+    store: &Store,
+    id: u32,
+    (machine, project, branch): (&str, &str, &str),
+    at: u64,
+    tip: &str,
+) -> Reply {
+    if !et_proto::board::session_ok(project) || !et_proto::board::session_ok(branch) || et_proto::board::tip_ok(tip).is_err() {
         return Reply::Error { error: format!("#{id}: {project} / {branch}: not a safe repository or branch name") };
     }
     let Some(merging) = store.merging(id) else {
@@ -161,7 +179,7 @@ pub(super) async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str
         }
         board.tasks.iter().find(|t| t.id == id).map(|t| t.refs.clone()).unwrap_or_default()
     };
-    let why = match exec_on(here, store, machine, &merge_script(id, project, branch, &refs), MERGE_TIMEOUT).await {
+    let why = match exec_on(here, store, machine, &merge_script(id, project, branch, &refs, tip), MERGE_TIMEOUT).await {
         Ok((Some(0), output)) => {
             let note = merged_note(machine, project, branch, &output);
             if let Some(out) = as_owner_if(here, store, id, Change::Done { note: note.clone() }, accepted).await {
@@ -172,11 +190,16 @@ pub(super) async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str
             as_owner(here, store, id, Change::Note { text }).await;
             return moved_on(format!("{branch}, as it was then, is in origin's main"));
         }
+        Ok((Some(MOVED), output)) => {
+            let now = output.split_whitespace().last().unwrap_or("?");
+            return Reply::Error { error: moved(id, branch, now, tip) };
+        }
         Ok((Some(CONFLICT), _)) => {
             let text = format!(
                 "Accepted, but {branch} and main change the same lines: rebase {branch} on main, fix the conflicts, run the checks again, push {branch}, and deliver again."
             );
-            let Some(out) = as_owner_if(here, store, id, Change::Revise { text }, accepted).await else {
+            let revise = Change::Revise { text, tip: tip.to_string() };
+            let Some(out) = as_owner_if(here, store, id, revise, accepted).await else {
                 return moved_on(format!("{branch} was not merged: it and main change the same lines"));
             };
             drop(merging);
@@ -199,6 +222,17 @@ pub(super) async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str
         return moved_on(format!("etd does not see {branch} in origin's main ({why})"));
     }
     Reply::Error { error: format!("#{id} stays in review: etd does not see {branch} in origin's main ({why})") }
+}
+
+/// The answer to an Accept of `looked` when `branch` is at `now` (et-ios
+/// PLAN-review §3.2).
+fn moved(id: u32, branch: &str, now: &str, looked: &str) -> String {
+    let short = |hash: &str| hash.chars().take(7).collect::<String>();
+    format!(
+        "#{id} stays in review: {branch} moved after you looked (it is at {} now, you looked at {}): look again",
+        short(now),
+        short(looked)
+    )
 }
 
 /// The cleanup script's words before the reason why the branch stays.
@@ -447,15 +481,17 @@ mod tests {
         hub.hold_git("push");
         let meanwhile = async {
             hub.held("push").await;
-            let Reply::Error { error } = hub.change(1, Change::Accept).await else { panic!("merged twice") };
+            let Reply::Error { error } = hub.change(1, Change::Accept { tip: String::new() }).await else { panic!("merged twice") };
             assert!(error.contains("is being merged now"), "{error}");
             // Its agent reads it at its next stop: it is working, says its last report.
             hub.store.board.lock().await.agents.get_mut("hub/task-1").unwrap().state = "working".into();
-            let Reply::Changed { task } = hub.change(1, Change::Revise { text: "and the docs".into() }).await else { panic!() };
+            let Reply::Changed { task } = hub.change(1, Change::Revise { text: "and the docs".into(), tip: String::new() }).await else {
+                panic!()
+            };
             assert_eq!(task.status.word(), "doing");
             hub.go("push");
         };
-        let (accepted, ()) = tokio::join!(hub.change(1, Change::Accept), meanwhile);
+        let (accepted, ()) = tokio::join!(hub.change(1, Change::Accept { tip: String::new() }), meanwhile);
         let Reply::Error { error } = accepted else { panic!("{accepted:?}") };
         assert!(error.contains("changed after you accepted it"), "{error}");
         let task = hub.task().await;
@@ -465,14 +501,49 @@ mod tests {
 
         // Delivered again: this Accept is for that.
         let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-1".into(), project: "etd".into(), cwd: String::new() };
-        let deliver = Op::Change { id: 1, change: Change::Deliver { note: "docs".into() } };
+        let deliver = Op::Change { id: 1, change: Change::Deliver { note: "docs".into(), tip: String::new() } };
         gate(&hub.here(), Ask { by: worker, op: deliver }, "hub", false).await;
-        assert!(matches!(hub.change(1, Change::Accept).await, Reply::Changed { task } if task.status.word() == "done"));
+        assert!(
+            matches!(hub.change(1, Change::Accept { tip: String::new() }).await, Reply::Changed { task } if task.status.word() == "done")
+        );
         // Then the dispatcher removes the worktree and the branch.
         let round = round(&hub.store, config::now_secs()).await.unwrap();
         clean(&hub.here(), &hub.store, &round.cleanups[0]).await;
         assert!(!hub.at("etd-task-1").exists(), "{:?}", hub.task().await.notes);
         assert!(hub.task().await.trees.is_empty());
+    }
+
+    /// et-ios PLAN-review §3.2: Accept of the commit the owner looked at. The
+    /// branch moved since: nothing is merged, the Board does not change, and
+    /// the answer says where it is now.
+    #[tokio::test]
+    async fn accept_refuses_a_branch_that_moved_after_the_owner_looked() {
+        let hub = Hub::new().await;
+        hub.repository();
+        hub.delivered("hub").await;
+        let head = |dir: &str, name: &str| {
+            let out = std::process::Command::new("git").arg("-C").arg(hub.at(dir)).args(["rev-parse", name]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (looked, main) = (head("etd", "task-1"), head("origin", "main"));
+        git(&hub.at("etd-task-1"), &["commit", "-q", "--allow-empty", "-m", "three"]);
+        let now = head("etd", "task-1");
+        let before = hub.task().await;
+
+        let reply = hub.change(1, Change::Accept { tip: looked.clone() }).await;
+        let error = format!(
+            "#1 stays in review: task-1 moved after you looked (it is at {} now, you looked at {}): look again",
+            &now[..7],
+            &looked[..7]
+        );
+        assert_eq!(reply, Reply::Error { error });
+        assert_eq!(hub.task().await, before, "the Board does not change");
+        assert_eq!(head("origin", "main"), main, "nothing is merged");
+        // A short hash of the commit it is at, and the next Accept merges.
+        assert!(
+            matches!(hub.change(1, Change::Accept { tip: now[..10].into() }).await, Reply::Changed { task } if task.status.word() == "done")
+        );
+        assert_eq!(head("origin", "main"), now);
     }
 
     /// Board #267: reopened and started while its worktree is removed, the
@@ -612,7 +683,7 @@ mod tests {
             commit_file(&other, file, text);
             git(&other, &["push", "-q", "origin", "HEAD:main"]);
         };
-        let accept = async |id: u32, branch: &str| match crate::ops::exec(&env, &merge_script(id, "etd", branch, &[])).await {
+        let accept = async |id: u32, branch: &str| match crate::ops::exec(&env, &merge_script(id, "etd", branch, &[], "")).await {
             Response::ExecResult { output, exit_code, .. } => (exit_code, String::from_utf8_lossy(&output).into_owned()),
             other => panic!("{other:?}"),
         };
@@ -711,7 +782,7 @@ mod tests {
         );
         let refs = ["docs/x.md".to_string(), "it's.md#L5".to_string()];
         let with_rows = async |id: u32, exe: &Path| {
-            let script = merge_script(id, "etd", &format!("task-{id}"), &refs);
+            let script = merge_script(id, "etd", &format!("task-{id}"), &refs, "");
             match crate::ops::exec(&env, &format!("ETD_EXE={}\n{script}", exe.display())).await {
                 Response::ExecResult { output, exit_code, .. } => (exit_code, String::from_utf8_lossy(&output).into_owned()),
                 other => panic!("{other:?}"),
@@ -907,7 +978,8 @@ mod tests {
         git(&tree, &["push", "-q", "origin", "task-1"]);
         let mut env: crate::tmux::Env = std::env::vars().collect();
         env.insert("HOME".into(), home.to_str().unwrap().into());
-        let Response::ExecResult { output, exit_code, .. } = crate::ops::exec(&env, &merge_script(1, "etd", "task-1", &[])).await else {
+        let Response::ExecResult { output, exit_code, .. } = crate::ops::exec(&env, &merge_script(1, "etd", "task-1", &[], "")).await
+        else {
             panic!("not an exec result")
         };
         let output = String::from_utf8_lossy(&output);

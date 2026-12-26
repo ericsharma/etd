@@ -137,6 +137,10 @@ pub enum Status {
         by: Who,
         at: u64,
         delivery: String,
+        /// The branch's tip at the delivery (et-ios PLAN-review §3.1), full
+        /// hash; empty: no branch there, or an older etd delivered it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tip: String,
     },
     Blocked {
         why: String,
@@ -271,6 +275,10 @@ pub struct Task {
     /// the next start there goes on with that Claude session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Resume>,
+    /// The tip the owner last revised (et-ios PLAN-review §3.1): the app shows
+    /// the changes since. Empty: never revised.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reviewed: String,
 }
 
 /// A Claude session, on the machine that has its transcript.
@@ -479,15 +487,25 @@ pub enum Change {
         text: String,
     },
     /// The agent doing it hands in its work for review (PLAN-autopilot §3.6).
+    /// `tip`: its branch's tip (`etd task deliver` fills it).
     Deliver {
         #[serde(default)]
         note: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tip: String,
     },
-    /// The owner: the delivery is good: done, and its branch merged.
-    Accept,
-    /// The owner: back to the same agent with `text`.
+    /// The owner: the delivery is good: done, and its branch merged. `tip`:
+    /// the commit the owner looked at; the branch must still be there.
+    Accept {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tip: String,
+    },
+    /// The owner: back to the same agent with `text`. `tip`: the commit the
+    /// owner looked at (`Task::reviewed`).
     Revise {
         text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tip: String,
     },
     /// The owner: Autopilot may start it.
     Auto {
@@ -847,8 +865,9 @@ pub enum Action {
     /// Accept of a task on a branch: merge `branch` into origin's
     /// main from `~/<project>` on `machine`, then the task is done, if it is
     /// still in the review of the delivery at `at`. On a conflict it goes
-    /// back to its agent to rebase.
-    Merge { id: u32, machine: String, project: String, branch: String, at: u64 },
+    /// back to its agent to rebase. `tip`: the commit the owner looked at;
+    /// a branch that is not there any more is not merged. Empty: any.
+    Merge { id: u32, machine: String, project: String, branch: String, at: u64, tip: String },
     /// End the manymux `session` on `machine`: an Autopilot start that never
     /// reported (it must not wake up later beside the task's next agent).
     End { machine: String, session: String },
@@ -898,6 +917,20 @@ pub fn ids_text(ids: &[u32]) -> String {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => ids.join(""),
     }
+}
+
+/// A commit as the app or an agent names it: hex, at most a full SHA-256
+/// hash, or empty. It goes into a script (Accept's merge, `changes`).
+pub fn tip_ok(tip: &str) -> Result<(), String> {
+    match tip.len() <= 64 && tip.chars().all(|c| c.is_ascii_hexdigit()) {
+        true => Ok(()),
+        false => Err(format!("{}: not a commit hash", first_line(tip))),
+    }
+}
+
+/// The first line of `text`, at most 80 characters: for an error.
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().chars().take(80).collect()
 }
 
 /// A task's project is the name of a folder in the home directory: never a

@@ -99,7 +99,7 @@ fn may_change(task: &Task, me: &Who, change: &Change) -> Result<(), String> {
         return Ok(());
     }
     let id = task.id;
-    if matches!(change, Change::Accept | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. }) {
+    if matches!(change, Change::Accept { .. } | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. }) {
         return Err("only the owner accepts, revises, or marks a task auto or priority (a message from an agent is not approval)".into());
     }
     match &task.status {
@@ -129,7 +129,7 @@ fn as_a_child(task: &Task, me: &Who, change: Change) -> Result<Change, String> {
     }
     let id = task.id;
     match change {
-        Change::Done { note } => Ok(Change::Deliver { note }),
+        Change::Done { note } => Ok(Change::Deliver { note, tip: String::new() }),
         Change::Drop { note } => Ok(Change::Block { why: note }),
         Change::Give { .. } | Change::Reopen => Err(format!("you are the child agent of #{id}: end it with `etd task deliver {id} -m \"<your answer>\"` or `etd task block {id} -m \"<why>\"`")),
         change => Ok(change),
@@ -247,9 +247,9 @@ impl Making<'_> {
                     self.push(format!("#{id}: {}", text.trim()));
                 }
             }
-            Change::Deliver { note } => self.deliver(&note)?,
-            Change::Accept => self.accept()?,
-            Change::Revise { text } => self.revise(&text)?,
+            Change::Deliver { note, tip } => self.deliver(&note, tip)?,
+            Change::Accept { tip } => self.accept(tip)?,
+            Change::Revise { text, tip } => self.revise(&text, tip)?,
             Change::Auto { on } => self.task.auto = on,
             Change::Priority { on } => self.task.priority = on,
         }
@@ -314,9 +314,10 @@ impl Making<'_> {
         Ok(())
     }
 
-    fn deliver(&mut self, text: &str) -> Result<(), String> {
+    fn deliver(&mut self, text: &str, tip: String) -> Result<(), String> {
         let (id, me) = (self.task.id, self.me);
         text_ok("the delivery (what changed, the commit, how it was checked)", text, MAX_TEXT)?;
+        tip_ok(&tip)?;
         match &self.task.status {
             Status::Doing { by, .. } if by == me || *me == Who::You => {}
             Status::Doing { by, .. } => return Err(format!("#{id} is being done by {by}, not you")),
@@ -331,7 +332,7 @@ impl Making<'_> {
                 parent.told = true;
             }
         }
-        self.task.status = Status::Review { by: me.clone(), at: self.now, delivery: text };
+        self.task.status = Status::Review { by: me.clone(), at: self.now, delivery: text, tip };
         let my_session = std::mem::take(&mut self.around.my_session);
         if let Some(budget) = self.task.budget.as_mut().filter(|_| !my_session.is_empty()) {
             budget.claude_session = my_session;
@@ -339,30 +340,42 @@ impl Making<'_> {
         Ok(())
     }
 
-    fn accept(&mut self) -> Result<(), String> {
+    fn accept(&mut self, tip: String) -> Result<(), String> {
         let task = &*self.task;
         let id = task.id;
         let Status::Review { by, at, .. } = &task.status else {
             return Err(format!("#{id} is {}, not waiting for review", task.status.word()));
         };
+        tip_ok(&tip)?;
         if task.branch.is_empty() {
             self.note("accepted");
             self.task.status = Status::Done { at: self.now };
         } else {
             // Done once the branch is merged (etd, Action::Merge).
             let machine = by.agent_parts().map(|(m, _)| m.to_string()).ok_or("the delivery has no agent to merge from")?;
-            self.action = Some(Action::Merge { id, machine, project: task.project.clone(), branch: task.branch.clone(), at: *at });
+            let (project, branch, at) = (task.project.clone(), task.branch.clone(), *at);
+            self.action = Some(Action::Merge { id, machine, project, branch, at, tip });
         }
         Ok(())
     }
 
-    fn revise(&mut self, text: &str) -> Result<(), String> {
+    fn revise(&mut self, text: &str, tip: String) -> Result<(), String> {
         let (id, now) = (self.task.id, self.now);
         text_ok("the revision", text, MAX_TEXT)?;
+        tip_ok(&tip)?;
         let Some(Reviewer { mut by, state, claude_session }) = self.around.reviewer.take() else {
             return Err(format!("#{id} is {}, not waiting for review", self.task.status.word()));
         };
         self.note(&format!("revise: {}", text.trim()));
+        // What the owner looked at, else what was delivered; neither known:
+        // the earlier review stays the one to compare with.
+        let delivered = match &self.task.status {
+            Status::Review { tip, .. } => tip.clone(),
+            _ => String::new(),
+        };
+        if let Some(tip) = [tip, delivered].into_iter().find(|t| !t.is_empty()) {
+            self.task.reviewed = tip;
+        }
         self.task.status = Status::Doing { by: by.clone(), since: now };
         if let Some(budget) = self.task.budget.as_mut() {
             *budget = Budget { calls: 0, started: now, ..budget.clone() };

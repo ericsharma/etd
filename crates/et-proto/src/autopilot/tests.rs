@@ -412,10 +412,17 @@ fn deliver_review_accept_and_revise() {
     let me = agent(&format!("task-{id}"), "etd");
     seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", "working", NOW + 5);
     // Another agent cannot deliver it; the one doing it can.
-    let out = change(&mut board, agent("other", "etd"), "trigkey", id, Change::Deliver { note: "x".into() }, NOW + 10);
+    let out = change(&mut board, agent("other", "etd"), "trigkey", id, Change::Deliver { note: "x".into(), tip: String::new() }, NOW + 10);
     assert!(matches!(out.reply, Reply::Error { .. }));
     assert_eq!(ask(&mut board, me.clone(), "trigkey", Op::Budget { calls: 40 }, NOW + 20).reply, Reply::Ok);
-    let out = change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Fixed in abc123\nTests pass".into() }, NOW + 30);
+    let out = change(
+        &mut board,
+        me.clone(),
+        "trigkey",
+        id,
+        Change::Deliver { note: "Fixed in abc123\nTests pass".into(), tip: String::new() },
+        NOW + 30,
+    );
     let push = &out.pushes[0];
     assert_eq!((push.body.as_str(), push.task, push.category), (format!("#{id} delivered: Fixed in abc123").as_str(), Some(id), "review"));
     let Reply::Changed { task } = out.reply else { panic!() };
@@ -425,11 +432,11 @@ fn deliver_review_accept_and_revise() {
     assert_eq!(review.len(), 1);
     assert_eq!(autopilot, Summary { on: true, running: 0, free: 1 }, "a delivery frees the slot");
     // Only the owner accepts or revises.
-    let out = change(&mut board, me.clone(), "trigkey", id, Change::Accept, NOW + 50);
+    let out = change(&mut board, me.clone(), "trigkey", id, Change::Accept { tip: String::new() }, NOW + 50);
     assert!(matches!(out.reply, Reply::Error { .. }));
     // Revise while the agent is done at its prompt: wake it, with the text as a message.
     seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", "done", NOW + 55);
-    let out = change(&mut board, you(), "trigkey", id, Change::Revise { text: "Also the Stop hook".into() }, NOW + 60);
+    let out = change(&mut board, you(), "trigkey", id, Change::Revise { text: "Also the Stop hook".into(), tip: String::new() }, NOW + 60);
     assert_eq!(out.action, Some(Action::Wake { machine: "trigkey".into(), session: format!("task-{id}") }));
     let Reply::Changed { task } = out.reply else { panic!() };
     assert_eq!(task.status, Status::Doing { by: Who::Agent(format!("trigkey/task-{id}")), since: NOW + 60 });
@@ -437,15 +444,15 @@ fn deliver_review_accept_and_revise() {
     let last = board.messages.last().unwrap();
     assert_eq!((last.text.as_str(), last.task, last.from.clone()), ("Also the Stop hook", Some(id), Who::You));
     // Delivered again; its session ended: Revise starts it again with its Claude session.
-    change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Both fixed".into() }, NOW + 70);
+    change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Both fixed".into(), tip: String::new() }, NOW + 70);
     seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", GONE, NOW + 75);
-    let out = change(&mut board, you(), "trigkey", id, Change::Revise { text: "One more".into() }, NOW + 80);
+    let out = change(&mut board, you(), "trigkey", id, Change::Revise { text: "One more".into(), tip: String::new() }, NOW + 80);
     assert_eq!(
         out.action,
         Some(Action::Start { id, machine: "trigkey".into(), session: format!("task-{id}"), resume: format!("task-{id}-uuid") })
     );
-    change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Done".into() }, NOW + 90);
-    let out = change(&mut board, you(), "trigkey", id, Change::Accept, NOW + 100);
+    change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Done".into(), tip: String::new() }, NOW + 90);
+    let out = change(&mut board, you(), "trigkey", id, Change::Accept { tip: String::new() }, NOW + 100);
     let Reply::Changed { task } = out.reply else { panic!() };
     assert_eq!(task.status, Status::Done { at: NOW + 100 }, "on main: done at once");
     assert_eq!(out.action, None);
@@ -458,13 +465,64 @@ fn accept_of_a_branch_merges_first() {
     let me = agent("task-1", "etd");
     change(&mut board, me.clone(), "trigkey", id, Change::Claim, NOW);
     board.tasks[0].branch = "task-1".into();
-    change(&mut board, me, "trigkey", id, Change::Deliver { note: "on task-1".into() }, NOW + 1);
-    let out = change(&mut board, you(), "trigkey", id, Change::Accept, NOW + 2);
+    change(&mut board, me, "trigkey", id, Change::Deliver { note: "on task-1".into(), tip: String::new() }, NOW + 1);
+    let out = change(&mut board, you(), "trigkey", id, Change::Accept { tip: String::new() }, NOW + 2);
     assert_eq!(
         out.action,
-        Some(Action::Merge { id, machine: "trigkey".into(), project: "etd".into(), branch: "task-1".into(), at: NOW + 1 })
+        Some(Action::Merge {
+            id,
+            machine: "trigkey".into(),
+            project: "etd".into(),
+            branch: "task-1".into(),
+            at: NOW + 1,
+            tip: String::new()
+        })
     );
     assert_eq!(board.tasks[0].status.word(), "review", "done after the merge");
+}
+
+/// et-ios PLAN-review §3.1, §3.2: the delivery keeps its branch's tip, a
+/// revision what the owner looked at, and Accept merges only that commit.
+#[test]
+fn tips_of_a_delivery_a_revision_and_an_accept() {
+    let (old, looked, new) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let mut board = Board::default();
+    let id = add(&mut board, "Branch work", "etd");
+    let me = agent("task-1", "etd");
+    change(&mut board, me.clone(), "trigkey", id, Change::Claim, NOW);
+    board.tasks[0].branch = "task-1".into();
+    let deliver = |tip: &str| Change::Deliver { note: "on task-1".into(), tip: tip.into() };
+    let bad = change(&mut board, me.clone(), "trigkey", id, deliver("abc; rm -rf ~"), NOW + 1).reply;
+    assert!(matches!(&bad, Reply::Error { error } if error.contains("not a commit hash")), "{bad:?}");
+    change(&mut board, me.clone(), "trigkey", id, deliver(&old), NOW + 1);
+    assert!(matches!(&board.tasks[0].status, Status::Review { tip, .. } if *tip == old));
+    assert_eq!(board.tasks[0].reviewed, "", "never revised");
+
+    // Revised with no tip (`etd task revise`): what was delivered.
+    change(&mut board, you(), "trigkey", id, Change::Revise { text: "more".into(), tip: String::new() }, NOW + 2);
+    assert_eq!(board.tasks[0].reviewed, old);
+    // With the one the owner looked at; then a delivery that knows none
+    // (an older etd) leaves it as it was.
+    change(&mut board, me.clone(), "trigkey", id, deliver(&new), NOW + 3);
+    change(&mut board, you(), "trigkey", id, Change::Revise { text: "again".into(), tip: looked.clone() }, NOW + 4);
+    assert_eq!(board.tasks[0].reviewed, looked);
+    change(&mut board, me.clone(), "trigkey", id, deliver(""), NOW + 5);
+    change(&mut board, you(), "trigkey", id, Change::Revise { text: "and again".into(), tip: String::new() }, NOW + 6);
+    assert_eq!(board.tasks[0].reviewed, looked);
+
+    change(&mut board, me, "trigkey", id, deliver(&new), NOW + 7);
+    let out = change(&mut board, you(), "trigkey", id, Change::Accept { tip: new.clone() }, NOW + 8);
+    let merge = Action::Merge { id, machine: "trigkey".into(), project: "etd".into(), branch: "task-1".into(), at: NOW + 7, tip: new };
+    assert_eq!(out.action, Some(merge));
+
+    // On the wire: an older app's Accept still reads, and a tip is only there when known.
+    let accept: Change = serde_json::from_str(r#"{"do":"accept"}"#).unwrap();
+    assert_eq!(accept, Change::Accept { tip: String::new() });
+    assert_eq!(serde_json::to_string(&accept).unwrap(), r#"{"do":"accept"}"#);
+    let accept: Change = serde_json::from_str(r#"{"do":"accept","tip":"abc1234"}"#).unwrap();
+    assert_eq!(accept, Change::Accept { tip: "abc1234".into() });
+    let revise: Change = serde_json::from_str(r#"{"do":"revise","text":"x"}"#).unwrap();
+    assert_eq!(revise, Change::Revise { text: "x".into(), tip: String::new() });
 }
 
 /// Board #98: a closed task's worktree is tried once, and again when its
@@ -543,7 +601,7 @@ fn an_agent_cannot_move_a_delivered_task() {
     change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
     change(&mut board, agent("task-1", ""), "trigkey", id, Change::Claim, NOW);
     board.tasks[0].branch = "task-1".into();
-    change(&mut board, agent("task-1", ""), "trigkey", id, Change::Deliver { note: "on task-1".into() }, NOW);
+    change(&mut board, agent("task-1", ""), "trigkey", id, Change::Deliver { note: "on task-1".into(), tip: String::new() }, NOW);
     let moves = [
         Change::Done { note: String::new() },
         Change::Drop { note: String::new() },
@@ -634,9 +692,10 @@ fn revise_on_working_or_queued_wake_agent_not_blocked_after_start_grace() {
         change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
         assert_eq!(board.dispatch(NOW).0.len(), 1);
         seen_in(&mut board, "laptop", "task-1", "", "working", NOW + 10);
-        change(&mut board, agent("task-1", ""), "laptop", id, Change::Deliver { note: "abc1234".into() }, NOW + 20);
+        change(&mut board, agent("task-1", ""), "laptop", id, Change::Deliver { note: "abc1234".into(), tip: String::new() }, NOW + 20);
         seen_in(&mut board, "laptop", "task-1", "", state, NOW + 30);
-        let action = change(&mut board, you(), "trigkey", id, Change::Revise { text: "and the test".into() }, NOW + 100).action;
+        let action =
+            change(&mut board, you(), "trigkey", id, Change::Revise { text: "and the test".into(), tip: String::new() }, NOW + 100).action;
         (board, action)
     };
     let late = NOW + 100 + START_GRACE;
@@ -925,10 +984,10 @@ fn task_needs_pick_a_fitting_machine_or_say_why() {
 
 #[test]
 fn json_matches_the_apps_protocol() {
-    let review = Status::Review { by: Who::Agent("trigkey/task-3".into()), at: 5, delivery: "done".into() };
+    let review = Status::Review { by: Who::Agent("trigkey/task-3".into()), at: 5, delivery: "done".into(), tip: String::new() };
     assert_eq!(serde_json::to_string(&review).unwrap(), r#"{"state":"review","by":"trigkey/task-3","at":5,"delivery":"done"}"#);
     let change: Change = serde_json::from_str(r#"{"do":"revise","text":"more"}"#).unwrap();
-    assert_eq!(change, Change::Revise { text: "more".into() });
+    assert_eq!(change, Change::Revise { text: "more".into(), tip: String::new() });
     let op: Op = serde_json::from_str(r#"{"op":"allow","project":"et-ios","per_day":6,"until":1799280000}"#).unwrap();
     assert_eq!(op, Op::Allow { project: "et-ios".into(), for_: None, per_day: 6, until: Some(1_799_280_000), on: vec![] });
     assert_eq!(serde_json::from_str::<Op>(r#"{"op":"autopilot_set","on":true}"#).unwrap(), Op::AutopilotSet { on: true });

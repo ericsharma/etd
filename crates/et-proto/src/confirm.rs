@@ -100,7 +100,7 @@ impl Op {
             }
             Op::Tell { wake, .. } => *wake,
             Op::Change { change, .. } => {
-                matches!(change, Change::Accept | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. })
+                matches!(change, Change::Accept { .. } | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. })
             }
             _ => false,
         }
@@ -111,9 +111,9 @@ impl Op {
         match self {
             Op::Tell { text, .. } => Some(text),
             Op::Change { change, .. } => match change {
-                Change::Revise { text } | Change::Note { text } => Some(text),
+                Change::Revise { text, .. } | Change::Note { text } => Some(text),
                 Change::Block { why } => Some(why),
-                Change::Done { note } | Change::Drop { note } | Change::Deliver { note } => Some(note),
+                Change::Done { note } | Change::Drop { note } | Change::Deliver { note, .. } => Some(note),
                 _ => None,
             },
             _ => None,
@@ -276,8 +276,12 @@ impl Board {
                 format!("wake {}{about} with: {}", name(to), cut(text, SHOWN))
             }
             Op::Change { id, change } => match change {
-                Change::Accept => format!("accept {} (merges its branch)", self.named(*id)),
-                Change::Revise { text } => format!("revise {}: {}", self.named(*id), cut(text, SHOWN)),
+                Change::Accept { tip } if tip.is_empty() => format!("accept {} (merges its branch)", self.named(*id)),
+                Change::Accept { tip } => {
+                    let short: String = tip.chars().take(7).collect();
+                    format!("accept {} (merges its branch at {}, if it is still there)", self.named(*id), cut(&short, 7))
+                }
+                Change::Revise { text, .. } => format!("revise {}: {}", self.named(*id), cut(text, SHOWN)),
                 Change::Auto { on } => format!("Auto {} for {}", on_off(*on), self.named(*id)),
                 Change::Priority { on } => format!("priority {} for {}", on_off(*on), self.named(*id)),
                 Change::Done { note } => format!("mark {} done{}{}", self.named(*id), self.past(*id), noted(note)),
@@ -420,7 +424,7 @@ mod tests {
     fn owner_only_ops() {
         assert!(Op::AutopilotSet { on: true }.owner_only());
         assert!(Op::Slots { machine: "trigkey".into(), slots: 2 }.owner_only());
-        assert!(Op::Change { id: 1, change: Change::Accept }.owner_only());
+        assert!(Op::Change { id: 1, change: Change::Accept { tip: String::new() } }.owner_only());
         assert!(Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: true }.owner_only());
         assert!(!Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: false }.owner_only());
         assert!(!Op::Change { id: 1, change: Change::Claim }.owner_only());
@@ -454,7 +458,7 @@ mod tests {
         let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
         assert!(!board.needs_confirm(&done), "an open task");
         assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Claim }), "an open task");
-        for change in [Change::Claim, Change::Deliver { note: "abc1234".into() }] {
+        for change in [Change::Claim, Change::Deliver { note: "abc1234".into(), tip: String::new() }] {
             board.apply(Ask { by: owner(), op: Op::Change { id: 1, change } }, "trigkey", 200);
         }
         assert_eq!(board.tasks[0].status.word(), "review");
@@ -462,7 +466,7 @@ mod tests {
         let claim = Op::Change { id: 1, change: Change::Claim };
         assert!(board.needs_confirm(&claim), "claim, then done, would skip the review");
         assert_eq!(board.what(&claim, "gmktec"), "claim #1 Fix it for you without your review");
-        assert!(board.needs_confirm(&Op::Change { id: 1, change: Change::Accept }));
+        assert!(board.needs_confirm(&Op::Change { id: 1, change: Change::Accept { tip: String::new() } }));
         assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Note { text: "x".into() } }));
         assert_eq!(board.what(&done, "gmktec"), "mark #1 Fix it done without your review");
     }
@@ -527,7 +531,7 @@ mod tests {
         let cut = format!("{fits}… (+3000 more chars)");
         let change = |change| board.what(&Op::Change { id: 1, change }, "gmktec");
         assert_eq!(board.what(&tell(None, long.clone()), "gmktec"), format!("wake trigkey/a with: {cut}"));
-        assert_eq!(change(Change::Revise { text: long.clone() }), format!("revise #1 Fix it: {cut}"));
+        assert_eq!(change(Change::Revise { text: long.clone(), tip: String::new() }), format!("revise #1 Fix it: {cut}"));
         assert_eq!(change(Change::Block { why: long.clone() }), format!("block #1 Fix it: {cut}"));
         // The note of a done or a drop is the owner's word too, once confirmed.
         assert_eq!(change(Change::Done { note: long.clone() }), format!("mark #1 Fix it done without your review, with the note: {cut}"));
