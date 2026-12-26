@@ -88,7 +88,9 @@ impl Op {
     /// Changes only the owner makes; from a shell they wait for the app.
     pub fn owner_only(&self) -> bool {
         match self {
-            Op::AutopilotSet { .. } | Op::Allow { .. } | Op::Revoke { .. } | Op::Start { .. } | Op::ReposFix { .. } => true,
+            Op::AutopilotSet { .. } | Op::Slots { .. } | Op::Allow { .. } | Op::Revoke { .. } | Op::Start { .. } | Op::ReposFix { .. } => {
+                true
+            }
             Op::Tell { wake, .. } => *wake,
             Op::Change { change, .. } => {
                 matches!(change, Change::Accept | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. })
@@ -234,6 +236,7 @@ impl Board {
         let noted = |note: &str| if note.trim().is_empty() { String::new() } else { format!(", with the note: {}", cut(note, SHOWN)) };
         match op {
             Op::AutopilotSet { on } => format!("Autopilot {}", on_off(*on)),
+            Op::Slots { machine, slots } => format!("Autopilot runs up to {slots} agents at a time on {}", name(machine)),
             Op::Allow { project, for_, per_day, until, on } => {
                 let mut s = format!("let Autopilot run {} tasks, {per_day} a day", name(project));
                 if let Some(who) = for_ {
@@ -402,6 +405,7 @@ mod tests {
     #[test]
     fn owner_only_ops() {
         assert!(Op::AutopilotSet { on: true }.owner_only());
+        assert!(Op::Slots { machine: "trigkey".into(), slots: 2 }.owner_only());
         assert!(Op::Change { id: 1, change: Change::Accept }.owner_only());
         assert!(Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: true }.owner_only());
         assert!(!Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: false }.owner_only());

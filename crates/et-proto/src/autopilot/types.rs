@@ -22,6 +22,8 @@ pub const BUDGET_CALLS: u32 = 150;
 pub const BUDGET_SECS: u64 = 2 * 3600;
 /// D3: Autopilot agents at a time per machine.
 pub const SLOTS: u32 = 1;
+/// The most the owner can give a machine (`Op::Slots`).
+pub const MAX_SLOTS: u32 = 8;
 /// "Use it or lose it" (§3.1): a second slot when the 5-hour window resets in
 /// less than this with more than `LOSE_IT_LEFT` percent left.
 pub const LOSE_IT_SECS: u64 = 90 * 60;

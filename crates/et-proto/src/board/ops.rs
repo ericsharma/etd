@@ -61,6 +61,23 @@ impl Board {
                 out.changed = true;
                 Ok(out)
             }
+            Op::Slots { machine: name, slots } => {
+                owner_only(me, "sets a machine's Autopilot slots")?;
+                if !session_ok(&name) {
+                    return Err(format!("{name}: not a machine name"));
+                }
+                if slots > crate::autopilot::MAX_SLOTS {
+                    return Err(format!("at most {} slots on a machine", crate::autopilot::MAX_SLOTS));
+                }
+                if slots == crate::autopilot::SLOTS {
+                    self.autopilot.slots.remove(&name);
+                } else {
+                    self.autopilot.slots.insert(name, slots);
+                }
+                let mut out = self.op(me, caller, machine, Op::Autopilot, now)?;
+                out.changed = true;
+                Ok(out)
+            }
             Op::Allow { project, for_, per_day, until, on } => self.allow(me, (project, for_, per_day, until, on), now),
             Op::Revoke { id } => self.revoke(me, id),
             Op::Capacity { five_hour, weekly, error, limited_until, projects, abilities } => {

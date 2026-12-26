@@ -91,6 +91,25 @@ fn nothing_runs_without_the_owners_consent() {
     assert_eq!(board.dispatch(NOW + 60).0, vec![], "one slot (D3), in use");
 }
 
+/// Board #287: the owner sets a machine's slots; the default is not kept.
+#[test]
+fn the_owner_sets_a_machines_slots() {
+    let mut board = Board::default();
+    let slots = |machine: &str, slots: u32| Op::Slots { machine: machine.into(), slots };
+    let out = ask(&mut board, agent("x", "et-ios"), "trigkey", slots("trigkey", 2), NOW);
+    assert!(matches!(out.reply, Reply::Error { .. }), "an agent cannot");
+    let out = ask(&mut board, you(), "trigkey", slots("trigkey", 3), NOW);
+    assert!(out.changed && matches!(out.reply, Reply::Autopilot { .. }), "{:?}", out.reply);
+    assert_eq!(board.autopilot.slots.get("trigkey"), Some(&3));
+    ask(&mut board, you(), "trigkey", slots("mac-mini", 0), NOW);
+    assert_eq!(board.autopilot.slots.get("mac-mini"), Some(&0), "0: none there");
+    ask(&mut board, you(), "trigkey", slots("trigkey", SLOTS), NOW);
+    assert_eq!(board.autopilot.slots.get("trigkey"), None, "the default");
+    for bad in [slots("trigkey", MAX_SLOTS + 1), slots("mac mini; rm", 2)] {
+        assert!(matches!(ask(&mut board, you(), "trigkey", bad, NOW).reply, Reply::Error { .. }));
+    }
+}
+
 #[test]
 fn two_starts_in_one_round_do_not_share_a_checkout() {
     let mut board = Board::default();

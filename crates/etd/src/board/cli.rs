@@ -180,6 +180,9 @@ pub const USAGE: &str = "\
                                on their own (default 3 a day, no end); --on: only on those
                                machines (a project that needs a Mac: --on mac-mini)
   etd autopilot revoke ID      (you)
+  etd autopilot slots <machine> N
+                               (you) Autopilot agents at a time on <machine> (default 1, at most
+                               8; 0: none there)
   (you) from a shell: pending until you Confirm on your phone (an agent can unset CLAUDECODE);
                                etd waits up to 60 s; Deny, or no answer in 10 minutes: nothing changes";
 
@@ -231,6 +234,9 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
             on: args.on.iter().flat_map(|on| on.split(',')).map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(),
         },
         ("autopilot", ["revoke", n]) => Op::Revoke { id: n.parse().with_context(|| format!("{n}: not an approval number"))? },
+        ("autopilot", ["slots", machine, n]) => {
+            Op::Slots { machine: machine.to_string(), slots: n.parse().with_context(|| format!("{n}: not a number of slots"))? }
+        }
         ("task", ["start", _, rest @ ..]) => Op::Start {
             id: id(1)?,
             on: args.on.clone().unwrap_or_default(),

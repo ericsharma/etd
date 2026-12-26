@@ -587,6 +587,12 @@ pub enum Op {
     AutopilotSet {
         on: bool,
     },
+    /// The owner only: how many Autopilot agents `machine` runs at a time
+    /// (Board #287); `SLOTS` is the default, 0 keeps Autopilot off it.
+    Slots {
+        machine: String,
+        slots: u32,
+    },
     /// The owner only: a standing approval (§3.2).
     Allow {
         project: String,
