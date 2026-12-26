@@ -679,5 +679,58 @@
   {
     "reply": "error",
     "error": "no task #99"
+  },
+  {
+    "reply": "changes",
+    "changes": {
+      "id": 7,
+      "machine": "hub",
+      "project": "etd",
+      "branch": "task-7",
+      "main": "main",
+      "fork": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+      "from": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "tip": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+      "delivered": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19",
+      "reviewed": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "since_why": "not on task-7 any more: it was rebased",
+      "commits": [
+        {
+          "id": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+          "at": 1766650000,
+          "subject": "fix: the build"
+        }
+      ],
+      "files": [
+        {
+          "path": "src/a.rs",
+          "from": "src/old.rs",
+          "added": 3,
+          "removed": 1
+        },
+        {
+          "path": "logo.png",
+          "added": null,
+          "removed": null
+        }
+      ],
+      "diff": "diff --git a/src/old.rs b/src/a.rs\nsimilarity index 90%\nrename from src/old.rs\nrename to src/a.rs\n--- a/src/old.rs\n+++ b/src/a.rs\n@@ -1,2 +1,4 @@\n fn main() {\n-    old();\n+    new();\n+    more();\n+    again();\n }\n",
+      "cut": true,
+      "checks": [
+        {
+          "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+          "name": "cargo test",
+          "code": 0,
+          "at": 1766650000,
+          "secs": 42,
+          "by": "hub/task-7",
+          "tail": "test result: ok. 12 passed"
+        }
+      ],
+      "usual": [
+        "cargo test",
+        "cargo clippy"
+      ]
+    }
   }
 ]

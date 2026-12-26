@@ -21,7 +21,7 @@ const MERGE_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const TRUNKS: [&str; 2] = ["main", "master"];
 
 /// In a script, after a fetch: `$main` is origin's main branch (`TRUNKS`).
-const TRUNK: &str = "main=$(git symbolic-ref -q --short refs/remotes/origin/HEAD); main=${main#origin/}\n\
+pub(super) const TRUNK: &str = "main=$(git symbolic-ref -q --short refs/remotes/origin/HEAD); main=${main#origin/}\n\
      [ -n \"$main\" ] && git rev-parse -q --verify \"refs/remotes/origin/$main\" >/dev/null || \
      { main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master; }";
 

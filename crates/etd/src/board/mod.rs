@@ -13,9 +13,10 @@
 //! Here: which machine keeps the Board, and the way of a request there. Then
 //! `store` (the record, its file and its pushes), `gate` (Confirm, and what
 //! an answer asks for), `dispatch` (starts, wakes and Autopilot's rounds),
-//! `git` (merges, branches of closed tasks), `slots` (the checkouts agents work
-//! in), `exec` (a script on any machine), `work` (the
-//! agent of a task) and `cli` (the commands).
+//! `git` (merges, branches of closed tasks), `changes` (a branch for the
+//! review), `slots` (the checkouts agents work in), `exec` (a script on any
+//! machine), `work` (the agent of a task) and `cli` (the commands).
+mod changes;
 mod cli;
 mod dispatch;
 mod exec;
@@ -146,7 +147,11 @@ async fn route(endpoint: &Endpoint, paths: &Paths, connections: &Connections, fr
         // One hop only: a machine sends here what it thinks is the Board's machine.
         Source::Peer { kind: Kind::Machine, .. } => bail!("{own} does not keep the Board; {hub} does"),
     };
-    let wait = if starts(&ask.op) { FORWARD_START_TIMEOUT } else { FORWARD_TIMEOUT };
+    let wait = match &ask.op {
+        op if starts(op) => FORWARD_START_TIMEOUT,
+        Op::Changes { .. } => FORWARD_TIMEOUT + changes::CHANGES_TIMEOUT,
+        _ => FORWARD_TIMEOUT,
+    };
     // The Board's machine takes the agent's machine (this one) from the connection.
     forward(endpoint, paths, connections, &hub, &serde_json::to_string(&Routed { ask, signed })?, wait).await
 }

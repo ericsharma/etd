@@ -4,6 +4,7 @@ use et_proto::board::{Action, Ask, Board, Caller, Change, Op, Reply};
 use iroh::Endpoint;
 use tracing::warn;
 
+use super::changes::changes;
 use super::dispatch::{end, start, wake, Begun, By, Woke};
 use super::git::merge;
 use super::store::{push_all, send_live, store, Store};
@@ -93,6 +94,7 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
         Some(Action::Merge { id, machine, project, branch, at, tip }) => {
             merge(here, &store, id, (&machine, &project, &branch), at, &tip).await
         }
+        Some(Action::Changes { known, since }) => changes(here, &store, *known, &since).await,
         // Not now: the machine that reported a push does not wait for it.
         Some(Action::Sync { asks }) => {
             if let Some(tx) = store.syncs.get() {
@@ -180,7 +182,7 @@ pub(super) async fn act(here: &Here<'_>, store: &Store, action: Action, reply: R
             }
             reply
         }
-        Action::Merge { .. } | Action::Sync { .. } => reply,
+        Action::Merge { .. } | Action::Sync { .. } | Action::Changes { .. } => reply,
     }
 }
 

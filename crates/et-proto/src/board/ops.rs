@@ -90,7 +90,36 @@ impl Board {
             Op::Budget { calls } => self.budget(me, calls),
             Op::Confirm { .. } => Err("only the app confirms a change: Confirm on your phone".into()),
             Op::Pending { id } => read(self.pending(id)?),
+            Op::Changes { id, since } => self.changes(id, since),
         }
+    }
+
+    /// `changes` (et-ios PLAN-review §3.3): where task `id`'s branch is, for
+    /// etd to look there.
+    fn changes(&self, id: u32, since: String) -> Result<Outcome, String> {
+        let task = self.task(id)?;
+        tip_ok(&since)?;
+        if task.branch.is_empty() {
+            return Err(format!("#{id} has no branch: its work goes to main"));
+        }
+        let (by, delivered) = match &task.status {
+            Status::Review { by, tip, .. } => (Some(by), tip.clone()),
+            status => (status.holder(), String::new()),
+        };
+        let Some((machine, _)) = by.and_then(Who::agent_parts) else {
+            return Err(format!("#{id} is {}: no agent has its branch now", task.status.word()));
+        };
+        let known = crate::review::Changes {
+            id,
+            machine: machine.to_string(),
+            project: task.project.clone(),
+            branch: task.branch.clone(),
+            delivered,
+            reviewed: task.reviewed.clone(),
+            ..Default::default()
+        };
+        let action = Action::Changes { known: Box::new(known), since };
+        Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: false, action: Some(action) })
     }
 
     /// The whole Board at a glance, for `me`.

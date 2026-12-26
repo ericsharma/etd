@@ -86,6 +86,7 @@ struct Args {
     per_day: Option<u32>,
     until: Option<String>,
     resume: Option<String>,
+    since: Option<String>,
 }
 
 fn task_id(s: &str) -> anyhow::Result<u32> {
@@ -114,6 +115,7 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--per-day" => out.per_day = Some(value(arg)?.parse().context("--per-day: a number")?),
             "--until" => out.until = Some(value(arg)?),
             "--resume" => out.resume = Some(value(arg)?),
+            "--since" => out.since = Some(value(arg)?),
             "--all" => out.all = true,
             "--new" => out.new = true,
             "--peek" => out.peek = true,
@@ -164,6 +166,10 @@ pub const USAGE: &str = "\
   etd check [--name N] -- <command> [args…]
                                run each check (build, tests, lint) so, and commit exactly what you
                                checked: the review shows the checks of the delivered commit
+  etd task changes N [--since <commit>] [--json]
+                               what the branch of N changes (from where it left main, or from
+                               <commit> if the branch still has it): its commits, files, the checks
+                               recorded on each commit (etd check), then the diff
   etd task accept N            (you) the delivery is good: done; its branch is merged
   etd task revise N -m text    (you) back to the agent that delivered it, with your text
   etd task auto|priority N [on|off]
@@ -222,6 +228,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
             },
         },
         ("task", ["show", _]) => Op::Show { id: id(1)? },
+        ("task", ["changes", _]) => Op::Changes { id: id(1)?, since: args.since.clone().unwrap_or_default() },
         ("autopilot" | "machines", []) => Op::Autopilot,
         ("autopilot", ["on"]) => Op::AutopilotSet { on: true },
         ("autopilot", ["off"]) => Op::AutopilotSet { on: false },
@@ -545,6 +552,58 @@ fn print_machines(machines: &[et_proto::autopilot::MachineView]) {
     }
 }
 
+/// `etd task changes`: the commits, the files, the checks, then the diff.
+fn print_changes(c: &et_proto::review::Changes) {
+    let short = |hash: &str| hash.chars().take(7).collect::<String>();
+    println!("#{} {} on {} (~/{}): {}..{}", c.id, c.branch, c.machine, c.project, short(&c.from), short(&c.tip));
+    if !c.since_why.is_empty() {
+        println!("  from where it left {} ({}): the commit asked for is {}", c.main, short(&c.fork), c.since_why);
+    }
+    if !c.delivered.is_empty() && c.delivered != c.tip {
+        println!("  {} moved after the delivery ({})", c.branch, short(&c.delivered));
+    }
+    println!("\nCommits ({})", c.commits.len());
+    for commit in &c.commits {
+        println!("  {} {}", short(&commit.id), commit.subject);
+    }
+    let (added, removed) = c.files.iter().fold((0, 0), |(a, r), f| (a + f.added.unwrap_or(0), r + f.removed.unwrap_or(0)));
+    println!("\nFiles ({}): +{added} -{removed}", c.files.len());
+    for f in &c.files {
+        let counts = match (f.added, f.removed) {
+            (Some(a), Some(r)) => format!("+{a} -{r}"),
+            _ => "binary".into(),
+        };
+        let from = if f.from.is_empty() { String::new() } else { format!(" (from {})", f.from) };
+        println!("  {:<10} {}{from}", counts, f.path);
+    }
+    // Each check the project runs or that ran here: its result on the tip, else unknown.
+    let mut names = c.usual.clone();
+    for run in &c.checks {
+        if !names.contains(&run.name) {
+            names.push(run.name.clone());
+        }
+    }
+    println!("\nChecks on {} ({})", short(&c.tip), names.len());
+    for name in &names {
+        let runs: Vec<&et_proto::review::CheckRun> = c.checks.iter().filter(|r| r.name == *name).collect();
+        let line = match runs.iter().rev().find(|r| r.commit == c.tip) {
+            Some(r) if r.code == 0 => format!("passed ({}, {} s, {})", r.by, r.secs, ago(r.at)),
+            Some(r) => {
+                format!("failed: exit {} ({}, {} s, {})\n      {}", r.code, r.by, r.secs, ago(r.at), r.tail.replace('\n', "\n      "))
+            }
+            None => match runs.first() {
+                Some(r) => format!("unknown ({} on {})", if r.code == 0 { "passed" } else { "failed" }, short(&r.commit)),
+                None => "unknown".into(),
+            },
+        };
+        println!("  {name:<24} {line}");
+    }
+    println!("\nDiff\n{}", c.diff);
+    if c.cut {
+        println!("(cut here: the files after this are too long to show)");
+    }
+}
+
 fn print(reply: &Reply, caller: &Caller) {
     let agent = matches!(caller, Caller::Agent { .. });
     match reply {
@@ -732,6 +791,7 @@ fn print(reply: &Reply, caller: &Caller) {
         }
         Reply::Pending { what, .. } => println!("pending: confirm it on your phone ({what})"),
         Reply::Repos { repos } => print!("{}", crate::repos::table(repos)),
+        Reply::Changes { changes } => print_changes(changes),
         Reply::ReposSeen { .. } => {}
         Reply::Error { error } => println!("error: {error}"),
     }
