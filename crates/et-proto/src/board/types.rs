@@ -705,6 +705,15 @@ pub enum Op {
         name: String,
         token: String,
     },
+    /// The changes of task `id`'s branch and their recorded checks, for the
+    /// review (et-ios PLAN-review §3.3); any caller. `since`: the commit to
+    /// start from when the branch still has it (empty: where it left main).
+    /// Answer: `Changes`.
+    Changes {
+        id: u32,
+        #[serde(default)]
+        since: String,
+    },
 }
 
 /// One request: `Request::Board { json }` carries it.
@@ -826,6 +835,9 @@ pub enum Reply {
         held: bool,
         lock: crate::locks::LockView,
     },
+    Changes {
+        changes: crate::review::Changes,
+    },
     Ok,
     Error {
         error: String,
@@ -874,6 +886,11 @@ pub enum Action {
     /// Origin moved: each `(machine, checkout)` fetches, and moves forward if
     /// it can.
     Sync { asks: Vec<(String, String)> },
+    /// `changes`: a read-only script in `~/<project>` on `machine`, the
+    /// agent's, which has the branch, from `since`; its answer is
+    /// `Reply::Changes`. `known`: what the Board knows of it (id, machine,
+    /// project, branch, delivered, reviewed).
+    Changes { known: Box<crate::review::Changes>, since: String },
 }
 
 /// What a request did.
