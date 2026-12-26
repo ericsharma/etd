@@ -437,7 +437,8 @@ impl RemoteHost {
                 if read_only && !honoured {
                     return Err(LinkError::Remote { message: "this machine's manymux cannot attach read-only".into() });
                 }
-                Ok(Arc::new(MmAttachment { agent, cols: size.cols, rows: size.rows, read_only }))
+                let size = MmSize { cols: size.cols, rows: size.rows };
+                Ok(Arc::new(MmAttachment { agent, size: std::sync::Mutex::new(size), read_only }))
             }
             other => Err(wrong(other)),
         }
@@ -472,24 +473,37 @@ pub enum MmOutput {
     Exit { code: i32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct MmSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// A live session. Read with `next`; type with `write`.
 #[derive(uniffi::Object)]
 pub struct MmAttachment {
     agent: Agent,
-    cols: u16,
-    rows: u16,
+    /// The attach answer's, then each `Size` that `next` returned.
+    size: std::sync::Mutex<MmSize>,
     read_only: bool,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl MmAttachment {
-    /// The size the session has now (from the attach answer).
-    pub fn cols(&self) -> u16 {
-        self.cols
+    /// The size the session has now: the attach answer's, then the last
+    /// `Size` that `next` returned.
+    pub fn current_size(&self) -> MmSize {
+        *self.size.lock().unwrap()
     }
 
+    /// `current_size().cols`.
+    pub fn cols(&self) -> u16 {
+        self.current_size().cols
+    }
+
+    /// `current_size().rows`.
     pub fn rows(&self) -> u16 {
-        self.rows
+        self.current_size().rows
     }
 
     pub fn read_only(&self) -> bool {
@@ -510,6 +524,7 @@ impl MmAttachment {
                 tag::RESYNC => MmOutput::Resync { bytes: frame.body },
                 tag::SIZE => {
                     let size: mp::Size = decode(&frame.body)?;
+                    *self.size.lock().unwrap() = MmSize { cols: size.cols, rows: size.rows };
                     MmOutput::Size { cols: size.cols, rows: size.rows }
                 }
                 tag::EVENT => MmOutput::Event { event: decode::<mp::HostedEvent>(&frame.body)?.into() },
