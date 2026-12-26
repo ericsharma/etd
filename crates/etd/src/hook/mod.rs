@@ -23,7 +23,8 @@
 //!
 //! `etd hook install` adds the hooks to Claude Code's `settings.json` and
 //! keeps everything else there; `etd hook uninstall` takes them out.
-use std::collections::BTreeMap;
+mod state;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,15 +32,15 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use et_proto::board::{Caller, Change, Message, Op, Reply, Status, Task, Who};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
 use crate::board;
-use crate::config::{self, Paths};
+use crate::config::{self, env_word, Paths};
 use crate::group::run_with_group_timeout;
+use state::{is_stale, mark_stale, note_stop, note_told, stop_allowed, was_told, Spent};
 
 const LIMIT: Duration = Duration::from_secs(3);
-const STOP_BLOCKS: usize = 3;
 /// The events `etd hook install` registers.
 const EVENTS: [&str; 6] = ["SessionStart", "UserPromptSubmit", "Stop", "Notification", "SessionEnd", "PostToolUse"];
 /// What runs: nothing, and no error in Claude Code, where etd is not installed.
@@ -128,13 +129,7 @@ async fn answer(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Lef
 }
 
 fn caller(event: &Event) -> Caller {
-    let session = std::env::var("MM_SESSION")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| et_proto::board::outside_name(&event.session_id));
-    let project = board::project_of(std::path::Path::new(&event.cwd));
-    Caller::Agent { session, claude_session: event.session_id.clone(), project, cwd: event.cwd.clone() }
+    board::caller_from(&event.session_id, Path::new(&event.cwd))
 }
 
 async fn seen(paths: &Paths, by: &Caller, state: &str, messages: bool) -> anyhow::Result<Vec<Message>> {
@@ -435,25 +430,6 @@ async fn has_changes(checkout: &Path, limit: Duration) -> bool {
     }
 }
 
-/// Per session: it knows that another agent works in its folder.
-fn told_file(paths: &Paths, session_id: &str) -> Option<PathBuf> {
-    et_proto::board::session_ok(session_id).then(|| paths.state.join("told-shared").join(session_id))
-}
-
-fn was_told(paths: &Paths, session_id: &str) -> bool {
-    told_file(paths, session_id).is_some_and(|f| f.exists())
-}
-
-fn note_told(paths: &Paths, session_id: &str, told: bool) {
-    let Some(file) = told_file(paths, session_id) else { return };
-    if told {
-        let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(file, b"");
-    } else {
-        let _ = std::fs::remove_file(file);
-    }
-}
-
 /// Why the Autopilot agent `me` must not work on `task`, or None. Another
 /// agent has it; or, `strict` (a new claude process for it), it is not
 /// `me`'s at all: its start was blocked after 10 min with no report (a
@@ -498,21 +474,6 @@ fn stop_text(id: u32, why: &str) -> String {
     )
 }
 
-fn stale_file(paths: &Paths, session_id: &str) -> Option<PathBuf> {
-    et_proto::board::session_ok(session_id).then(|| paths.state.join("autopilot-stale").join(session_id))
-}
-
-fn mark_stale(paths: &Paths, session_id: &str) {
-    if let Some(file) = stale_file(paths, session_id) {
-        let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(file, b"");
-    }
-}
-
-fn is_stale(paths: &Paths, session_id: &str) -> bool {
-    stale_file(paths, session_id).is_some_and(|f| f.exists())
-}
-
 /// An Autopilot session's task and limits, from the environment `etd task
 /// work` gave claude (and claude gives its hooks).
 struct Autopilot {
@@ -524,12 +485,11 @@ struct Autopilot {
 
 impl Autopilot {
     fn from_env() -> Option<Autopilot> {
-        let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         Some(Autopilot {
-            task: var("ETD_AUTOPILOT")?.parse().ok()?,
-            branch: var("ETD_BRANCH").unwrap_or_default(),
-            calls: var("ETD_BUDGET_CALLS").and_then(|v| v.parse().ok()).unwrap_or(et_proto::autopilot::BUDGET_CALLS),
-            secs: var("ETD_BUDGET_SECS").and_then(|v| v.parse().ok()).unwrap_or(et_proto::autopilot::BUDGET_SECS),
+            task: env_word("ETD_AUTOPILOT")?.parse().ok()?,
+            branch: env_word("ETD_BRANCH").unwrap_or_default(),
+            calls: env_word("ETD_BUDGET_CALLS").and_then(|v| v.parse().ok()).unwrap_or(et_proto::autopilot::BUDGET_CALLS),
+            secs: env_word("ETD_BUDGET_SECS").and_then(|v| v.parse().ok()).unwrap_or(et_proto::autopilot::BUDGET_SECS),
         })
     }
 }
@@ -581,75 +541,6 @@ fn child_rules(id: u32, branch: &str, parent: &Who) -> String {
             - `etd task deliver {id} -m \"<your answer>\"`: {parent} gets this text and nothing else, so write all of it there (at most 8000 characters): the result, the commit, how you checked it.\n   \
             - `etd task block {id} -m \"<why, or what you must know>\"` when you cannot go on: {parent} gets that too.\n"
     )
-}
-
-/// An Autopilot session's spending, kept on its machine (a Board round trip
-/// per tool call would be too slow); the Board gets the count every 10 calls.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-struct Spent {
-    calls: u32,
-    started: u64,
-    /// The half-budget cue was given.
-    cued: bool,
-    /// The call count at the last "budget spent" notice.
-    spent_at: u32,
-    /// The "finish" nudge at a stop was given.
-    nudged: bool,
-    /// Which run of the task this counts: the Board's `Budget::started`,
-    /// new when the owner starts or revises the task.
-    run: u64,
-    /// Since when it waits at its prompt (0: it works).
-    waits: u64,
-}
-
-impl Spent {
-    fn file(paths: &Paths, task: u32) -> PathBuf {
-        paths.state.join("autopilot").join(format!("task-{task}.json"))
-    }
-
-    fn load(paths: &Paths, task: u32) -> Spent {
-        config::read_json(&Self::file(paths, task)).ok().flatten().unwrap_or_default()
-    }
-
-    /// Reads, changes and writes it, one hook at a time: claude runs several
-    /// tools at once, and each has its own `PostToolUse` process.
-    fn change<T>(paths: &Paths, task: u32, change: impl FnOnce(&mut Spent) -> T) -> T {
-        let file = Self::file(paths, task);
-        let _one = config::FileLock::take(&file);
-        let mut spent = Self::load(paths, task);
-        let out = change(&mut spent);
-        let _ = config::write_status_json(&file, &spent);
-        out
-    }
-
-    /// Its agent is at a prompt or starts. A run of the task that is not
-    /// counted yet (the owner started or revised it) gets a new budget. Each
-    /// other prompt (an answer, a message, the end of a child agent) goes on
-    /// with the old one, without the time it waited for that prompt.
-    fn begin(paths: &Paths, id: u32, task: Option<&Task>) {
-        let run = task.and_then(|t| t.budget.as_ref()).map(|b| b.started);
-        let now = config::now_secs();
-        Self::change(paths, id, |spent| {
-            if spent.started == 0 || run.is_some_and(|run| run != spent.run) {
-                *spent = Spent { started: now, run: run.unwrap_or(0), ..Spent::default() };
-            }
-            spent.goes_on(now);
-        });
-    }
-
-    /// It works again: the time it waited is not spent.
-    fn goes_on(&mut self, now: u64) {
-        if self.waits > 0 {
-            self.started = (self.started + now.saturating_sub(self.waits)).min(now);
-            self.waits = 0;
-        }
-    }
-
-    /// Its agent stopped, and waits.
-    fn waits(paths: &Paths, id: u32) {
-        Self::change(paths, id, |spent| spent.waits = config::now_secs());
-    }
 }
 
 /// `PostToolUse` in an Autopilot session (D2): counts the call; a cue at
@@ -891,34 +782,6 @@ pub async fn wake(session: &str) -> anyhow::Result<()> {
     crate::mm::submit(&env, session, et_proto::board::WAKE_LINE).await
 }
 
-/// When each session's `Stop` was last blocked for messages.
-fn stops_file(paths: &Paths) -> PathBuf {
-    paths.state.join("hook-stops.json")
-}
-
-fn stops(paths: &Paths) -> BTreeMap<String, Vec<u64>> {
-    let now = config::now_secs();
-    let mut all: BTreeMap<String, Vec<u64>> =
-        std::fs::read(stops_file(paths)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    for times in all.values_mut() {
-        times.retain(|t| now.saturating_sub(*t) < 3600);
-    }
-    all.retain(|_, times| !times.is_empty());
-    all
-}
-
-fn stop_allowed(paths: &Paths, session: &str) -> bool {
-    stops(paths).get(session).map_or(0, Vec::len) < STOP_BLOCKS
-}
-
-fn note_stop(paths: &Paths, session: &str) {
-    let file = stops_file(paths);
-    let _one = config::FileLock::take(&file);
-    let mut all = stops(paths);
-    all.entry(session.to_string()).or_default().push(config::now_secs());
-    let _ = config::write_status_json(&file, &all);
-}
-
 /// Claude Code's user settings: `$CLAUDE_CONFIG_DIR/settings.json`, else
 /// `~/.claude/settings.json`.
 fn settings_file() -> anyhow::Result<PathBuf> {
@@ -1005,6 +868,7 @@ fn install_in(file: &Path, add: bool) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::state::{stale_file, stops, STOP_BLOCKS};
     use super::*;
 
     #[test]

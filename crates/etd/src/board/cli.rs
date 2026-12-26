@@ -1,5 +1,5 @@
 //! The commands: `etd board`, `task`, `tell`, `inbox`, `agent`, `autopilot`.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -11,17 +11,24 @@ use super::starts;
 use super::work::work;
 use crate::config::{self, Paths};
 
-/// Who runs this command (see the module comment).
+/// Who runs this command (see `board`).
 pub fn caller() -> Caller {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let project = project_of(&cwd);
     if std::env::var_os("CLAUDECODE").is_none() {
-        return Caller::You { project };
+        return Caller::You { project: project_of(&cwd) };
     }
-    let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    let claude_session = var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
-    let session = var("MM_SESSION").unwrap_or_else(|| et_proto::board::outside_name(&claude_session));
-    Caller::Agent { session, claude_session, project, cwd: cwd.display().to_string() }
+    caller_from(&config::env_word("CLAUDE_CODE_SESSION_ID").unwrap_or_default(), &cwd)
+}
+
+/// The agent of the Claude session `claude_session` in `cwd`, whose
+/// environment this process has.
+pub(crate) fn caller_from(claude_session: &str, cwd: &Path) -> Caller {
+    Caller::Agent {
+        session: config::env_word("MM_SESSION").unwrap_or_else(|| et_proto::board::outside_name(claude_session)),
+        claude_session: claude_session.to_string(),
+        project: project_of(cwd),
+        cwd: cwd.display().to_string(),
+    }
 }
 
 /// How long a command waits for this machine's etd: longer than etd itself

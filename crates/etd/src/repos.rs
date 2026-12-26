@@ -63,6 +63,10 @@ pub(crate) fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
         .collect()
 }
 
+/// git's own login first, else gh's (a machine can have only `gh auth login`):
+/// for `git -c`.
+pub(crate) const GH_LOGIN: &str = "credential.https://github.com.helper=!gh auth git-credential";
+
 /// git in the repository of `dir`, whatever repository a git hook that etd was
 /// started from names. It asks nobody for a password and runs no hook of the
 /// repository. How it reaches origin (`GIT_SSH_COMMAND`, `core.sshCommand`) is
@@ -70,9 +74,8 @@ pub(crate) fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
 pub(crate) fn git_command(env: &Env, dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear().envs(env).arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false"]);
-    // git's own login first, else gh's (a machine can have only `gh auth login`).
     if crate::abilities::find("gh", env).is_some() {
-        cmd.args(["-c", "credential.https://github.com.helper=!gh auth git-credential"]);
+        cmd.args(["-c", GH_LOGIN]);
     }
     // Set in a git hook: they would name another repository than `dir`.
     for name in [
@@ -191,7 +194,7 @@ async fn trunk(env: &Env, dir: &Path) -> String {
     if let Ok(head) = git(env, dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], LOOK_LIMIT).await {
         return head.trim_start_matches("origin/").to_string();
     }
-    for name in ["main", "master"] {
+    for name in board::TRUNKS {
         if git(env, dir, &["rev-parse", "--quiet", "--verify", &format!("refs/remotes/origin/{name}")], LOOK_LIMIT).await.is_ok() {
             return name.into();
         }

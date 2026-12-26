@@ -14,6 +14,23 @@ use super::store::Store;
 /// Accept's merge on another machine: a fetch, a push and a fetch again.
 const MERGE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Origin's main branch is the first of these that it has.
+pub(crate) const TRUNKS: [&str; 2] = ["main", "master"];
+
+/// In a script, after a fetch: `$main` is origin's main branch (`TRUNKS`).
+const TRUNK: &str = "main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master";
+
+/// The start of a script in a checkout: git asks nobody for a password, and
+/// `g` is git for what goes to origin, with git's own login first, else gh's
+/// (a machine can have `gh auth login` and no git login).
+fn shell_git() -> String {
+    format!(
+        "export GIT_TERMINAL_PROMPT=0\n\
+         g() {{ if command -v gh >/dev/null 2>&1; then git -c '{}' \"$@\"; else git \"$@\"; fi; }}",
+        crate::repos::GH_LOGIN
+    )
+}
+
 /// Exit code of the merge script when the branch and main change the same lines.
 const CONFLICT: i32 = 3;
 
@@ -30,23 +47,22 @@ const STALE: &str = "etd: checkout not updated";
 /// Merges `branch` into main on origin, not in a checkout, then reads origin
 /// again: the script says `MERGED` only when origin's main has the branch's
 /// tip. A branch that has all of main goes as it is; one behind main gets a
-/// merge commit, made without a worktree (`git merge-tree`). git's own login
-/// first, else gh's (a machine can have `gh auth login` and no git login).
+/// merge commit, made without a worktree (`git merge-tree`).
 /// If main moved between the fetch and the push, once more from the new main.
 /// Nothing changes until origin has the branch; then the remote's copy goes,
 /// and `~/<project>` moves up to origin's main if it can. The worktree and
 /// the local branch go once the task is done (`clean`), not here: the owner
 /// may revise it during the merge (Board #267).
 fn merge_script(id: u32, project: &str, branch: &str) -> String {
+    let git = shell_git();
     format!(
         "cd -- ~/{project} || exit 1\n\
-         export GIT_TERMINAL_PROMPT=0\n\
-         g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
+         {git}\n\
          tip=$(git rev-parse -q --verify 'refs/heads/{branch}^{{commit}}') || {{ echo 'there is no branch {branch} in ~/{project}'; exit 1; }}\n\
          base= pushed=\n\
          while :; do\n\
          why=$(g fetch -q origin 2>&1) || {{ echo \"git fetch origin said: $why\"; exit {NOT_PUSHED}; }}\n\
-         main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master\n\
+         {TRUNK}\n\
          before=$base\n\
          base=$(git rev-parse -q --verify refs/remotes/origin/$main) || {{ echo 'origin has no main'; exit 1; }}\n\
          [ -z \"$pushed\" ] || [ \"$base\" != \"$before\" ] || {{ echo \"git push said: $pushed\"; exit {NOT_PUSHED}; }}\n\
@@ -162,11 +178,11 @@ const REMOVED: &str = "etd: removed:";
 /// no branch: no words. The branch follows origin's main before `git branch
 /// -d`: git compares with that then, not with this checkout's HEAD.
 fn cleanup_script(id: u32, project: &str) -> String {
+    let git = shell_git();
     format!(
         "kept() {{ echo \"{KEPT} $*\"; exit 0; }}\n\
          cd -- ~/{project} 2>/dev/null || exit 0\n\
-         export GIT_TERMINAL_PROMPT=0\n\
-         g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
+         {git}\n\
          tree=~/{project}-task-{id}\n\
          tip=$(git rev-parse -q --verify 'refs/heads/task-{id}^{{commit}}')\n\
          [ -e \"$tree\" ] || [ -n \"$tip\" ] || exit 0\n\
@@ -176,7 +192,7 @@ fn cleanup_script(id: u32, project: &str) -> String {
          sleep 0.5\n\
          done\n\
          why=$(g fetch -q origin 2>&1) || kept \"git fetch origin said: $why\"\n\
-         main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master\n\
+         {TRUNK}\n\
          git rev-parse -q --verify refs/remotes/origin/$main >/dev/null || kept 'origin has no main'\n\
          head=\n\
          if [ -e \"$tree\" ]; then\n\
@@ -275,16 +291,28 @@ pub(crate) fn checkout_of(dir: &Path) -> Option<&Path> {
     dir.ancestors().find(|d| d.join(".git").exists())
 }
 
+/// What `git <args>` prints in `repo`. None: git says no.
+fn git(repo: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
+    let out = std::process::Command::new("git").arg("-C").arg(repo).args(args).output()?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+/// `repo` has the ref `name`.
+fn has(repo: &Path, name: &str) -> anyhow::Result<bool> {
+    Ok(git(repo, &["rev-parse", "--verify", "--quiet", name])?.is_some())
+}
+
+/// `branch` of origin, as a checkout last saw it.
+fn on_origin(branch: &str) -> String {
+    format!("refs/remotes/origin/{branch}")
+}
+
 /// The branch of origin where the work in `checkout` lands: the checkout's
 /// own if origin has it, else main or master. None: no origin.
 pub(crate) fn lands_on(checkout: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(checkout).args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let own = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let candidates = own.into_iter().chain(["main".to_string(), "master".to_string()]);
-    candidates.into_iter().find(|b| git(&["rev-parse", "--quiet", "--verify", &format!("refs/remotes/origin/{b}")]).is_some())
+    let own = git(checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().flatten();
+    let mut candidates = own.into_iter().chain(TRUNKS.map(String::from));
+    candidates.find(|b| has(checkout, &on_origin(b)).unwrap_or(false))
 }
 
 /// How long `update` may take (a slow network, a remote that does not answer).
@@ -337,25 +365,18 @@ pub(super) async fn worktree(repo: &Path, branch: &str) -> anyhow::Result<(PathB
         return Ok((dir, None));
     }
     let mut old = None;
-    let git = || {
-        let mut git = std::process::Command::new("git");
-        git.arg("-C").arg(repo);
-        git
-    };
-    let has =
-        |name: &str| -> anyhow::Result<bool> { Ok(git().args(["rev-parse", "--verify", "--quiet", name]).output()?.status.success()) };
-    let mut add = git();
-    add.args(["worktree", "add"]);
-    if has(&format!("refs/heads/{branch}"))? {
+    let mut add = std::process::Command::new("git");
+    add.arg("-C").arg(repo).args(["worktree", "add"]);
+    if has(repo, &format!("refs/heads/{branch}"))? {
         add.arg(&dir).arg(branch);
     } else {
         // No upstream: a plain `git push` there must not aim at main.
         add.args(["--no-track", "-b", branch]).arg(&dir);
-        if git().args(["remote", "get-url", "origin"]).output()?.status.success() {
+        if git(repo, &["remote", "get-url", "origin"])?.is_some() {
             old = remote_git(repo, &["fetch", "--quiet", "origin"]).await.err();
         }
-        for start in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
-            if has(start)? {
+        for start in TRUNKS.map(on_origin) {
+            if has(repo, &start)? {
                 add.arg(start);
                 break;
             }
@@ -376,7 +397,7 @@ mod tests {
     use super::super::dispatch::{came_back, round};
     use super::super::gate::gate;
     use super::super::testing::{git, Hub};
-    use super::*;
+    use super::{cleanup_script, merge_script, *};
     use crate::config;
 
     /// Board #267: Accept's merge takes a while. What the owner does to the

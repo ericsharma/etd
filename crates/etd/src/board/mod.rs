@@ -39,11 +39,11 @@ use crate::config::{self, Paths};
 use crate::local::Connections;
 use crate::network;
 
-pub(crate) use cli::{ago, wait_for_app};
+pub(crate) use cli::{ago, caller_from, wait_for_app};
 pub use cli::{ask_as, caller, cli, USAGE};
 pub(crate) use dispatch::end_script;
 pub use dispatch::{autopilot, syncs, BURST};
-pub(crate) use git::{checkout_of, lands_on, project_of};
+pub(crate) use git::{checkout_of, lands_on, project_of, TRUNKS};
 pub use store::{live_tick, set_activities, set_env, set_pushes, BoardPush};
 pub(crate) use work::{claude_config, trust};
 
@@ -59,7 +59,7 @@ const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(120);
 /// The machine that keeps the Board: `$ETD_BOARD`, else the first Logbook
 /// archive by name (`logbook-status.json`, which the capture keeps fresh).
 pub fn hub(paths: &Paths) -> Option<String> {
-    if let Some(name) = std::env::var("ETD_BOARD").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(name) = config::env_word("ETD_BOARD") {
         return Some(name);
     }
     let status: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.logbook_status()).ok()?).ok()?;
