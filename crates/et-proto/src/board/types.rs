@@ -653,9 +653,17 @@ pub enum Op {
     },
     /// The app only: the answer to a shell's owner-only change (Board #41,
     /// `confirm.rs`). Confirm makes it; its answer is the change's.
+    /// `what` and `text`: what the app showed for it (`ConfirmView`), which
+    /// the device signs with the rest. The machine that told the app can be
+    /// one between (Board #297), so other words than the Board's are an
+    /// error. None: the app did not show it, or is older.
     Confirm {
         id: u32,
         yes: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        what: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// The shell that asked: is pending change `id` answered? `pending`
     /// while it waits, else the change's answer, or an error (denied, expired).

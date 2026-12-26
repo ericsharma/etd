@@ -26,19 +26,20 @@ pub(super) async fn gate(here: &Here<'_>, ask: Ask, machine: &str, app: bool) ->
         return Reply::Error { error: format!("{e:#}") };
     }
     match ask.op {
-        Op::Confirm { id, yes } if app => confirm(here, id, yes).await,
+        Op::Confirm { id, yes, what, text } if app => confirm(here, id, yes, what.as_deref(), text.as_deref()).await,
         _ => apply(here, ask, machine, app).await,
     }
 }
 
-/// The app's answer to pending change `id`: Confirm makes it now.
-async fn confirm(here: &Here<'_>, id: u32, yes: bool) -> Reply {
+/// The app's answer to pending change `id`, for which it showed `what` and
+/// `text`: Confirm makes it now.
+async fn confirm(here: &Here<'_>, id: u32, yes: bool, what: Option<&str>, text: Option<&str>) -> Reply {
     let store = store(here.paths);
     let now = config::now_secs();
     let held = {
         let mut board = store.board.lock().await;
         let saved = store.mutate(&mut board, |board| {
-            let held = board.answer(id, yes, now);
+            let held = board.shown(id, what, text).and_then(|()| board.answer(id, yes, now));
             let answered = held.is_ok();
             (held, answered)
         });
@@ -385,7 +386,9 @@ mod tests {
         assert!(matches!(ask(start(), false).await, Reply::Pending { id: 1, .. }));
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        let Reply::Error { error } = ask(Op::Confirm { id: 1, yes: true }, true).await else { panic!("it was made") };
+        let Reply::Error { error } = ask(Op::Confirm { id: 1, yes: true, what: None, text: None }, true).await else {
+            panic!("it was made")
+        };
         assert!(error.contains("not saved"), "{error}");
         std::fs::remove_dir(&file).unwrap();
         assert_eq!(store.board.lock().await.tasks[0].status, Status::Open);
@@ -397,11 +400,13 @@ mod tests {
             }
             let reply = ask(Op::Pending { id: 1 }, false).await;
             assert!(matches!(reply, Reply::Pending { running: true, .. }), "it starts now: {reply:?}");
-            let Reply::Error { error } = ask(Op::Confirm { id: 1, yes: true }, true).await else { panic!("made twice") };
+            let Reply::Error { error } = ask(Op::Confirm { id: 1, yes: true, what: None, text: None }, true).await else {
+                panic!("made twice")
+            };
             assert!(error.contains("no change 1 waits"), "{error}");
             std::fs::write(&go, "").unwrap();
         };
-        let (made, ()) = tokio::join!(ask(Op::Confirm { id: 1, yes: true }, true), polls);
+        let (made, ()) = tokio::join!(ask(Op::Confirm { id: 1, yes: true, what: None, text: None }, true), polls);
         assert!(matches!(&made, Reply::Error { error } if error.contains("start on hub failed")), "{made:?}");
         assert_eq!(ask(Op::Pending { id: 1 }, false).await, made);
 
@@ -409,7 +414,7 @@ mod tests {
         store.board.lock().await.tasks[0].status = Status::Review { by: Who::Agent("hub/a".into()), at: 1, delivery: "abc".into() };
         let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
         assert!(matches!(ask(done, false).await, Reply::Pending { id: 2, running: false, .. }));
-        ask(Op::Confirm { id: 2, yes: true }, true).await;
+        ask(Op::Confirm { id: 2, yes: true, what: None, text: None }, true).await;
         assert!(matches!(ask(Op::Pending { id: 2 }, false).await, Reply::Changed { task } if task.status.word() == "done"));
     }
 }

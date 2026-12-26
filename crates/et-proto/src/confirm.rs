@@ -57,6 +57,13 @@ pub enum Answer {
     },
 }
 
+impl Confirm {
+    fn view(&self) -> ConfirmView {
+        let text = self.ask.op.text().map(plain).filter(|t| cut(t, SHOWN) != *t).unwrap_or_default();
+        ConfirmView { id: self.id, what: self.what.clone(), text, asked: self.asked }
+    }
+}
+
 /// How much of a text `what` shows; the rest is counted (Board #237).
 const SHOWN: usize = 80;
 
@@ -300,6 +307,20 @@ impl Board {
         Outcome { reply: Reply::Pending { id, what, running: false }, pushes: vec![push], changed: true, action: None }
     }
 
+    /// An error if the app showed other words for pending change `id` than
+    /// the Board has (Board #297): the owner answered something else.
+    pub fn shown(&self, id: u32, what: Option<&str>, text: Option<&str>) -> Result<(), String> {
+        let Some(c) = self.confirms.iter().find(|c| c.id == id) else { return Ok(()) }; // `answer` says so
+        let view = c.view();
+        if what.is_some_and(|w| w != view.what) || text.is_some_and(|t| t != view.text) {
+            return Err(format!(
+                "nothing changed: the machine that your app asked showed other words for change {id}. It is: {}. Look at that machine, and answer when the app is connected to the Board's machine",
+                view.what
+            ));
+        }
+        Ok(())
+    }
+
     /// The app's answer to pending change `id`. Confirm: the ask to make
     /// now, and its machine (then `answered`). Deny: none.
     pub fn answer(&mut self, id: u32, yes: bool, now: u64) -> Result<Option<(Ask, String)>, String> {
@@ -345,14 +366,7 @@ impl Board {
     }
 
     pub(crate) fn confirm_views(&self) -> Vec<ConfirmView> {
-        self.confirms
-            .iter()
-            .filter(|c| c.answer.is_none())
-            .map(|c| {
-                let text = c.ask.op.text().map(plain).filter(|t| cut(t, SHOWN) != *t).unwrap_or_default();
-                ConfirmView { id: c.id, what: c.what.clone(), text, asked: c.asked }
-            })
-            .collect()
+        self.confirms.iter().filter(|c| c.answer.is_none()).map(Confirm::view).collect()
     }
 
     /// Unanswered after `CONFIRM_WAIT`: expired. Answered: gone after
@@ -411,6 +425,27 @@ mod tests {
         assert!(!Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: false }.owner_only());
         assert!(!Op::Change { id: 1, change: Change::Claim }.owner_only());
         assert!(!Op::Overview.owner_only());
+    }
+
+    #[test]
+    fn an_answer_to_other_words_than_the_boards_is_refused() {
+        let mut board = board_with_task();
+        let text = format!("run the tests\n{}", "and more ".repeat(20));
+        let wake = Op::Tell { to: Who::Agent("trigkey/x".into()), task: None, text, wake: true };
+        board.request(Ask { by: owner(), op: wake }, "laptop", false, 200);
+        board.request(Ask { by: owner(), op: Op::AutopilotSet { on: true } }, "laptop", false, 200);
+        let (long, short) = (board.confirm_views()[0].clone(), board.confirm_views()[1].clone());
+        assert!(!long.text.is_empty() && short.text.is_empty());
+        for view in [&long, &short] {
+            assert_eq!(board.shown(view.id, Some(&view.what), Some(&view.text)), Ok(()));
+            assert_eq!(board.shown(view.id, Some(&view.what), None), Ok(()), "a push shows only `what`");
+            assert_eq!(board.shown(view.id, None, None), Ok(()), "an older app");
+        }
+        let error = board.shown(2, Some(&long.what), None).unwrap_err();
+        assert!(error.contains("It is: Autopilot on (from a shell on laptop)"), "{error}");
+        assert!(board.shown(1, Some(&long.what), Some("run the tests")).is_err(), "the rest of a long text counts");
+        assert!(board.shown(1, Some(&long.what), Some("")).is_err(), "so does hiding it");
+        assert_eq!(board.confirm_views().len(), 2, "both still wait");
     }
 
     #[test]
@@ -581,7 +616,9 @@ mod tests {
     fn only_the_app_confirms() {
         let mut board = board_with_task();
         board.hold(Ask { by: owner(), op: Op::AutopilotSet { on: true } }, "gmktec", 100);
-        let Reply::Error { error } = board.apply(Ask { by: owner(), op: Op::Confirm { id: 1, yes: true } }, "gmktec", 110).reply else {
+        let Reply::Error { error } =
+            board.apply(Ask { by: owner(), op: Op::Confirm { id: 1, yes: true, what: None, text: None } }, "gmktec", 110).reply
+        else {
             panic!()
         };
         assert!(error.contains("only the app"), "{error}");

@@ -109,7 +109,7 @@ mod tests {
     }
 
     fn confirm() -> String {
-        serde_json::to_string(&Ask { by: owner(), op: Op::Confirm { id: 1, yes: true } }).unwrap()
+        serde_json::to_string(&Ask { by: owner(), op: Op::Confirm { id: 1, yes: true, what: None, text: None } }).unwrap()
     }
 
     /// Signed by `by` for the laptop, as the Board's machine reads it.
@@ -125,14 +125,14 @@ mod tests {
     #[test]
     fn a_devices_signature_makes_it_the_owner() {
         let ask = open(&signed(3, &confirm()), 2, NOW + 5).unwrap();
-        assert_eq!(ask, Ask { by: owner(), op: Op::Confirm { id: 1, yes: true } });
+        assert_eq!(ask, Ask { by: owner(), op: Op::Confirm { id: 1, yes: true, what: None, text: None } });
         // Whatever it says, as on its own connection.
         let by = Caller::Agent { session: "x".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
         let agent = serde_json::to_string(&Ask { by, op: Op::Overview }).unwrap();
         assert_eq!(open(&signed(3, &agent), 2, NOW).unwrap().by, owner());
         // A machine that does not know `signed` still reads the request.
         let json = sign(&confirm(), &key(3), &key(2).public(), NOW).unwrap();
-        assert_eq!(serde_json::from_str::<Ask>(&json).unwrap().op, Op::Confirm { id: 1, yes: true });
+        assert_eq!(serde_json::from_str::<Ask>(&json).unwrap().op, Op::Confirm { id: 1, yes: true, what: None, text: None });
     }
 
     #[test]

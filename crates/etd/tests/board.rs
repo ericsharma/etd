@@ -828,7 +828,8 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     let Reply::Overview { confirms, .. } = board::ask_as(&hub_paths, owner(), Op::Overview).await.unwrap() else { panic!() };
     assert_eq!(confirms.len(), 1, "the overview lists it for the app");
     // A shell cannot confirm, whatever its request says.
-    let err = board::ask_as(&laptop_paths, owner(), Op::Confirm { id: 1, yes: true }).await.unwrap_err().to_string();
+    let err =
+        board::ask_as(&laptop_paths, owner(), Op::Confirm { id: 1, yes: true, what: None, text: None }).await.unwrap_err().to_string();
     assert!(err.contains("only the app"), "{err}");
     let forged = r#"{"by":{"kind":"you"},"op":{"op":"confirm","id":1,"yes":true},"app":true}"#;
     let Response::Board { json } = board::handle(&hub, &hub_paths, &hub_connections, Source::Socket, forged).await else { panic!() };
@@ -851,10 +852,13 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     assert_eq!(on, Reply::Pending { id: 2, what: "Autopilot on (from a shell on laptop)".into(), running: false });
     confirm_push(&mut pushes).await;
     assert!(!autopilot_on().await);
-    assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 2, yes: false }).await.unwrap(), Reply::Ok);
+    assert_eq!(
+        app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 2, yes: false, what: None, text: None }).await.unwrap(),
+        Reply::Ok
+    );
     // Its own signature is not a device's, and the phone's is only for the
     // machine that the phone asked.
-    let confirm = || Op::Confirm { id: 1, yes: true };
+    let confirm = || Op::Confirm { id: 1, yes: true, what: None, text: None };
     let ask = serde_json::to_string(&Ask { by: owner(), op: confirm() }).unwrap();
     let own = et_proto::signed::sign(&ask, laptop.secret_key(), &laptop.id(), etd::config::now_secs()).unwrap();
     refused(laptop_says(own).await, "not signed by a device");
@@ -866,23 +870,34 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     assert!(err.contains("only the app"), "{err}");
     assert!(!auto().await);
 
-    let json = signed(&laptop, confirm());
+    // The laptop showed the phone something else for it (Board #297).
+    let other = Op::Confirm { id: 1, yes: true, what: Some("Auto off for #1 Ship it (from a shell on laptop)".into()), text: None };
+    let err = from_phone(&laptop, &laptop_paths, &laptop_connections, &signed(&laptop, other)).await.unwrap_err().to_string();
+    assert!(err.contains("showed other words for change 1. It is: Auto on for #1 Ship it"), "{err}");
+    assert!(!auto().await);
+
+    let shown =
+        Op::Confirm { id: 1, yes: true, what: Some("Auto on for #1 Ship it (from a shell on laptop)".into()), text: Some(String::new()) };
+    let json = signed(&laptop, shown);
     let Reply::Changed { task } = from_phone(&laptop, &laptop_paths, &laptop_connections, &json).await.unwrap() else { panic!() };
     assert!(task.auto);
     refused(laptop_says(json).await, "was here before");
     let saved: et_proto::board::Board = serde_json::from_slice(&std::fs::read(hub_paths.board()).unwrap()).unwrap();
-    assert_eq!(saved.signed.len(), 1, "a restart does not forget it");
+    assert_eq!(saved.signed.len(), 2, "a restart forgets neither the refused one nor this one");
     let out = cli.await.unwrap().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{stderr}");
     assert!(stderr.contains("pending: confirm it on your phone (Auto on for #1 Ship it"), "{stderr}");
     assert!(stdout.contains("#1"), "{stdout}");
-    assert!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 1, yes: true }).await.is_err(), "not twice");
+    assert!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 1, yes: true, what: None, text: None }).await.is_err(), "not twice");
 
     // Deny: nothing; the shell says so and fails.
     let cli = tokio::spawn(shell(&["autopilot", "on"], "30"));
     wait_pending().await;
-    assert_eq!(app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 3, yes: false }).await.unwrap(), Reply::Ok);
+    assert_eq!(
+        app(&hub, &hub_paths, &hub_connections, Op::Confirm { id: 3, yes: false, what: None, text: None }).await.unwrap(),
+        Reply::Ok
+    );
     let out = cli.await.unwrap().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stderr.contains("denied on the phone: nothing changed"), "{stderr}");
@@ -991,7 +1006,7 @@ async fn shell_tell_not_treated_as_app_approval() {
     let got = hook("UserPromptSubmit").await;
     assert!(got.contains(&format!("from you: {approved}")) && !got.contains("a shell on"), "{got}");
     etd(&["tell", "hub/work", approved, "--wake"], false).wait().await.unwrap();
-    app(&hub, &paths, &connections, Op::Confirm { id: 1, yes: true }).await.unwrap();
+    app(&hub, &paths, &connections, Op::Confirm { id: 1, yes: true, what: None, text: None }).await.unwrap();
     let got = hook("UserPromptSubmit").await;
     assert!(got.contains(&format!("from you: {approved}")) && !got.contains("a shell on"), "{got}");
 }
