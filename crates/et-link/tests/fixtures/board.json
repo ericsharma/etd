@@ -76,7 +76,8 @@
         "resume": {
           "machine": "hub",
           "claude_session": "s-1"
-        }
+        },
+        "reviewed": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
       }
     ],
     "agents": [
@@ -108,7 +109,8 @@
           "state": "review",
           "by": "hub/task-7",
           "at": 1766650000,
-          "delivery": "Branch task/7, tests pass."
+          "delivery": "Branch task/7, tests pass.",
+          "tip": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19"
         },
         "by": "you",
         "created": 1766650000,
@@ -275,7 +277,8 @@
           "state": "review",
           "by": "hub/task-7",
           "at": 1766650000,
-          "delivery": "Branch task/7, tests pass."
+          "delivery": "Branch task/7, tests pass.",
+          "tip": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19"
         },
         "by": "you",
         "created": 1766650000,
@@ -381,7 +384,8 @@
       "resume": {
         "machine": "hub",
         "claude_session": "s-1"
-      }
+      },
+      "reviewed": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
     },
     "messages": [
       {
@@ -477,7 +481,8 @@
       "resume": {
         "machine": "hub",
         "claude_session": "s-1"
-      }
+      },
+      "reviewed": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
     }
   },
   {

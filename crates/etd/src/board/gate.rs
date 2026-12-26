@@ -90,7 +90,9 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
     push_all(&store, out.pushes);
     match out.action {
         None => out.reply,
-        Some(Action::Merge { id, machine, project, branch, at }) => merge(here, &store, id, &machine, &project, &branch, at).await,
+        Some(Action::Merge { id, machine, project, branch, at, tip }) => {
+            merge(here, &store, id, (&machine, &project, &branch), at, &tip).await
+        }
         // Not now: the machine that reported a push does not wait for it.
         Some(Action::Sync { asks }) => {
             if let Some(tx) = store.syncs.get() {
@@ -230,7 +232,7 @@ mod tests {
                 }
                 let mut board = store.board.lock().await;
                 board.apply(change(worker(), Change::Claim), "hub", 2);
-                board.apply(change(worker(), Change::Deliver { note: "abc1234".into() }), "hub", 2);
+                board.apply(change(worker(), Change::Deliver { note: "abc1234".into(), tip: String::new() }), "hub", 2);
                 board.tasks[0].status.word()
             };
             let (reply, delivered, ()) = tokio::join!(shell, deliver, async { drop(board) });
@@ -411,7 +413,8 @@ mod tests {
         assert_eq!(ask(Op::Pending { id: 1 }, false).await, made);
 
         // `etd task done` writes the plan row from the task in the answer.
-        store.board.lock().await.tasks[0].status = Status::Review { by: Who::Agent("hub/a".into()), at: 1, delivery: "abc".into() };
+        store.board.lock().await.tasks[0].status =
+            Status::Review { by: Who::Agent("hub/a".into()), at: 1, delivery: "abc".into(), tip: String::new() };
         let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
         assert!(matches!(ask(done, false).await, Reply::Pending { id: 2, running: false, .. }));
         ask(Op::Confirm { id: 2, yes: true, what: None, text: None }, true).await;

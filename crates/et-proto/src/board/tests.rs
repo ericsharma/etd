@@ -186,13 +186,13 @@ fn a_session_outside_manymux_is_not_woken() {
     let act =
         |board: &mut Board, by: Caller, change: Change| board.apply(Ask { by, op: Op::Change { id: 1, change } }, "trigkey", 200).action;
     act(&mut board, outside(), Change::Claim);
-    act(&mut board, outside(), Change::Deliver { note: "abc".into() });
-    let revise = || Change::Revise { text: "and the test".into() };
+    act(&mut board, outside(), Change::Deliver { note: "abc".into(), tip: String::new() });
+    let revise = || Change::Revise { text: "and the test".into(), tip: String::new() };
     // At its prompt: it reads the message at its next one.
     assert_eq!(act(&mut board, you(), revise()), None);
     assert_eq!(board.tasks[0].status, Status::Doing { by: to(), since: 200 });
     // Ended: its conversation goes on in the task's own session.
-    act(&mut board, outside(), Change::Deliver { note: "def".into() });
+    act(&mut board, outside(), Change::Deliver { note: "def".into(), tip: String::new() });
     seen(&mut board, GONE, 210);
     let start = Action::Start { id: 1, machine: "trigkey".into(), session: "task-1".into(), resume: "1234abcd-0000".into() };
     assert_eq!(act(&mut board, you(), revise()), Some(start));
@@ -205,8 +205,11 @@ fn a_revision_of_your_own_delivery_is_no_message() {
     let mut board = Board::default();
     add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
     change(&mut board, you(), "trigkey", 1, Change::Claim);
-    change(&mut board, you(), "trigkey", 1, Change::Deliver { note: "abc".into() });
-    let Reply::Changed { task } = change(&mut board, you(), "trigkey", 1, Change::Revise { text: "more".into() }) else { panic!() };
+    change(&mut board, you(), "trigkey", 1, Change::Deliver { note: "abc".into(), tip: String::new() });
+    let Reply::Changed { task } = change(&mut board, you(), "trigkey", 1, Change::Revise { text: "more".into(), tip: String::new() })
+    else {
+        panic!()
+    };
     assert_eq!((task.status.word(), task.notes.last().unwrap().text.as_str()), ("doing", "revise: more"));
     assert_eq!(board.messages, []);
 }

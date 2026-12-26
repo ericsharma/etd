@@ -1438,6 +1438,7 @@ mod tests {
             parent: None,
             shell: String::new(),
             resume: None,
+            reviewed: String::new(),
         }
     }
 

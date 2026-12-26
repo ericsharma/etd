@@ -6,7 +6,7 @@ use anyhow::{bail, Context};
 use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Reply, Status, Task, Who};
 use et_proto::{Request, Response};
 
-use super::git::project_of;
+use super::git::{git, project_of};
 use super::starts;
 use super::work::work;
 use crate::config::{self, Paths};
@@ -261,9 +261,9 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 "drop" => Change::Drop { note: message() },
                 "block" => Change::Block { why: message() },
                 "note" => Change::Note { text: message() },
-                "deliver" => Change::Deliver { note: message() },
-                "accept" => Change::Accept,
-                "revise" => Change::Revise { text: message() },
+                "deliver" => Change::Deliver { note: message(), tip: branch_tip(id(1)?) },
+                "accept" => Change::Accept { tip: String::new() },
+                "revise" => Change::Revise { text: message(), tip: String::new() },
                 "auto" | "priority" => {
                     let on = match words.get(2).copied() {
                         None | Some("on") => true,
@@ -304,6 +304,13 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         write_back(task);
     }
     Ok(())
+}
+
+/// `etd task deliver N`: the tip of the branch `task-N` in this folder's
+/// repository, for the review (et-ios PLAN-review §3.1); empty: none here.
+fn branch_tip(id: u32) -> String {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    git(&cwd, &["rev-parse", "-q", "--verify", &format!("refs/heads/task-{id}")]).ok().flatten().unwrap_or_default()
 }
 
 /// How long a shell waits for the app's answer to an owner-only change.

@@ -434,7 +434,7 @@ mod tests {
         let parent = task(&board, id).parent.clone().unwrap();
         assert_eq!((parent.by.to_string(), parent.task), ("gmktec/task-1".into(), Some(1)));
         let own = agent(&format!("task-{id}"));
-        ask(&mut board, own.clone(), "trigkey", Op::Change { id, change: Change::Deliver { note: "6".into() } }, NOW);
+        ask(&mut board, own.clone(), "trigkey", Op::Change { id, change: Change::Deliver { note: "6".into(), tip: String::new() } }, NOW);
         let Reply::Answer { state, text, .. } = ask(&mut board, agent("task-1"), "gmktec", Op::AgentWait { id }, NOW).reply else {
             panic!()
         };
@@ -501,7 +501,7 @@ mod tests {
         let mut board = board();
         let delivered = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
         let running = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
-        ends(&mut board, delivered, Change::Deliver { note: "42\nand more".into() }, NOW + 100);
+        ends(&mut board, delivered, Change::Deliver { note: "42\nand more".into(), tip: String::new() }, NOW + 100);
         seen(&mut board, "work", GONE, NOW + 101);
         // At once: a wait that outlived the session takes nothing.
         assert!(wait(&mut board, "work", delivered, NOW + 102).unwrap_err().contains("is the owner's now"));
@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(out.pushes.len(), 1, "{out:?}");
         assert_eq!((out.pushes[0].body.as_str(), out.pushes[0].category), ("#1 delivered: 42", "review"));
         assert!(!board.children(NOW + 104).changed, "once");
-        let push = &ends(&mut board, running, Change::Deliver { note: "43".into() }, NOW + 110).pushes[0];
+        let push = &ends(&mut board, running, Change::Deliver { note: "43".into(), tip: String::new() }, NOW + 110).pushes[0];
         assert_eq!((push.body.as_str(), push.category), ("#2 delivered: 43", "review"));
         assert!(!board.children(NOW + 111).changed, "pushed already");
         let Reply::Overview { review, .. } = ask(&mut board, you(), "trigkey", Op::Overview, NOW + 112).reply else { panic!() };
@@ -543,7 +543,7 @@ mod tests {
             assert!(!poll(&mut board, now), "a poll at {now}");
         }
         // It is known to wait all the same: no message for it.
-        ends(&mut board, id, Change::Deliver { note: "12".into() }, NOW + 600);
+        ends(&mut board, id, Change::Deliver { note: "12".into(), tip: String::new() }, NOW + 600);
         assert!(!board.children(NOW + 605).changed);
         assert!(poll(&mut board, NOW + 606), "it took the answer");
         assert!(!poll(&mut board, NOW + 607), "again: the same answer");

@@ -528,7 +528,9 @@ mod tests {
         let hub = Hub::new().await;
         hub.delivered("laptop").await;
         hub.store.board.lock().await.agents.get_mut("laptop/task-1").unwrap().state = "done".into();
-        let Reply::Changed { task } = hub.change(1, Change::Revise { text: "and the docs".into() }).await else { panic!() };
+        let Reply::Changed { task } = hub.change(1, Change::Revise { text: "and the docs".into(), tip: String::new() }).await else {
+            panic!()
+        };
         assert!(task.notes.last().unwrap().text.contains("laptop/task-1 is woken when it is back"), "{:?}", task.notes);
     }
 

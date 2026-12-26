@@ -203,6 +203,7 @@ impl Board {
             parent: None,
             shell: self.shell.clone(),
             resume: None,
+            reviewed: String::new(),
         });
         Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
     }
