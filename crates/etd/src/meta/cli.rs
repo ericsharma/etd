@@ -9,6 +9,7 @@ use crate::agentcfg::{self, Snapshot};
 use crate::config::{self, Paths};
 use crate::logbook::model::Model;
 use crate::logbook::on_an_archive;
+use crate::logbook::run::until_stopped;
 use crate::logbook::store::Store;
 use crate::tmux::Env;
 
@@ -69,7 +70,7 @@ pub async fn cli(paths: &Paths, refresh: bool) -> anyhow::Result<()> {
         let snapshots = snapshots_from_daemon(paths).await?;
         let model = Model::new(&env, &dir(&logbook).join("model"));
         let progress = |stage: &str, done: u32, total: u32| eprintln!("{stage} {done}/{total}");
-        build(&logbook, &model, entries, snapshots, &progress).await?
+        until_stopped(build(&logbook, &model, entries, snapshots, &progress)).await?
     } else {
         match latest(&logbook)? {
             Some(run) => {

@@ -3,9 +3,11 @@
 use std::future::Future;
 use std::time::Duration;
 
+use anyhow::bail;
 use et_proto::{write_frame, Response};
 use iroh::endpoint::SendStream;
 use serde::Serialize;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 use tracing::warn;
 
@@ -106,4 +108,16 @@ pub(crate) async fn follow(
 /// Waits for the run's end. True: it made something.
 pub(crate) async fn ended(mut run: watch::Receiver<Run>) -> bool {
     run.wait_for(|run| matches!(run, Run::Done(_))).await.is_ok_and(|run| matches!(*run, Run::Done(Ok(_))))
+}
+
+/// `work` of a command in a terminal, until Ctrl-C or SIGTERM. The model has
+/// a process group of its own, so it gets no Ctrl-C itself: it is stopped
+/// when `work` is dropped.
+pub(crate) async fn until_stopped<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        made = work => made,
+        _ = tokio::signal::ctrl_c() => bail!("stopped"),
+        _ = term.recv() => bail!("stopped"),
+    }
 }

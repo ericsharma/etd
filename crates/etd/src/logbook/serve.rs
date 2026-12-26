@@ -1,7 +1,7 @@
 //! The Logbook's reading side, for the apps (PLAN-logbook §4.2): which
 //! machines are archives, the list of transcripts, a transcript followed
 //! live, "do not record", and sending a part of a transcript or of a report
-//! into a session (reports: watcher.rs).
+//! into a session (reports: watcher/).
 use std::time::Duration;
 
 use et_proto::logbook::LogSelection;

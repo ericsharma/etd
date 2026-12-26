@@ -47,7 +47,7 @@ pub struct Settings {
     /// This machine keeps the transcripts of the network.
     #[serde(default)]
     pub archive: bool,
-    /// An archive makes a report every night (watcher.rs; on unless
+    /// An archive makes a report every night (watcher/; on unless
     /// `etd logbook schedule off`).
     #[serde(default = "on")]
     pub nightly: bool,
@@ -108,7 +108,7 @@ pub struct Local {
     appended: Arc<Notify>,
     /// The archives' names, and when they were found.
     names: std::sync::Mutex<Option<(Instant, Vec<String>)>>,
-    /// Reports (watcher.rs).
+    /// Reports (watcher/).
     pub(crate) watcher: Arc<watcher::Watcher>,
 }
 
@@ -232,7 +232,7 @@ pub struct Status {
 
 /// The capture, until etd stops.
 pub async fn run(state: Arc<State>) {
-    // On an archive: the nightly report (watcher.rs).
+    // On an archive: the nightly report (watcher/nightly.rs).
     tokio::spawn(watcher::nightly(state.clone()));
     let Some(claude) = claude::Claude::from_env(state.env()) else {
         info!("logbook: no home directory; no capture");

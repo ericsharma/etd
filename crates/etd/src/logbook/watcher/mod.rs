@@ -204,7 +204,8 @@ pub async fn cli(paths: &Paths, env: &Env, refresh: bool) -> anyhow::Result<Opti
     }
     let entries = Store::read_transcripts(&logbook)?;
     let progress = |stage: &str, done: u32, total: u32| eprintln!("{stage} {done}/{total}");
-    build(&logbook, &Model::new(env, &dir(&logbook)), entries, &progress).await.map(Some)
+    let model = Model::new(env, &dir(&logbook));
+    run::until_stopped(build(&logbook, &model, entries, &progress)).await.map(Some)
 }
 
 #[cfg(test)]

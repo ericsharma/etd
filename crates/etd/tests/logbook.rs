@@ -849,3 +849,41 @@ async fn a_line_too_long_to_send_leaves_a_gap_line() {
     let text = std::fs::read_to_string(dir.path().join(format!("logbook/gmktec/{X}.jsonl"))).unwrap();
     assert_eq!(text, format!("{{\"n\":1}}\n{{\"type\":\"etd-gap\",\"skipped\":{}}}\n{{\"n\":2}}\n", long.len()));
 }
+
+/// claude has a process group of its own, so Ctrl-C reaches only etd.
+#[tokio::test]
+async fn ctrl_c_on_a_report_ends_claude_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path().into());
+    logbook::save_settings(&paths, &Settings { archive: true, ..Default::default() }).unwrap();
+    let line = b"{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n";
+    let meta = et_proto::logbook::LogMeta::default();
+    let id = "516c17a0-d720-4ef2-be81-4c77fa6c9f7b";
+    Store::open(&paths.logbook()).unwrap().append("gmktec", id, meta, 0, line, etd::config::now_secs()).unwrap();
+    let at = dir.path().display();
+    testing::script(dir.path(), "claude", &format!("echo $$ > {at}/new && mv {at}/new {at}/pid && exec sleep 60"));
+    let mut etd = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
+        .args(["logbook", "report", "--refresh"])
+        .env("ETD_HOME", dir.path())
+        .env("HOME", dir.path())
+        .env("ETD_WATCHER_COMMAND", dir.path().join("claude"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // SAFETY: plain system calls, to processes this test started.
+    let kill = |pid: i32, signal| unsafe { libc::kill(pid, signal) };
+    let ended = tokio::time::timeout(Duration::from_secs(30), async {
+        let claude: i32 = loop {
+            match std::fs::read_to_string(dir.path().join("pid")) {
+                Ok(pid) => break pid.trim().parse().unwrap(),
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        kill(etd.id().unwrap() as i32, libc::SIGINT);
+        assert!(!etd.wait().await.unwrap().success());
+        while kill(claude, 0) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    ended.await.expect("etd and claude end");
+}
