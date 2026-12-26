@@ -602,6 +602,8 @@ async fn main() -> anyhow::Result<()> {
         // Run by `etd move`, not by people: not in the usage text.
         ["move-in", rest @ ..] => etd::moves::cli_in(&paths, rest).await,
         ["move-out", rest @ ..] => etd::moves::cli_out(&paths, rest).await,
+        // Run by Accept's merge, not by people.
+        ["plan-done", rest @ ..] => etd::plans::done_cli(rest),
         ["slot", rest @ ..] => etd::board::slot_cli(rest).await,
         ["repos", rest @ ..] => etd::repos::cli(&paths, rest).await,
         // Run by Claude Code: never an error, whatever happens.

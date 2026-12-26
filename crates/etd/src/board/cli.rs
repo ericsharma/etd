@@ -143,7 +143,8 @@ pub const USAGE: &str = "\
   etd task import [file.md…]   each `todo` row of a plan table (a table with a Status column; default:
                                docs/*.md and plans/*.md of this repository) not on the Board yet
                                becomes a task (Who C: for you; else anyone); `done` on it writes
-                               DONE back into the row here
+                               DONE back into the row here, and accept of its branch
+                               writes it on origin's main
   etd task start N [M…] [--on <machine>]
                                a new Claude Code agent works on N in the manymux session
                                task-N there (default: here); N is claimed for it (you only).
@@ -411,7 +412,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
             let title: String = crate::plans::title(&stem, &row).chars().take(et_proto::board::MAX_TITLE).collect();
             let task = NewTask {
                 title: title.clone(),
-                body: format!("From {rel}, row {}. `etd task done` writes DONE back into the row.", row.id),
+                body: format!("From {rel}, row {}. `etd task done` writes DONE back into the row; Accept of a branch does too.", row.id),
                 project: Some(project.clone()),
                 for_: Some(if row.owners() { Who::You } else { Who::Anyone }),
                 after: vec![],
@@ -434,10 +435,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
 fn write_back(task: &Task) {
     let Some((root, _)) = std::env::current_dir().ok().and_then(|d| crate::plans::repo_of(&d)) else { return };
     let note = task.notes.last().map(|n| n.text.as_str()).filter(|n| !n.is_empty() && n.chars().count() <= 60);
-    let status = match note {
-        Some(note) => format!("DONE {} (Board #{}: {note})", crate::plans::today(), task.id),
-        None => format!("DONE {} (Board #{})", crate::plans::today(), task.id),
-    };
+    let status = crate::plans::done(task.id, note);
     for line in crate::plans::write_back(&root, &task.refs, &status) {
         println!("{line}");
     }

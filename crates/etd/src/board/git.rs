@@ -46,17 +46,34 @@ const MERGED: &str = "etd: in origin's main:";
 /// The merge script's words when `~/<project>` did not move to origin's main.
 const STALE: &str = "etd: checkout not updated";
 
+/// The merge script's words before the commit that wrote DONE into the task's
+/// plan rows, and when origin did not take that commit.
+const ROWS: &str = "etd: plan rows:";
+const NO_ROWS: &str = "etd: plan rows not written";
+
 /// Merges `branch` into main on origin, not in a checkout, then reads origin
 /// again: the script says `MERGED` only when origin's main has the branch's
 /// tip. A branch that has all of main goes as it is; one behind main gets a
 /// merge commit, made without a worktree (`git merge-tree`).
 /// If main moved between the fetch and the push, once more from the new main.
+/// A task from a plan row (`refs`) gets DONE in that row, in a commit of its
+/// own on top that goes with the same push (`etd plan-done`, Board #293); an
+/// etd there that does not know the command writes none.
 /// Nothing changes until origin has the branch; then the remote's copy goes,
 /// and `~/<project>` moves up to origin's main if it can. The worktree and
 /// the local branch go once the task is done (`clean`), not here: the owner
 /// may revise it during the merge (Board #267).
-fn merge_script(id: u32, project: &str, branch: &str) -> String {
+fn merge_script(id: u32, project: &str, branch: &str, refs: &[String]) -> String {
     let git = shell_git();
+    let refs: Vec<String> = refs.iter().filter(|r| r.contains('#')).map(|r| crate::ops::sh_word(r)).collect();
+    let rows = match refs.as_slice() {
+        [] => "rows=".to_string(),
+        refs => format!(
+            "rows=$(\"$ETD_EXE\" plan-done $new {id} {} 2>/dev/null)\n\
+             case \"$rows\" in *[!0-9a-f]*) rows=;; esac",
+            refs.join(" ")
+        ),
+    };
     format!(
         "cd -- ~/{project} || exit 1\n\
          {git}\n\
@@ -69,15 +86,19 @@ fn merge_script(id: u32, project: &str, branch: &str) -> String {
          base=$(git rev-parse -q --verify refs/remotes/origin/$main) || {{ echo 'origin has no main'; exit 1; }}\n\
          [ -z \"$pushed\" ] || [ \"$base\" != \"$before\" ] || {{ echo \"git push said: $pushed\"; exit {NOT_PUSHED}; }}\n\
          already=\n\
-         if git merge-base --is-ancestor $tip $base; then already=already; break; fi\n\
-         if git merge-base --is-ancestor $base $tip; then new=$tip\n\
+         if git merge-base --is-ancestor $tip $base; then already=already; new=$base\n\
+         elif git merge-base --is-ancestor $base $tip; then new=$tip\n\
          else\n\
          tree=$(git merge-tree --write-tree $base $tip 2>/dev/null); rc=$?\n\
          [ $rc -eq 1 ] && exit {CONFLICT}\n\
          [ $rc -eq 0 ] || {{ echo 'git merge-tree failed (it needs git 2.38 or later)'; exit 1; }}\n\
          new=$(git commit-tree $tree -p $base -p $tip -m 'Merge branch {branch} (Board #{id})' 2>&1) || {{ echo \"git commit-tree said: $new\"; exit 1; }}\n\
          fi\n\
+         {rows}\n\
+         [ -z \"$rows\" ] || new=$rows\n\
+         [ \"$new\" != \"$base\" ] || break\n\
          why=$(g push -q origin $new:refs/heads/$main 2>&1) && break\n\
+         [ -z \"$already\" ] || {{ echo '{NO_ROWS}'; rows=; break; }}\n\
          [ -z \"$pushed\" ] || {{ echo \"git push said: $why\"; exit {NOT_PUSHED}; }}\n\
          pushed=$why; [ -n \"$pushed\" ] || pushed='no reason given'\n\
          done\n\
@@ -86,6 +107,7 @@ fn merge_script(id: u32, project: &str, branch: &str) -> String {
          git merge-base --is-ancestor $tip refs/remotes/origin/$main || {{ echo \"the push ended, but origin's $main does not have $tip\"; exit {NOT_PUSHED}; }}\n\
          fi\n\
          echo \"{MERGED} $(git rev-parse --short $tip) $already\"\n\
+         [ -z \"$rows\" ] || echo \"{ROWS} $(git rev-parse --short $rows)\"\n\
          g push -q origin --delete {branch} >/dev/null 2>&1\n\
          if [ \"$(git symbolic-ref -q --short HEAD)\" = $main ]; then git merge --ff-only -q refs/remotes/origin/$main >/dev/null 2>&1 || echo '{STALE}'; fi\n\
          exit 0"
@@ -101,6 +123,11 @@ fn merged_note(machine: &str, project: &str, branch: &str, output: &str) -> Stri
         Some("already") => format!("accepted; origin's main had {branch} ({tip}) already"),
         _ => format!("accepted; {branch} ({tip}) is in origin's main: {machine} read it back from origin after the push"),
     };
+    if let Some((_, commit)) = output.split_once(ROWS) {
+        note += &format!(". Its plan row says DONE ({})", commit.split_whitespace().next().unwrap_or("?"));
+    } else if output.contains(NO_ROWS) {
+        note += ". Its plan row does not say DONE: origin did not take that commit";
+    }
     if output.contains(STALE) {
         note += &format!(". ~/{project} on {machine} stays where it was (it has its own commits or changes): pull it there");
     }
@@ -123,11 +150,15 @@ pub(super) async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str
     let accepted =
         |board: &Board| board.tasks.iter().any(|t| t.id == id && matches!(&t.status, Status::Review { at: since, .. } if *since == at));
     let moved_on = |what: String| Reply::Error { error: format!("#{id} changed after you accepted it, so it is not done: {what}") };
-    // An Accept that came just before the first one's merge ended.
-    if !accepted(&*store.board.lock().await) {
-        return moved_on(format!("{branch} was not merged"));
-    }
-    let why = match exec_on(here, store, machine, &merge_script(id, project, branch), MERGE_TIMEOUT).await {
+    let refs = {
+        let board = store.board.lock().await;
+        // An Accept that came just before the first one's merge ended.
+        if !accepted(&board) {
+            return moved_on(format!("{branch} was not merged"));
+        }
+        board.tasks.iter().find(|t| t.id == id).map(|t| t.refs.clone()).unwrap_or_default()
+    };
+    let why = match exec_on(here, store, machine, &merge_script(id, project, branch, &refs), MERGE_TIMEOUT).await {
         Ok((Some(0), output)) => {
             let note = merged_note(machine, project, branch, &output);
             if let Some(out) = as_owner_if(here, store, id, Change::Done { note: note.clone() }, accepted).await {
@@ -558,7 +589,7 @@ mod tests {
             commit_file(&other, file, text);
             git(&other, &["push", "-q", "origin", "HEAD:main"]);
         };
-        let accept = async |id: u32, branch: &str| match crate::ops::exec(&env, &merge_script(id, "etd", branch)).await {
+        let accept = async |id: u32, branch: &str| match crate::ops::exec(&env, &merge_script(id, "etd", branch, &[])).await {
             Response::ExecResult { output, exit_code, .. } => (exit_code, String::from_utf8_lossy(&output).into_owned()),
             other => panic!("{other:?}"),
         };
@@ -647,8 +678,43 @@ mod tests {
         assert_eq!(code, Some(0), "{output}");
         assert!(merged_note("gmktec", "etd", "task-4", &output).starts_with("accepted; origin's main had task-4"), "{output}");
 
-        // A checkout with its own commit stays where it is, and the note says so.
+        // From a plan row (Board #293): `etd plan-done` (here a stand-in, which
+        // makes a commit as it does) writes DONE on top, in the same push.
         git(&repo, &["remote", "set-url", "--push", "origin", origin.to_str().unwrap()]);
+        crate::testing::script(
+            home,
+            "plan-done",
+            "[ \"$1 $4\" = \"plan-done it's.md#L5\" ] && git commit-tree \"$2^{tree}\" -p \"$2\" -m \"row $3\"",
+        );
+        let refs = ["docs/x.md".to_string(), "it's.md#L5".to_string()];
+        let with_rows = async |id: u32, exe: &Path| {
+            let script = merge_script(id, "etd", &format!("task-{id}"), &refs);
+            match crate::ops::exec(&env, &format!("ETD_EXE={}\n{script}", exe.display())).await {
+                Response::ExecResult { output, exit_code, .. } => (exit_code, String::from_utf8_lossy(&output).into_owned()),
+                other => panic!("{other:?}"),
+            }
+        };
+        work("task-7", "i.txt", "i\n");
+        let tip = commit(&repo, "task-7").unwrap();
+        let (code, output) = with_rows(7, &home.join("plan-done")).await;
+        assert_eq!(code, Some(0), "{output}");
+        let row = commit(&origin, "main").unwrap();
+        assert_eq!(commit(&origin, "main^").as_deref(), Some(tip.as_str()), "{output}");
+        let note = merged_note("gmktec", "etd", "task-7", &output);
+        assert!(note.ends_with(&format!(". Its plan row says DONE ({})", &row[..7])), "{note}");
+        assert_eq!(commit(&repo, "main"), commit(&origin, "main"));
+        // The branch was in main already: only the row's commit goes. Then
+        // an etd that does not know the command: merged, no row.
+        let (code, output) = with_rows(7, &home.join("plan-done")).await;
+        assert_eq!((code, commit(&origin, "main^")), (Some(0), Some(row)), "{output}");
+        assert!(merged_note("gmktec", "etd", "task-7", &output).contains("had task-7"), "{output}");
+        work("task-8", "j.txt", "j\n");
+        let tip = commit(&repo, "task-8");
+        let (code, output) = with_rows(8, Path::new("/nowhere/etd")).await;
+        assert_eq!((code, commit(&origin, "main")), (Some(0), tip), "{output}");
+        assert!(!merged_note("gmktec", "etd", "task-8", &output).contains("plan row"), "{output}");
+
+        // A checkout with its own commit stays where it is, and the note says so.
         work("task-5", "f.txt", "f\n");
         commit_file(&repo, "local.txt", "local\n");
         let (code, output) = accept(5, "task-5").await;
@@ -818,7 +884,7 @@ mod tests {
         git(&tree, &["push", "-q", "origin", "task-1"]);
         let mut env: crate::tmux::Env = std::env::vars().collect();
         env.insert("HOME".into(), home.to_str().unwrap().into());
-        let Response::ExecResult { output, exit_code, .. } = crate::ops::exec(&env, &merge_script(1, "etd", "task-1")).await else {
+        let Response::ExecResult { output, exit_code, .. } = crate::ops::exec(&env, &merge_script(1, "etd", "task-1", &[])).await else {
             panic!("not an exec result")
         };
         let output = String::from_utf8_lossy(&output);
