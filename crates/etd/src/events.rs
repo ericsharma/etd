@@ -229,7 +229,7 @@ async fn own(state: Arc<State>, mut note: Note) {
     let ask = if note.kind == "exit" { None } else { crate::answer::for_push(state.env(), &note.session).await };
     match ask {
         Some(ask) => {
-            note.body = crate::logbook::ask::cut(&ask.text, PUSHED);
+            note.body = crate::text::cut(&ask.text, PUSHED);
             let request = Request::NotifyAsk { note: note.clone(), ask: ask.clone() };
             tokio::join!(deliver_ask(&state, &note, &ask), forward(&state, request));
         }

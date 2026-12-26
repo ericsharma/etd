@@ -32,6 +32,7 @@ pub mod server;
 pub mod service;
 #[cfg(test)]
 mod testing;
+pub mod text;
 pub mod tmux;
 pub mod udp;
 pub mod wake;

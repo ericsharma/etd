@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::jsonl::{self, Event, Kind, Said};
+use crate::text::cut;
 use et_proto::logbook::Ask;
 
 /// Longest `Ask::text`.
@@ -236,20 +237,6 @@ fn offers(question: &str) -> bool {
             words.first().is_some_and(|w| ASKS.contains(&w.as_str())) && words.get(1).is_none_or(|w| w != "you" || words[0] != "will")
         }
     }
-}
-
-/// At most `max` characters, cut at a word with "…".
-pub fn cut(text: &str, max: usize) -> String {
-    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= max {
-        return text;
-    }
-    let head: String = text.chars().take(max - 1).collect();
-    let head = match head.rfind(' ') {
-        Some(at) if head[..at].chars().count() > max / 2 => &head[..at],
-        _ => &head,
-    };
-    format!("{}…", head.trim_end_matches([',', ';', ':', '.', ' ']))
 }
 
 #[cfg(test)]

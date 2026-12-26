@@ -17,12 +17,13 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use super::ask::{self, cut};
+use super::ask;
 use super::jsonl::{self, Kind};
 use super::on_an_archive;
 use super::store::{Entry, Store};
 use crate::config::{self, Paths};
 use crate::server::State;
+use crate::text::{cut, span};
 
 /// Longest `asked` / `said`.
 const LINE: usize = 200;
@@ -225,16 +226,6 @@ pub async fn serve(state: &State, since: u64) -> Response {
     super::answer(made.await, |json| Response::Overview { json })
 }
 
-/// "3m", "2h", "5d".
-fn ago(secs: u64) -> String {
-    match secs {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
 /// `etd logbook overview [--json]`.
 pub async fn cli(paths: &Paths, json: bool) -> anyhow::Result<()> {
     on_an_archive(paths)?;
@@ -258,7 +249,7 @@ pub async fn cli(paths: &Paths, json: bool) -> anyhow::Result<()> {
             _ => " ",
         };
         let mut out =
-            format!("{dot} {}  {} · {}", s.headline.as_deref().unwrap_or("(no prompt yet)"), s.machine, ago(now.saturating_sub(s.last)));
+            format!("{dot} {}  {} · {}", s.headline.as_deref().unwrap_or("(no prompt yet)"), s.machine, span(now.saturating_sub(s.last)));
         if let Some(asked) = &s.asked {
             let _ = write!(out, "\n    You: {}", cut(asked, 100));
         }
@@ -342,17 +333,6 @@ mod tests {
         seen.read(&jsonl(&[r#"{"type":"etd-gap","skipped":96}"#.to_string()]));
         assert_eq!(seen.ask, None);
         assert_eq!(seen.prompts, 1);
-    }
-
-    #[test]
-    fn long_text_is_cut_at_a_word() {
-        // The place is counted in characters, not bytes.
-        assert_eq!(cut(&format!("{} {}", "ä".repeat(15), "x".repeat(100)), 40).chars().count(), 40);
-        let text = "word ".repeat(60);
-        let line = cut(&text, 40);
-        assert!(line.chars().count() <= 40 && line.ends_with('…'), "{line}");
-        assert!(!line.contains("  "));
-        assert_eq!(cut("short", 40), "short");
     }
 
     fn entry(session_id: &str, status: &str, bytes: u64, title: Option<&str>) -> Entry {

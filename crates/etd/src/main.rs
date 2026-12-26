@@ -350,14 +350,8 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn ago(secs: u64) -> String {
-    let ago = config::now_secs().saturating_sub(secs);
-    match ago {
-        0..60 => format!("{ago}s"),
-        60..3600 => format!("{}m", ago / 60),
-        3600..86400 => format!("{}h", ago / 3600),
-        _ => format!("{}d", ago / 86400),
-    }
+fn ago(at: u64) -> String {
+    etd::text::span(config::now_secs().saturating_sub(at))
 }
 
 /// `etd logbook report [--refresh]`: the report in short.

@@ -11,7 +11,7 @@ use std::io;
 use std::process::{ExitStatus, Output};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 /// How long a stopped group usually has between SIGTERM and SIGKILL.
@@ -43,6 +43,21 @@ impl Group {
         let status = self.child.wait().await?;
         self.id = None;
         Ok(status)
+    }
+
+    /// Gives it `input`, and waits for its end: its output, of the pipes it
+    /// has, and whether it took the input. More than `most` bytes on one pipe
+    /// is an error, and then it still runs: `stop` or drop it.
+    pub async fn output(&mut self, input: &[u8], most: u64) -> io::Result<(Output, io::Result<()>)> {
+        let (stdin, stdout, stderr) = (self.child.stdin.take(), self.child.stdout.take(), self.child.stderr.take());
+        let write = async {
+            let Some(mut stdin) = stdin else { return Ok(Ok(())) };
+            Ok(stdin.write_all(input).await)
+        };
+        // The pipes first: until they close, the child is not reaped and the
+        // group id stays its own.
+        let (took, stdout, stderr) = tokio::try_join!(write, read_all(stdout, most), read_all(stderr, most))?;
+        Ok((Output { status: self.wait().await?, stdout, stderr }, took))
     }
 
     /// SIGTERM to the group, and SIGKILL to what is left of it after `grace`.
@@ -92,14 +107,8 @@ pub async fn run_with_group_timeout(cmd: &mut Command, limit: Duration, grace: D
 /// group was stopped (`Group::stop`).
 pub async fn run_until(cmd: &mut Command, stop: impl Future<Output = ()>, grace: Duration) -> io::Result<Option<Output>> {
     let mut group = Group::spawn(cmd)?;
-    let (stdout, stderr) = (group.child.stdout.take(), group.child.stderr.take());
     let ran = tokio::select! {
-        output = async {
-            // The pipes first: until they close, the child is not reaped and
-            // the group id stays its own.
-            let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
-            io::Result::Ok(Output { status: group.wait().await?, stdout, stderr })
-        } => Some(output),
+        ran = group.output(&[], u64::MAX) => Some(ran.map(|(output, _)| output)),
         () = stop => None,
     };
     if ran.is_none() {
@@ -108,10 +117,13 @@ pub async fn run_until(cmd: &mut Command, stop: impl Future<Output = ()>, grace:
     ran.transpose()
 }
 
-async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+async fn read_all(pipe: Option<impl AsyncRead + Unpin>, most: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut bytes).await?;
+    if let Some(pipe) = pipe {
+        pipe.take(most.saturating_add(1)).read_to_end(&mut bytes).await?;
+    }
+    if bytes.len() as u64 > most {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, format!("it wrote more than {most} bytes")));
     }
     Ok(bytes)
 }

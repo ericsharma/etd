@@ -22,6 +22,7 @@ use super::on_an_archive;
 use super::store::{Entry, Store};
 use crate::config::{self, Paths};
 use crate::server::State;
+use crate::text::cut;
 
 /// Longest excerpt.
 const EXCERPT: usize = 300;
@@ -80,16 +81,6 @@ fn cache_path(logbook: &Path) -> PathBuf {
     logbook.join("signals.json")
 }
 
-/// One line, at most `max` characters.
-fn excerpt(text: &str, max: usize) -> String {
-    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= max {
-        return text;
-    }
-    let head: String = text.chars().take(max - 1).collect();
-    format!("{head}…")
-}
-
 /// The text of a tool result's content.
 fn result_text(content: &Value) -> String {
     match content {
@@ -106,7 +97,7 @@ fn tool_summary(input: &Value) -> String {
         .iter()
         .find_map(|field| input.get(field).and_then(Value::as_str))
         .unwrap_or_default();
-    excerpt(what.lines().next().unwrap_or_default(), 200)
+    cut(what.lines().next().unwrap_or_default(), 200)
 }
 
 /// An owner prompt that pushes back on what the agent did.
@@ -169,7 +160,7 @@ impl Scan {
             turn: if self.turn.is_empty() { LEADING.into() } else { self.turn.clone() },
             uuid: event.uuid().into(),
             time: event.timestamp().and_then(parse_time).unwrap_or(0),
-            excerpt: excerpt(excerpt_text, EXCERPT),
+            excerpt: cut(excerpt_text, EXCERPT),
         });
     }
 
@@ -199,7 +190,7 @@ impl Scan {
                     let text = block.get("text").and_then(Value::as_str).unwrap_or_default().trim();
                     if let Some(last) = text.lines().map(str::trim).rfind(|l| !l.is_empty()) {
                         self.replied = true;
-                        self.last_line = Some(excerpt(last, 200));
+                        self.last_line = Some(cut(last, 200));
                     }
                 }
                 Some("tool_use") => {
@@ -342,7 +333,7 @@ pub async fn cli(paths: &Paths) -> anyhow::Result<()> {
     println!("{total} signal(s): {}", counts.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "));
     for s in signals.iter().rev().take(20) {
         let short: String = s.key.chars().take(s.key.find('/').map_or(0, |i| i + 9)).collect();
-        println!("  {:<17} {:<17} {}", s.kind, short, excerpt(&s.excerpt, 90));
+        println!("  {:<17} {:<17} {}", s.kind, short, cut(&s.excerpt, 90));
     }
     Ok(())
 }
