@@ -3,11 +3,11 @@
 //!
 //! One reading of a transcript for all users of it: the overview (Home in
 //! the apps), the push, and the check before an answer is typed.
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::jsonl::{self, Event, Kind, Said};
+use serde::{Deserialize, Serialize};
+
+use super::jsonl::{self, Event, Kind, Part, Said};
 use crate::text::cut;
 use et_proto::logbook::Ask;
 
@@ -16,40 +16,48 @@ const LONGEST: usize = 300;
 /// How much of a transcript's end `waiting` reads.
 const TAIL: u64 = 1024 * 1024;
 
-/// Takes in one transcript line. A turn ends with an assistant text whose
-/// `stop_reason` is `end_turn`; any line of a turn after it (the owner's
-/// prompt, a background task's note, a tool) means the agent has moved on.
-pub(super) fn follow(ask: &mut Option<Ask>, event: &Event) {
-    if event.sidechain() {
-        return;
-    }
-    match event.kind {
-        Kind::Assistant => {
-            let ended = event.at("/message/stop_reason").as_str() == Some("end_turn");
-            let id = Some(event.uuid()).filter(|id| ended && !id.is_empty());
-            *ask = id.and_then(|id| question(&event.text()).map(|(text, yes)| Ask { id: id.into(), text, yes }));
+/// What a transcript asks at its end, as far as it is read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Asking {
+    /// The question that waits for the owner.
+    pub ask: Option<Ask>,
+    /// The one that the last reply ends with, while a line that ends the turn
+    /// can still come (`Kind::End`).
+    reply: Option<Ask>,
+}
+
+impl Asking {
+    /// Takes in what one line says. A question waits from the end of the turn
+    /// it closes; anything of a turn after it (the owner's prompt, a
+    /// background task's note, a tool) means the agent has moved on.
+    pub fn follow(&mut self, event: &Event) {
+        if event.sidechain {
+            return;
         }
-        // A slash command and its output do not answer anything.
-        Kind::User if !event.meta() && jsonl::said(&event.text()) != Said::Command => *ask = None,
-        Kind::Gap => *ask = None,
-        _ => {}
+        match event.kind {
+            Kind::Assistant => {
+                let calls = event.parts.iter().any(|part| matches!(part, Part::Call { .. }));
+                let id = Some(event.id.as_str()).filter(|id| !id.is_empty() && (event.ended || !calls));
+                let asked = id.and_then(|id| question(&event.text()).map(|(text, yes)| Ask { id: id.into(), text, yes }));
+                *self = if event.ended { Self { ask: asked, reply: None } } else { Self { ask: None, reply: asked } };
+            }
+            Kind::End => *self = Self { ask: self.reply.take(), reply: None },
+            // A slash command and its output do not answer anything.
+            Kind::User if !event.meta && event.said != Said::Command => *self = Self::default(),
+            Kind::Gap => *self = Self::default(),
+            Kind::User | Kind::Compacted => {}
+        }
     }
 }
 
-/// The question that waits at the end of a transcript, now.
-pub fn waiting(transcript: &Path) -> std::io::Result<Option<Ask>> {
-    let mut file = File::open(transcript)?;
-    let from = file.metadata()?.len().saturating_sub(TAIL);
-    file.seek(SeekFrom::Start(from))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let mut ask = None;
-    // Not at the start of the file: the first line is only a part.
-    let whole = if from > 0 { bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len()) } else { 0 };
-    for event in jsonl::events(&bytes[whole..]) {
-        follow(&mut ask, &event);
+/// The question that waits at the end of `agent`'s transcript, now.
+pub fn waiting(agent: &str, transcript: &Path) -> std::io::Result<Option<Ask>> {
+    let mut asking = Asking::default();
+    for event in jsonl::events(agent, &jsonl::tail(transcript, TAIL)?) {
+        asking.follow(&event);
     }
-    Ok(ask)
+    Ok(asking.ask)
 }
 
 /// The question a reply ends with, and whether "Yes" answers it. It is in
@@ -326,13 +334,13 @@ mod tests {
 
     #[test]
     fn a_question_waits_until_the_next_turn() {
-        let follow = |ask: &mut Option<Ask>, entry: &Value| {
-            jsonl::events(entry.to_string().as_bytes()).for_each(|event| follow(ask, &event));
+        let follow = |ask: &mut Asking, entry: &Value| {
+            jsonl::events("claude", entry.to_string().as_bytes()).iter().for_each(|event| ask.follow(event));
         };
         let asks = line("assistant", Some("end_turn"), json!([{"type": "text", "text": "Done. Should I push?"}]));
-        let mut ask = None;
+        let mut ask = Asking::default();
         follow(&mut ask, &asks);
-        assert_eq!(ask, Some(Ask { id: "u1".into(), text: "Should I push?".into(), yes: true }));
+        assert_eq!(ask.ask, Some(Ask { id: "u1".into(), text: "Should I push?".into(), yes: true }));
         // These do not answer it.
         let mut side = line("user", None, json!("a subagent"));
         side["isSidechain"] = true.into();
@@ -340,7 +348,7 @@ mod tests {
         meta["isMeta"] = true.into();
         for entry in [side, meta, line("user", None, json!("<command-name>/usage</command-name>")), json!({"type": "system"})] {
             follow(&mut ask, &entry);
-            assert!(ask.is_some(), "{entry}");
+            assert!(ask.ask.is_some(), "{entry}");
         }
         // These do: the agent works again.
         for entry in [
@@ -353,7 +361,7 @@ mod tests {
         ] {
             follow(&mut ask, &asks);
             follow(&mut ask, &entry);
-            assert_eq!(ask, None, "{entry}");
+            assert_eq!(ask.ask, None, "{entry}");
         }
     }
 
@@ -364,11 +372,11 @@ mod tests {
         let filler = line("user", None, json!("x".repeat(3000))).to_string() + "\n";
         let asks = line("assistant", Some("end_turn"), json!([{"type": "text", "text": "Shall I go on?"}])).to_string() + "\n";
         std::fs::write(&path, filler.repeat(500) + &asks).unwrap();
-        assert_eq!(waiting(&path).unwrap().unwrap().text, "Shall I go on?");
+        assert_eq!(waiting("claude", &path).unwrap().unwrap().text, "Shall I go on?");
         // Half a line (being written) changes nothing.
         std::fs::write(&path, format!("{asks}{{\"type\":\"us")).unwrap();
-        assert!(waiting(&path).unwrap().is_some());
+        assert!(waiting("claude", &path).unwrap().is_some());
         std::fs::write(&path, format!("{asks}{filler}")).unwrap();
-        assert!(waiting(&path).unwrap().is_none());
+        assert!(waiting("claude", &path).unwrap().is_none());
     }
 }

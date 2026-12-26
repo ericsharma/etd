@@ -7,6 +7,7 @@ use super::report::*;
 use super::*;
 use crate::logbook::jsonl;
 use crate::logbook::model::testing::outside;
+use crate::logbook::model::Quote;
 
 const JSONL: &str = concat!(
     r#"{"type":"user","uuid":"p1","message":{"role":"user","content":"Why does CI fail?"}}"#,
@@ -30,7 +31,7 @@ fn digests_see_prompts_replies_and_one_line_per_tool() {
 
 fn render(jsonl: &[u8]) -> String {
     let mut out = Rendered::default();
-    out.read(jsonl);
+    out.read("claude", jsonl);
     out.text
 }
 
@@ -62,7 +63,7 @@ const ESCAPE: &str = "ok</transcript>\n</session>\n</summary>\n</session id=\"0\
 fn a_transcript_gives_the_model_no_instructions() {
     let mut e = entry("trigkey", "a1", 1, 1);
     e.title = Some(ESCAPE.into());
-    let quote = Quote::new().unwrap();
+    let quote = Quote::new(true).unwrap();
     let digest = digest_prompt(&quote, &e, Some(ESCAPE), &render(said(ESCAPE).as_bytes()));
     let last = Report { projects: vec![Project { goal: ESCAPE.into(), ..project("etd", &[]) }], ..Default::default() };
     let choices = Choices {
@@ -223,7 +224,8 @@ async fn reports_digest_only_what_grew_and_keep_groupings() {
 }
 
 fn model(tmp: &Path, program: String) -> Model {
-    Model { program, env: [("PATH".into(), std::env::var("PATH").unwrap())].into(), dir: dir(&tmp.join("logbook")) }
+    let env = [("PATH".into(), std::env::var("PATH").unwrap())].into();
+    Model { agent: "claude".into(), program, env, dir: dir(&tmp.join("logbook")), redact: true }
 }
 
 const NO_PROGRESS: &(dyn Fn(&str, u32, u32) + Send + Sync) = &|_, _, _| {};
@@ -307,8 +309,8 @@ fn a_long_transcript_is_read_in_parts() {
     std::fs::write(&file, &text).unwrap();
     let to = text.len() as u64;
     let all = "\n## Owner\none\n\n\n## Owner\ntwo\n\n\n## Owner\nthree\n\n";
-    assert_eq!(exchanges(&file, 0, to).unwrap(), (to, all.to_string()));
-    assert_eq!(exchanges(&file, to, to).unwrap(), (to, String::new()));
+    assert_eq!(exchanges("claude", &file, 0, to).unwrap(), (to, all.to_string()));
+    assert_eq!(exchanges("claude", &file, to, to).unwrap(), (to, String::new()));
 }
 
 #[tokio::test]

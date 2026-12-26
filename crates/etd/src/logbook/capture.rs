@@ -22,7 +22,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
 
-use super::claude::{Live, Reader};
+use super::reader::{Live, Reader};
 use super::store::Store;
 use crate::config;
 use crate::local::Connections;
@@ -364,6 +364,7 @@ pub struct Capture {
     /// By session id, of every transcript seen in a session here.
     names: BTreeMap<String, Names>,
     names_file: Option<PathBuf>,
+    leave_out: Option<PathBuf>,
 }
 
 impl Capture {
@@ -380,7 +381,16 @@ impl Capture {
             rekeyed_file: None,
             names: BTreeMap::new(),
             names_file: None,
+            leave_out: None,
         }
+    }
+
+    /// Agents that run in `dir` are not recorded: etd's own, which write the
+    /// reports. Some keep a transcript, and `etd logbook report --refresh`
+    /// can run in a manymux session.
+    pub fn leave_out(mut self, dir: &Path) -> Self {
+        self.leave_out = Some(dir.canonicalize().unwrap_or_else(|_| dir.into()));
+        self
     }
 
     /// Keeps the keys of replaced transcripts in the file `rekeyed`, and the
@@ -441,7 +451,10 @@ impl Capture {
     /// pid).
     pub async fn tick(&mut self, sessions: &[(String, u32)], archives: &[Archive], net: &Net) -> Vec<TranscriptStatus> {
         let leaders: HashMap<u32, String> = sessions.iter().map(|(name, pid)| (*pid, name.clone())).collect();
-        let live: Vec<Live> = self.readers.iter_mut().flat_map(|r| r.live()).collect();
+        let mut live: Vec<Live> = self.readers.iter_mut().flat_map(|r| r.live()).collect();
+        if let Some(dir) = &self.leave_out {
+            live.retain(|agent| !Path::new(&agent.cwd).starts_with(dir));
+        }
         self.owners.retain(|agent, leader| leaders.contains_key(leader) && live.iter().any(|l| l.pid == *agent));
         let mut table = None;
         let mut current = HashSet::new();
@@ -790,13 +803,13 @@ async fn append(archive: &Archive, net: &Net, id: &str, meta: &LogMeta, offset: 
 /// What process `pid` was started with, each argument by itself. `ps` joins
 /// them with spaces: then a prompt about `--resume <id>` looks like the flag.
 #[cfg(not(target_os = "macos"))]
-fn args(pid: u32) -> Option<Vec<String>> {
+pub(super) fn args(pid: u32) -> Option<Vec<String>> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(bytes.strip_suffix(b"\0")?.split(|&b| b == 0).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect())
 }
 
 #[cfg(target_os = "macos")]
-fn args(pid: u32) -> Option<Vec<String>> {
+pub(super) fn args(pid: u32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, libc::c_int::try_from(pid).ok()?];
     // macOS's limit for arguments and environment together (`ARG_MAX`).
     let mut buf = vec![0u8; 1024 * 1024];

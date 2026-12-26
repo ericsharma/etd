@@ -57,7 +57,7 @@ fn choices_text(choices: &Choices) -> String {
 
 pub(super) fn report_prompt(quote: &Quote, sessions: &[(&Entry, &str)], choices: &Choices, last: Option<&Report>, now: u64) -> String {
     let mut out = format!(
-        "You write the progress report of the owner's AI coding sessions (Claude Code) on the machines of a network. \
+        "You write the progress report of the owner's AI coding sessions (Claude Code and other agents) on the machines of a network. \
          Each session below has hard facts and a summary.\n{}\n\n",
         quote.rule()
     );

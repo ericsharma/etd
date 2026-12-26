@@ -2,6 +2,7 @@
 //! `logbook/<machine>/<session id>.jsonl`, and `index.json` with what is
 //! known about each. The folders are for this user only (0700), the
 //! transcripts too (0600): they hold all a session's tool output.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -14,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::jsonl;
-use crate::config;
+use super::options::{settings, Redact};
+use crate::config::{self, Paths};
+use crate::secrets;
 
 /// One transcript on the archive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +133,8 @@ impl Index {
 pub struct Store {
     dir: PathBuf,
     index: Index,
+    /// Where the settings are, read at each append (`Redact::Archive`).
+    settings: Option<Paths>,
 }
 
 /// Written in place of the bytes a source skipped (a session that must not
@@ -154,7 +159,11 @@ impl Store {
         make_dir(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let index = config::read_json(&Self::index_path(dir))?.unwrap_or_default();
-        Ok(Self { dir: dir.into(), index })
+        Ok(Self { dir: dir.into(), index, settings: None })
+    }
+
+    pub fn with_settings(self, paths: Paths) -> Self {
+        Self { settings: Some(paths), ..self }
     }
 
     fn index_path(dir: &Path) -> PathBuf {
@@ -202,6 +211,7 @@ impl Store {
         let Some(end) = offset.checked_add(bytes.len() as u64) else {
             bail!("no transcript is that long: {} bytes at {offset}", bytes.len());
         };
+        let redact = self.settings.as_ref().is_some_and(|paths| settings(paths).redact == Redact::Archive);
         let path = self.path(machine, session_id);
         let key = key(machine, session_id);
         let entry = self.index.entries.entry(key.clone()).or_insert_with(|| Entry {
@@ -229,13 +239,15 @@ impl Store {
         if meta.previous.is_none() {
             meta.previous = entry.meta.previous.clone();
         }
+        let clean = |bytes| if redact { secrets::redact_lines(bytes) } else { Cow::Borrowed(bytes) };
         let mut changed = entry.meta != meta;
         entry.meta = meta;
         // Behind the archive: the source resends what it is not sure of.
         if offset >= entry.offset {
+            // The source counts its own bytes (`offset`), not these.
             let (skipped, kept) = match paused {
-                true => (end - entry.offset, &[][..]),
-                false => (offset - entry.offset, bytes),
+                true => (end - entry.offset, Cow::Borrowed(&[][..])),
+                false => (offset - entry.offset, clean(bytes)),
             };
             if skipped > 0 || !kept.is_empty() {
                 make_dir(path.parent().expect("a machine folder"))?;
@@ -259,13 +271,13 @@ impl Store {
                 if skipped > 0 {
                     text.extend_from_slice(gap_line(skipped).as_bytes());
                 }
-                text.extend_from_slice(kept);
+                text.extend_from_slice(&kept);
                 file.write_all(&text)?;
                 file.sync_data()?;
                 entry.offset = end;
                 entry.bytes = size + text.len() as u64;
                 entry.last = now;
-                if let Some(title) = jsonl::title(kept) {
+                if let Some(title) = jsonl::title(&entry.meta.agent, &kept) {
                     entry.title = Some(title);
                 }
                 changed = true;
@@ -375,6 +387,30 @@ mod tests {
         let entry = again.entries().next().unwrap();
         assert_eq!((entry.offset, entry.bytes, entry.first, entry.last), (16, 16, 10, 13));
         assert_eq!(entry.meta.status, "idle");
+    }
+
+    #[test]
+    fn secrets_stay_out_of_the_archive_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().into());
+        let mut store = Store::open(&dir.path().join("logbook")).unwrap().with_settings(paths.clone());
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let line = format!("{{\"text\":\"use {token}\"}}\n");
+        let len = line.len() as u64;
+        // The default: the archive has the lines as they are.
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 0, line.as_bytes(), 1).unwrap(), len);
+        let path = store.path("gmktec", ID);
+        assert_eq!(fs::read_to_string(&path).unwrap(), line);
+
+        // Set while etd runs: for the lines from now on.
+        let archive = super::super::options::Settings { redact: Redact::Archive, ..Default::default() };
+        super::super::options::save_settings(&paths, &archive).unwrap();
+        assert_eq!(store.append("gmktec", ID, meta("busy"), len, line.as_bytes(), 2).unwrap(), 2 * len, "the source's bytes");
+        assert_eq!(store.append("gmktec", ID, meta("busy"), 2 * len, b"{\"a\":1}\n", 3).unwrap(), 2 * len + 8);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(&token).count(), 1);
+        assert!(text[line.len()..].starts_with("{\"text\":\"use [redacted: ") && text.ends_with("{\"a\":1}\n"), "{text}");
+        assert_eq!(store.entry("gmktec", ID).unwrap().bytes, text.len() as u64);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
-use super::jsonl::{self, Event, Kind, Said};
+use super::jsonl::{self, Event, Kind, Outcome, Part, Reading, Said};
 use super::on_an_archive;
 use super::store::{Entry, Store};
 use crate::config::{self, Paths};
@@ -72,6 +72,8 @@ struct Scan {
     /// The last failed call and how many times in a row it failed.
     streak: Option<(String, String, u32)>,
     found: Vec<Signal>,
+    #[serde(default)]
+    reading: Reading,
     /// `READS` when these lines were read.
     #[serde(default)]
     reads: u32,
@@ -81,22 +83,10 @@ fn cache_path(logbook: &Path) -> PathBuf {
     logbook.join("signals.json")
 }
 
-/// The text of a tool result's content.
-fn result_text(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
-        _ => String::new(),
-    }
-}
-
 /// A tool input in one line: the field that says what it does (as the
 /// app's `Transcript.summary`).
 fn tool_summary(input: &Value) -> String {
-    let what = ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt", "skill"]
-        .iter()
-        .find_map(|field| input.get(field).and_then(Value::as_str))
-        .unwrap_or_default();
+    let what = jsonl::telling(input, &["command", "file_path", "path", "pattern", "url", "query", "description", "prompt", "skill"]);
     cut(what.lines().next().unwrap_or_default(), 200)
 }
 
@@ -158,95 +148,88 @@ impl Scan {
             kind: kind.into(),
             key: key.into(),
             turn: if self.turn.is_empty() { LEADING.into() } else { self.turn.clone() },
-            uuid: event.uuid().into(),
-            time: event.timestamp().and_then(parse_time).unwrap_or(0),
+            uuid: event.id.clone(),
+            time: event.time.as_deref().and_then(parse_time).unwrap_or(0),
             excerpt: cut(excerpt_text, EXCERPT),
         });
     }
 
-    /// Takes in whole JSONL lines (Claude Code's format).
-    fn read(&mut self, key: &str, jsonl: &[u8]) {
-        for event in jsonl::events(jsonl).filter(|e| !e.sidechain()) {
+    /// Takes in whole lines of `agent`'s transcript.
+    fn read(&mut self, agent: &str, key: &str, jsonl: &[u8]) {
+        let mut reading = std::mem::take(&mut self.reading);
+        for event in reading.events(agent, jsonl).filter(|e| !e.sidechain) {
             match event.kind {
-                Kind::System if event.at("/subtype") == "compact_boundary" => {
-                    let trigger = event.at("/compactMetadata/trigger").as_str().unwrap_or("auto");
-                    self.add("compact", key, &event, &format!("Conversation compacted ({trigger})"));
+                Kind::Compacted => {
+                    let trigger = Some(event.text()).filter(|t| !t.is_empty()).map(|t| format!(" ({t})")).unwrap_or_default();
+                    self.add("compact", key, &event, &format!("Conversation compacted{trigger}"));
                 }
                 Kind::Gap => {
                     self.pending.clear();
                     (self.streak, self.replied, self.last_line) = (None, false, None);
                 }
-                Kind::Assistant if !event.aside() => self.assistant(&event),
+                Kind::Assistant if !event.aside() => self.assistant(event),
                 Kind::User if !event.aside() => self.user(key, &event),
                 _ => {}
             }
         }
+        self.reading = reading;
     }
 
-    fn assistant(&mut self, event: &Event) {
-        for block in event.blocks() {
-            match block.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    let text = block.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+    fn assistant(&mut self, event: Event) {
+        for part in event.parts {
+            match part {
+                Part::Text(text) => {
                     if let Some(last) = text.lines().map(str::trim).rfind(|l| !l.is_empty()) {
                         self.replied = true;
                         self.last_line = Some(cut(last, 200));
                     }
                 }
-                Some("tool_use") => {
-                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
-                    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
-                    let summary = tool_summary(block.get("input").unwrap_or(&Value::Null));
-                    self.pending.insert(id.into(), (name.into(), summary));
+                Part::Call { id, name, input } => {
+                    self.pending.insert(id, (name, tool_summary(&input)));
                 }
-                _ => {}
+                Part::Result { .. } => {}
             }
         }
     }
 
     fn user(&mut self, key: &str, event: &Event) {
-        // Tool results.
-        for block in event.blocks() {
-            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            let id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
+        for part in &event.parts {
+            let Part::Result { id, outcome, text } = part else { continue };
             let (name, input) = self.pending.remove(id).unwrap_or_else(|| ("tool".into(), String::new()));
-            let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
-            let text = result_text(block.get("content").unwrap_or(&Value::Null));
-            // Not a file or a transcript that only has these words.
-            if failed && text.contains("The user doesn't want to proceed with this tool use") {
-                self.add("denied", key, event, &format!("{name}: {input}"));
-                self.streak = None;
-            } else if failed {
-                let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
-                self.add("tool-error", key, event, &format!("{name}: {input} → {first}"));
-                let count = match &self.streak {
-                    Some((n, i, count)) if *n == name && *i == input => count + 1,
-                    _ => 1,
-                };
-                if count == REPEATS {
-                    self.add("repeat-error", key, event, &format!("{name} failed {REPEATS} times in a row: {input}"));
+            match outcome {
+                Outcome::Done => self.streak = None,
+                Outcome::Denied => {
+                    self.add("denied", key, event, &format!("{name}: {input}"));
+                    self.streak = None;
                 }
-                self.streak = Some((name, input, count));
-            } else {
-                self.streak = None;
+                Outcome::Failed => {
+                    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+                    self.add("tool-error", key, event, &format!("{name}: {input} → {first}"));
+                    let count = match &self.streak {
+                        Some((n, i, count)) if *n == name && *i == input => count + 1,
+                        _ => 1,
+                    };
+                    if count == REPEATS {
+                        self.add("repeat-error", key, event, &format!("{name} failed {REPEATS} times in a row: {input}"));
+                    }
+                    self.streak = Some((name, input, count));
+                }
             }
         }
         let text = event.text();
         if text.is_empty() {
             return;
         }
-        if jsonl::said(&text) == Said::Interrupt {
+        if event.said == Said::Interrupt {
             self.add("interrupt", key, event, &text);
         }
-        if !jsonl::starts_turn(&text) {
+        if !event.starts_turn() {
             return;
         }
-        self.turn = event.uuid().into();
+        self.turn = event.id.clone();
         // A background task's note is a turn in the app too, so signals name
         // it; but nobody answered, and the agent's calls go on.
-        if !jsonl::is_owner_prompt(&text) {
+        if !event.is_prompt() {
             return;
         }
         // A new turn: the signals about how the owner answered go in it.
@@ -286,7 +269,7 @@ pub(crate) fn scan(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Resu
             *scan = Scan { reads: READS, ..Default::default() };
         }
         let before = scan.offset;
-        scan.offset = jsonl::read_on(file, before, e.bytes, |lines| scan.read(&key, lines))?;
+        scan.offset = jsonl::read_on(file, before, e.bytes, |lines| scan.read(&e.meta.agent, &key, lines))?;
         changed |= scan.offset != before;
         out.insert(key, scan.found.clone());
     }
@@ -363,7 +346,7 @@ mod tests {
         let jsonl: String = lines.iter().map(|l| format!("{l}\n")).collect();
         let read = |jsonl: &str| {
             let mut scan = Scan::default();
-            scan.read("gmktec/s", jsonl.as_bytes());
+            scan.read("claude", "gmktec/s", jsonl.as_bytes());
             scan.found
         };
         let found = read(&jsonl);

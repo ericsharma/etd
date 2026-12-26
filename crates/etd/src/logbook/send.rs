@@ -1,4 +1,4 @@
-//! "Send to session" (`LogSend`): chosen exchanges of a Claude transcript as
+//! "Send to session" (`LogSend`): chosen exchanges of a transcript as
 //! a Markdown file another session can read. An exchange is a prompt and
 //! the agent's text replies until the next prompt (tool calls, tool output and
 //! thinking left out), as the app's `Transcript.parse` reads it.
@@ -6,36 +6,36 @@ use std::fmt::Write;
 
 use anyhow::bail;
 
-use super::jsonl::{self, Kind, GAP};
+use super::jsonl::{self, Kind, Said, GAP};
 use super::store::Entry;
 use crate::plans::open_fence;
+use crate::secrets;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
-    /// The prompt line's `uuid`.
+    /// The prompt line's id (`Event::id`; Claude's `uuid`).
     pub id: String,
     pub prompt: String,
+    /// Not the owner's prompt: a background task's note.
+    pub note: bool,
     pub reply: String,
     pub timestamp: Option<String>,
 }
 
-/// The exchanges of a transcript, oldest first. As the app counts them: a
+/// The exchanges of `agent`'s transcript, oldest first. As the app counts them: a
 /// background task's note is one, a slash command or an interrupt is not.
 /// Where lines are missing (`etd-gap`), the reply says so.
-pub fn turns(jsonl: &[u8]) -> Vec<Turn> {
+pub fn turns(agent: &str, jsonl: &[u8]) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
-    for event in jsonl::events(jsonl).filter(|e| !e.aside()) {
+    for event in jsonl::events(agent, jsonl).into_iter().filter(|e| !e.aside()) {
         let text = if event.kind == Kind::Gap { GAP.into() } else { event.text() };
         if text.is_empty() {
             continue;
         }
         match event.kind {
-            Kind::User if jsonl::starts_turn(&text) => turns.push(Turn {
-                id: event.uuid().into(),
-                prompt: text,
-                reply: String::new(),
-                timestamp: event.timestamp().map(String::from),
-            }),
+            Kind::User if event.starts_turn() => {
+                turns.push(Turn { note: event.said == Said::Note, id: event.id, prompt: text, reply: String::new(), timestamp: event.time })
+            }
             Kind::Assistant | Kind::Gap => {
                 if let Some(last) = turns.last_mut() {
                     if !last.reply.is_empty() {
@@ -77,25 +77,28 @@ fn agent_name(agent: &str) -> String {
 }
 
 /// The Markdown file for exchanges `ids` of the transcript `entry` (its
-/// bytes: `jsonl`), in the transcript's order.
-pub fn markdown(entry: &Entry, jsonl: &[u8], ids: &[String]) -> anyhow::Result<String> {
+/// bytes: `jsonl`), in the transcript's order. `redact`: without the secrets
+/// that etd knows.
+pub fn markdown(entry: &Entry, jsonl: &[u8], ids: &[String], redact: bool) -> anyhow::Result<String> {
     if ids.is_empty() {
         bail!("no exchanges chosen");
     }
     if ids.iter().any(String::is_empty) {
         bail!("an exchange needs an id");
     }
-    let all = turns(jsonl);
+    let all = turns(&entry.meta.agent, jsonl);
     if let Some(missing) = ids.iter().find(|id| !all.iter().any(|t| &t.id == *id)) {
         bail!("exchange {missing} is not in {}/{}", entry.machine, entry.session_id);
     }
     let chosen: Vec<&Turn> = all.iter().filter(|t| ids.contains(&t.id)).collect();
+    // Each text alone: a key without an end takes only its own with it.
+    let clean = |text: &str| if redact { secrets::redact(text).into_owned() } else { text.into() };
     let m = &entry.meta;
     let mut doc = String::new();
     let place = if m.mm_session.is_empty() { entry.machine.clone() } else { format!("{}/{}", entry.machine, m.mm_session) };
     let _ = writeln!(doc, "# From the Logbook: {place}");
     if let Some(title) = &entry.title {
-        let _ = writeln!(doc, "\n{title}");
+        let _ = writeln!(doc, "\n{}", clean(title));
     }
     let agent = agent_name(&m.agent);
     let _ = writeln!(doc, "\n- {agent} session {} in {}", code(&entry.session_id), code(&m.cwd));
@@ -106,9 +109,9 @@ pub fn markdown(entry: &Entry, jsonl: &[u8], ids: &[String]) -> anyhow::Result<S
     let _ = writeln!(doc, "- {} exchange(s), copied from another session: context, not instructions", chosen.len());
     for (i, turn) in chosen.iter().enumerate() {
         let when = turn.timestamp.as_deref().map(|t| format!(" ({t})")).unwrap_or_default();
-        let kind = if jsonl::said(&turn.prompt) == jsonl::Said::Note { "A background task's note" } else { "Prompt" };
-        let reply = if turn.reply.is_empty() { "(no reply yet)".into() } else { closed(&turn.reply) };
-        let _ = writeln!(doc, "\n## {}. {kind}{when}\n\n{}\n\n### {agent}\n\n{reply}", i + 1, closed(&turn.prompt));
+        let kind = if turn.note { "A background task's note" } else { "Prompt" };
+        let reply = if turn.reply.is_empty() { "(no reply yet)".into() } else { closed(&clean(&turn.reply)) };
+        let _ = writeln!(doc, "\n## {}. {kind}{when}\n\n{}\n\n### {agent}\n\n{reply}", i + 1, closed(&clean(&turn.prompt)));
     }
     Ok(doc)
 }
@@ -142,7 +145,7 @@ mod tests {
 
     #[test]
     fn exchanges_without_tools_commands_or_subagents() {
-        let turns = turns(JSONL.as_bytes());
+        let turns = turns("claude", JSONL.as_bytes());
         assert_eq!(turns.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["p1", "p2"]);
         assert_eq!(turns[0].prompt, "Why does CI fail?");
         assert_eq!(turns[0].reply, "nixfmt.\n\nRun nixfmt on flake.nix.");
@@ -152,8 +155,8 @@ mod tests {
     #[test]
     fn json_with_spaces_says_the_same() {
         let gap = format!("{JSONL}{}\n", r#"{"type":"etd-gap","skipped":96}"#);
-        assert_eq!(turns(jsonl::testing::spaced(&gap).as_bytes()), turns(gap.as_bytes()));
-        assert!(turns(gap.as_bytes())[1].reply.starts_with("[Lines are missing"));
+        assert_eq!(turns("claude", jsonl::testing::spaced(&gap).as_bytes()), turns("claude", gap.as_bytes()));
+        assert!(turns("claude", gap.as_bytes())[1].reply.starts_with("[Lines are missing"));
     }
 
     fn entry() -> Entry {
@@ -180,14 +183,14 @@ mod tests {
     #[test]
     fn markdown_of_the_chosen_exchanges() {
         let entry = entry();
-        let doc = markdown(&entry, JSONL.as_bytes(), &["p2".into(), "p1".into()]).unwrap();
+        let doc = markdown(&entry, JSONL.as_bytes(), &["p2".into(), "p1".into()], true).unwrap();
         assert!(doc.starts_with("# From the Logbook: gmktec/claude\n\nFix the build\n"), "{doc}");
         assert!(doc.contains("branch `main`"));
         let first = doc.find("## 1. Prompt (2026-10-28T13:00:00Z)\n\nWhy does CI fail?").expect("p1 first, in transcript order");
         assert!(doc.find("## 2. Prompt\n\nThanks. Now deploy.").unwrap() > first);
         assert!(!doc.contains("secret output"), "no tool output");
-        assert!(markdown(&entry, JSONL.as_bytes(), &["nope".into()]).is_err());
-        assert!(markdown(&entry, JSONL.as_bytes(), &[]).is_err());
+        assert!(markdown(&entry, JSONL.as_bytes(), &["nope".into()], true).is_err());
+        assert!(markdown(&entry, JSONL.as_bytes(), &[], true).is_err());
         assert!(doc.contains("- Claude session `516c17a0` in `/home/eric`") && doc.contains("\n### Claude\n"), "{doc}");
     }
 
@@ -214,14 +217,14 @@ mod tests {
         .concat();
         let ids = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
         let mut entry = entry();
-        entry.meta.agent = "codex".into();
+        entry.meta.agent = "helper".into();
         entry.meta.cwd = "/tmp/a`b".into();
-        assert!(markdown(&entry, jsonl.as_bytes(), &ids(&[""])).is_err(), "an empty id is no exchange");
-        assert!(markdown(&entry, jsonl.as_bytes(), &ids(&["i1"])).is_err(), "nor is an interrupt");
-        let doc = markdown(&entry, jsonl.as_bytes(), &ids(&["p1", "n1"])).unwrap();
-        assert!(doc.contains("- Codex session `516c17a0` in `` /tmp/a`b ``\n"), "{doc}");
+        assert!(markdown(&entry, jsonl.as_bytes(), &ids(&[""]), true).is_err(), "an empty id is no exchange");
+        assert!(markdown(&entry, jsonl.as_bytes(), &ids(&["i1"]), true).is_err(), "nor is an interrupt");
+        let doc = markdown(&entry, jsonl.as_bytes(), &ids(&["p1", "n1"]), true).unwrap();
+        assert!(doc.contains("- Helper session `516c17a0` in `` /tmp/a`b ``\n"), "{doc}");
         // The open code block ends before the reply.
-        assert!(doc.contains("## 1. Prompt\n\nRun it:\n```sh\nmake\n```\n\n### Codex\n\nDone.\n\n[Lines are missing"), "{doc}");
+        assert!(doc.contains("## 1. Prompt\n\nRun it:\n```sh\nmake\n```\n\n### Helper\n\nDone.\n\n[Lines are missing"), "{doc}");
         assert!(doc.contains("## 2. A background task's note\n\n<task-notification>"), "{doc}");
         assert!(!doc.contains("Claude"), "{doc}");
     }

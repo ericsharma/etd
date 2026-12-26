@@ -1,6 +1,6 @@
 //! The Logbook (et-ios docs/PLAN-logbook.md): each machine's etd sends the
-//! transcripts of the AI agents (Claude Code) that run in its manymux
-//! sessions to the archive machines of the network.
+//! transcripts of the AI agents (Claude Code, Codex and others) that run in
+//! its manymux sessions to the archive machines of the network.
 //!
 //! A transcript is append-only JSONL. The source sends it in order, in whole
 //! lines, with the offset in its own file where the bytes start. The archive
@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 /// What a source knows about one transcript, sent with each `LogAppend`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogMeta {
-    /// The agent that writes the transcript: `claude`.
+    /// The agent that writes the transcript: the id of its profile
+    /// (agents.rs), `claude`.
     pub agent: String,
     /// The manymux session it runs in, on the source machine.
     pub mm_session: String,
@@ -31,7 +32,7 @@ pub struct LogMeta {
 /// answer (etd logbook/ask.rs).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ask {
-    /// The `uuid` of that message in the transcript.
+    /// The id of that message in the transcript (Claude's `uuid`).
     pub id: String,
     /// At most 300 characters.
     pub text: String,
@@ -53,14 +54,15 @@ pub struct LogEntry {
     pub last: u64,
     /// Its manymux session is not recorded ("do not record").
     pub paused: bool,
-    /// The agent's own title for it (Claude's last `ai-title` line).
+    /// The agent's own title for it (Claude's last `ai-title` line, Gemini
+    /// CLI's summary).
     pub title: Option<String>,
 }
 
 /// What `LogSend` sends.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LogSelection {
-    /// Exchanges of one transcript, by the uuid of each prompt.
+    /// Exchanges of one transcript, by the id of each prompt.
     Turns { machine: String, session_id: String, turn_ids: Vec<String> },
     /// One project of a report (L3).
     ReportSection { report_id: String, project_id: String },

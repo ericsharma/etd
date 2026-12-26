@@ -2,41 +2,21 @@
 //! `<claude dir>/sessions/<pid>.json` with its session id, working directory
 //! and state; its transcript is `<claude dir>/projects/<dir>/<session id>.jsonl`.
 //! The session id in the pid file changes while the process runs (`/clear`),
-//! so it is read again each time (PLAN-logbook §5, L0).
+//! so it is read again each time (PLAN-logbook §5, L0). It is JSONL, one
+//! line per message (`events`).
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use et_proto::logbook::valid_session_id;
 use serde::Deserialize;
+use serde_json::Value;
 use tracing::debug;
 
+use super::jsonl::{self, str_at, text_of, text_part, Event, Kind, Outcome, Part, Reading, Said};
+use super::reader::alive;
+pub use super::reader::{Live, Reader};
 use crate::tmux::Env;
-
-/// A running agent and its transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Live {
-    pub agent: &'static str,
-    pub pid: u32,
-    pub session_id: String,
-    pub cwd: String,
-    /// As the agent says: `busy`, `idle`, …
-    pub status: String,
-    pub transcript: PathBuf,
-}
-
-/// An agent whose transcripts the Logbook records (D5: Claude Code first).
-pub trait Reader: Send {
-    /// The name in `Live::agent`.
-    fn agent(&self) -> &'static str;
-    /// The running agents of this user that have a transcript.
-    fn live(&mut self) -> Vec<Live>;
-    /// The transcript that an agent started with these arguments goes on
-    /// from (`claude --resume <id>`): its session id and file.
-    fn resumed(&mut self, _args: &[String]) -> Option<(String, PathBuf)> {
-        None
-    }
-}
 
 #[derive(Debug, Deserialize)]
 struct PidFile {
@@ -85,11 +65,6 @@ impl Claude {
         self.found.insert(session_id.into(), path.clone());
         Some(path)
     }
-}
-
-pub(crate) fn alive(pid: u32) -> bool {
-    // SAFETY: kill with signal 0 only checks that the process exists.
-    pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
 }
 
 fn read_pid_file(path: &Path) -> Option<PidFile> {
@@ -173,9 +148,96 @@ fn status(claude: Option<&str>) -> String {
     .into()
 }
 
+/// What a refused tool call has as its result.
+const REFUSED: &str = "The user doesn't want to proceed with this tool use";
+
+/// One line of a transcript (`Lines`).
+pub(super) fn events(_: &mut Reading, line: &[u8]) -> Vec<Event> {
+    let kind = match jsonl::type_of(line).as_deref() {
+        Some("user") => Kind::User,
+        Some("assistant") => Kind::Assistant,
+        Some("system") => Kind::Compacted,
+        _ => return Vec::new(),
+    };
+    let Ok(entry) = serde_json::from_slice::<Value>(line) else { return Vec::new() };
+    let parts = match kind {
+        // Of the system lines, only that one says something here.
+        Kind::Compacted if str_at(&entry, "/subtype") != Some("compact_boundary") => return Vec::new(),
+        Kind::Compacted => str_at(&entry, "/compactMetadata/trigger").and_then(text_part).into_iter().collect(),
+        _ => match entry.pointer("/message/content") {
+            Some(Value::String(text)) => text_part(text).into_iter().collect(),
+            Some(Value::Array(blocks)) => blocks.iter().filter_map(part).collect(),
+            _ => Vec::new(),
+        },
+    };
+    let flag = |name: &str| entry.get(name).and_then(Value::as_bool) == Some(true);
+    let mut event = Event::new(kind, str_at(&entry, "/uuid").unwrap_or_default(), str_at(&entry, "/timestamp"), parts);
+    (event.sidechain, event.meta, event.summary) = (flag("isSidechain"), flag("isMeta"), flag("isCompactSummary"));
+    if kind == Kind::User {
+        event.said = said(&event.text());
+    }
+    event.ended = kind == Kind::Assistant && str_at(&entry, "/message/stop_reason") == Some("end_turn");
+    vec![event]
+}
+
+/// A block of a message.
+fn part(block: &Value) -> Option<Part> {
+    let field = |name: &str| block.get(name).and_then(Value::as_str);
+    let id = |name: &str| field(name).unwrap_or_default().to_string();
+    match field("type")? {
+        "text" => text_part(field("text")?),
+        "tool_use" => {
+            let input = block.get("input").cloned().unwrap_or_default();
+            Some(Part::Call { id: id("id"), name: field("name").unwrap_or("tool").into(), input })
+        }
+        "tool_result" => {
+            let text = text_of(block.get("content").unwrap_or(&Value::Null));
+            let outcome = match block.get("is_error").and_then(Value::as_bool) {
+                // Not a file or a transcript that only has these words.
+                Some(true) if text.contains(REFUSED) => Outcome::Denied,
+                Some(true) => Outcome::Failed,
+                _ => Outcome::Done,
+            };
+            Some(Part::Result { id: id("tool_use_id"), outcome, text })
+        }
+        _ => None,
+    }
+}
+
+/// Who a user line's text is from: Claude Code's own words start like this.
+fn said(text: &str) -> Said {
+    let starts = |marks: &[&str]| marks.iter().any(|m| text.starts_with(m));
+    match () {
+        () if starts(&["<command-", "<local-command"]) => Said::Command,
+        () if starts(&["[Request interrupted"]) => Said::Interrupt,
+        () if starts(&["<task-notification>"]) => Said::Note,
+        () if starts(&["Caveat:"]) => Said::Caveat,
+        () => Said::Prompt,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_said_it() {
+        for (text, by) in [
+            ("fix the login", Said::Prompt),
+            ("Why <command-name> here?", Said::Prompt),
+            ("<command-name>/clear</command-name>", Said::Command),
+            ("<local-command-stdout>ok</local-command-stdout>", Said::Command),
+            ("[Request interrupted by user for tool use]", Said::Interrupt),
+            ("<task-notification>\n<status>completed</status>", Said::Note),
+            ("Caveat: The messages below", Said::Caveat),
+        ] {
+            let line = serde_json::json!({"type": "user", "message": {"content": text}}).to_string();
+            let event = events(&mut Reading::default(), line.as_bytes()).remove(0);
+            assert_eq!(event.said, by, "{text}");
+            assert_eq!(event.is_prompt(), by == Said::Prompt, "{text}");
+            assert_eq!(event.starts_turn(), !matches!(by, Said::Command | Said::Interrupt), "{text}");
+        }
+    }
 
     #[test]
     fn resumed_session_ids() {

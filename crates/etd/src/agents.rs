@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::group::{run_with_group_timeout, GRACE};
+use crate::logbook::reader::state_source;
 use crate::tmux::Env;
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,19 +48,20 @@ async fn on_machine(profile: &AgentProfile, env: &Env) -> AgentOnMachine {
     };
     agent.version = version(&path, &profile.version_args, env).await.or_else(|| Some(String::new()));
     agent.path = Some(path.display().to_string());
-    // The Logbook reads Claude only (PLAN-multi-agent M2 adds the others).
-    if profile.id == "claude" {
+    if let Some(state) = state_source(&profile.id) {
         agent.transcript = true;
-        agent.state = "own".into();
+        agent.state = state.into();
+    }
+    if profile.id == "claude" {
         agent.alerts = true;
     } else {
-        agent.setup_hint = Some(format!("{}: transcript, live state and alerts come in a later etd", profile.name));
+        agent.setup_hint = Some(format!("{}: alerts come in a later etd", profile.name));
     }
     agent
 }
 
 /// `program` in the login `PATH`.
-fn find(program: &str, env: &Env) -> Option<PathBuf> {
+pub(crate) fn find(program: &str, env: &Env) -> Option<PathBuf> {
     let path = env.get("PATH")?;
     std::env::split_paths(path).map(|dir| dir.join(program)).find(|p| executable(p))
 }
@@ -104,7 +106,7 @@ mod tests {
         );
         assert_eq!(claude.path, Some(bin.path().join("claude").display().to_string()));
         let codex = by_id("codex");
-        assert_eq!((codex.version.as_deref(), codex.transcript, codex.state.as_str()), (Some("0.166.0"), false, "none"));
+        assert_eq!((codex.version.as_deref(), codex.transcript, codex.state.as_str()), (Some("0.166.0"), true, "transcript"));
         assert!(codex.setup_hint.is_some());
         assert_eq!(by_id("grok").version.as_deref(), Some(""));
         assert_eq!(by_id("gemini").version, None);

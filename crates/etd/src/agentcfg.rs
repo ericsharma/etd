@@ -25,6 +25,7 @@ use tracing::{debug, info};
 use crate::config::{self, Paths};
 use crate::local::Connections;
 use crate::network;
+use crate::secrets;
 use crate::tmux::Env;
 
 /// Content larger than this is not sent (`too_big`).
@@ -36,10 +37,12 @@ const IMPORT_DEPTH: usize = 5;
 /// Folders looked into under `~/.claude/skills`.
 const SKILL_DEPTH: usize = 4;
 /// Other agents' global instruction files: (agent, path from home).
-const OTHER_AGENTS: [(&str, &str); 2] = [("codex", ".codex/AGENTS.md"), ("gemini", ".gemini/GEMINI.md")];
-/// Text that must never go into an instruction file.
-pub(crate) const SECRETS: [&str; 9] =
-    ["-----BEGIN", "PRIVATE KEY", "ghp_", "github_pat_", "sk-ant-", "AKIA", "xoxb-", "xoxp-", "AGE-SECRET-KEY-"];
+/// Codex reads the override in place of its `AGENTS.md`; Antigravity CLI
+/// reads Gemini CLI's.
+const OTHER_AGENTS: [(&str, &str); 4] =
+    [("codex", ".codex/AGENTS.md"), ("codex", ".codex/AGENTS.override.md"), ("gemini", ".gemini/GEMINI.md"), ("grok", ".grok/AGENTS.md")];
+/// The agents' folders in a home: the only hidden ones with instructions.
+const AGENT_FOLDERS: [&str; 4] = [".claude", ".codex", ".gemini", ".grok"];
 
 /// One allow-listed file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,8 +236,7 @@ fn instruction_shaped(home: &Path, path: &Path) -> bool {
     let settings = path.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("settings"));
     let folders: Vec<String> =
         rel.parent().into_iter().flat_map(|p| p.components()).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    let hidden =
-        folders.iter().enumerate().any(|(i, f)| f.starts_with('.') && !(i == 0 && [".claude", ".codex", ".gemini"].contains(&f.as_str())));
+    let hidden = folders.iter().enumerate().any(|(i, f)| f.starts_with('.') && !(i == 0 && AGENT_FOLDERS.contains(&f.as_str())));
     let hooks = folders.iter().any(|f| f.eq_ignore_ascii_case("hooks"));
     md && !settings && !hidden && !hooks
 }
@@ -439,7 +441,7 @@ fn write_file(home: &Path, backups: &Path, path: &str, base: &str, content: &str
     if content.len() > MAX_WRITE {
         bail!("{} bytes is too large for an instruction file (at most {MAX_WRITE})", content.len());
     }
-    if let Some(secret) = SECRETS.iter().find(|s| content.contains(*s)) {
+    if let Some(secret) = secrets::in_instructions(content) {
         bail!("the new content looks like it holds a secret ({secret}…): not written");
     }
     // One write at a time, by this process or another: the checks, the
@@ -886,7 +888,14 @@ mod tests {
         let b = h.join("backups");
         put(&h.join(".claude/projects/-srv-app/memory/key.txt"), "key");
         let prose = "@eric uses @types/node, @scope/pkg@1.2 and @TODO. Ask @eric's team.\n";
-        for path in ["~/.claude/projects/-srv-app/memory/a.md", "~/.codex/AGENTS.md", "~/.gemini/GEMINI.md", "~/.claude/nested.md"] {
+        for path in [
+            "~/.claude/projects/-srv-app/memory/a.md",
+            "~/.codex/AGENTS.md",
+            "~/.codex/AGENTS.override.md",
+            "~/.gemini/GEMINI.md",
+            "~/.grok/AGENTS.md",
+            "~/.claude/nested.md",
+        ] {
             let base = std::fs::read(h.join(&path[2..])).map(|old| sha256_hex(&old)).unwrap_or_default();
             for bad in ["@/etc/passwd", "@~/.ssh/new", "(@../../../settings.json)", "@.env", "@a\\ /../../../../.ssh/new"] {
                 let err = write_file(h, &b, path, &base, &format!("{prose}{bad}\n"), 1).expect_err(bad).to_string();

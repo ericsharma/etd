@@ -544,6 +544,28 @@ impl Reader for Agents {
     }
 }
 
+/// Grok Build and Gemini CLI keep a transcript of a prompt without a UI too:
+/// the one that writes etd's reports is no session of the owner's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_that_writes_the_reports_is_not_recorded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let logbook = tmp.path().join("logbook");
+    std::fs::create_dir_all(logbook.join("watcher")).unwrap();
+    let transcript = tmp.path().join("t.jsonl");
+    std::fs::write(&transcript, "{}\n").unwrap();
+    let here = Machine::start("here", &MemoryLookup::new()).await;
+    let net = Net { endpoint: here.endpoint.clone(), connections: Arc::default(), me: "here".into() };
+    let agents = Agents::default();
+    let mut capture = agents.capture(tmp.path()).leave_out(&logbook);
+    let pid = std::process::id();
+    for (folder, recorded) in [(logbook.join("watcher").canonicalize().unwrap(), 0), (tmp.path().into(), 1)] {
+        agents.run(pid, "s1", &transcript, None);
+        agents.0.lock().unwrap().0[0].cwd = folder.display().to_string();
+        let sent = capture.tick(&[("work".into(), pid)], &[], &net).await;
+        assert_eq!(sent.len(), recorded, "{}", folder.display());
+    }
+}
+
 /// Transcript, manymux session, bytes.
 type Sent = (String, String, Vec<u8>);
 

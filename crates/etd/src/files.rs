@@ -215,7 +215,7 @@ impl Part {
     /// those of an etd before 0.0.45 (`.<name>.etd-part`, beside the empty
     /// file `<name>`).
     fn sweep(dir: &Path) {
-        let runs = |pid: &str| pid.parse().is_ok_and(crate::logbook::claude::alive);
+        let runs = |pid: &str| pid.parse().is_ok_and(crate::logbook::reader::alive);
         for entry in std::fs::read_dir(dir.join(Self::DIR)).into_iter().flatten().flatten() {
             let name = entry.file_name();
             if !name.to_string_lossy().split_once('-').is_some_and(|(pid, _)| runs(pid)) {

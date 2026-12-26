@@ -45,8 +45,15 @@ usage:
   etd logbook archive on|off   make this machine keep the AI agents' transcripts of the network
   etd logbook report [--refresh]
                                show the last progress report of an archive; --refresh makes
-                               a new one with claude -p (1 to 3 min)
+                               a new one with a headless agent (1 to 3 min)
   etd logbook schedule [on|off] the nightly report of an archive (03:00 local; on by default)
+  etd logbook writer [auto|<agent>]
+                               who writes an archive's reports and findings: claude, codex,
+                               gemini or grok (auto: the first one installed)
+  etd logbook redact [on|off|archive]
+                               take known secrets out of the prompts of the reports and of
+                               what is sent to a session (on, the default); archive: also out
+                               of new lines in the archive
   etd logbook overview [--json]
                                one line set per transcript of an archive: headline, last
                                prompt, last reply (et-ios PLAN-logbook-v2 A1)
@@ -642,6 +649,10 @@ async fn main() -> anyhow::Result<()> {
         ["logbook", "report", "--refresh"] => logbook_report(&paths, true).await,
         ["logbook", "schedule"] => etd::logbook::watcher::schedule_cli(&paths, None),
         ["logbook", "schedule", on @ ("on" | "off")] => etd::logbook::watcher::schedule_cli(&paths, Some(*on == "on")),
+        ["logbook", "redact"] => etd::logbook::options::redact_cli(&paths, None),
+        ["logbook", "redact", to] => etd::logbook::options::redact_cli(&paths, Some(to)),
+        ["logbook", "writer"] => etd::logbook::options::writer_cli(&paths, &etd::tmux::login_env().await, None),
+        ["logbook", "writer", to] => etd::logbook::options::writer_cli(&paths, &etd::tmux::login_env().await, Some(to)),
         ["logbook", "overview"] => etd::logbook::overview::cli(&paths, false).await,
         ["logbook", "overview", "--json"] => etd::logbook::overview::cli(&paths, true).await,
         ["meta", "signals"] => etd::logbook::signals::cli(&paths).await,
