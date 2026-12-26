@@ -435,6 +435,7 @@ mod tests {
     use super::super::testing::{git, Hub};
     use super::{cleanup_script, merge_script, *};
     use crate::config;
+    use crate::group::testing::{ends, pid_in, STARTED};
 
     /// Board #267: Accept's merge takes a while. What the owner does to the
     /// task meanwhile holds, and a second tap merges nothing twice.
@@ -567,11 +568,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
         crate::testing::script(dir.path(), "git", &format!("sleep 60 & echo $! > {}; wait", pidfile.display()));
-        let limit = Duration::from_millis(300);
-        let e = remote_git_as(dir.path().join("git"), dir.path(), &["pull"], limit).await.unwrap_err();
+        let e = remote_git_as(dir.path().join("git"), dir.path(), &["pull"], STARTED).await.unwrap_err();
         assert!(e.contains("git pull took more than"), "{e}");
-        let pid = crate::group::testing::pid_in(&pidfile).await;
-        assert!(crate::group::testing::ends(pid).await, "sleep {pid} still runs");
+        let pid = pid_in(&pidfile).await;
+        assert!(ends(pid).await, "sleep {pid} still runs");
     }
 
     /// Accept's script on real repositories: done only when origin's main

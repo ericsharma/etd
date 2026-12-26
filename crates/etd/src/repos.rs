@@ -621,6 +621,7 @@ pub(crate) fn table(repos: &[RepoView]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::group::testing::{ends, pid_in, STARTED};
 
     /// A git that runs too long is stopped with all it started (ssh, a
     /// helper): one left behind holds `.git/*.lock` (Board #263).
@@ -631,10 +632,10 @@ mod tests {
         crate::testing::script(bin.path(), "git", &format!("sleep 60 & echo $! > {}; wait", pidfile.display()));
         let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap());
         let env = Env::from([("PATH".to_string(), path)]);
-        let e = git(&env, bin.path(), &["fetch"], Duration::from_millis(300)).await.unwrap_err();
+        let e = git(&env, bin.path(), &["fetch"], STARTED).await.unwrap_err();
         assert!(e.contains("took more than"), "{e}");
-        let pid = crate::group::testing::pid_in(&pidfile).await;
-        assert!(crate::group::testing::ends(pid).await, "sleep {pid} still runs");
+        let pid = pid_in(&pidfile).await;
+        assert!(ends(pid).await, "sleep {pid} still runs");
     }
 
     /// A home folder with `app`, a clone of an origin next to it, whose

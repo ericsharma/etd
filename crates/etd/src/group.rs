@@ -148,14 +148,19 @@ pub(crate) mod testing {
     use std::path::Path;
     use std::time::Duration;
 
+    /// A limit that ends a new test script after it began: macOS can take over
+    /// a second to start one.
+    pub const STARTED: Duration = Duration::from_secs(3);
+
     /// The process id a test script wrote to `path` (`echo $! > path`).
     pub async fn pid_in(path: &Path) -> i32 {
-        loop {
+        for _ in 0..2000 {
             if let Some(pid) = std::fs::read_to_string(path).ok().filter(|s| s.ends_with('\n')).and_then(|s| s.trim().parse().ok()) {
                 return pid;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        panic!("no process id in {}: its script did not get so far", path.display());
     }
 
     /// `pid` ends within 5 s. Killed, an orphan is a zombie until init or
