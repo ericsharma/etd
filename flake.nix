@@ -63,8 +63,11 @@
             "et-proto"
             "--lib"
           ];
-          # board::tests::update runs git on local repositories.
-          nativeCheckInputs = [ pkgs.git ];
+          # The tests run git on local repositories, and ps (answer, slots).
+          nativeCheckInputs = [
+            pkgs.git
+            pkgs.unixtools.ps
+          ];
           meta = {
             description = "Reach tmux on this machine from E.T. over iroh";
             license = with pkgs.lib.licenses; [
