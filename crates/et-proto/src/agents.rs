@@ -31,7 +31,9 @@ pub struct AgentProfile {
     /// What starts the agent's reply on screen (Speaker, when there is no
     /// transcript).
     pub reply_marker: Option<String>,
-    /// The command for one prompt with no UI (the Logbook watcher).
+    /// The command for one prompt with no UI and no tools: the prompt on
+    /// standard input, the answer as JSON on standard output (the Logbook's
+    /// reports; etd's logbook/model.rs).
     pub headless: Vec<String>,
 }
 
@@ -67,6 +69,39 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
+/// Codex has no option for "no tools"; each kind is a feature of its own.
+fn codex_headless() -> Vec<String> {
+    let mut command = strings(&[
+        "codex",
+        "exec",
+        "--json",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+    ]);
+    let tools = [
+        "shell_tool",
+        "unified_exec",
+        "apps",
+        "plugins",
+        "multi_agent",
+        "view_image",
+        "image_generation",
+        "browser_use",
+        "computer_use",
+        "goals",
+        "hooks",
+    ];
+    // `--disable` refuses a name that this version does not have.
+    let off = tools.iter().map(|tool| format!("features.{tool}=false")).chain(["web_search=\"disabled\"".into()]);
+    command.extend(off.flat_map(|setting| ["-c".into(), setting]));
+    command.push("-".into());
+    command
+}
+
 /// The built-in profiles (D1). Grok and Antigravity are checked (M0 part 2);
 /// Codex and Gemini keys, mentions and headless commands are not yet.
 pub fn builtin() -> Vec<AgentProfile> {
@@ -87,7 +122,20 @@ pub fn builtin() -> Vec<AgentProfile> {
             multiline: "bracketed-paste".into(),
             mention: Some("@".into()),
             reply_marker: Some("⏺".into()),
-            headless: strings(&["claude", "-p", "--output-format", "json"]),
+            // Nor any of the user's settings: their hooks and CLAUDE.md are
+            // for their sessions.
+            headless: strings(&[
+                "claude",
+                "-p",
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+            ]),
         },
         AgentProfile {
             id: "codex".into(),
@@ -101,7 +149,7 @@ pub fn builtin() -> Vec<AgentProfile> {
             multiline: "bracketed-paste".into(),
             mention: Some("@".into()),
             reply_marker: None,
-            headless: strings(&["codex", "exec"]),
+            headless: codex_headless(),
         },
         AgentProfile {
             id: "gemini".into(),
@@ -116,7 +164,18 @@ pub fn builtin() -> Vec<AgentProfile> {
             multiline: "bracketed-paste".into(),
             mention: Some("@".into()),
             reply_marker: None,
-            headless: strings(&["gemini", "--output-format", "json", "-p"]),
+            // Its tools go away by a setting (etd's logbook/model.rs).
+            headless: strings(&[
+                "gemini",
+                "--output-format",
+                "json",
+                "--approval-mode",
+                "default",
+                "--extensions",
+                "none",
+                "--allowed-mcp-server-names",
+                "none",
+            ]),
         },
         AgentProfile {
             id: "grok".into(),
@@ -130,8 +189,26 @@ pub fn builtin() -> Vec<AgentProfile> {
             multiline: "bracketed-paste".into(),
             mention: Some("@".into()),
             reply_marker: None,
-            // `-p` takes the prompt.
-            headless: strings(&["grok", "--output-format", "json", "-p"]),
+            // A list of tools must name one, so the one it names is taken
+            // away again, with the two for MCP servers. Without `--verbatim`
+            // it cuts a long prompt at 100 kB.
+            headless: strings(&[
+                "grok",
+                "--prompt-file",
+                "/dev/stdin",
+                "--verbatim",
+                "--output-format",
+                "json",
+                "--tools",
+                "read_file",
+                "--disallowed-tools",
+                "read_file,search_tool,use_tool",
+                "--no-subagents",
+                "--disable-web-search",
+                "--max-turns",
+                "1",
+                "--no-auto-update",
+            ]),
         },
         // The owner's addition to D1 (2026-10-29): Google's Antigravity CLI.
         AgentProfile {
@@ -147,7 +224,8 @@ pub fn builtin() -> Vec<AgentProfile> {
             multiline: "bracketed-paste".into(),
             mention: Some("@".into()),
             reply_marker: None,
-            // Slow (about 1 min a prompt): not for the watcher.
+            // Slow (about 1 min a prompt), and it always has its tools: not
+            // for the watcher. `-p` takes the prompt.
             headless: strings(&["agy", "--output-format", "json", "-p"]),
         },
     ]

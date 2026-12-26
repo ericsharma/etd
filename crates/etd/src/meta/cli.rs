@@ -68,7 +68,7 @@ pub async fn cli(paths: &Paths, refresh: bool) -> anyhow::Result<()> {
     let run = if refresh {
         let env: Env = crate::tmux::login_env().await;
         let snapshots = snapshots_from_daemon(paths).await?;
-        let model = Model::new(&env, &dir(&logbook).join("model"));
+        let model = Model::new(&env, &dir(&logbook).join("model"), &crate::logbook::settings(paths));
         let progress = |stage: &str, done: u32, total: u32| eprintln!("{stage} {done}/{total}");
         until_stopped(build(&logbook, &model, entries, snapshots, &progress)).await?
     } else {

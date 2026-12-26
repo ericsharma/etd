@@ -22,7 +22,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
 
-use super::claude::{Live, Reader};
+use super::reader::{Live, Reader};
 use super::store::Store;
 use crate::config;
 use crate::local::Connections;
@@ -790,13 +790,13 @@ async fn append(archive: &Archive, net: &Net, id: &str, meta: &LogMeta, offset: 
 /// What process `pid` was started with, each argument by itself. `ps` joins
 /// them with spaces: then a prompt about `--resume <id>` looks like the flag.
 #[cfg(not(target_os = "macos"))]
-fn args(pid: u32) -> Option<Vec<String>> {
+pub(super) fn args(pid: u32) -> Option<Vec<String>> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(bytes.strip_suffix(b"\0")?.split(|&b| b == 0).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect())
 }
 
 #[cfg(target_os = "macos")]
-fn args(pid: u32) -> Option<Vec<String>> {
+pub(super) fn args(pid: u32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, libc::c_int::try_from(pid).ok()?];
     // macOS's limit for arguments and environment together (`ARG_MAX`).
     let mut buf = vec![0u8; 1024 * 1024];

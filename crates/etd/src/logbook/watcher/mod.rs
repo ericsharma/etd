@@ -1,5 +1,5 @@
-//! The Logbook's watcher (PLAN-logbook §4.4): on demand, headless Claude
-//! Code reads the archive and writes the network's progress report.
+//! The Logbook's watcher (PLAN-logbook §4.4): on demand, a headless agent
+//! (Claude Code, or another: model.rs) reads the archive and writes the network's progress report.
 //!
 //! Two stages, so a refresh costs only what changed:
 //! 1. A digest per transcript that grew since its last digest: the last
@@ -10,7 +10,7 @@
 //!    grouping.rs) in, the sessions grouped by goal out (`reports/<id>.json`;
 //!    report.rs).
 //!
-//! `claude -p` runs with no tools (model.rs), in `logbook/watcher/`, outside
+//! It runs with no tools (model.rs), in `logbook/watcher/`, outside
 //! manymux, so the capture never records it. `ETD_WATCHER_COMMAND` replaces
 //! the `claude` program.
 mod digest;
@@ -30,11 +30,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::info;
 
-use super::model::{Model, Quote};
-use super::on_an_archive;
+use super::model::Model;
 use super::results::Results;
 use super::run::{self, going_on, join_or_start, Progress, Run};
 use super::store::{Entry, Store};
+use super::{on_an_archive, settings};
 use crate::config::{self, Paths};
 use crate::server::State;
 use crate::tmux::Env;
@@ -133,12 +133,12 @@ pub async fn build(logbook: &Path, model: &Model, entries: Vec<(Entry, PathBuf)>
     let sessions: Vec<(&Entry, &str)> =
         entries.iter().filter_map(|(e, _)| Some((e, digests.get(&e.key())?.text.as_str()))).filter(|(_, text)| !text.is_empty()).collect();
     if sessions.is_empty() {
-        bail!("no Claude session with exchanges in the last {} days", WINDOW / 86_400);
+        bail!("no session with exchanges in the last {} days", WINDOW / 86_400);
     }
     let keys: BTreeSet<String> = sessions.iter().map(|(e, _)| e.key()).collect();
     progress("Report", 0, 1);
     let choices: Choices = config::read_json(&choices_path(logbook))?.unwrap_or_default();
-    let prompt = report_prompt(&Quote::new()?, &sessions, &choices, latest(logbook)?.as_ref(), now);
+    let prompt = report_prompt(&model.quote()?, &sessions, &choices, latest(logbook)?.as_ref(), now);
     let answer = model.ask_json(&prompt, REPORT_TIMEOUT, "report").await?;
     let _writing = lock_choices(logbook).await?;
     // Read again: the owner can change a grouping while the model works.
@@ -159,7 +159,7 @@ impl Watcher {
         }
         let logbook = state.paths().logbook();
         let entries = super::transcripts(state, 0).await?;
-        let model = Model::new(state.env(), &dir(&logbook));
+        let model = Model::new(state.env(), &dir(&logbook), &settings(state.paths()));
         // Another Refresh may have started one meanwhile: then that one.
         Ok(join_or_start(&mut self.running.lock().unwrap(), ("Digests", 0), |runner| async move {
             info!("logbook: report started");
@@ -204,7 +204,7 @@ pub async fn cli(paths: &Paths, env: &Env, refresh: bool) -> anyhow::Result<Opti
     }
     let entries = Store::read_transcripts(&logbook)?;
     let progress = |stage: &str, done: u32, total: u32| eprintln!("{stage} {done}/{total}");
-    let model = Model::new(env, &dir(&logbook));
+    let model = Model::new(env, &dir(&logbook), &settings(paths));
     run::until_stopped(build(&logbook, &model, entries, &progress)).await.map(Some)
 }
 

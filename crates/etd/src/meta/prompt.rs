@@ -37,7 +37,7 @@ pub(super) fn contexts(entries: &[(Entry, PathBuf)], wanted: &BTreeSet<(String, 
             continue;
         }
         let Ok(bytes) = std::fs::read(file) else { continue };
-        let turns = send::turns(&bytes);
+        let turns = send::turns(&e.meta.agent, &bytes);
         for (i, turn) in turns.iter().enumerate() {
             if !wanted.contains(&(key.clone(), turn.id.clone())) {
                 continue;

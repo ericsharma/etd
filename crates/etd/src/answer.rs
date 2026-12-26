@@ -11,8 +11,7 @@ use et_proto::logbook::Ask;
 use et_proto::Response;
 use tracing::info;
 
-use crate::logbook::claude::{Claude, Reader};
-use crate::logbook::{ask, capture};
+use crate::logbook::{ask, capture, reader};
 use crate::mm;
 use crate::server::State;
 use crate::tmux::Env;
@@ -62,13 +61,12 @@ pub async fn waiting(env: &Env, session: &str) -> anyhow::Result<Option<Ask>> {
     if leaders.is_empty() {
         anyhow::bail!("no session named {session} here");
     }
-    let Some(mut claude) = Claude::from_env(env) else { return Ok(None) };
     let table = capture::parents(env).await?;
+    let live = reader::all(env).into_iter().flat_map(|mut reader| reader.live());
     let wrote = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let agent =
-        claude.live().into_iter().filter(|a| capture::owner(a.pid, &leaders, &table).is_some()).max_by_key(|a| wrote(&a.transcript));
+    let agent = live.filter(|a| capture::owner(a.pid, &leaders, &table).is_some()).max_by_key(|a| wrote(&a.transcript));
     Ok(match agent {
-        Some(agent) => ask::waiting(&agent.transcript)?,
+        Some(agent) => ask::waiting(agent.agent, &agent.transcript)?,
         None => None,
     })
 }

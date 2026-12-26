@@ -30,6 +30,12 @@
     "headless": [
       "claude",
       "-p",
+      "--tools",
+      "",
+      "--setting-sources",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
       "--output-format",
       "json"
     ]
@@ -64,7 +70,39 @@
     "reply_marker": null,
     "headless": [
       "codex",
-      "exec"
+      "exec",
+      "--json",
+      "--sandbox",
+      "read-only",
+      "--skip-git-repo-check",
+      "--ephemeral",
+      "--ignore-user-config",
+      "--ignore-rules",
+      "-c",
+      "features.shell_tool=false",
+      "-c",
+      "features.unified_exec=false",
+      "-c",
+      "features.apps=false",
+      "-c",
+      "features.plugins=false",
+      "-c",
+      "features.multi_agent=false",
+      "-c",
+      "features.view_image=false",
+      "-c",
+      "features.image_generation=false",
+      "-c",
+      "features.browser_use=false",
+      "-c",
+      "features.computer_use=false",
+      "-c",
+      "features.goals=false",
+      "-c",
+      "features.hooks=false",
+      "-c",
+      "web_search=\"disabled\"",
+      "-"
     ]
   },
   {
@@ -99,7 +137,12 @@
       "gemini",
       "--output-format",
       "json",
-      "-p"
+      "--approval-mode",
+      "default",
+      "--extensions",
+      "none",
+      "--allowed-mcp-server-names",
+      "none"
     ]
   },
   {
@@ -133,9 +176,20 @@
     "reply_marker": null,
     "headless": [
       "grok",
+      "--prompt-file",
+      "/dev/stdin",
+      "--verbatim",
       "--output-format",
       "json",
-      "-p"
+      "--tools",
+      "read_file",
+      "--disallowed-tools",
+      "read_file,search_tool,use_tool",
+      "--no-subagents",
+      "--disable-web-search",
+      "--max-turns",
+      "1",
+      "--no-auto-update"
     ]
   },
   {

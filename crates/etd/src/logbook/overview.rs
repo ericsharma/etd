@@ -10,15 +10,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use et_proto::logbook::Ask;
 use et_proto::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use super::ask;
-use super::jsonl::{self, Kind};
+use super::ask::Asking;
+use super::jsonl::{self, Kind, Reading};
 use super::on_an_archive;
 use super::store::{Entry, Store};
 use crate::config::{self, Paths};
@@ -41,15 +40,17 @@ struct Seen {
     prompts: u32,
     /// The question it waits with.
     #[serde(default)]
-    ask: Option<Ask>,
+    asking: Asking,
+    #[serde(default)]
+    reading: Reading,
     /// `READS` when these lines were read.
     #[serde(default)]
     reads: u32,
 }
 
 /// Goes up when `Seen` finds more in the same lines: live transcripts are
-/// then read again (1: `ask`; 2: Board #265).
-const READS: u32 = 2;
+/// then read again (1: `ask`; 2: Board #265; 3: `asking`).
+const READS: u32 = 3;
 
 /// One transcript in the `Overview` JSON (§4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,16 +109,17 @@ fn one_line(text: &str, max: usize) -> Option<String> {
 }
 
 impl Seen {
-    /// Takes in whole JSONL lines (Claude Code's format).
-    fn read(&mut self, jsonl: &[u8]) {
-        for event in jsonl::events(jsonl) {
-            ask::follow(&mut self.ask, &event);
+    /// Takes in whole lines of `agent`'s transcript.
+    fn read(&mut self, agent: &str, jsonl: &[u8]) {
+        let mut reading = std::mem::take(&mut self.reading);
+        for event in reading.events(agent, jsonl) {
+            self.asking.follow(&event);
             if event.aside() {
                 continue;
             }
             let text = event.text();
             match event.kind {
-                Kind::User if !text.is_empty() && jsonl::is_owner_prompt(&text) => {
+                Kind::User if event.is_prompt() => {
                     self.prompts += 1;
                     self.asked = one_line(&text, LINE);
                     if self.first_prompt.is_none() {
@@ -132,6 +134,7 @@ impl Seen {
                 _ => {}
             }
         }
+        self.reading = reading;
     }
 }
 
@@ -173,7 +176,7 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
             *seen = Seen { reads: READS, ..Default::default() };
         }
         let before = seen.offset;
-        seen.offset = jsonl::read_on(file, before, e.bytes, |lines| seen.read(lines))?;
+        seen.offset = jsonl::read_on(file, before, e.bytes, |lines| seen.read(&e.meta.agent, lines))?;
         changed |= seen.offset != before;
         let (headline, from) = match (goals.get(&key), &e.title, &seen.first_prompt) {
             (Some(goal), _, _) => (Some(goal.clone()), Some("digest")),
@@ -181,7 +184,7 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
             (None, None, Some(prompt)) => (Some(prompt.clone()), Some("prompt")),
             _ => (None, None),
         };
-        let ask = seen.ask.clone().filter(|_| live);
+        let ask = seen.asking.ask.clone().filter(|_| live);
         let friction = signals.get(&key).map(|s| super::signals::counts(s)).unwrap_or_default();
         sessions.push(Session {
             key,
@@ -288,17 +291,20 @@ mod tests {
     #[test]
     fn prompts_and_replies_not_commands_or_notes() {
         let mut seen = Seen::default();
-        seen.read(&jsonl(&[
-            user("<command-name>/clear</command-name>"),
-            user("fix the login\nmore detail"),
-            assistant("Looking.\nSecond line."),
-            tool_result(),
-            user("[Request interrupted by user]"),
-            user("<task-notification>\n<status>completed</status>"),
-            user("<pasted_content id=\"ab\">\nrun the tests\n</pasted_content id=\"ab\">"),
-            assistant("All 12 tests pass."),
-            serde_json::json!({"type":"user","isMeta":true,"message":{"content":"meta"}}).to_string(),
-        ]));
+        seen.read(
+            "claude",
+            &jsonl(&[
+                user("<command-name>/clear</command-name>"),
+                user("fix the login\nmore detail"),
+                assistant("Looking.\nSecond line."),
+                tool_result(),
+                user("[Request interrupted by user]"),
+                user("<task-notification>\n<status>completed</status>"),
+                user("<pasted_content id=\"ab\">\nrun the tests\n</pasted_content id=\"ab\">"),
+                assistant("All 12 tests pass."),
+                serde_json::json!({"type":"user","isMeta":true,"message":{"content":"meta"}}).to_string(),
+            ]),
+        );
         assert_eq!(seen.prompts, 2);
         assert_eq!(seen.first_prompt.as_deref(), Some("fix the login"));
         assert_eq!(seen.asked.as_deref(), Some("run the tests"));
@@ -313,11 +319,11 @@ mod tests {
         let lines = [user("fix it"), user("<command-name>/clear</command-name>"), tool_result(), asks.to_string()].join("\n");
         let read = |lines: &str| {
             let mut seen = Seen::default();
-            seen.read(lines.as_bytes());
+            seen.read("claude", lines.as_bytes());
             seen
         };
         let seen = read(&lines);
-        assert_eq!((seen.prompts, seen.ask.is_some()), (1, true));
+        assert_eq!((seen.prompts, seen.asking.ask.is_some()), (1, true));
         assert_eq!(read(&jsonl::testing::spaced(&lines)), seen);
     }
 
@@ -327,11 +333,11 @@ mod tests {
         asks["uuid"] = "a1".into();
         asks["message"]["stop_reason"] = "end_turn".into();
         let mut seen = Seen::default();
-        seen.read(&jsonl(&[user("fix it"), asks.to_string()]));
-        assert_eq!(seen.ask.as_ref().map(|a| a.text.as_str()), Some("Should I push?"));
+        seen.read("claude", &jsonl(&[user("fix it"), asks.to_string()]));
+        assert_eq!(seen.asking.ask.as_ref().map(|a| a.text.as_str()), Some("Should I push?"));
         // Paused, then recorded again: nobody knows what was said between.
-        seen.read(&jsonl(&[r#"{"type":"etd-gap","skipped":96}"#.to_string()]));
-        assert_eq!(seen.ask, None);
+        seen.read("claude", &jsonl(&[r#"{"type":"etd-gap","skipped":96}"#.to_string()]));
+        assert_eq!(seen.asking.ask, None);
         assert_eq!(seen.prompts, 1);
     }
 

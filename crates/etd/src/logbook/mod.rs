@@ -6,12 +6,21 @@
 //! (`logbook.json`). The other machines ask each machine with `LogInfo`, at
 //! start and every minute. With no archive in the network, nothing is read
 //! and nothing is sent.
+mod antigravity;
 pub mod ask;
 pub mod capture;
 pub mod claude;
+mod codex;
+#[cfg(test)]
+mod formats;
+mod gemini;
+mod grok;
 pub(crate) mod jsonl;
 pub(crate) mod model;
+pub mod options;
 pub mod overview;
+mod processes;
+pub mod reader;
 pub(crate) mod results;
 pub(crate) mod run;
 pub mod send;
@@ -35,46 +44,13 @@ use crate::config::{self, Paths};
 use crate::server::State;
 use crate::{mm, network};
 use capture::{Archive, Capture, Net, TranscriptStatus};
+pub use options::{save_settings, settings, Redact, Settings};
 use store::{Entry, Store};
 
 /// How often the capture looks for new lines.
 const TICK: Duration = Duration::from_secs(2);
 /// Ask the machines which are archives every this many ticks (1 minute).
 const DISCOVER_EVERY: u32 = 30;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Settings {
-    /// This machine keeps the transcripts of the network.
-    #[serde(default)]
-    pub archive: bool,
-    /// An archive makes a report every night (watcher/; on unless
-    /// `etd logbook schedule off`).
-    #[serde(default = "on")]
-    pub nightly: bool,
-}
-
-fn on() -> bool {
-    true
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self { archive: false, nightly: true }
-    }
-}
-
-pub fn settings(paths: &Paths) -> Settings {
-    config::read_json(&paths.logbook_settings())
-        .unwrap_or_else(|e| {
-            warn!("logbook: {e:#}");
-            None
-        })
-        .unwrap_or_default()
-}
-
-pub fn save_settings(paths: &Paths, settings: &Settings) -> anyhow::Result<()> {
-    config::write_json(&paths.logbook_settings(), settings)
-}
 
 /// An error unless this machine is an archive.
 pub fn on_an_archive(paths: &Paths) -> anyhow::Result<()> {
@@ -118,7 +94,10 @@ const NAMES_FRESH: Duration = Duration::from_secs(90);
 impl Local {
     pub async fn get(&self, paths: &Paths) -> anyhow::Result<Arc<Mutex<Store>>> {
         let dir = paths.logbook();
-        self.store.get_or_try_init(|| async move { Ok(Arc::new(Mutex::new(Store::open(&dir)?))) }).await.cloned()
+        self.store
+            .get_or_try_init(|| async move { Ok(Arc::new(Mutex::new(Store::open(&dir)?.with_settings(paths.clone())))) })
+            .await
+            .cloned()
     }
 
     fn set_names(&self, names: Vec<String>) {
@@ -234,12 +213,13 @@ pub struct Status {
 pub async fn run(state: Arc<State>) {
     // On an archive: the nightly report (watcher/nightly.rs).
     tokio::spawn(watcher::nightly(state.clone()));
-    let Some(claude) = claude::Claude::from_env(state.env()) else {
+    let readers = reader::all(state.env());
+    if readers.is_empty() {
         info!("logbook: no home directory; no capture");
         return;
-    };
-    let mut capture = Capture::new(vec![Box::new(claude)], state.env().clone())
-        .remember_in(state.paths().logbook_rekeyed(), state.paths().logbook_names());
+    }
+    let mut capture =
+        Capture::new(readers, state.env().clone()).remember_in(state.paths().logbook_rekeyed(), state.paths().logbook_names());
     let mut archives = Vec::new();
     // From the last run: a restart while the archive is slow keeps the Board.
     let mut names = config::read_json::<Status>(&state.paths().logbook_status()).ok().flatten().unwrap_or_default().archives;

@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 
 use super::types::Answer;
 use super::{Decision, Evidence, Finding, MetaRun, Proposal, Target};
-use crate::agentcfg::{self, Snapshot, SECRETS};
+use crate::agentcfg::{self, Snapshot};
 use crate::logbook::signals::Signal;
+use crate::secrets::in_instructions as has_secret;
 use crate::text::slug;
 
 pub(super) const FINDINGS: usize = 8;
@@ -22,10 +23,6 @@ fn patch(file: &str, find: &str, replace: &str) -> String {
         let _ = writeln!(out, "+{line}");
     }
     out
-}
-
-fn has_secret(text: &str) -> Option<&'static str> {
-    SECRETS.iter().copied().find(|s| text.contains(s))
 }
 
 /// `agent` when this machine's copy of `id` is in git or a link (changed

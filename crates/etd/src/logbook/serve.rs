@@ -12,6 +12,7 @@ use tracing::{debug, info};
 use super::capture::Net;
 use super::{on_an_archive, send, store};
 use crate::config;
+use crate::secrets;
 use crate::server::State;
 
 /// Bytes in one `LogChunk` (a longer line comes whole).
@@ -134,6 +135,9 @@ pub async fn follow(
 /// `LogSend`: the selection as a Markdown file, then where it goes.
 pub async fn markdown(state: &State, selection: &LogSelection) -> anyhow::Result<(String, String)> {
     on_an_archive(state.paths())?;
+    let redact = super::settings(state.paths()).redacts();
+    // Made of what a model wrote about the transcripts.
+    let clean = |(name, doc): (String, String)| (name, if redact { secrets::redact(&doc).into_owned() } else { doc });
     match selection {
         LogSelection::Turns { machine, session_id, turn_ids } => {
             let (path, entry) = {
@@ -146,14 +150,14 @@ pub async fn markdown(state: &State, selection: &LogSelection) -> anyhow::Result
                 (store.path(machine, session_id), entry)
             };
             let text = tokio::fs::read(&path).await?;
-            let doc = send::markdown(&entry, &text, turn_ids)?;
+            let doc = send::markdown(&entry, &text, turn_ids, redact)?;
             let short: String = session_id.chars().take(8).collect();
             Ok((format!("logbook-{machine}-{short}-{}.md", config::now_secs()), doc))
         }
         LogSelection::ReportSection { report_id, project_id } => {
             let entries: Vec<store::Entry> = state.logbook().get(state.paths()).await?.lock().await.entries().cloned().collect();
-            super::watcher::section(&state.paths().logbook(), &entries, report_id, project_id)
+            super::watcher::section(&state.paths().logbook(), &entries, report_id, project_id).map(clean)
         }
-        LogSelection::Finding { run_id, finding_id } => crate::meta::finding(state.paths(), run_id, finding_id),
+        LogSelection::Finding { run_id, finding_id } => crate::meta::finding(state.paths(), run_id, finding_id).map(clean),
     }
 }

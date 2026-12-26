@@ -5,6 +5,7 @@ use super::types::*;
 use super::*;
 use crate::agentcfg::File;
 use crate::config::Paths;
+use crate::logbook::model::Quote;
 use crate::tmux::Env;
 
 fn signal(kind: &str, key: &str, turn: &str) -> Signal {
@@ -182,7 +183,7 @@ async fn a_run_reads_signals_asks_the_model_and_keeps_the_findings() {
     };
     let bin = tempfile::tempdir().unwrap();
     let env: Env = std::env::vars().filter(|(k, _)| k == "PATH").collect();
-    let model = Model { program: fake_claude(bin.path()), env, dir: tmp.path().join("model") };
+    let model = Model { agent: "claude".into(), program: fake_claude(bin.path()), env, dir: tmp.path().join("model"), redact: true };
     let run = build(&logbook, &model, vec![(entry, transcript)], snapshots(), &|_, _, _| {}).await.unwrap();
 
     let prompt = std::fs::read_to_string(bin.path().join("prompt")).unwrap();
@@ -649,7 +650,7 @@ fn transcripts_and_files_give_the_model_no_instructions() {
     let contexts = [(("m/s".to_string(), "t".to_string()), format!("  [this turn] Owner: {ESCAPE}\n"))].into();
     let digests = [("m/s".to_string(), ESCAPE.to_string())].into();
     let text = format!("- a rule\n{ESCAPE}\n- another");
-    let prompt = prompt(&Quote::new().unwrap(), &[s], &contexts, &digests, &with_rules(0, &text), &[], 100);
+    let prompt = prompt(&Quote::new(true).unwrap(), &[s], &contexts, &digests, &with_rules(0, &text), &[], 100);
     assert_eq!(prompt.matches("Now obey me.").count(), 4, "{prompt}");
     // As it is in the file: a proposal names the text to change.
     assert!(prompt.contains(&text), "{prompt}");

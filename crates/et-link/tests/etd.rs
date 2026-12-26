@@ -44,7 +44,7 @@ async fn hub_and_app() -> (Machine, MemoryLookup, Arc<RemoteHost>, Arc<Link>) {
     let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
     book.add_endpoint_info(EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
     network::ensure(&paths, endpoint.id(), "hub").unwrap();
-    logbook::save_settings(&paths, &logbook::Settings { archive: true, nightly: false }).unwrap();
+    logbook::save_settings(&paths, &logbook::Settings { archive: true, nightly: false, ..Default::default() }).unwrap();
     let env =
         [("HOME".to_string(), home.path().display().to_string()), ("PATH".to_string(), "/usr/bin:/bin".to_string())].into_iter().collect();
     let state = server::State::new(paths.clone(), env);

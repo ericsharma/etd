@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
-use crate::logbook::jsonl::{self, Kind, Said, GAP};
+use crate::logbook::jsonl::{self, Kind, Part, Reading, Said, GAP};
 use crate::logbook::model::{Model, Quote};
 use crate::logbook::run::Progress;
 use crate::logbook::store::Entry;
@@ -36,58 +36,58 @@ pub(super) struct Digest {
 
 /// One line for a tool call: its most telling input.
 fn tool_line(name: &str, input: &Value) -> String {
-    let what = ["description", "command", "file_path", "path", "pattern", "url", "query", "prompt"]
-        .iter()
-        .find_map(|field| input.get(field).and_then(Value::as_str))
-        .unwrap_or_default();
+    let what = jsonl::telling(input, &["description", "command", "file_path", "path", "pattern", "url", "query", "prompt"]);
     format!("- tool {name}: {}\n", text::cut(what, 120))
 }
 
+/// The name of the agent `id` in a prompt: "Claude", "Codex", "Grok".
+pub(super) fn agent_name(id: &str) -> String {
+    let profile = et_proto::agents::builtin().into_iter().find(|p| p.id == id);
+    let name = profile.map_or_else(|| "Claude".into(), |p| p.name);
+    name.split(' ').next().unwrap_or_default().into()
+}
+
 /// The exchanges of a transcript as text for a digest: the owner's prompts,
-/// Claude's text, each tool call as one line, no tool output.
+/// the agent's text, each tool call as one line, no tool output.
 #[derive(Debug, Default)]
 pub(super) struct Rendered {
     pub text: String,
     /// Lines are missing here. Said before what comes next: alone it is
     /// nothing to make a digest of.
     pub gap: bool,
+    reading: Reading,
 }
 
 impl Rendered {
-    pub(super) fn read(&mut self, jsonl: &[u8]) {
-        for event in jsonl::events(jsonl).filter(|e| !e.aside()) {
+    pub(super) fn read(&mut self, agent: &str, jsonl: &[u8]) {
+        let name = agent_name(agent);
+        let mut reading = std::mem::take(&mut self.reading);
+        for event in reading.events(agent, jsonl).filter(|e| !e.aside()) {
             match event.kind {
                 Kind::Gap => self.gap = true,
                 Kind::User => {
                     let text = event.text();
-                    match jsonl::said(&text) {
+                    match event.said {
                         _ if text.is_empty() => {}
                         Said::Prompt => self.add(&format!("\n## Owner\n{text}\n\n")),
                         Said::Note => self.add(&format!("\n## A background task's note\n{text}\n\n")),
-                        Said::Interrupt => self.add("(The owner stopped Claude here.)\n"),
+                        Said::Interrupt => self.add(&format!("(The owner stopped {name} here.)\n")),
                         Said::Command | Said::Caveat => {}
                     }
                 }
                 Kind::Assistant => {
-                    for block in event.blocks() {
-                        let field = |name: &str| block.get(name).and_then(Value::as_str);
-                        match field("type") {
-                            Some("text") => {
-                                let text = field("text").unwrap_or_default().trim();
-                                if !text.is_empty() {
-                                    self.add(&format!("Claude: {text}\n"));
-                                }
-                            }
-                            Some("tool_use") => {
-                                self.add(&tool_line(field("name").unwrap_or("?"), block.get("input").unwrap_or(&Value::Null)));
-                            }
-                            _ => {}
+                    for part in &event.parts {
+                        match part {
+                            Part::Text(text) => self.add(&format!("{name}: {text}\n")),
+                            Part::Call { name, input, .. } => self.add(&tool_line(name, input)),
+                            Part::Result { .. } => {}
                         }
                     }
                 }
-                Kind::System => {}
+                Kind::Compacted | Kind::End => {}
             }
         }
+        self.reading = reading;
     }
 
     fn add(&mut self, text: &str) {
@@ -112,18 +112,18 @@ pub(super) fn facts(e: &Entry) -> String {
         let _ = write!(out, ", branch {branch}");
     }
     if let Some(title) = &e.title {
-        let _ = write!(out, ", Claude's title \"{title}\"");
+        let _ = write!(out, ", {}'s title \"{title}\"", agent_name(&m.agent));
     }
     out
 }
 
 pub(super) fn digest_prompt(quote: &Quote, e: &Entry, previous: Option<&str>, exchanges: &str) -> String {
     format!(
-        "You keep a short summary of one Claude Code session, for a progress report on all the owner's sessions.\n\
+        "You keep a short summary of one session of an AI coding agent ({agent}), for a progress report on all the owner's sessions.\n\
          {}\n\n\
          The session:\n{}\n\n\
          Previous summary:\n{}\n\n\
-         New part of the transcript (the owner's prompts, Claude's replies, tool calls as one line each):\n{}\n\n\
+         New part of the transcript (the owner's prompts, {agent}'s replies, tool calls as one line each):\n{}\n\n\
          Write the new summary: at most 150 words, these 4 lines and nothing else.\n\
          Goal: what the owner wants from this session.\n\
          Done: what is finished.\n\
@@ -132,28 +132,29 @@ pub(super) fn digest_prompt(quote: &Quote, e: &Entry, previous: Option<&str>, ex
         quote.rule(),
         quote.block("session", &facts(e)),
         previous.map_or("(none: this is the start of the session)".into(), |text| quote.block("summary", text)),
-        quote.block("transcript", &text::ends(exchanges, HEAD, TAIL)),
+        quote.block("transcript", &text::ends(&quote.clean(exchanges), HEAD, TAIL)),
+        agent = agent_name(&e.meta.agent),
     )
 }
 
-/// The exchanges in `path` from `from` to `to` (whole lines), and how far
-/// that is.
-pub(super) fn exchanges(path: &Path, from: u64, to: u64) -> std::io::Result<(u64, String)> {
+/// The exchanges in `agent`'s transcript `path` from `from` to `to` (whole
+/// lines), and how far that is.
+pub(super) fn exchanges(agent: &str, path: &Path, from: u64, to: u64) -> std::io::Result<(u64, String)> {
     let mut out = Rendered::default();
-    let to = jsonl::read_on(path, from, to, |lines| out.read(lines))?;
+    let to = jsonl::read_on(path, from, to, |lines| out.read(agent, lines))?;
     Ok((to, out.text))
 }
 
 /// What a new digest starts from: the last one that still holds, how far the
 /// transcript goes now, and the exchanges between.
-async fn new_exchanges(file: PathBuf, bytes: u64, old: Option<Digest>) -> anyhow::Result<(Option<Digest>, u64, String)> {
+async fn new_exchanges(agent: String, file: PathBuf, bytes: u64, old: Option<Digest>) -> anyhow::Result<(Option<Digest>, u64, String)> {
     let shown = file.display().to_string();
     tokio::task::spawn_blocking(move || {
         let to = std::fs::metadata(&file)?.len().min(bytes);
         // Shorter than what the digest is about: the archive's copy was made
         // again, so from its start.
         let old = old.filter(|d| d.offset <= to);
-        let (to, text) = exchanges(&file, old.as_ref().map_or(0, |d| d.offset), to)?;
+        let (to, text) = exchanges(&agent, &file, old.as_ref().map_or(0, |d| d.offset), to)?;
         std::io::Result::Ok((old, to, text))
     })
     .await?
@@ -190,7 +191,7 @@ pub(super) async fn digests(
         let (model, limit) = (model.clone(), limit.clone());
         runs.spawn(async move {
             let _turn = limit.acquire_owned().await;
-            let (asked, made) = match new_exchanges(file, e.bytes, old).await {
+            let (asked, made) = match new_exchanges(e.meta.agent.clone(), file, e.bytes, old).await {
                 Err(e) => (false, Err(e)),
                 // Nothing to say (tool output, titles): only the offset moves.
                 Ok((old, to, text)) if text.trim().is_empty() => {
@@ -199,7 +200,7 @@ pub(super) async fn digests(
                 }
                 Ok((old, to, text)) => {
                     let previous = old.as_ref().map(|d| d.text.as_str());
-                    let answer = match Quote::new() {
+                    let answer = match model.quote() {
                         Ok(quote) => model.ask(&digest_prompt(&quote, &e, previous, &text), DIGEST_TIMEOUT).await,
                         Err(e) => Err(e),
                     };

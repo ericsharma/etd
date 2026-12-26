@@ -33,7 +33,7 @@ use tracing::info;
 
 use crate::agentcfg::{self, Snapshot};
 use crate::config;
-use crate::logbook::model::{Model, Quote};
+use crate::logbook::model::Model;
 use crate::logbook::results::Results;
 use crate::logbook::run::{self, going_on, join_or_start, Progress, Run};
 use crate::logbook::signals::{self, Signal};
@@ -114,7 +114,7 @@ pub async fn build(
     let contexts = tokio::task::spawn_blocking(move || contexts(&entries, &wanted)).await?;
     progress("Signals", 1, 1);
     let decided = decisions(logbook)?;
-    let prompt = prompt(&Quote::new()?, &all, &contexts, &digests(logbook), &snapshots, &decided, now);
+    let prompt = prompt(&model.quote()?, &all, &contexts, &digests(logbook), &snapshots, &decided, now);
     progress("Findings", 0, 1);
     info!("meta: asking the model ({} signals, {} characters)", all.len(), prompt.len());
     let answer = model.ask_json(&prompt, RUN_TIMEOUT, "findings").await?;
@@ -142,7 +142,7 @@ async fn start(state: &State) -> anyhow::Result<watch::Receiver<Run>> {
     }
     let entries = logbook::transcripts(state, 0).await?;
     let (endpoint, paths, connections) = (state.endpoint().clone(), state.paths().clone(), state.connections().clone());
-    let model = Model::new(state.env(), &dir(&logbook).join("model"));
+    let model = Model::new(state.env(), &dir(&logbook).join("model"), &logbook::settings(state.paths()));
     let mut all = running().lock().unwrap();
     // Another Refresh may have started one meanwhile: then that one.
     Ok(join_or_start(all.entry(logbook.clone()).or_default(), ("Machines", 1), |runner| async move {
