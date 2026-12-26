@@ -346,7 +346,12 @@ pub fn unshare(paths: &Paths, downloads: &Path, path: &str) -> anyhow::Result<()
     } else {
         std::fs::remove_file(&full)?;
     }
-    keep_logged(paths, |l| l.path != path && Path::new(&l.path) != full).map(drop)
+    // Its lines by the folder after symlinks: a line may name it as
+    // /var/folders/… and the command as /private/var/folders/… (macOS).
+    let same = |logged: &Path| {
+        logged.file_name() == Some(name) && logged.parent().and_then(|dir| dir.canonicalize().ok()).is_some_and(|dir| dir == base)
+    };
+    keep_logged(paths, |l| l.path != path && !same(Path::new(&l.path))).map(drop)
 }
 
 /// Removes the log lines that `keep` is not true for: how many.
