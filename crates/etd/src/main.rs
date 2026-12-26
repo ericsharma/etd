@@ -66,10 +66,11 @@ usage:
                                command, gives the lock back; `etd lock help` for more
   etd repos [sync|fix]         keeps each repository level on all your machines: how far each
                                checkout is from origin; `etd repos help` for more
-  etd move [<machine>/]<session> <machine>
+  etd move [--dry-run] [--repo <folder>] [<machine>/]<session> <machine>
                                a Claude Code session goes on on another machine after its current
                                turn, in a new worktree there, with its commits, uncommitted
-                               changes and new files; the files on the old machine stay
+                               changes and new files; the files on the old machine stay.
+                               --dry-run: only says what it would do; `etd move help` for more
   etd hook install|uninstall   Claude Code hooks that show the Board to each agent and report its
                                state (in ~/.claude/settings.json; other hooks stay)
   etd status [--json]         show the daemon's id, addresses, and connected members

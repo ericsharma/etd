@@ -26,8 +26,10 @@ const COPY: &str = "2e178e16-da5b-45d8-b068-0e8a5df28d68";
 
 /// `$HOME/org`: the account. `$HOME/broken`: claude ends at once.
 /// `$HOME/slow`: a copy is written, and claude ends when that file is gone.
+/// `$HOME/nologin`: nobody is logged in.
 const CLAUDE: &str = r#"
 org=$(cat "$HOME/org")
+if [ "$1" = auth ] && [ -e "$HOME/nologin" ]; then echo '{"loggedIn": false}'; exit 0; fi
 if [ "$1" = auth ]; then echo "{\"loggedIn\": true, \"orgId\": \"$org\"}"; exit 0; fi
 [ -e "$HOME/broken" ] && exit 1
 id=; fork=; prompt=; print=; status=idle
@@ -523,4 +525,78 @@ async fn what_arrived_is_not_counted_again() {
     assert!(!out.status.success() && said(&out).contains("not enough disk"), "before it is sent: {}", said(&out));
     let out = beta.run("etd", &["move-in", "take", "c1", folder.to_str().unwrap()]).await;
     assert!(out.status.success(), "{}", said(&out));
+}
+
+/// Board #290: a dry run says all that would stop the move, and stops nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_says_what_stops_a_move_and_stops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), false).await else { return };
+    // A submodule with a new file of its own; beta has no repository and no login.
+    let (repo, lib) = (alpha.home.join("proj"), dir.path().join("lib"));
+    git(dir.path(), &["init", "-q", lib.to_str().unwrap()]);
+    git(&lib, &["commit", "-q", "--allow-empty", "-m", "lib"]);
+    git(&repo, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib.to_str().unwrap(), "lib"]);
+    std::fs::write(repo.join("lib/new"), "").unwrap();
+    std::fs::write(beta.home.join("nologin"), "").unwrap();
+    let claudes = alpha.claudes();
+
+    let out = beta.run("etd", &["move", "--dry-run", "alpha/fix", "beta"]).await;
+    let text = said(&out);
+    assert!(!out.status.success(), "{text}");
+    for problem in
+        ["the submodule lib in ", "no repository ~/proj there", "not logged in", "a move would stop before fix does (3 problems)"]
+    {
+        assert!(text.contains(problem), "{problem}: {text}");
+    }
+    let out = alpha.run("etd", &["move", "--start", "--dry-run", "fix", "beta"]).await;
+    assert!(out.status.success(), "{}", said(&out));
+    let plan: etd::moves::Plan = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!plan.ready && plan.lines.iter().any(|l| l == "problem: Claude Code there is not logged in (`claude auth login`)"), "{plan:?}");
+
+    assert_eq!(alpha.claudes(), claudes, "claude still runs");
+    assert_eq!(alpha.sessions().await, ["fix"]);
+    assert!(!alpha.paths.state.join("moves/fix.json").exists(), "no move started");
+    assert_eq!(left_of_the_transfer(&beta), Vec::<String>::new());
+}
+
+/// Board #290: the session goes to the checkout of its origin, deeper in the
+/// home folder, and not to the folder of the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_to_the_checkout_of_its_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((alpha, beta)) = machines(dir.path(), false).await else { return };
+    let (origin, address) = (dir.path().join("origin.git"), "https://example.invalid/o/proj.git");
+    let by_address = |repo: &Path| {
+        git(repo, &["remote", "set-url", "origin", address]);
+        git(repo, &["config", &format!("url.{}.insteadOf", origin.display()), address]);
+    };
+    by_address(&alpha.home.join("proj"));
+    let (other, nested) = (beta.home.join("proj"), beta.home.join("work/proj"));
+    git(dir.path(), &["init", "-q", other.to_str().unwrap()]);
+    git(&other, &["remote", "add", "origin", "https://example.invalid/x/other.git"]);
+    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), nested.to_str().unwrap()]);
+    by_address(&nested);
+
+    let tree = beta.home.join("work/proj-fix");
+    let out = beta.run("etd", &["move", "--dry-run", "alpha/fix", "beta"]).await;
+    let text = said(&out);
+    assert!(out.status.success(), "{text}");
+    let lines = [
+        format!("beta has the repository in {}", nested.display()),
+        format!("beta: a new worktree {} on a new branch feature", tree.display()),
+        "beta has another Claude account".into(),
+        "would move fix to beta".into(),
+    ];
+    for line in lines {
+        assert!(text.contains(&line), "{line}: {text}");
+    }
+    assert!(!tree.exists() && alpha.sessions().await == ["fix"], "a dry run");
+
+    let out = beta.run("etd", &["move", "alpha/fix", "beta"]).await;
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), git(&alpha.home.join("proj"), &["rev-parse", "HEAD"]));
+    assert_eq!(git(&other, &["worktree", "list"]).lines().count(), 1, "~/proj is not touched");
+    assert_eq!(beta.sessions().await, ["fix"]);
 }

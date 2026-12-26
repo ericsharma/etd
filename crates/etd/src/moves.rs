@@ -9,7 +9,11 @@
 //! there through its etd (`Exec`):
 //!
 //! 1. `check`: the repository, a Claude login, disk, the session's name.
-//!    Until this passes the source is not touched.
+//!    Until this passes the source is not touched. The repository there is
+//!    a checkout of the same origin (`~/<project>` first, then deeper, as
+//!    `~/work/<project>`), or the folder that `--repo` names. `etd move
+//!    --dry-run` runs the checks of both machines (`plan` there, which goes on
+//!    after a problem) and stops here.
 //! 2. The source waits for the end of the turn, ends the session, and sends a
 //!    folder: a bundle of the commits origin does not have, two patches
 //!    (staged, unstaged), the new files, the transcript.
@@ -40,6 +44,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context};
 use et_proto::board::{session_ok, Caller, Change, Op, Reply, Status, Who};
 use et_proto::private;
+use et_proto::repos::origin_id;
 use et_proto::{Request, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -56,10 +61,15 @@ use crate::{board, files, local, logbook, mm, repos};
 
 pub const USAGE: &str = "\
 usage:
-  etd move [<machine>/]<session> <machine>
+  etd move [--repo <folder>] [<machine>/]<session> <machine>
                                a Claude Code session goes on on another machine, in a new
-                               worktree there, after its current turn; the files here stay
-  etd move --start [<machine>/]<session> <machine>
+                               worktree there, after its current turn; the files here stay.
+                               There it goes to a checkout of the same origin (~/<name> first,
+                               also deeper, as ~/work/<name>), or to the --repo folder
+  etd move --dry-run [--repo <folder>] [<machine>/]<session> <machine>
+                               checks both machines and says what a move would do; stops
+                               nothing and sends nothing
+  etd move --start [--dry-run] [--repo <folder>] [<machine>/]<session> <machine>
                                the same, and does not wait for the end (JSON)
   etd move --status [<machine>/]<session>
                                how far the last move of that session is (JSON)";
@@ -90,6 +100,8 @@ const GRACE: Duration = Duration::from_secs(2);
 const WORDS: usize = 100_000;
 /// Free space the target keeps.
 const FREE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+/// How deep in the home folder the target looks for a checkout (`~/src/o/app`).
+const NESTED: usize = 3;
 
 /// How far a move is: `<state>/moves/<session>.json` on the source.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -112,6 +124,14 @@ struct Work {
     from: String,
     session: String,
     project: String,
+    /// `origin_id` of the repository's origin: the target looks for a
+    /// checkout of it. None: it has none.
+    #[serde(default)]
+    origin: Option<String>,
+    /// The repository on the target that the move names (`--repo`): absolute,
+    /// or in its home folder.
+    #[serde(default)]
+    repo: Option<PathBuf>,
     claude_session: String,
     /// The Claude organization the transcript belongs to.
     org: Option<String>,
@@ -170,6 +190,35 @@ struct Taken {
 #[derive(Debug, Serialize, Deserialize)]
 struct Checked {
     fork: bool,
+    /// The repository there. None: an etd before `--repo`, which took `~/<project>`.
+    #[serde(default)]
+    repo: Option<PathBuf>,
+}
+
+/// All that step 1 finds on the target, for `etd move --dry-run`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Inspection {
+    repo: Option<PathBuf>,
+    /// Another account there; None: no login there.
+    fork: Option<bool>,
+    /// Bytes free on its disk, and what the move needs there.
+    free: u64,
+    need: u64,
+    /// What `take` would make.
+    notes: Vec<String>,
+    /// Each reason why the session may not come.
+    problems: Vec<String>,
+}
+
+/// What `etd move --dry-run` found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub session: String,
+    pub to: String,
+    /// Nothing stops the move.
+    pub ready: bool,
+    /// What the move would do, each problem, and last what that means.
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -581,11 +630,28 @@ fn answer_of<T: DeserializeOwned>(host: &str, output: &str, exit_code: Option<i3
     bail!("{host}: {}", output.trim().trim_start_matches("Error: "))
 }
 
-/// Step 1 on `to`: may `work` come there?
-async fn check_on(paths: &Paths, to: &str, work: &Work) -> anyhow::Result<Checked> {
+/// `work` as one word of a step on `to`.
+fn work_word(to: &str, work: &Work) -> anyhow::Result<String> {
     let work = serde_json::to_string(work)?;
     ensure!(work.len() < WORDS, "too much to ask {to} about ({} bytes): push the branch first", work.len());
-    etd_on(paths, to, &["move-in", "check", &work]).await
+    Ok(work)
+}
+
+/// Step 1 on `to`: may `work` come there?
+async fn check_on(paths: &Paths, to: &str, work: &Work) -> anyhow::Result<Checked> {
+    etd_on(paths, to, &["move-in", "check", &work_word(to, work)?]).await
+}
+
+/// `move-in plan` on `to`. An etd there without it: its `check`.
+async fn plan_on(paths: &Paths, to: &str, work: &Work) -> anyhow::Result<Inspection> {
+    match etd_on(paths, to, &["move-in", "plan", &work_word(to, work)?]).await {
+        Err(e) if format!("{e:#}").contains("usage:") => {}
+        answer => return answer,
+    }
+    let checked = check_on(paths, to, work).await?;
+    ensure!(work.repo.is_none() || checked.repo.is_some(), "etd on {to} is too old for --repo; update it");
+    let older = "its etd is older and says no more; update it for the rest".to_string();
+    Ok(Inspection { fork: Some(checked.fork), notes: vec![older], ..Default::default() })
 }
 
 /// Sends the folder `dir` to `to`; returns its path there.
@@ -612,23 +678,53 @@ struct Source {
     flags: Vec<String>,
 }
 
-async fn look(env: &Env, from: &str, session: &str, id: &str) -> anyhow::Result<Source> {
+/// `stops`: why it may not move. An error for the first.
+fn none(stops: Vec<String>) -> anyhow::Result<()> {
+    match stops.is_empty() {
+        true => Ok(()),
+        false => bail!("{}", stops.join("; ")),
+    }
+}
+
+/// `repo`: the repository on the target (`--repo`).
+async fn look(env: &Env, from: &str, session: &str, id: &str, repo: Option<&Path>) -> anyhow::Result<Source> {
+    let (source, stops) = look_all(env, from, session, id, repo).await?;
+    none(stops)?;
+    Ok(source)
+}
+
+/// [`look`], and why it may not move.
+async fn look_all(env: &Env, from: &str, session: &str, id: &str, repo: Option<&Path>) -> anyhow::Result<(Source, Vec<String>)> {
     let live = claude_in(env, session)
         .await?
         .with_context(|| format!("no Claude Code with a conversation runs in {session} (only Claude Code sessions move)"))?;
-    let work = gather(env, from, session, id, &live).await?;
+    let (work, stops) = gather_all(env, from, session, id, &live).await?;
     let out = run(command(env, "ps").args(["-o", "args=", "-p", &live.pid.to_string()]), "ps", COMMAND).await?;
     let flags = flags_of(String::from_utf8_lossy(&out.stdout).trim());
-    Ok(Source { work: Work { flags: flags_elsewhere(&flags), ..work }, live, flags })
+    let work = Work { flags: flags_elsewhere(&flags), repo: repo.map(Path::to_path_buf), ..work };
+    Ok((Source { work, live, flags }, stops))
 }
 
 async fn gather(env: &Env, from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<Work> {
+    let (work, stops) = gather_all(env, from, session, id, live).await?;
+    none(stops)?;
+    Ok(work)
+}
+
+/// [`gather`], and why it may not move.
+async fn gather_all(env: &Env, from: &str, session: &str, id: &str, live: &Live) -> anyhow::Result<(Work, Vec<String>)> {
     let cwd = Path::new(&live.cwd);
     let root =
         git_path(env, cwd, &["rev-parse", "--show-toplevel"]).await.with_context(|| format!("{} is not in a git repository", live.cwd))?;
-    half_way(env, &root).await?;
+    let mut stops = Vec::new();
+    if let Err(e) = half_way(env, &root).await {
+        stops.push(format!("{e:#}"));
+    }
     if let Some(path) = dirty_submodule(env, &root).await? {
-        bail!("the submodule {path} in {} has changes of its own, which do not move; commit them in both first", root.display());
+        stops.push(format!(
+            "the submodule {path} in {} has changes of its own, which do not move; commit them in both first",
+            root.display()
+        ));
     }
     let project = board::project_of(&root);
     let tip = git_text(env, &root, ["rev-parse", "--verify", "HEAD"]).await.context("the repository has no commit yet")?;
@@ -653,11 +749,11 @@ async fn gather(env: &Env, from: &str, session: &str, id: &str, live: &Live) -> 
     }
     let bundle = !sent.is_empty();
     if let Some(commit) = cut_commit(env, &root, &sent).await? {
-        bail!(
+        stops.push(format!(
             "{} is a shallow clone without the commits before {}, which origin does not have; `git fetch --unshallow` first",
             root.display(),
             commit.get(..9).unwrap_or(&commit)
-        );
+        ));
     }
     let transcript = std::fs::read(&live.transcript).with_context(|| live.transcript.display().to_string())?;
     let transcript = String::from_utf8_lossy(&transcript);
@@ -672,11 +768,13 @@ async fn gather(env: &Env, from: &str, session: &str, id: &str, live: &Live) -> 
         // An older git has no `--disk-usage`.
         size += git_text(env, &root, words).await.ok().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
     }
-    Ok(Work {
+    let work = Work {
         id: id.to_string(),
         from: from.to_string(),
         session: session.to_string(),
         project,
+        origin: origin_of(env, &root).await,
+        repo: None,
         claude_session: live.session_id.clone(),
         org,
         inside: cwd.canonicalize()?.strip_prefix(&root).unwrap_or(Path::new("")).to_path_buf(),
@@ -688,7 +786,13 @@ async fn gather(env: &Env, from: &str, session: &str, id: &str, live: &Live) -> 
         bundle,
         flags: Vec::new(),
         size,
-    })
+    };
+    Ok((work, stops))
+}
+
+/// `origin_id` of the origin of the checkout `dir`. None: it has none.
+async fn origin_of(env: &Env, dir: &Path) -> Option<String> {
+    origin_id(&git_text(env, dir, ["config", "--get", "remote.origin.url"]).await.ok()?)
 }
 
 /// Bytes of the long tool results and subagents next to a transcript.
@@ -804,6 +908,8 @@ struct Worker<'a> {
     taken: Option<Taken>,
     /// The target was asked to start claude.
     asked: bool,
+    /// The repository there that the move names (`--repo`).
+    repo: Option<PathBuf>,
 }
 
 impl Worker<'_> {
@@ -823,10 +929,15 @@ impl Worker<'_> {
         let from = board::own_name(self.paths, me)?;
         let (session, to) = (self.progress.session.clone(), self.progress.to.clone());
         ensure!(from != to, "{session} is on {to} already");
-        let source = look(&self.env, &from, &session, id).await?;
-        let tasks = self.board_tasks(&session).await?;
+        let source = look(&self.env, &from, &session, id, self.repo.as_deref()).await?;
+        let mut notes = Vec::new();
+        let tasks = board_tasks(self.paths, &session, &mut notes).await;
+        notes.into_iter().for_each(|note| self.say(note));
+        let tasks = tasks?;
         let checked = check_on(self.paths, &to, &source.work).await?;
-        self.say(format!("{to} can take it: it has {}, a Claude login and enough disk", source.work.project));
+        ensure!(source.work.repo.is_none() || checked.repo.is_some(), "etd on {to} is too old for --repo; update it");
+        let repo = checked.repo.map_or_else(|| format!("~/{}", source.work.project), |r| r.display().to_string());
+        self.say(format!("{to} can take it: it has {repo}, a Claude login and enough disk"));
         if checked.fork {
             self.say(format!("{to} has another Claude account: there it is a copy with a new id"));
         }
@@ -886,7 +997,7 @@ impl Worker<'_> {
             ensure!(tokio::time::Instant::now() < end, "the turn did not end in {} min; {session} stays on {from}", TURN.as_secs() / 60);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        look(&self.env, from, session, id).await
+        look(&self.env, from, session, id, first.work.repo.as_deref()).await
     }
 
     /// Everything after the session stopped, up to claude's answer on `to`.
@@ -898,7 +1009,7 @@ impl Worker<'_> {
         }
         // Now nothing here writes to the worktree or the transcript.
         let gathered = gather(&self.env, &source.work.from, &source.work.session, id, &source.live).await?;
-        let work = Work { flags: source.work.flags.clone(), ..gathered };
+        let work = Work { flags: source.work.flags.clone(), repo: source.work.repo.clone(), ..gathered };
         check_on(self.paths, to, &work).await?;
         let dir = self.outbox(id).join(format!("move-{id}"));
         pack(&self.env, &work, &source.live.transcript, &dir).await?;
@@ -965,38 +1076,6 @@ impl Worker<'_> {
         }
     }
 
-    // The Board: the session's tasks follow it.
-
-    async fn board_tasks(&mut self, session: &str) -> anyhow::Result<Vec<u32>> {
-        if board::hub(self.paths).is_none() {
-            return Ok(Vec::new());
-        }
-        let reply = match board::ask_as(self.paths, agent(session), Op::Overview).await {
-            Ok(reply) => reply,
-            Err(e) => {
-                self.say(format!("the Board did not answer, so its tasks stay as they are: {e:#}"));
-                return Ok(Vec::new());
-            }
-        };
-        let Reply::Overview { me, mine, .. } = reply else { return Ok(Vec::new()) };
-        let doing: Vec<_> = mine.into_iter().filter(|t| matches!(&t.status, Status::Doing { by, .. } if *by == me)).collect();
-        if let Some(t) = doing.iter().find(|t| t.budget.is_some()) {
-            bail!("{session} is Autopilot's, for #{}: its budget and rules do not move", t.id);
-        }
-        if let Some(t) = doing.iter().find(|t| t.parent.is_some()) {
-            bail!("{session} is a child agent, for #{}: its rules and its parent do not move", t.id);
-        }
-        // The Board gives the children of a session that ends to the owner.
-        if let Ok(Reply::Tasks { tasks }) =
-            board::ask_as(self.paths, agent(session), Op::List { all: false, for_: None, project: None }).await
-        {
-            if let Some(t) = tasks.iter().find(|t| t.parent.as_ref().is_some_and(|p| p.by == me && !p.ended)) {
-                bail!("{session} waits for its child agent #{}; move it after that", t.id);
-            }
-        }
-        Ok(doing.iter().map(|t| t.id).collect())
-    }
-
     async fn board_follows(&mut self, session: &str, to: &str, tasks: &[u32]) {
         for &id in tasks {
             let change = Change::Give { to: Who::Agent(format!("{to}/{session}")) };
@@ -1012,14 +1091,124 @@ impl Worker<'_> {
     }
 }
 
+/// The Board: the tasks of `session`, which follow it. An error: the session
+/// may not move. What to tell goes to `notes`.
+async fn board_tasks(paths: &Paths, session: &str, notes: &mut Vec<String>) -> anyhow::Result<Vec<u32>> {
+    if board::hub(paths).is_none() {
+        return Ok(Vec::new());
+    }
+    let reply = match board::ask_as(paths, agent(session), Op::Overview).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            notes.push(format!("the Board did not answer, so its tasks stay as they are: {e:#}"));
+            return Ok(Vec::new());
+        }
+    };
+    let Reply::Overview { me, mine, .. } = reply else { return Ok(Vec::new()) };
+    let doing: Vec<_> = mine.into_iter().filter(|t| matches!(&t.status, Status::Doing { by, .. } if *by == me)).collect();
+    if let Some(t) = doing.iter().find(|t| t.budget.is_some()) {
+        bail!("{session} is Autopilot's, for #{}: its budget and rules do not move", t.id);
+    }
+    if let Some(t) = doing.iter().find(|t| t.parent.is_some()) {
+        bail!("{session} is a child agent, for #{}: its rules and its parent do not move", t.id);
+    }
+    // The Board gives the children of a session that ends to the owner.
+    if let Ok(Reply::Tasks { tasks }) = board::ask_as(paths, agent(session), Op::List { all: false, for_: None, project: None }).await {
+        if let Some(t) = tasks.iter().find(|t| t.parent.as_ref().is_some_and(|p| p.by == me && !p.ended)) {
+            bail!("{session} waits for its child agent #{}; move it after that", t.id);
+        }
+    }
+    Ok(doing.iter().map(|t| t.id).collect())
+}
+
+/// `etd move --dry-run`: the checks of both machines, and what a move would
+/// do. Stops nothing and sends nothing; the target fetches from origin at most.
+async fn dry_run(paths: &Paths, session: &str, to: &str, repo: Option<&str>) -> anyhow::Result<Plan> {
+    ensure!(session_ok(session), "{session}: not a session name etd can move");
+    let me = config::load_or_create_key(&paths.key())?.public();
+    let from = board::own_name(paths, me)?;
+    ensure!(from != to, "{session} is on {to} already");
+    let env = env();
+    let mut plan = Plan { session: session.into(), to: to.into(), ready: false, lines: Vec::new() };
+    let mut problems = Vec::new();
+    match look_all(&env, &from, session, "", repo.map(Path::new)).await {
+        Ok((source, stops)) => {
+            problems.extend(stops);
+            plan.lines.extend(sent(&env, &source, &from, to));
+            match board_tasks(paths, session, &mut plan.lines).await {
+                Ok(tasks) if !tasks.is_empty() => {
+                    let tasks: Vec<String> = tasks.iter().map(|t| format!("#{t}")).collect();
+                    plan.lines.push(format!("its tasks on the Board follow it: {}", tasks.join(", ")));
+                }
+                Ok(_) => {}
+                Err(e) => problems.push(format!("{e:#}")),
+            }
+            match plan_on(paths, to, &source.work).await {
+                Ok(found) => {
+                    plan.lines.extend(there(to, &found));
+                    problems.extend(found.problems);
+                }
+                Err(e) => problems.push(format!("{e:#}")),
+            }
+        }
+        Err(e) => problems.push(format!("{e:#}")),
+    }
+    plan.ready = problems.is_empty();
+    plan.lines.extend(problems.iter().map(|p| format!("problem: {p}")));
+    plan.lines.push(match plan.ready {
+        true => format!("nothing was changed; `etd move` would move {session} to {to}"),
+        false => format!("nothing was changed; a move would stop before {session} does ({} problems)", problems.len()),
+    });
+    Ok(plan)
+}
+
+/// What `source` would send, for the dry run.
+fn sent(env: &Env, source: &Source, from: &str, to: &str) -> Vec<String> {
+    let work = &source.work;
+    let at = work.tip.get(..9).unwrap_or(&work.tip);
+    let branch = if work.branch.is_empty() { format!("no branch, at {at}") } else { format!("{} at {at}", work.branch) };
+    let mut lines = vec![format!("{} on {from}: Claude Code in {} ({branch})", work.session, source.live.cwd)];
+    if state_of(env, source.live.pid).is_some_and(|state| state != "idle") {
+        lines.push(format!("{} works now: a move waits for the end of its turn", work.session));
+    }
+    let commits = if work.bundle { "the commits that origin does not have, " } else { "" };
+    lines.push(format!("it would send about {} MB: {commits}the changes and new files, the conversation", work.size.div_ceil(1_000_000)));
+    if !work.flags.is_empty() {
+        lines.push(format!("claude there gets {}", work.flags.join(" ")));
+    }
+    if source.flags != work.flags {
+        lines.push(format!("{to} would ask for permissions again: skipping them was allowed for {from}"));
+    }
+    if work.root.join(".gitmodules").exists() {
+        lines.push("its submodules would not be checked out there: `git submodule update --init` in the new worktree".into());
+    }
+    lines
+}
+
+/// What `to` found, for the dry run.
+fn there(to: &str, found: &Inspection) -> Vec<String> {
+    let mut lines: Vec<String> = found.repo.iter().map(|repo| format!("{to} has the repository in {}", repo.display())).collect();
+    lines.extend(found.notes.iter().map(|note| format!("{to}: {note}")));
+    match found.fork {
+        Some(true) => lines.push(format!("{to} has another Claude account: there it would be a copy of the conversation, with a new id")),
+        Some(false) => lines.push(format!("{to} has the same Claude account: the conversation goes on as it is")),
+        None => {}
+    }
+    if found.free > 0 {
+        lines.push(format!("{to} has {} MB free on its disk, {} MB needed", found.free / 1_000_000, found.need / 1_000_000));
+    }
+    lines
+}
+
 fn agent(session: &str) -> Caller {
     Caller::Agent { session: session.to_string(), claude_session: String::new(), project: String::new(), cwd: String::new() }
 }
 
-/// `etd move-out <session> <machine> <id>`: the worker (see the module comment).
-async fn out(paths: &Paths, session: &str, to: &str, id: &str) -> anyhow::Result<()> {
+/// `etd move-out <session> <machine> <id> [<repo>]`: the worker (see the
+/// module comment).
+async fn out(paths: &Paths, session: &str, to: &str, id: &str, repo: Option<&Path>) -> anyhow::Result<()> {
     let progress = Progress { session: session.into(), to: to.into(), state: "running".into(), lines: Vec::new(), pid: std::process::id() };
-    let mut worker = Worker { paths, env: env(), progress, taken: None, asked: false };
+    let mut worker = Worker { paths, env: env(), progress, taken: None, asked: false, repo: repo.map(Path::to_path_buf) };
     worker.save();
     let done = worker.run(id).await;
     worker.progress.state = if done.is_ok() { "done" } else { "failed" }.into();
@@ -1032,7 +1221,7 @@ async fn out(paths: &Paths, session: &str, to: &str, id: &str) -> anyhow::Result
 
 /// Starts the worker in its own session and environment: ending the manymux
 /// session it was asked from must not end it.
-async fn start(paths: &Paths, session: &str, to: &str) -> anyhow::Result<Progress> {
+async fn start(paths: &Paths, session: &str, to: &str, repo: Option<&str>) -> anyhow::Result<Progress> {
     ensure!(
         session_ok(session),
         "{session}: not a session name etd can move (letters, digits, - _ ., and it starts with a letter, a digit or _)"
@@ -1047,7 +1236,7 @@ async fn start(paths: &Paths, session: &str, to: &str) -> anyhow::Result<Progres
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     let id = data_encoding::HEXLOWER.encode(&bytes);
     let mut command = std::process::Command::new(std::env::current_exe()?);
-    command.args(["move-out", session, to, &id]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.args(["move-out", session, to, &id]).args(repo).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy();
         let agents = name.starts_with("CLAUDE") && name != "CLAUDE_CONFIG_DIR";
@@ -1123,13 +1312,59 @@ fn forget(paths: &Paths, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The repository of `work` here: `~/<project>`.
-fn repo_of(env: &Env, work: &Work) -> anyhow::Result<PathBuf> {
+/// The repository of `work` here: the folder that the move names (`--repo`),
+/// else a checkout of the same origin: `~/<project>` first, then one deeper in
+/// the home folder (`~/work/app`), the one named `<project>` among several.
+/// When nothing has that origin, or the source has none: `~/<project>`, if it
+/// has no other origin.
+async fn repo_of(env: &Env, work: &Work) -> anyhow::Result<PathBuf> {
+    let home = crate::ops::home(env)?;
+    let checkout = |dir: &Path| dir.join(".git").exists();
+    if let Some(asked) = &work.repo {
+        let repo = home.join(asked.strip_prefix("~").unwrap_or(asked));
+        ensure!(checkout(&repo), "no repository {} there", repo.display());
+        if let (Some(want), Some(has)) = (&work.origin, origin_of(env, &repo).await) {
+            ensure!(*want == has, "{} there is a checkout of {has}, not of {want}", repo.display());
+        }
+        return Ok(repo);
+    }
     let mut parts = Path::new(&work.project).components();
     ensure!(matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)), "{:?}: not a repository name", work.project);
-    let repo = crate::ops::home(env)?.join(&work.project);
-    ensure!(repo.join(".git").exists(), "no repository ~/{} there", work.project);
-    Ok(repo)
+    let named = home.join(&work.project);
+    let Some(want) = &work.origin else {
+        ensure!(checkout(&named), "no repository ~/{} there", work.project);
+        return Ok(named);
+    };
+    // None: no `~/<project>`; Some(None): one without origin.
+    let has = match checkout(&named) {
+        true => Some(origin_of(env, &named).await),
+        false => None,
+    };
+    if has.as_ref().is_some_and(|o| o.as_ref() == Some(want)) {
+        return Ok(named);
+    }
+    let mut same = Vec::new();
+    for dir in repos::checkouts(&home, NESTED).into_iter().filter(|d| *d != named) {
+        if origin_of(env, &dir).await.as_ref() == Some(want) {
+            same.push(dir);
+        }
+    }
+    let alike: Vec<&PathBuf> = same.iter().filter(|d| d.file_name() == Some(OsStr::new(&work.project))).collect();
+    if let [one] = alike[..] {
+        return Ok(one.clone());
+    }
+    match (&same[..], has) {
+        ([one], _) => Ok(one.clone()),
+        ([], Some(None)) => Ok(named),
+        ([], Some(Some(other))) => {
+            bail!("no checkout of {want} there: ~/{} is one of {other}; clone it, or name one with --repo", work.project)
+        }
+        ([], None) => bail!("no checkout of {want} there, as ~/{} or deeper; clone it, or name one with --repo", work.project),
+        (many, _) => {
+            let names: Vec<String> = many.iter().map(|d| d.display().to_string()).collect();
+            bail!("{} checkouts of {want} there ({}); name one with --repo", many.len(), names.join(", "))
+        }
+    }
 }
 
 /// The first of `commits` that `repo` does not have.
@@ -1145,31 +1380,102 @@ async fn missing<'a>(env: &Env, repo: &Path, commits: &'a [String]) -> Option<&'
 /// Step 1: may the session come here? Fetches from origin if commits are
 /// missing; changes nothing else. `arrived`: the folder of the move is here.
 async fn check(env: &Env, work: &Work, arrived: bool) -> anyhow::Result<Checked> {
+    let found = inspect(env, work, arrived).await?;
+    none(found.problems)?;
+    Ok(Checked { fork: found.fork.unwrap_or(true), repo: found.repo })
+}
+
+/// [`check`], which goes on after a problem: what it found, and each problem.
+async fn inspect(env: &Env, work: &Work, arrived: bool) -> anyhow::Result<Inspection> {
     ensure!(session_ok(&work.session), "{}: not a session name", work.session);
     ensure!(et_proto::logbook::valid_session_id(&work.claude_session), "{}: not a Claude session", work.claude_session);
-    let repo = repo_of(env, work)?;
-    if missing(env, &repo, &work.base).await.is_some() {
-        let fetched = git(env, &repo, ["fetch", "--quiet", "origin"]).await;
-        if let Some(commit) = missing(env, &repo, &work.base).await {
-            let why = fetched.err().map(|e| format!(" ({e:#})")).unwrap_or_default();
-            bail!("~/{} there does not have commit {}, also not from origin{why}", work.project, commit.get(..9).unwrap_or(commit));
+    let mut found = Inspection::default();
+    let mut problem = |e: anyhow::Error| found.problems.push(format!("{e:#}"));
+    let repo = repo_of(env, work).await.map_err(&mut problem).ok();
+    if let Some(repo) = &repo {
+        if missing(env, repo, &work.base).await.is_some() {
+            let fetched = git(env, repo, ["fetch", "--quiet", "origin"]).await;
+            if let Some(commit) = missing(env, repo, &work.base).await {
+                let why = fetched.err().map(|e| format!(" ({e:#})")).unwrap_or_default();
+                let commit = commit.get(..9).unwrap_or(commit);
+                problem(anyhow::anyhow!("{} there does not have commit {commit}, also not from origin{why}", repo.display()));
+            }
         }
     }
-    let org = login(env).await?.context("Claude Code there is not logged in (`claude auth login`)")?;
-    let (_, free) = et_proto::files::disk(&repo)?;
+    let fork = match login(env).await {
+        // Not known: as another account, which always works.
+        Ok(Some(org)) => Some(org.is_none() || org != work.org),
+        Ok(None) => {
+            problem(anyhow::anyhow!("Claude Code there is not logged in (`claude auth login`)"));
+            None
+        }
+        Err(e) => {
+            problem(e);
+            None
+        }
+    };
+    // Without the repository: the home folder, where it would be.
+    let disk = match &repo {
+        Some(repo) => et_proto::files::disk(repo),
+        None => crate::ops::home(env).and_then(|home| et_proto::files::disk(&home)),
+    };
     // Three times: etd's store, the folder that arrives, the worktree. After
     // it arrived, the first two are on the disk.
     let times = if arrived { 1 } else { 3 };
     let need = work.size.saturating_mul(times).saturating_add(FREE_MARGIN);
-    ensure!(free >= need, "not enough disk there: {} MB free, {} MB needed", free / 1_000_000, need / 1_000_000);
+    let free = disk.map_err(&mut problem).ok().map(|(_, free)| free);
+    if let Some(free) = free.filter(|free| *free < need) {
+        problem(anyhow::anyhow!("not enough disk there: {} MB free, {} MB needed", free / 1_000_000, need / 1_000_000));
+    }
+    if let Err(e) = sessions_free(env, work).await {
+        problem(e);
+    }
+    Ok(Inspection { repo, fork, free: free.unwrap_or(0), need, ..found })
+}
+
+/// Neither the session nor its conversation runs here.
+async fn sessions_free(env: &Env, work: &Work) -> anyhow::Result<()> {
     ensure!(mm::available(env), "manymux (mm) is not installed there");
     mm::wait_for_service(env).await?;
     let sessions = if mm::node_running(env).await { mm::sessions(env).await? } else { Vec::new() };
     ensure!(!sessions.iter().any(|(name, _)| *name == work.session), "a session {} runs there already", work.session);
     let running = Claude::from_env(env).context("no home directory")?.live();
     ensure!(!running.iter().any(|l| l.session_id == work.claude_session), "this conversation runs there already");
-    // Not known: as another account, which always works.
-    Ok(Checked { fork: org.is_none() || org != work.org })
+    Ok(())
+}
+
+/// `move-in plan` (`etd move --dry-run`): what [`inspect`] finds, and the
+/// worktree that `take` would make. Changes nothing but a fetch from origin.
+async fn plan(env: &Env, work: &Work) -> anyhow::Result<Inspection> {
+    let mut found = inspect(env, work, false).await?;
+    let Some(repo) = found.repo.clone() else { return Ok(found) };
+    let dir = worktree_dir(&repo, &work.session)?;
+    let how = match plan_branch(env, &repo, work).await {
+        Ok((None, None)) => " with no branch, as on the source".to_string(),
+        Ok((Some((branch, None)), _)) => format!(" on a new branch {branch}"),
+        Ok((Some((branch, Some(_))), _)) => format!(" on {branch}, moved forward to the session's commit"),
+        Ok((None, Some(note))) => format!("; {note}"),
+        // Its commits come with the move.
+        Err(_) if missing(env, &repo, std::slice::from_ref(&work.tip)).await.is_some() => {
+            format!(" on {0}, if {0} has no commits of its own there; else with no branch", work.branch)
+        }
+        Err(e) => {
+            found.problems.push(format!("{e:#}"));
+            return Ok(found);
+        }
+    };
+    found.notes.push(format!("a new worktree {}{how}", dir.display()));
+    Ok(found)
+}
+
+/// A free folder for the worktree of `session`, beside `repo`: `<repo>-<session>`.
+fn worktree_dir(repo: &Path, session: &str) -> anyhow::Result<PathBuf> {
+    let name = format!("{}-{session}", repo.file_name().context("a repository with no folder name")?.to_string_lossy());
+    std::iter::once(name.clone())
+        .chain((2..100).map(|n| format!("{name}-{n}")))
+        .map(|n| repo.with_file_name(n))
+        .find(|d| std::fs::symlink_metadata(d).is_err())
+        .context("no free folder name")
 }
 
 /// Step 3a: the worktree and the transcript, from the folder that arrived.
@@ -1180,8 +1486,8 @@ async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Resu
     let (folder, in_downloads) = arrived(paths, env, folder)?;
     let work: Work = config::read_json(&folder.join("work.json"))?.context("no work.json arrived")?;
     ensure!(work.id == id, "another move arrived");
-    let fork = check(env, &work, true).await?.fork;
-    let repo = repo_of(env, &work)?;
+    let Checked { fork, repo } = check(env, &work, true).await?;
+    let repo = repo.context("no repository")?;
     let file = taken_file(paths, id)?;
 
     if work.bundle {
@@ -1189,12 +1495,7 @@ async fn take(paths: &Paths, env: &Env, id: &str, folder: &Path) -> anyhow::Resu
         let words = ["fetch", "--quiet", "--no-tags"].map(OsStr::new).into_iter().chain([bundle.as_os_str(), OsStr::new(&to)]);
         git(env, &repo, words).await?;
     }
-    let name = format!("{}-{}", work.project, work.session);
-    let dir = std::iter::once(name.clone())
-        .chain((2..100).map(|n| format!("{name}-{n}")))
-        .map(|n| repo.with_file_name(n))
-        .find(|d| std::fs::symlink_metadata(d).is_err())
-        .context("no free folder name")?;
+    let dir = worktree_dir(&repo, &work.session)?;
     let mut taken = Taken { work, repo, dir, fork, ..Default::default() };
     let (branch, note) = plan_branch(env, &taken.repo, &taken.work).await?;
     taken.notes.extend(note);
@@ -1288,6 +1589,9 @@ async fn plan_branch(env: &Env, repo: &Path, work: &Work) -> anyhow::Result<(Bra
     let used = format!("branch {full}");
     if git_text(env, repo, ["worktree", "list", "--porcelain"]).await?.lines().any(|l| l == used) {
         return detached("is checked out in another folder");
+    }
+    if let Some(tip) = missing(env, repo, std::slice::from_ref(&work.tip)).await {
+        bail!("{} has no commit {tip} yet", repo.display());
     }
     if git(env, repo, ["merge-base", "--is-ancestor", &old, &work.tip]).await.is_err() {
         return detached("has other commits");
@@ -1602,6 +1906,7 @@ async fn step(paths: &Paths, env: &Env, args: &[&str]) -> anyhow::Result<String>
     let runs = |runs| serde_json::to_string(&Running { runs });
     Ok(match args {
         ["check", work] => serde_json::to_string(&check(env, &serde_json::from_str(work)?, false).await?)?,
+        ["plan", work] => serde_json::to_string(&plan(env, &serde_json::from_str(work)?).await?)?,
         ["take", id, folder] => serde_json::to_string(&take(paths, env, id, Path::new(folder)).await?)?,
         ["start", id] => {
             start_here(paths, env, id).await?;
@@ -1627,8 +1932,12 @@ async fn step(paths: &Paths, env: &Env, args: &[&str]) -> anyhow::Result<String>
 
 /// `etd move-out …`: the worker that `start` runs.
 pub async fn cli_out(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
-    let [session, to, id] = args else { bail!("{USAGE}") };
-    out(paths, session, to, id).await
+    let (session, to, id, repo) = match args {
+        [session, to, id] => (session, to, id, None),
+        [session, to, id, repo] => (session, to, id, Some(Path::new(repo))),
+        _ => bail!("{USAGE}"),
+    };
+    out(paths, session, to, id, repo).await
 }
 
 /// `etd move …`.
@@ -1643,37 +1952,71 @@ pub async fn cli(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
         Some((machine, session)) => (machine.to_string(), session.to_string()),
         None => (own.clone(), who.to_string()),
     };
-    match args {
-        ["--status", who] => {
-            let (machine, session) = split(who);
-            // It is the name of a file.
-            ensure!(session_ok(&session), "{session}: not a session name");
-            println!("{}", serde_json::to_string(&status(paths, &own, &machine, &session).await?)?);
-        }
-        ["--start", who, to] => {
-            let (machine, session) = split(who);
-            println!("{}", serde_json::to_string(&begin(paths, &own, &machine, &session, to).await?)?);
-        }
-        [who, to] if !who.starts_with('-') && !to.starts_with('-') => {
-            let (machine, session) = split(who);
-            begin(paths, &own, &machine, &session, to).await?;
-            let itself = machine == own && std::env::var("MM_SESSION").is_ok_and(|s| s == session);
-            if itself && std::env::var_os("CLAUDECODE").is_some() {
-                println!("{session} moves to {to} when this turn ends. End it now: waiting here would hold the move up.");
-                return Ok(());
-            }
-            follow(paths, &own, &machine, &session).await?;
-        }
-        _ => bail!("{USAGE}"),
+    if let ["--status", who] = args {
+        let (machine, session) = split(who);
+        // It is the name of a file.
+        ensure!(session_ok(&session), "{session}: not a session name");
+        println!("{}", serde_json::to_string(&status(paths, &own, &machine, &session).await?)?);
+        return Ok(());
     }
-    Ok(())
+    let (mut json, mut dry, mut repo, mut words) = (false, false, None, Vec::new());
+    let mut rest = args.iter().copied();
+    while let Some(word) = rest.next() {
+        match word {
+            "--start" => json = true,
+            "--dry-run" => dry = true,
+            "--repo" => repo = Some(rest.next().filter(|r| !r.is_empty()).context(USAGE)?),
+            _ if word.starts_with('-') => bail!("{USAGE}"),
+            _ => words.push(word),
+        }
+    }
+    let [who, to] = words[..] else { bail!("{USAGE}") };
+    let (machine, session) = split(who);
+    if dry {
+        let plan = match machine == own {
+            true => dry_run(paths, &session, to, repo).await?,
+            false => etd_on(paths, &machine, &start_words(&session, to, repo, true)).await?,
+        };
+        if json {
+            println!("{}", serde_json::to_string(&plan)?);
+            return Ok(());
+        }
+        let last = plan.lines.len().saturating_sub(usize::from(!plan.ready));
+        plan.lines[..last].iter().for_each(|line| println!("{line}"));
+        ensure!(plan.ready, "{}", plan.lines.last().map_or("the move would not go", String::as_str));
+        return Ok(());
+    }
+    let progress = begin(paths, &own, &machine, &session, to, repo).await?;
+    if json {
+        println!("{}", serde_json::to_string(&progress)?);
+        return Ok(());
+    }
+    let itself = machine == own && std::env::var("MM_SESSION").is_ok_and(|s| s == session);
+    if itself && std::env::var_os("CLAUDECODE").is_some() {
+        println!("{session} moves to {to} when this turn ends. End it now: waiting here would hold the move up.");
+        return Ok(());
+    }
+    follow(paths, &own, &machine, &session).await
 }
 
-async fn begin(paths: &Paths, own: &str, machine: &str, session: &str, to: &str) -> anyhow::Result<Progress> {
-    if machine == own {
-        return start(paths, session, to).await;
+/// `etd move --start …` for the source machine.
+fn start_words<'a>(session: &'a str, to: &'a str, repo: Option<&'a str>, dry: bool) -> Vec<&'a str> {
+    let mut words = vec!["move", "--start"];
+    if dry {
+        words.push("--dry-run");
     }
-    etd_on(paths, machine, &["move", "--start", session, to]).await
+    if let Some(repo) = repo {
+        words.extend(["--repo", repo]);
+    }
+    words.extend([session, to]);
+    words
+}
+
+async fn begin(paths: &Paths, own: &str, machine: &str, session: &str, to: &str, repo: Option<&str>) -> anyhow::Result<Progress> {
+    if machine == own {
+        return start(paths, session, to, repo).await;
+    }
+    etd_on(paths, machine, &start_words(session, to, repo, false)).await
 }
 
 async fn status(paths: &Paths, own: &str, machine: &str, session: &str) -> anyhow::Result<Progress> {
@@ -1915,8 +2258,98 @@ mod tests {
         std::fs::remove_file(sub.join("new")).unwrap();
         commit(&env, &sub, "second").await;
         assert!(gathered().await.is_err_and(dirty), "a commit that the repository does not name");
+        // A dry run says it, and goes on.
+        let (_, stops) = gather_all(&env, "alpha", "fix", "1", &live).await.unwrap();
+        assert!(stops.len() == 1 && stops[0].contains("the submodule the lib in "), "{stops:?}");
         git(&env, &root, ["commit", "-qam", "lib: second"]).await.unwrap();
         gathered().await.expect("clean again");
+    }
+
+    /// Board #290: the target takes a checkout of the same origin, also one
+    /// deeper in its home folder, and not one that only has the same name.
+    #[tokio::test]
+    async fn the_target_finds_the_checkout_of_the_same_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, env) = (tmp.path(), env_in(tmp.path()));
+        let checkout = async |dir: &str, origin: &str| {
+            let dir = home.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            git(&env, &dir, ["init", "-q"]).await.unwrap();
+            git(&env, &dir, ["remote", "add", "origin", origin]).await.unwrap();
+            dir
+        };
+        let other = checkout("app", "https://github.com/x/other.git").await;
+        let nested = checkout("work/app", "git@github.com:o/app.git").await;
+        // A worktree of it, and a folder that is no checkout.
+        std::fs::create_dir_all(home.join("work/app-fix")).unwrap();
+        std::fs::write(home.join("work/app-fix/.git"), "gitdir: x").unwrap();
+        std::fs::create_dir_all(home.join("notes/2026")).unwrap();
+        let work = |origin: Option<&str>, repo: Option<&str>| Work {
+            project: "app".into(),
+            origin: origin.map(String::from),
+            repo: repo.map(PathBuf::from),
+            ..Default::default()
+        };
+        let found = async |w: Work| repo_of(&env, &w).await.map_err(|e| format!("{e:#}"));
+
+        assert_eq!(found(work(Some("github.com/o/app"), None)).await, Ok(nested.clone()), "the same origin, deeper");
+        assert_eq!(found(work(None, None)).await, Ok(other.clone()), "a source without origin: ~/<project>");
+        let none = found(work(Some("github.com/o/none"), None)).await.unwrap_err();
+        assert!(none.contains("~/app is one of github.com/x/other") && none.contains("--repo"), "{none}");
+        assert_eq!(found(work(Some("github.com/o/app"), Some("~/work/app"))).await, Ok(nested.clone()));
+        assert_eq!(found(work(None, Some(nested.to_str().unwrap()))).await, Ok(nested.clone()), "absolute");
+        let wrong = found(work(Some("github.com/o/app"), Some("app"))).await.unwrap_err();
+        assert!(wrong.contains("is a checkout of github.com/x/other, not of github.com/o/app"), "{wrong}");
+
+        // Of several, the one with the name; of several with it, none.
+        checkout("old/app-copy", "https://github.com/o/app").await;
+        assert_eq!(found(work(Some("github.com/o/app"), None)).await, Ok(nested.clone()));
+        checkout("old/app", "https://github.com/o/app").await;
+        let two = found(work(Some("github.com/o/app"), None)).await.unwrap_err();
+        assert!(two.contains("3 checkouts of github.com/o/app") && two.contains("--repo"), "{two}");
+        // ~/<project> of that origin comes first.
+        git(&env, &other, ["remote", "set-url", "origin", "https://github.com/O/app"]).await.unwrap();
+        assert_eq!(found(work(Some("github.com/o/app"), None)).await, Ok(other.clone()));
+        // Without origin and with nothing else of that origin: as before.
+        git(&env, &other, ["remote", "remove", "origin"]).await.unwrap();
+        assert_eq!(found(work(Some("github.com/o/none"), None)).await, Ok(other.clone()));
+        assert_eq!(worktree_dir(&nested, "fix").unwrap(), home.join("work/app-fix-2"));
+    }
+
+    /// Board #290: the check for a dry run says every problem, not the first.
+    #[tokio::test]
+    async fn a_dry_run_hears_every_problem_of_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = env_in(tmp.path());
+        repository(&env, tmp.path(), "proj").await;
+        let (root, bin) = (tmp.path().join("proj"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::testing::script(&bin, "claude", r#"echo '{"loggedIn": false}'"#);
+        env.insert("PATH".into(), format!("{}:{}", bin.display(), env["PATH"]));
+        let tip = git_text(&env, &root, ["rev-parse", "HEAD"]).await.unwrap();
+        let work = Work {
+            session: "fix".into(),
+            claude_session: "14bbbb56-d376-4aeb-868a-1e3b09abb04e".into(),
+            project: "proj".into(),
+            branch: "new".into(),
+            tip: tip.clone(),
+            base: vec![tip],
+            size: u64::MAX / 4,
+            ..Default::default()
+        };
+        let found = plan(&env, &work).await.unwrap();
+        let problems = found.problems.join("\n");
+        assert!(problems.contains("not logged in") && problems.contains("not enough disk there"), "{problems}");
+        assert_eq!((found.repo.as_deref(), found.fork), (Some(root.as_path()), None));
+        let worktree = format!("a new worktree {} on a new branch new", root.with_file_name("proj-fix").display());
+        assert_eq!(found.notes, [worktree]);
+        let checked = format!("{:#}", check(&env, &work, false).await.unwrap_err());
+        assert!(checked.contains("not logged in") && checked.contains("not enough disk there"), "{checked}");
+        // A branch there, and commits that come with the move.
+        git(&env, &root, ["branch", "old"]).await.unwrap();
+        let work = Work { branch: "old".into(), tip: "1".repeat(40), size: 0, ..work };
+        let notes = plan(&env, &work).await.unwrap().notes;
+        assert!(notes[0].ends_with("on old, if old has no commits of its own there; else with no branch"), "{notes:?}");
     }
 
     /// Board #270: the commits in a shallow clone may build on ones that

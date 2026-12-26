@@ -63,6 +63,43 @@ pub(crate) fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
         .collect()
 }
 
+/// The git checkouts in `home` down to `depth` folders (`~/work/app` is 2),
+/// nearest first. As in `folders`: no worktree, nothing in a hidden or guarded
+/// folder; and nothing inside a checkout. Looks into 10 000 folders at most.
+pub(crate) fn checkouts(home: &Path, depth: usize) -> Vec<PathBuf> {
+    let (mut out, mut level, mut looked) = (Vec::new(), vec![home.to_path_buf()], 0);
+    for down in 0..depth {
+        let mut next = Vec::new();
+        for dir in level {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    !name.starts_with('.') && !(down == 0 && cfg!(target_os = "macos") && GUARDED.contains(&name.as_str()))
+                })
+                .map(|e| e.path())
+                .collect();
+            found.sort();
+            for path in found {
+                looked += 1;
+                if looked > 10_000 {
+                    return out;
+                }
+                match std::fs::symlink_metadata(path.join(".git")) {
+                    Ok(git) if git.is_dir() => out.push(path),
+                    // A worktree's, or a submodule's.
+                    Ok(_) => {}
+                    Err(_) => next.push(path),
+                }
+            }
+        }
+        level = next;
+    }
+    out
+}
+
 /// Says once that the Board offers no fix for `~/<name>`, and etd starts no
 /// agent there and merges nothing (`session_ok`: such a name goes into scripts).
 fn unsafe_name(name: &str) {
