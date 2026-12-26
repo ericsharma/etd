@@ -349,15 +349,16 @@ async fn exec(command: &[String], held: &str, stop: &mut Stop) -> anyhow::Result
     Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
-/// SIGTERM, SIGHUP and SIGINT to this process: caught, so the lock is given back.
-struct Stop {
+/// SIGTERM, SIGHUP and SIGINT to this process: caught, so it can clean up (give
+/// the lock back) before it ends.
+pub(crate) struct Stop {
     term: Option<tokio::signal::unix::Signal>,
     hup: Option<tokio::signal::unix::Signal>,
     int: Option<tokio::signal::unix::Signal>,
 }
 
 impl Stop {
-    fn new() -> Stop {
+    pub(crate) fn new() -> Stop {
         use tokio::signal::unix::{signal, SignalKind};
         Stop {
             term: signal(SignalKind::terminate()).ok(),
@@ -368,7 +369,7 @@ impl Stop {
 
     /// The next signal to pass on to the command: SIGTERM or SIGHUP; None
     /// for Ctrl-C, which the command got from the terminal too.
-    async fn next(&mut self) -> Option<i32> {
+    pub(crate) async fn next(&mut self) -> Option<i32> {
         async fn recv(s: &mut Option<tokio::signal::unix::Signal>) {
             match s {
                 Some(s) => {

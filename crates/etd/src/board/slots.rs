@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::git::{git, has, lands_on, on_origin, remote_git, remote_git_in, trunks};
 use crate::config::{self, FileLock, Paths};
+use crate::group::unless_ended;
 use crate::retention::{self, DAY};
 
 /// A slot with more in it (bytes) loses what git ignores before its next
@@ -546,7 +547,8 @@ pub async fn cli(args: &[&str]) -> anyhow::Result<()> {
     };
     match args {
         ["take", rest @ ..] if rest.len() <= 1 => {
-            let taken = take(&rest.first().map_or_else(here, |r| Ok(r.into()))?, None, &me()?).await?;
+            let (dir, me) = (rest.first().map_or_else(here, |r| Ok(r.into()))?, me()?);
+            let taken = unless_ended(take(&dir, None, &me)).await?;
             if let Some(why) = taken.old {
                 eprintln!("origin was not fetched ({why}): the slot can be at an old main");
             }

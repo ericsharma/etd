@@ -1,6 +1,8 @@
 //! The Board's git: Accept's merge, the removal of a closed task's branch, and
 //! which repository a folder is in. Where agents work: `slots`.
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use et_proto::board::{Board, Change, Cleanup, Reply, Status, Task};
@@ -9,6 +11,7 @@ use super::dispatch::runs_script;
 use super::exec::{exec_on, is_off};
 use super::gate::{act, as_owner, as_owner_if, Here};
 use super::store::Store;
+use crate::group::{run_with_group_timeout, GRACE};
 
 /// Accept's merge on another machine: a fetch, a push and a fetch again.
 const MERGE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -386,25 +389,32 @@ pub(super) async fn remote_git(repo: &Path, args: &[&str]) -> Result<(), String>
     remote_git_in(repo, args, UPDATE_TIMEOUT).await
 }
 
-/// `remote_git` that may take `limit`.
+/// `remote_git` that may take `limit`. Past it git gets SIGTERM, and removes
+/// its lock files; the ssh it started ends with it. A command of a terminal
+/// runs this in `group::unless_ended`.
 pub(super) async fn remote_git_in(repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
-    let git = tokio::process::Command::new("git")
-        .arg("-C")
+    remote_git_as("git", repo, args, limit).await
+}
+
+/// `remote_git_in` with the git `program`.
+async fn remote_git_as(program: impl AsRef<OsStr>, repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
+    let mut git = tokio::process::Command::new(program);
+    git.arg("-C")
         .arg(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(limit, git).await {
-        Ok(Ok(out)) if out.status.success() => Ok(()),
-        Ok(Ok(out)) => {
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match run_with_group_timeout(&mut git, limit, GRACE).await {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
             let why = String::from_utf8_lossy(&out.stderr);
             Err(why.lines().last().map_or(format!("git {} failed", args[0]), |line| line.trim().to_string()))
         }
-        Ok(Err(e)) => Err(format!("git: {e}")),
-        Err(_) => Err(format!("git {} took more than {} s", args[0], limit.as_secs())),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(format!("git {} took more than {} s", args[0], limit.as_secs())),
+        Err(e) => Err(format!("git: {e}")),
     }
 }
 
@@ -549,6 +559,19 @@ mod tests {
         std::fs::create_dir_all(&lone).unwrap();
         git(&lone, &["init", "-q"]);
         assert!(update(&lone).await.contains("not updated"));
+    }
+
+    /// Its ssh waits for a remote that does not answer: it ends with git.
+    #[tokio::test]
+    async fn a_remote_that_does_not_answer_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        crate::testing::script(dir.path(), "git", &format!("sleep 60 & echo $! > {}; wait", pidfile.display()));
+        let limit = Duration::from_millis(300);
+        let e = remote_git_as(dir.path().join("git"), dir.path(), &["pull"], limit).await.unwrap_err();
+        assert!(e.contains("git pull took more than"), "{e}");
+        let pid = crate::group::testing::pid_in(&pidfile).await;
+        assert!(crate::group::testing::ends(pid).await, "sleep {pid} still runs");
     }
 
     /// Accept's script on real repositories: done only when origin's main

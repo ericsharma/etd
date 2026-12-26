@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
+use crate::lock::Stop;
+
 /// How long a stopped group usually has between SIGTERM and SIGKILL.
 pub const GRACE: Duration = Duration::from_secs(2);
 
@@ -115,6 +117,19 @@ pub async fn run_until(cmd: &mut Command, stop: impl Future<Output = ()>, grace:
         group.stop(grace).await;
     }
     ran.transpose()
+}
+
+/// `run`, the work of a command in a terminal. What the terminal sends (Ctrl-C,
+/// SIGHUP when it closes) does not reach the groups that `run` waits for. So on
+/// that, and on SIGTERM, `run` is dropped, which kills them, and this process
+/// ends with the signal's exit code.
+pub async fn unless_ended<T>(run: impl Future<Output = T>) -> T {
+    let mut stop = Stop::new();
+    let signal = tokio::select! {
+        done = run => return done,
+        signal = stop.next() => signal,
+    };
+    std::process::exit(128 + signal.unwrap_or(libc::SIGINT))
 }
 
 async fn read_all(pipe: Option<impl AsyncRead + Unpin>, most: u64) -> io::Result<Vec<u8>> {

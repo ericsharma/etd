@@ -295,6 +295,59 @@ async fn agents_and_the_owner_share_one_board() {
     assert!(md.contains("| X1 | Test on the phone | C | todo |"), "{md}");
 }
 
+/// Ctrl-C and a terminal that closes reach etd, not the git in a process group
+/// of its own (Board #302): etd ends, and git's ssh with it.
+#[tokio::test]
+async fn a_signal_to_etd_ends_its_git_too() {
+    let files = tempfile::tempdir().unwrap();
+    let (app, bin) = (files.path().join("app"), files.path().join("bin"));
+    std::fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    for args in [&["init", "-q", app.to_str().unwrap()][..], &["-C", app.to_str().unwrap(), "remote", "add", "origin", "/nowhere"]] {
+        assert!(std::process::Command::new("git").args(args).status().unwrap().success());
+    }
+    // A remote that does not answer.
+    let git = std::env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file()).unwrap();
+    let pidfile = files.path().join("pid");
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *' fetch '*) sleep 60 & echo $! > '{}'; wait;; *) exec '{}' \"$@\";; esac\n",
+        pidfile.display(),
+        git.display()
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+        let _ = std::fs::remove_file(&pidfile);
+        let mut etd = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"))
+            .args(["slot", "take"])
+            .current_dir(&app)
+            .env("ETD_HOME", files.path().join("etd"))
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pidfile).ok().filter(|p| p.ends_with('\n')) {
+                    break pid.trim().parse::<i32>().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let pid = tokio::time::timeout(Duration::from_secs(20), pid).await.expect("no fetch");
+        // SAFETY: a plain system call, to the process this test started.
+        unsafe { libc::kill(etd.id().unwrap() as i32, signal) };
+        let status = tokio::time::timeout(Duration::from_secs(10), etd.wait()).await.expect("etd runs on").unwrap();
+        assert_eq!(status.code(), Some(128 + signal));
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(std::time::Instant::now() < end, "sleep {pid} runs on after signal {signal}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 /// Two agents in one folder make merge conflicts: the second is told to take
 /// a slot, at its start or at its next prompt, once. The commands it gets
 /// work as they are.

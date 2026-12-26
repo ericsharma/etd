@@ -22,11 +22,11 @@ use et_proto::autopilot::{Window, NO_LOGIN};
 use et_proto::board::{Ask, Caller, Op, Reply};
 use et_proto::time::parse_time;
 use et_proto::Response;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::config::now_secs;
+use crate::group::{run_with_group_timeout, Group, GRACE};
 use crate::server::State;
 use crate::tmux::Env;
 
@@ -108,18 +108,20 @@ fn keychain_service(env: &Env) -> String {
 
 /// The macOS keychain item Claude Code keeps its login in; None: no such item.
 async fn keychain(env: &Env, limit: Duration) -> Result<Option<String>, String> {
-    let run = Command::new("security")
+    let mut security = Command::new("security");
+    security
         .args(["find-generic-password", "-s", &keychain_service(env), "-w"])
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = match tokio::time::timeout(limit, run).await {
-        Err(_) => return Err(format!("the keychain did not give Claude Code's login in {} s", limit.as_secs())),
-        Ok(Err(e)) => return Err(format!("the keychain could not be read: {e}")),
-        Ok(Ok(out)) => out,
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = match run_with_group_timeout(&mut security, limit, GRACE).await {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(format!("the keychain did not give Claude Code's login in {} s", limit.as_secs()))
+        }
+        Err(e) => return Err(format!("the keychain could not be read: {e}")),
+        Ok(out) => out,
     };
     match out.status.code() {
         Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
@@ -167,21 +169,17 @@ async fn ask(env: &Env, token: &str) -> anyhow::Result<String> {
     if token.contains(|c: char| c.is_control() || matches!(c, '"' | '\\')) {
         bail!("the token has characters a curl config cannot hold");
     }
-    let mut child = Command::new("curl")
-        .args(["-q", "--silent", "--show-error", "--proto", "=https", "--max-time", "10", "--config", "-", USAGE_URL])
+    let mut curl = Command::new("curl");
+    curl.args(["-q", "--silent", "--show-error", "--proto", "=https", "--max-time", "10", "--config", "-", USAGE_URL])
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("curl")?;
+        .stderr(Stdio::piped());
+    let mut group = Group::spawn(&mut curl).context("curl")?;
     let config = format!("header = \"Authorization: Bearer {token}\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\n");
-    let mut stdin = child.stdin.take().context("curl's stdin")?;
-    let wrote = stdin.write_all(config.as_bytes()).await;
-    drop(stdin);
-    let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await.context("curl took too long")??;
+    let ran = tokio::time::timeout(Duration::from_secs(15), group.output(config.as_bytes(), u64::MAX)).await;
+    let (out, wrote) = ran.context("curl took too long")??;
     if !out.status.success() {
         // `curl: (6) Could not resolve host: …`: no network, most often.
         let said = String::from_utf8_lossy(&out.stderr);

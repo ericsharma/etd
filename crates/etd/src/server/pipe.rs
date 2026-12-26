@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use super::State;
+use crate::group::{Group, GRACE};
 use crate::{ops, tmux};
 
 const READ_CHUNK: usize = 64 * 1024;
@@ -51,7 +52,9 @@ pub(super) async fn control(
 /// Runs `cmd` with its stdin fed from the phone, and its stdout and stderr
 /// sent down as `ControlFrame`s, then `Exit`. When the phone closes its side,
 /// stdin closes: tmux detaches, `mm agent` ends; the sessions keep running.
-/// When its connection is gone, a program that does not end then is killed.
+/// When its connection is gone, a program that does not end then is stopped
+/// with all it started. The tmux server and the manymux node that it can start
+/// are not: each has a session, so a process group, of its own.
 pub(super) async fn pipe(
     state: &State,
     conn: &Connection,
@@ -61,12 +64,12 @@ pub(super) async fn pipe(
     mut send: SendStream,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Ok(home) = ops::home(&state.env) {
         cmd.current_dir(home);
     }
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let mut group = match Group::spawn(&mut cmd) {
+        Ok(group) => group,
         Err(e) => {
             write_frame(&mut send, &Response::Error(format!("start {label}: {e}"))).await?;
             send.finish()?;
@@ -76,6 +79,7 @@ pub(super) async fn pipe(
     write_frame(&mut send, &started).await?;
     info!("{label} started");
 
+    let child = group.child();
     let mut stdin = child.stdin.take().context("stdin")?;
     let mut stdout = child.stdout.take().context("stdout")?;
     let stderr = child.stderr.take().context("stderr")?;
@@ -122,17 +126,17 @@ pub(super) async fn pipe(
     let ended = async {
         let _ = out.await;
         let _ = err.await;
-        child.wait().await
+        group.wait().await
     };
     let status = tokio::select! {
         status = ended => status?,
         _ = conn.closed() => {
             drop(up);
-            match tokio::time::timeout(PIPE_END, child.wait()).await {
+            match tokio::time::timeout(PIPE_END, group.wait()).await {
                 Ok(status) => info!("{label}: its peer is gone; it exited: {}", status?),
                 Err(_) => {
-                    warn!("{label}: its peer is gone, and it runs on: killed");
-                    child.kill().await?;
+                    warn!("{label}: its peer is gone, and it runs on: stopped");
+                    group.stop(GRACE).await;
                 }
             }
             return Ok(());

@@ -285,14 +285,15 @@ async fn a_member_opens_only_so_much() {
     assert_eq!(call(&conns[40], Request::Ping).await.unwrap(), Response::Pong);
 }
 
-/// `mm agent` ends when its stdin does; one that hangs ends with its peer.
+/// `mm agent` ends when its stdin does; one that hangs ends with its peer, and
+/// so does what it started.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_does_not_outlive_the_peer_it_ran_for() {
     let files = tempfile::tempdir().unwrap();
     let bin = files.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     // Text without an end of the line comes too, in more than one frame.
-    let mm = "#!/bin/sh\necho $$\nhead -c 40000 /dev/zero | tr '\\0' x >&2\necho >&2\nexec sleep 600\n";
+    let mm = "#!/bin/sh\nsleep 600 >/dev/null 2>&1 &\necho $$ $!\nhead -c 40000 /dev/zero | tr '\\0' x >&2\necho >&2\nexec sleep 600\n";
     std::fs::write(bin.join("mm"), mm).unwrap();
     std::fs::set_permissions(bin.join("mm"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let node = files.path().join("mm.sock");
@@ -310,23 +311,23 @@ async fn a_program_does_not_outlive_the_peer_it_ran_for() {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_frame(&mut send, &Request::Agent { host: None }).await.unwrap();
     assert_eq!(read_frame::<Response>(&mut recv).await.unwrap(), Some(Response::AgentStarted));
-    let (mut pid, mut parts) = (String::new(), vec![]);
-    while pid.is_empty() || parts.iter().sum::<usize>() < 40000 {
+    let (mut pids, mut parts) = (String::new(), vec![]);
+    while !pids.ends_with('\n') || parts.iter().sum::<usize>() < 40000 {
         match read_frame::<ControlFrame>(&mut recv).await.unwrap().unwrap() {
-            ControlFrame::Stdout(bytes) => pid += String::from_utf8(bytes).unwrap().trim(),
+            ControlFrame::Stdout(bytes) => pids += &String::from_utf8(bytes).unwrap(),
             ControlFrame::Stderr(line) => parts.push(line.len()),
             other => panic!("{other:?}"),
         }
     }
     assert!(parts.len() > 1 && parts.iter().all(|n| *n <= 16 * 1024), "{parts:?}");
-    let pid: i32 = pid.parse().unwrap();
+    let pids: Vec<i32> = pids.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
     // SAFETY: signal 0 only asks whether the process is there.
-    let runs = || unsafe { libc::kill(pid, 0) } == 0;
-    assert!(runs());
+    let runs = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
+    assert!(pids.len() == 2 && pids.iter().all(runs), "{pids:?}");
     conn.close(0u32.into(), b"");
     let end = std::time::Instant::now() + Duration::from_secs(15);
-    while runs() {
-        assert!(std::time::Instant::now() < end, "it runs on");
+    while pids.iter().any(runs) {
+        assert!(std::time::Instant::now() < end, "one of {pids:?} runs on");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

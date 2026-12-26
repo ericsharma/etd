@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use tracing::{debug, info, warn};
 use super::reader::{Live, Reader};
 use super::store::Store;
 use crate::config;
+use crate::group::{run_with_group_timeout, GRACE};
 use crate::local::Connections;
 use crate::tmux::Env;
 
@@ -99,7 +101,7 @@ pub async fn parents(env: &Env) -> anyhow::Result<HashMap<u32, u32>> {
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .env_clear()
         .envs(env)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .output()
         .await
         .context("run ps")?;
@@ -843,10 +845,10 @@ fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
 async fn git_facts(env: &Env, cwd: &str) -> GitFacts {
     let git = |args: &'static [&'static str]| {
         let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(cwd).args(args).env_clear().envs(env).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        cmd.kill_on_drop(true);
+        cmd.arg("-C").arg(cwd).args(args).env_clear().envs(env);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         async move {
-            let out = tokio::time::timeout(GIT_LIMIT, cmd.output()).await.ok()?.ok().filter(|o| o.status.success())?;
+            let out = run_with_group_timeout(&mut cmd, GIT_LIMIT, GRACE).await.ok().filter(|o| o.status.success())?;
             Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
         }
     };

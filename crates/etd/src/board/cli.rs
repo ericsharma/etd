@@ -10,6 +10,7 @@ use super::git::project_of;
 use super::starts;
 use super::work::work;
 use crate::config::{self, Paths};
+use crate::group::unless_ended;
 
 /// Who runs this command (see `board`).
 pub fn caller() -> Caller {
@@ -250,7 +251,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         },
         ("agent", ["wait", _]) => return wait(paths, id(1)?, args.json).await,
         // Run by `start` in the new session: becomes claude.
-        ("task" | "agent", ["work", _]) => return work(paths, id(1)?, args.resume.as_deref()).await,
+        ("task" | "agent", ["work", _]) => return unless_ended(work(paths, id(1)?, args.resume.as_deref())).await,
         ("task", ["import", files @ ..]) => return import(paths, files).await,
         ("task", [verb, _, ..]) => {
             let change = match *verb {
