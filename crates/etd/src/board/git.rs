@@ -14,11 +14,14 @@ use super::store::Store;
 /// Accept's merge on another machine: a fetch, a push and a fetch again.
 const MERGE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Origin's main branch is the first of these that it has.
+/// Origin's main branch is its default one (`origin/HEAD`, which `git clone`
+/// sets), else the first of these that it has.
 pub(crate) const TRUNKS: [&str; 2] = ["main", "master"];
 
 /// In a script, after a fetch: `$main` is origin's main branch (`TRUNKS`).
-const TRUNK: &str = "main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master";
+const TRUNK: &str = "main=$(git symbolic-ref -q --short refs/remotes/origin/HEAD); main=${main#origin/}\n\
+     [ -n \"$main\" ] && git rev-parse -q --verify \"refs/remotes/origin/$main\" >/dev/null || \
+     { main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master; }";
 
 /// The start of a script in a checkout: git asks nobody for a password, and
 /// `g` is git for what goes to origin, with git's own login first, else gh's
@@ -308,11 +311,25 @@ fn on_origin(branch: &str) -> String {
 }
 
 /// The branch of origin where the work in `checkout` lands: the checkout's
-/// own if origin has it, else main or master. None: no origin.
+/// own if origin has it, else origin's main branch. None: no origin.
 pub(crate) fn lands_on(checkout: &Path) -> Option<String> {
     let own = git(checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().flatten();
-    let mut candidates = own.into_iter().chain(TRUNKS.map(String::from));
+    let mut candidates = own.into_iter().chain(trunks(checkout));
     candidates.find(|b| has(checkout, &on_origin(b)).unwrap_or(false))
+}
+
+/// The names origin's main branch can have in `repo`, the likeliest first:
+/// its default branch (`origin/HEAD`), then `TRUNKS`.
+fn trunks(repo: &Path) -> Vec<String> {
+    let head = git(repo, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok().flatten();
+    let head = head.as_deref().and_then(|h| h.strip_prefix("origin/")).map(String::from);
+    let mut names: Vec<String> = head.into_iter().collect();
+    for trunk in TRUNKS {
+        if !names.iter().any(|n| n == trunk) {
+            names.push(trunk.into());
+        }
+    }
+    names
 }
 
 /// How long `update` may take (a slow network, a remote that does not answer).
@@ -375,7 +392,7 @@ pub(super) async fn worktree(repo: &Path, branch: &str) -> anyhow::Result<(PathB
         if git(repo, &["remote", "get-url", "origin"])?.is_some() {
             old = remote_git(repo, &["fetch", "--quiet", "origin"]).await.err();
         }
-        for start in TRUNKS.map(on_origin) {
+        for start in trunks(repo).iter().map(|t| on_origin(t)) {
             if has(repo, &start)? {
                 add.arg(start);
                 break;
@@ -815,5 +832,51 @@ mod tests {
         let cleanup = Cleanup { id: 3, machine: "gmktec".into(), project: "etd".into() };
         let (note, gone) = cleanup_note(&cleanup, Err(anyhow::anyhow!("gmktec did not answer in 90 s")));
         assert_eq!((note.as_deref(), gone), (Some("worktree ~/etd-task-3 on gmktec stays: gmktec did not answer in 90 s"), false));
+    }
+
+    /// Origin's default branch is neither main nor master: Accept merges into
+    /// it (`origin/HEAD`), not into an old main that origin has too.
+    #[tokio::test]
+    async fn accept_merges_into_origins_default_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (origin, seed, repo) = (home.join("origin"), home.join("seed"), home.join("etd"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare", "-b", "trunk"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), seed.to_str().unwrap()]);
+        let commit_file = |dir: &Path, file: &str| {
+            std::fs::write(dir.join(file), file).unwrap();
+            git(dir, &["add", file]);
+            git(dir, &["commit", "-q", "-m", file]);
+        };
+        commit_file(&seed, "a.txt");
+        git(&seed, &["push", "-q", "origin", "HEAD:trunk", "HEAD:main"]);
+        commit_file(&seed, "b.txt");
+        git(&seed, &["push", "-q", "origin", "HEAD:trunk"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        assert_eq!(trunks(&repo), ["trunk", "main", "master"]);
+        git(&repo, &["checkout", "-q", "--detach"]);
+        assert_eq!(lands_on(&repo).as_deref(), Some("trunk"), "not the old main");
+        git(&repo, &["checkout", "-q", "trunk"]);
+
+        let tree = home.join("etd-task-1");
+        git(&repo, &["worktree", "add", "-q", "-b", "task-1", tree.to_str().unwrap()]);
+        commit_file(&tree, "c.txt");
+        git(&tree, &["push", "-q", "origin", "task-1"]);
+        let mut env: crate::tmux::Env = std::env::vars().collect();
+        env.insert("HOME".into(), home.to_str().unwrap().into());
+        let Response::ExecResult { output, exit_code, .. } = crate::ops::exec(&env, &merge_script(1, "etd", "task-1")).await else {
+            panic!("not an exec result")
+        };
+        let output = String::from_utf8_lossy(&output);
+        assert_eq!(exit_code, Some(0), "{output}");
+        let commit = |name: &str| {
+            let out =
+                std::process::Command::new("git").arg("-C").arg(&origin).args(["rev-parse", "-q", "--verify", name]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let tip = std::process::Command::new("git").arg("-C").arg(&tree).args(["rev-parse", "HEAD"]).output().unwrap();
+        assert_eq!(commit("trunk"), String::from_utf8_lossy(&tip.stdout).trim(), "{output}");
+        assert_eq!(commit("main"), commit("trunk~2"), "the old main stays as it was");
     }
 }

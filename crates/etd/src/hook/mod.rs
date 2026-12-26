@@ -72,6 +72,10 @@ struct Event {
     /// "Claude is waiting for your input".
     #[serde(default)]
     message: String,
+    /// `Notification`: `permission_prompt`, `idle_prompt`, `elicitation_dialog`…
+    /// (Claude Code 2 and later; empty before).
+    #[serde(default)]
+    notification_type: String,
     /// The session's transcript (JSON lines), for the handoff note.
     #[serde(default)]
     transcript_path: String,
@@ -325,10 +329,10 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
                 None => Ok(None),
             }
         }
-        // Only a permission prompt is needs-you. "Waiting for your input" is an
-        // agent done at its prompt: it stays done (and can be woken).
+        // Only a prompt that waits for an answer is needs-you. "Waiting for
+        // your input" is an agent done at its prompt: it stays done (and can be woken).
         "Notification" => {
-            if event.message.to_lowercase().contains("permission") {
+            if asks(event) {
                 seen(paths, &by, "needs-you", false).await?;
             }
             Ok(None)
@@ -339,6 +343,19 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
             Ok(None)
         }
         _ => Ok(None),
+    }
+}
+
+/// A `Notification` for a prompt that waits for the owner: a permission, a
+/// question (an MCP server's, a background agent's). Not `idle_prompt`: the
+/// agent is done.
+fn asks(event: &Event) -> bool {
+    match event.notification_type.as_str() {
+        "" => {
+            let m = event.message.to_lowercase();
+            m.contains("permission") || m.contains("needs your")
+        }
+        kind => matches!(kind, "permission_prompt" | "worker_permission_prompt" | "elicitation_dialog" | "agent_needs_input"),
     }
 }
 
@@ -600,15 +617,19 @@ async fn autopilot_stop(paths: &Paths, by: &Caller, event: &Event, ap: &Autopilo
     let (last, error) = tokio::task::spawn_blocking(move || last_message(&transcript)).await?;
     let closed = matches!(&task.status, Status::Review { .. } | Status::Done { .. } | Status::Dropped { .. });
     // A usage limit: it cannot answer a nudge. Nothing starts on this machine
-    // for an hour (the reset time is not in a form to read), and the owner sees why.
+    // until the reset that Claude Code names (else for an hour), and the owner sees why.
     if error && hit_limit(&last) {
-        let until = config::now_secs() + 3600;
+        let now = config::now_secs();
+        let until = reset_at(&last, now, utc_offset(now)).map_or(now + 3600, |at| at + 60);
         let op =
             Op::Capacity { five_hour: None, weekly: None, error: String::new(), limited_until: until, projects: vec![], abilities: None };
         let _ = board::ask_as(paths, by.clone(), op).await;
         if matches!(&task.status, Status::Doing { by, .. } if mine(by)) {
-            let why = "Autopilot: a usage limit was hit mid-task; the session waits (after the reset: `etd tell <agent> \"go on\" --wake`)";
-            let _ = board::ask_as(paths, by.clone(), Op::Change { id, change: Change::Block { why: why.into() } }).await;
+            let why = format!(
+                "Autopilot: a usage limit was hit mid-task; the session waits (after the reset, near {}: `etd tell <agent> \"go on\" --wake`)",
+                et_proto::time::utc(until)
+            );
+            let _ = board::ask_as(paths, by.clone(), Op::Change { id, change: Change::Block { why } }).await;
             if task.parent_waits() {
                 left.end(); // its parent has the reason, and answers no question here
             }
@@ -725,6 +746,87 @@ fn last_message(transcript: &str) -> (String, bool) {
 fn hit_limit(last: &str) -> bool {
     let l = last.to_lowercase();
     l.len() < 400 && (l.contains("usage limit") || l.contains("limit reached") || l.contains("hit your limit"))
+}
+
+/// When the limit in Claude Code's words `last` resets: `…|1767225600` (its
+/// older words), or `resets 5pm`, `reset at 3:30am`, `resets Jan 3, 2pm` in
+/// this machine's time (`offset`: its seconds east of UTC; Claude Code names
+/// that zone). None: not said, or not in the next 8 days.
+fn reset_at(last: &str, now: u64, offset: i64) -> Option<u64> {
+    const DAY: i64 = 24 * 3600;
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let at = match last.rsplit_once('|').map(|(_, secs)| secs.trim()) {
+        Some(secs) if secs.len() >= 9 && secs.bytes().all(|b| b.is_ascii_digit()) => secs.parse().ok()?,
+        _ => {
+            let l = last.to_lowercase();
+            let mut words = l[l.find("reset")?..]
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .skip(1)
+                .filter(|w| !w.is_empty() && !matches!(*w, "at" | "on"));
+            let mut word = words.next()?;
+            let mut date = None;
+            if let Some(month) = MONTHS.iter().position(|m| word.starts_with(m)) {
+                let day: i64 = words.next()?.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+                date = Some((month + 1, day));
+                word = words.next()?;
+            }
+            let (h, m) = clock(word)?;
+            let local = now as i64 + offset;
+            let at = match date {
+                None => {
+                    let at = local - local.rem_euclid(DAY) + h * 3600 + m * 60;
+                    if at <= local {
+                        at + DAY
+                    } else {
+                        at
+                    }
+                }
+                Some((month, day)) => {
+                    let year: i64 = et_proto::time::date(local as u64).get(..4)?.parse().ok()?;
+                    let on = |year: i64| et_proto::time::parse_time(&format!("{year}-{month:02}-{day:02}T{h:02}:{m:02}:00Z"));
+                    let at = on(year)? as i64;
+                    if at <= local {
+                        on(year + 1)? as i64
+                    } else {
+                        at
+                    }
+                }
+            };
+            u64::try_from(at - offset).ok()?
+        }
+    };
+    (now < at && at - now <= 8 * DAY as u64).then_some(at)
+}
+
+/// `5pm`, `3:30am`, `17:00` (and what follows it: `5pm.`, `5pm)`): hour and minute.
+fn clock(word: &str) -> Option<(i64, i64)> {
+    let word = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    let (time, half) = match word.strip_suffix("am").or_else(|| word.strip_suffix("a.m")) {
+        Some(time) => (time, Some(0)),
+        None => match word.strip_suffix("pm").or_else(|| word.strip_suffix("p.m")) {
+            Some(time) => (time, Some(12)),
+            None => (word, None),
+        },
+    };
+    let (h, m) = time.split_once(':').unwrap_or((time, "0"));
+    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+    let h = match half {
+        Some(add) if (1..=12).contains(&h) => h % 12 + add,
+        Some(_) => return None,
+        None if time.contains(':') && h < 24 => h,
+        None => return None,
+    };
+    (m < 60).then_some((h, m))
+}
+
+/// This machine's seconds east of UTC at `now`.
+fn utc_offset(now: u64) -> i64 {
+    let t = now as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff as i64
 }
 
 /// Ends this machine's manymux `session` in a few seconds (`etd hook end`),
@@ -1211,6 +1313,38 @@ mod tests {
         assert!(hit_limit("Claude usage limit reached. Your limit will reset at 5pm."));
         assert!(hit_limit("5-hour limit reached ∙ resets 5pm"));
         assert!(!hit_limit("Fixed the rate limiter."));
+    }
+
+    #[test]
+    fn the_reset_time_is_read_from_claudes_words() {
+        // 2026-12-25 14:00 UTC; the machine is at UTC-5 (09:00 there).
+        let (now, est) = (1_798_207_200, -5 * 3600);
+        let hour = |h: u64| 1_798_156_800 + h * 3600; // that day, h:00 UTC
+        assert_eq!(reset_at("Claude usage limit reached. Your limit will reset at 5pm (America/New_York).", now, est), Some(hour(22)));
+        assert_eq!(reset_at("5-hour limit reached ∙ resets 5pm", now, est), Some(hour(22)));
+        assert_eq!(reset_at("You've hit your limit · resets 3:30am (America/New_York)", now, est), Some(hour(32) + 1800), "tomorrow");
+        assert_eq!(reset_at("5-hour limit reached ∙ resets 9am", now, est), Some(hour(14 + 24)), "now is 9am: the next one");
+        assert_eq!(reset_at("Weekly limit reached ∙ resets Dec 28, 2pm", now, est), Some(hour(19 + 72)));
+        assert_eq!(reset_at("Weekly limit reached ∙ resets Dec 28 at 14:00", now, 0), Some(hour(14 + 72)));
+        assert_eq!(reset_at("Weekly limit reached ∙ resets Jan 1, 12am", now, 0), Some(hour(7 * 24)), "next year");
+        assert_eq!(reset_at("Claude AI usage limit reached|1798239600", now, est), Some(1_798_239_600));
+        // Not said, not a time, or too far: the caller waits an hour.
+        for words in ["Claude usage limit reached.", "resets soon", "resets 13pm", "resets 25:00", "resets Mar 3, 2pm", "limit|12"] {
+            assert_eq!(reset_at(words, now, est), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_waits_is_needs_you() {
+        let note = |kind: &str, message: &str| Event { notification_type: kind.into(), message: message.into(), ..Event::default() };
+        assert!(asks(&note("permission_prompt", "Claude needs your permission to use Bash")));
+        assert!(asks(&note("elicitation_dialog", "")));
+        assert!(asks(&note("agent_needs_input", "build needs your input")));
+        assert!(!asks(&note("idle_prompt", "Claude is waiting for your input")));
+        assert!(!asks(&note("auth_success", "")));
+        // An older Claude Code: only the words.
+        assert!(asks(&note("", "Claude needs your permission to use Bash")));
+        assert!(!asks(&note("", "Claude is waiting for your input")));
     }
 
     #[test]

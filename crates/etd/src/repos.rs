@@ -14,7 +14,7 @@
 //! --ff-only`, and its submodules. Never a merge, a rebase, a stash or a
 //! push. `git config etd.sync false` in a checkout (or with `--global`)
 //! leaves it alone.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::Paths;
 use crate::group::run_with_group_timeout;
@@ -61,6 +61,15 @@ pub(crate) fn folders(home: &Path) -> BTreeMap<String, PathBuf> {
         .filter(|(name, _)| !name.starts_with('.') && !(cfg!(target_os = "macos") && GUARDED.contains(&name.as_str())))
         .filter(|(_, dir)| dir.join(".git").is_dir())
         .collect()
+}
+
+/// Says once that the Board offers no fix for `~/<name>`, and etd starts no
+/// agent there and merges nothing (`session_ok`: such a name goes into scripts).
+fn unsafe_name(name: &str) {
+    static SAID: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    if !et_proto::board::session_ok(name) && SAID.lock().is_ok_and(|mut said| said.insert(name.to_string())) {
+        warn!("repos: ~/{name}: not a name etd can use (letters, digits, '-', '_', '.'); no agent starts or fixes it there");
+    }
 }
 
 /// git's own login first, else gh's (a machine can have only `gh auth login`):
@@ -325,6 +334,7 @@ async fn round(
     let home = &home.canonicalize()?;
     let mut names = BTreeMap::new();
     for (name, dir) in folders(home) {
+        unsafe_name(&name);
         if let Some(origin) = origin(env, &dir).await {
             names.insert(name, origin);
         }
