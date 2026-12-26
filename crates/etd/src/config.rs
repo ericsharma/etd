@@ -85,6 +85,12 @@ impl Paths {
         self.config.join("network.json")
     }
 
+    /// The records of the document that this machine wrote itself, the last
+    /// one for each member (`network::moved`).
+    pub fn network_own(&self) -> PathBuf {
+        self.config.join("network.own.json")
+    }
+
     /// The network key's secret half (machines only).
     pub fn network_key(&self) -> PathBuf {
         self.config.join("network.key")

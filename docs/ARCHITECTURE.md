@@ -26,7 +26,7 @@ Keep `etd` and `etd-ssh` in the same directory.
 
 | What | Where |
 |---|---|
-| Keys and the network: `secret.key`, `network.json`, `network.key`, `rotations.json` (the key changes) | the config directory: `~/.config/etd` |
+| Keys and the network: `secret.key`, `network.json`, `network.key`, `rotations.json` (the key changes), `network.own.json` (the records this machine wrote) | the config directory: `~/.config/etd` |
 | What runs now: `status.json`, `etd.sock`, `etd.lock`, `expose.json`, `hints.json`, `deliveries.jsonl`, `proxy-password`, `moves/` | the state directory: `~/.local/state/etd` |
 | What it keeps for you: `board.json` (the Board, on the machine that keeps it), `config-backups/`, `logbook/` | the data directory: `~/.local/share/etd` |
 | All three | on macOS `~/Library/Application Support/etd`; with `ETD_HOME` that folder; on Linux also as `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_DATA_HOME` say |

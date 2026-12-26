@@ -3,7 +3,7 @@
 //!
 //! Every read-change-write holds `network.lock`, so the daemon and a CLI
 //! command (`etd revoke`) cannot overwrite each other's change.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use et_proto::network::{verify_chain, Kind, Network, Rotation, Signed, State};
+use et_proto::network::{verify_chain, Kind, Network, Record, Rotation, Signed, State};
 use et_proto::{private, read_frame, write_frame, Request, Response, Ticket, ALPN};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, RelayUrl, SecretKey, Signature};
@@ -69,6 +69,11 @@ fn save_key(paths: &Paths, key: &SecretKey) -> anyhow::Result<()> {
 pub fn ensure(paths: &Paths, me: EndpointId, host_name: &str) -> anyhow::Result<Signed> {
     let _lock = Lock::take(paths)?;
     if let Some(signed) = load(paths)? {
+        // Its first start with an etd that keeps this list (0.0.48): what is
+        // in its name until now counts as its own.
+        if !paths.network_own().exists() {
+            save_own(paths, &by(&signed.network, me))?;
+        }
         return Ok(signed);
     }
     let key = SecretKey::generate();
@@ -79,6 +84,7 @@ pub fn ensure(paths: &Paths, me: EndpointId, host_name: &str) -> anyhow::Result<
     }
     let signed = network.sign(&key)?;
     save_key(paths, &key)?;
+    save_own(paths, &by(&signed.network, me))?;
     save(paths, &signed)?;
     if !clients.is_empty() {
         fs::rename(paths.clients(), paths.clients().with_extension("json.migrated"))?;
@@ -112,12 +118,20 @@ fn change_locked(paths: &Paths, f: impl FnOnce(&mut Network) -> anyhow::Result<(
     Ok(signed)
 }
 
-/// The network with a change, signed, not saved yet.
+/// The network with a change, signed, not saved yet. Its new records are
+/// this machine's own (`moved`).
 fn changed(paths: &Paths, f: impl FnOnce(&mut Network) -> anyhow::Result<()>) -> anyhow::Result<Signed> {
     let signed = load(paths)?.context("no network yet; start etd once")?;
     let key = load_key(paths)?.context("this machine has no network key, so it cannot change the network")?;
-    let mut network = signed.network;
+    let before = signed.network;
+    let mut network = before.clone();
     f(&mut network)?;
+    let new: Vec<_> = network.records.iter().filter(|(id, r)| before.records.get(*id) != Some(*r)).collect();
+    if !new.is_empty() {
+        let mut own = load_own(paths);
+        own.extend(new.into_iter().map(|(id, r)| (*id, r.clone())));
+        save_own(paths, &own)?;
+    }
     network.sign(&key)
 }
 
@@ -321,7 +335,7 @@ fn settle(paths: &Paths) -> anyhow::Result<()> {
     if let Some(key) = key.filter(|key| key.public() != local.network.key) {
         match load_rotations(paths)?.last() {
             Some(last) if last.new.network.key == key.public() => {
-                let network = moved(&local.network, &last.new.network);
+                let network = moved(&local.network, &load_own(paths), &last.new.network);
                 save_key(paths, &key)?;
                 save(paths, &network.sign(&key)?)?;
                 info!("network key changed: {} → {}", short(&local.network.key), short(&key.public()));
@@ -336,29 +350,69 @@ fn settle(paths: &Paths) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The document `new` under a new key, with the changes made here (`local`)
-/// under the old one meanwhile. Except those about a removed or managed
-/// member, and those by an author that holds no key in the new document. A
-/// machine about to be revoked or made managed may have added a helper, or
-/// itself again with a high counter; a helper may have written its own record,
-/// so an author the new document does not know counts as one without the key
-/// (a real one joins again).
-fn moved(local: &Network, new: &Network) -> Network {
-    let settled = |id: &EndpointId| new.records.get(id).is_some_and(|r| matches!(r.state, State::Removed | State::Managed { .. }));
-    let trusted = |id: &EndpointId| new.member(id).is_some_and(|m| m.holds_key());
-    let (mine, dropped): (Vec<_>, Vec<_>) = local
-        .records
-        .iter()
-        .filter(|(id, r)| new.records.get(*id).is_none_or(|theirs| r.stamp > theirs.stamp))
-        .map(|(id, r)| (*id, r.clone()))
-        .partition(|(id, r)| !settled(id) && trusted(&r.stamp.author));
-    for (id, r) in &dropped {
-        warn!("key change: not kept: the record of {} by {} under the old key", id.fmt_short(), r.stamp.author.fmt_short());
-    }
+/// The document `new` under a new key, with the changes made here under the
+/// old one meanwhile. `local` alone does not tell which those are: a record
+/// only names its author, and a machine that was just revoked or made managed
+/// can still sign, with the old key, one in anybody's name (Board #298). So
+/// what stays is only:
+/// - a record this machine wrote itself (`own`). When another one took its
+///   place in `local`, its author brings that one, under the new key. Until
+///   then the own one holds, but not over one that takes rights away;
+/// - a record by anyone that only takes rights away (`only_less`).
+///
+/// Nothing stays about a member that `new` removed or made managed.
+fn moved(local: &Network, own: &Records, new: &Network) -> Network {
+    let less = |state: &State| matches!(state, State::Removed | State::Managed { .. });
     let mut network = new.clone();
-    network.records.extend(mine);
+    for (id, here) in &local.records {
+        let theirs = new.records.get(id);
+        let newer = |r: &Record| theirs.is_none_or(|theirs| r.stamp > theirs.stamp);
+        let settled = theirs.is_some_and(|theirs| less(&theirs.state));
+        let mine = own.get(id).filter(|mine| *mine == here || !less(&here.state));
+        let stays = Some(here).filter(|r| only_less(new, id, &r.state)).or(mine).filter(|r| !settled && newer(r));
+        if newer(here) && stays != Some(here) {
+            warn!("key change: not kept: the record of {} by {} under the old key", id.fmt_short(), here.stamp.author.fmt_short());
+        }
+        if let Some(record) = stays {
+            network.records.insert(*id, record.clone());
+        }
+    }
     part_names(&mut network);
     network
+}
+
+/// Whether `state` for `id` only takes rights away from what `network` says:
+/// a removal, or a device made managed. Not for a machine that holds the key:
+/// it goes only with a key change, so `network` would say it.
+fn only_less(network: &Network, id: &EndpointId, state: &State) -> bool {
+    match (network.member(id), state) {
+        (None, State::Removed) => true,
+        (Some(m), State::Removed) => !m.holds_key(),
+        (Some(m), State::Managed { kind, .. }) => m.kind == Kind::Device && *kind == Kind::Device,
+        _ => false,
+    }
+}
+
+type Records = BTreeMap<EndpointId, Record>;
+
+/// The records this machine wrote itself. A file that cannot be read must not
+/// stop a key change: then none.
+fn load_own(paths: &Paths) -> Records {
+    config::read_json(&paths.network_own())
+        .unwrap_or_else(|e| {
+            warn!("{e:#}");
+            None
+        })
+        .unwrap_or_default()
+}
+
+fn save_own(paths: &Paths, own: &Records) -> anyhow::Result<()> {
+    config::write_json(&paths.network_own(), own)
+}
+
+/// Those records of `network` that name `me` as their author.
+fn by(network: &Network, me: EndpointId) -> Records {
+    network.records.iter().filter(|(_, r)| r.stamp.author == me).map(|(id, r)| (*id, r.clone())).collect()
 }
 
 /// The key changes `ours`, and `incoming` (checked) after them. `incoming`
@@ -530,6 +584,8 @@ pub async fn join(endpoint: &Endpoint, paths: &Paths, url: &str, name: &str) -> 
     }
     let _lock = Lock::take(paths)?;
     save_key(paths, &key)?;
+    // What it wrote was about the network it leaves.
+    save_own(paths, &Records::new())?;
     save(paths, &signed)?;
     Ok(signed)
 }
@@ -955,6 +1011,45 @@ mod tests {
         assert!(apply_rotation(&b, mb, &chain, &key).is_err(), "nor after it moved");
         assert!(load_key(&b).unwrap().is_none());
     }
+
+    /// A record only names its author. Machine b, just made managed, still
+    /// has the old key: what it sends d in the name of a or of d itself does
+    /// not outlive the key change (Board #298).
+    #[test]
+    fn a_managed_machine_cannot_write_in_the_name_of_another() {
+        let ([(_da, a), (_db, b), (_dd, d)], [ma, mb, md]) = three();
+        let id = || SecretKey::generate().public();
+        let (by_a, by_d, phone, tablet, lost) = (id(), id(), id(), id(), id());
+        for (id, name) in [(phone, "iPhone"), (tablet, "iPad"), (lost, "old iPhone")] {
+            admit(&d, md, id, name, Kind::Device).unwrap();
+        }
+        apply(&b, &load(&d).unwrap().unwrap()).unwrap();
+        let from_b = change(&b, |network| {
+            let rogue = |name: &str, kind| State::Member { name: name.into(), kind };
+            network.set(by_a, rogue("rogue", Kind::Machine), ma);
+            network.set(by_d, rogue("rogue2", Kind::Machine), md);
+            // Over a record that d wrote.
+            network.set(tablet, rogue("iPad", Kind::Machine), md);
+            network.set(lost, State::Removed, ma);
+            network.set(ma, State::Removed, md);
+            Ok(())
+        })
+        .unwrap();
+        assert!(apply(&d, &from_b).unwrap());
+
+        manage(&a, ma, &["dads-mac"]).unwrap();
+        let key = load_key(&a).unwrap().unwrap().to_bytes();
+        assert!(apply_rotation(&d, md, &load_rotations(&a).unwrap(), &key).unwrap());
+        let after = load(&d).unwrap().unwrap().network;
+        assert!(after.member(&by_a).is_none(), "in the name of a");
+        assert!(after.member(&by_d).is_none(), "in the name of d");
+        assert!(after.member(&ma).unwrap().holds_key(), "a machine with the key goes only with a key change");
+        assert!(after.member(&mb).unwrap().managed);
+        assert_eq!(after.member(&phone).unwrap().name, "iPhone", "d admitted it");
+        assert_eq!(after.member(&tablet).unwrap().kind, Kind::Device, "as d admitted it");
+        assert!(after.member(&lost).is_none(), "a removal counts, whoever wrote it");
+    }
+
     /// Machine `a` revokes a machine: the network has one more key.
     fn new_key(a: &Paths, me: EndpointId) -> [u8; 32] {
         admit(a, me, SecretKey::generate().public(), "spare", Kind::Machine).unwrap();
