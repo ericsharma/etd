@@ -149,7 +149,7 @@ On a computer that is a member of the network, etd can run an HTTP proxy, so the
 
 - Point the system or the browser at the auto-config file `http://127.0.0.1:8080/proxy.pac` (macOS: System Settings → Network → your network → Details → Proxies → Automatic proxy configuration). It sends `*.local` names through etd and everything else direct. Add networks with `ETD_PROXY_ROUTE=192.168.0.0/24`; it is not the default because a café's Wi-Fi often uses the same addresses.
 - At home the proxy opens a `.local` name directly, with no password: the computer resolves it itself (mDNS), so the way through the other machine is not needed. Leave the auto-config on; the proxy decides per request. When a lookup gets no answer, it tries the name's last good address (at most 1 h old, and only while the computer has the same address of its own and has not slept since).
-- Away, the proxy asks for user `etd` and the password in etd's state directory (`proxy-password`; `etd status` shows where; macOS: `cat ~/Library/Application\ Support/etd/proxy-password`). Every user of the computer can reach a loopback port. The browser asks once and can keep it.
+- Away, a browser of the user etd runs as needs no password either: the proxy asks the system which user opened the connection. Another user of the computer (every user can reach a loopback port) is asked for user `etd` and the password in etd's state directory (`proxy-password`; `etd status` shows where; macOS: `cat ~/Library/Application\ Support/etd/proxy-password`). On a system other than macOS and Linux, everyone is asked.
 - https goes through as a tunnel (CONNECT); plain http is passed on one request per connection.
 - `ETD_PROXY` must be a loopback address: on any other, etd logs why and the proxy stays off.
 

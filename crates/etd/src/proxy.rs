@@ -21,6 +21,8 @@
 //! The way through the via machine needs `Proxy-Authorization: Basic` for
 //! user `etd` and the password in `<state>/proxy-password` (made at the first
 //! start, mode 0600): every user of the machine can reach a loopback port.
+//! A browser of etd's own user needs none (`owner::same_user`): that user can
+//! read the file anyway, and away from home the browser asked every time.
 //! It listens on loopback only: the password would cross a LAN in the clear,
 //! and a `.local` name needs none.
 //!
@@ -68,6 +70,10 @@ const GOOD: Duration = Duration::from_secs(60 * 60);
 /// The system's resolver, for one address family. Blocks. Tests use their own.
 type Resolve = fn(&str, u16, libc::c_int) -> anyhow::Result<Vec<SocketAddr>>;
 
+/// Whether the connection from a client to the proxy is of etd's own user:
+/// `owner::same_user`. Tests stand in for another user with `|_, _| false`.
+pub type OwnUser = fn(SocketAddr, SocketAddr) -> bool;
+
 /// Where a name was last reached. Another network can have a stranger's
 /// machine at the same address, and a browser would send it the name's
 /// cookies. So it counts for `GOOD` only, and only while this machine still
@@ -112,6 +118,7 @@ pub struct Proxy {
     /// Names opened directly, and where.
     good: Mutex<HashMap<String, Good>>,
     resolve: Resolve,
+    own_user: OwnUser,
     lookups: Arc<Semaphore>,
     clients: Arc<Semaphore>,
     head_time: Duration,
@@ -152,6 +159,7 @@ impl Proxy {
             misses: Arc::default(),
             good: Mutex::default(),
             resolve: lookup_blocking,
+            own_user: crate::owner::same_user,
             lookups: Arc::new(Semaphore::new(LOOKUPS)),
             clients: Arc::new(Semaphore::new(CLIENTS)),
             head_time: HEAD_TIME,
@@ -163,6 +171,13 @@ impl Proxy {
     /// place of `.local`. For tests: `localhost` resolves without mDNS.
     pub fn direct_suffix(mut self, suffix: &str) -> Self {
         self.direct_suffix = suffix.to_ascii_lowercase();
+        self
+    }
+
+    /// Tells a client of etd's own user, which needs no password, in place of
+    /// `owner::same_user`.
+    pub fn own_user(mut self, own_user: OwnUser) -> Self {
+        self.own_user = own_user;
         self
     }
 
@@ -303,7 +318,7 @@ impl Proxy {
     /// One line for `etd status`.
     pub fn describe(&self, paths: &Paths) -> String {
         format!(
-            "{} via {} (auto-config http://{}/proxy.pac; user {USER}, password in {})",
+            "{} via {} (auto-config http://{}/proxy.pac; other users: user {USER}, password in {})",
             self.listen,
             self.via,
             self.listen,
@@ -602,7 +617,9 @@ async fn client(proxy: &Proxy, state: &State, mut tcp: TcpStream) -> anyhow::Res
         crate::forward::pump_until_idle(tcp, to_lan, from_lan, &format!("proxy {host}:{port} directly"), proxy.idle).await;
         return Ok(());
     }
-    if !proxy.authorized(&head) {
+    // Another user of this machine needs the password; etd's own does not.
+    let own_user = || matches!((tcp.peer_addr(), tcp.local_addr()), (Ok(client), Ok(server)) if (proxy.own_user)(client, server));
+    if !proxy.authorized(&head) && !own_user() {
         return reply(&mut tcp, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"etd\"\r\n", "").await;
     }
     let (mut send, recv) = match open(state, &proxy.via, &host, port).await {

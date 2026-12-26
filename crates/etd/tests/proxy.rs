@@ -76,8 +76,9 @@ async fn a_browser_reaches_a_lan_page_through_the_proxy() {
     let _laptop_router = server::serve(laptop.clone(), laptop_state.clone());
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let at = listener.local_addr().unwrap();
-    let p = Arc::new(proxy::Proxy::new(&at.to_string(), "hub", "", &laptop_paths).unwrap());
-    tokio::spawn(proxy::serve(p, laptop_state.clone(), listener));
+    // As another user of the laptop asks: with the password only.
+    let p = proxy::Proxy::new(&at.to_string(), "hub", "", &laptop_paths).unwrap().own_user(|_, _| false);
+    tokio::spawn(proxy::serve(Arc::new(p), laptop_state.clone(), listener));
     let password = std::fs::read_to_string(laptop_paths.proxy_password()).unwrap();
     let auth = format!("Proxy-Authorization: Basic {}\r\n", data_encoding::BASE64.encode(format!("etd:{}", password.trim()).as_bytes()));
 
@@ -125,6 +126,14 @@ async fn a_browser_reaches_a_lan_page_through_the_proxy() {
     // hub, so it needs the password.
     let away = ask(at, "GET http://etd-test-nowhere.local/ HTTP/1.1\r\nHost: x\r\n\r\n").await;
     assert!(away.starts_with("HTTP/1.1 407"), "{away}");
+
+    // The laptop's own user (this test's) needs no password, also away.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mine = listener.local_addr().unwrap();
+    let p = proxy::Proxy::new(&mine.to_string(), "hub", "", &laptop_paths).unwrap();
+    tokio::spawn(proxy::serve(Arc::new(p), laptop_state.clone(), listener));
+    let got = ask(mine, &format!("GET http://127.0.0.1:{web}/mine HTTP/1.1\r\nHost: x\r\n\r\n")).await;
+    assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("/mine"), "{got}");
 
     // At home: a LAN name this machine resolves itself opens directly, with
     // no password, even a server the hub would refuse (it allows only `web`).
