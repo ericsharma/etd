@@ -43,4 +43,10 @@ Keep `etd` and `etd-ssh` in the same directory.
 - On an archive: reports and meta runs but the newest 90 (a run with an applied finding stays), and what was found in transcripts that are gone.
 - **Transcripts stay**, unless you set a limit on the archive: `etd logbook keep 180d 20GB` (either is enough to remove one; `all`: no limit). It says at once how many are past the limit.
 
+**Why the Logbook's index is JSON, not SQLite** (Board #323, measured on trigkey on 2026-12-26 with 288 transcripts, 848 MB):
+
+- `index.json` (168 KB), `overview.json` (159 KB) and `signals.json` (498 KB) are written whole. Each write with its fsync takes 1.3 to 2.2 ms. SQLite's commit of one row, also with fsync, takes 1.4 ms: most of the cost is the fsync, not the size.
+- SQLite would add a C library to each build (Linux, macOS, Nix) and a migration of `index.json`, the one of the three that cannot be made again from the transcripts.
+- Look again when `signals.json` is over 5 MB (about 10 times as many transcripts), or when an app needs search in the full text. For search, only a new file next to the others: an FTS5 index of what people and agents said (28 MB of text) took 3.4 s to make, is 46 MB, and answers in under 1 ms. The transcripts stay the source, so it can be deleted and made again.
+
 One etd runs per state directory: it holds a lock on `etd.lock` there, and a second etd with the same files stops at start. All variables: [PROTOCOL.md](PROTOCOL.md#environment).
