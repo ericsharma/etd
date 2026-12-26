@@ -146,7 +146,7 @@ impl Board {
         };
         let session = format!("task-{id}");
         let agent = Who::Agent(format!("{on}/{session}"));
-        let task = self.tasks.iter_mut().find(|t| t.id == id).expect("added");
+        let task = self.task_mut(id).expect("added");
         // For its own agent: nobody else takes it, also when it is open again.
         task.for_ = agent.clone();
         task.status = Status::Starting { by: agent, since: now, with: vec![] };
@@ -182,7 +182,7 @@ impl Board {
             // Only the Board in memory knows it: not worth a save every 10 s
             // (Board #278). After a restart, `waits_restarted`.
             "working" => {
-                if let Some(parent) = self.tasks.iter_mut().find(|t| t.id == id).and_then(|t| t.parent.as_mut()) {
+                if let Some(parent) = self.task_mut(id).ok().and_then(|t| t.parent.as_mut()) {
                     parent.waited = now;
                 }
                 None
@@ -217,7 +217,7 @@ impl Board {
 
     /// The parent of child `id` knows its end: it took it, or its start failed.
     pub fn child_told(&mut self, id: u32) {
-        if let Some(parent) = self.tasks.iter_mut().find(|t| t.id == id).and_then(|t| t.parent.as_mut()) {
+        if let Some(parent) = self.task_mut(id).ok().and_then(|t| t.parent.as_mut()) {
             parent.told = true;
         }
     }

@@ -359,6 +359,24 @@ fn a_start_with_more_tasks_claims_them_all_for_one_agent_or_none() {
     assert!(board.tasks[..3].iter().all(|t| t.status == Status::Doing { by: a.clone(), since: 100 }));
 }
 
+/// Its machine is off, and the owner starts it with one that is taken: it
+/// still waits.
+#[test]
+fn a_refused_start_leaves_a_waiting_task_waiting() {
+    let mut board = Board::default();
+    for title in ["Lead", "Taken"] {
+        add(&mut board, you(), "trigkey", title, Some("anyone"));
+    }
+    board.apply(Ask { by: agent("b", ""), op: Op::Change { id: 2, change: Change::Claim } }, "trigkey", 90);
+    let start = |on: &str, with: Vec<u32>| Ask { by: you(), op: Op::Start { id: 1, on: on.into(), with } };
+    board.apply(start("mac-mini", vec![]), "trigkey", 100);
+    board.wait_start(1, "mac-mini", "task-1", "", None, 101).unwrap();
+    let before = board.tasks.clone();
+    let Reply::Error { error } = board.apply(start("gmktec", vec![2]), "trigkey", 110).reply else { panic!() };
+    assert!(error.contains("#2 is being done by trigkey/b"), "{error}");
+    assert_eq!(board.tasks, before);
+}
+
 /// Board #252: the caller's order; a task may come after one that the
 /// same agent does before it.
 #[test]

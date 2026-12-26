@@ -253,14 +253,14 @@ impl Board {
     /// The machine of `cleanup` is off: etd tries again when it is back
     /// (`Board::back`). True the first time.
     pub fn cleanup_waits(&mut self, cleanup: &Cleanup) -> bool {
-        let task = self.tasks.iter_mut().find(|t| t.id == cleanup.id && t.status.closed());
+        let task = self.task_mut(cleanup.id).ok().filter(|t| t.status.closed());
         let tree = task.and_then(|t| t.trees.iter_mut().find(|t| t.machine == cleanup.machine));
         tree.is_some_and(|tree| !std::mem::replace(&mut tree.off, true))
     }
 
     /// etd removed the worktree of `cleanup`, or there was none.
     pub fn cleaned(&mut self, cleanup: &Cleanup) {
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == cleanup.id && t.status.closed()) {
+        if let Some(task) = self.task_mut(cleanup.id).ok().filter(|t| t.status.closed()) {
             task.trees.retain(|t| t.machine != cleanup.machine);
         }
     }
@@ -322,8 +322,17 @@ impl Board {
         }
     }
 
+    /// Where task `id` is in `tasks`.
+    fn task_at(&self, id: u32) -> Result<usize, String> {
+        self.tasks.iter().position(|t| t.id == id).ok_or_else(|| format!("no task #{id}"))
+    }
+
     pub(crate) fn task(&self, id: u32) -> Result<&Task, String> {
-        self.tasks.iter().find(|t| t.id == id).ok_or_else(|| format!("no task #{id}"))
+        self.task_at(id).map(|at| &self.tasks[at])
+    }
+
+    pub(crate) fn task_mut(&mut self, id: u32) -> Result<&mut Task, String> {
+        self.task_at(id).map(|at| &mut self.tasks[at])
     }
 
     /// `me`, and a machine alone (its one live agent), to

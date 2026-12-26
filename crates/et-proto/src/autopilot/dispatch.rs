@@ -29,7 +29,7 @@ impl Board {
             if free.values().all(|n| *n == 0) {
                 break;
             }
-            let task = self.tasks.iter().find(|t| t.id == id).expect("listed");
+            let task = self.task(id).expect("listed");
             let headroom = |m: &str| self.autopilot.machines.get(m).and_then(|c| c.five_hour.as_ref()).map_or(100.0, |w| w.used);
             // Best machine: allowed, has the repository and required abilities, then the most headroom.
             let Some(machine) = free
@@ -56,7 +56,7 @@ impl Board {
                 None => "marked auto".to_string(),
                 Some(a) => format!("standing approval {a}"),
             };
-            let task = self.tasks.iter_mut().find(|t| t.id == id).expect("listed");
+            let task = self.task_mut(id).expect("listed");
             // Claimed for that agent until it reports (its first hook): then doing.
             task.status = Status::Starting { by: agent, since: now, with: vec![] };
             task.budget = Some(Budget::new(now));
@@ -126,7 +126,7 @@ impl Board {
             stuck.push((t.id, why));
         }
         for (id, why) in &stuck {
-            let task = self.tasks.iter_mut().find(|t| t.id == *id).expect("listed");
+            let task = self.task_mut(*id).expect("listed");
             task.notes.push(Note::new(Who::You, now, format!("blocked: {why}")));
             task.status = Status::Blocked { why: why.to_string() };
             task.updated = now;
