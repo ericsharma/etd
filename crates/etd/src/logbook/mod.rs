@@ -218,8 +218,9 @@ pub async fn run(state: Arc<State>) {
         info!("logbook: no home directory; no capture");
         return;
     }
-    let mut capture =
-        Capture::new(readers, state.env().clone()).remember_in(state.paths().logbook_rekeyed(), state.paths().logbook_names());
+    let mut capture = Capture::new(readers, state.env().clone())
+        .remember_in(state.paths().logbook_rekeyed(), state.paths().logbook_names())
+        .leave_out(&state.paths().logbook());
     let mut archives = Vec::new();
     // From the last run: a restart while the archive is slow keeps the Board.
     let mut names = config::read_json::<Status>(&state.paths().logbook_status()).ok().flatten().unwrap_or_default().archives;

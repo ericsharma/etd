@@ -364,6 +364,7 @@ pub struct Capture {
     /// By session id, of every transcript seen in a session here.
     names: BTreeMap<String, Names>,
     names_file: Option<PathBuf>,
+    leave_out: Option<PathBuf>,
 }
 
 impl Capture {
@@ -380,7 +381,16 @@ impl Capture {
             rekeyed_file: None,
             names: BTreeMap::new(),
             names_file: None,
+            leave_out: None,
         }
+    }
+
+    /// Agents that run in `dir` are not recorded: etd's own, which write the
+    /// reports. Some keep a transcript, and `etd logbook report --refresh`
+    /// can run in a manymux session.
+    pub fn leave_out(mut self, dir: &Path) -> Self {
+        self.leave_out = Some(dir.canonicalize().unwrap_or_else(|_| dir.into()));
+        self
     }
 
     /// Keeps the keys of replaced transcripts in the file `rekeyed`, and the
@@ -441,7 +451,10 @@ impl Capture {
     /// pid).
     pub async fn tick(&mut self, sessions: &[(String, u32)], archives: &[Archive], net: &Net) -> Vec<TranscriptStatus> {
         let leaders: HashMap<u32, String> = sessions.iter().map(|(name, pid)| (*pid, name.clone())).collect();
-        let live: Vec<Live> = self.readers.iter_mut().flat_map(|r| r.live()).collect();
+        let mut live: Vec<Live> = self.readers.iter_mut().flat_map(|r| r.live()).collect();
+        if let Some(dir) = &self.leave_out {
+            live.retain(|agent| !Path::new(&agent.cwd).starts_with(dir));
+        }
         self.owners.retain(|agent, leader| leaders.contains_key(leader) && live.iter().any(|l| l.pid == *agent));
         let mut table = None;
         let mut current = HashSet::new();

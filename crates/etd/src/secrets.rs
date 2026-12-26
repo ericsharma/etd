@@ -276,8 +276,8 @@ fn names_a_secret(name: &str) -> bool {
     ["password", "passwd", "passphrase", "secret", "token", "apikey", "secretkey", "accesskey", "privatekey", "credential"]
         .iter()
         .any(|end| name.ends_with(end))
-        // How many, not which.
-        && !["maxtoken", "pertoken", "nexttoken", "pagetoken"].iter().any(|end| name.ends_with(end))
+        // How many, not which; and systemd's `LoadCredential=name:/file`.
+        && !["maxtoken", "pertoken", "nexttoken", "pagetoken", "loadcredential"].iter().any(|end| name.ends_with(end))
 }
 
 /// Not a place for a value (`$TOKEN`, `<token>`, `***`), and not a word: a
@@ -423,6 +423,7 @@ mod tests {
             "password: String, secret: &[u8; 32]",
             "export TOKEN=$OTHER_TOKEN PASSWORD=<your password> API_KEY=***",
             "TOKEN_FILE=/run/secrets/token max_tokens: 200000000",
+            "LoadCredential=key-1:/run/secrets/key-1",
             "token = token_from_env(); secret = read_secret(path)",
             "https://github.com/ericsharma/etd and ssh://git@github.com:22/x",
             "http://localhost:4799/a:b@c",
