@@ -248,11 +248,11 @@ pub struct Task {
     /// Autopilot starts it first (D5).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub priority: bool,
-    /// The git worktree branch Autopilot gave it (D6); empty: main.
+    /// The branch etd gave it (`task-<id>`, D6), in a checkout slot; empty: main.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
-    /// The machines with a worktree of it (`~/<project>-task-<id>`), until
-    /// etd removes that after the task is closed (Board #98).
+    /// The machines with its branch, until etd removes that after the task is
+    /// closed (Board #98).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trees: Vec<Tree>,
     /// Set when Autopilot started it (D2).
@@ -280,7 +280,7 @@ pub struct Resume {
     pub claude_session: String,
 }
 
-/// A task's git worktree on one machine.
+/// A task's branch on one machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tree {
     pub machine: String,
@@ -307,7 +307,7 @@ impl Task {
         }
     }
 
-    /// An agent of this task starts on `machine`: with a branch, in a worktree.
+    /// An agent of this task starts on `machine`: with a branch, in a slot.
     pub(crate) fn tree_on(&mut self, machine: &str) {
         if !self.branch.is_empty() && !self.trees.iter().any(|t| t.machine == machine) {
             self.trees.push(Tree { machine: machine.to_string(), tried: None, off: false });
@@ -315,7 +315,7 @@ impl Task {
     }
 }
 
-/// A closed task's worktree and branch (`task-<id>`) to remove on `machine`.
+/// A closed task's branch (`task-<id>`) to remove on `machine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cleanup {
     pub id: u32,
@@ -836,7 +836,7 @@ pub enum Action {
     /// already claimed for it. On failure etd reopens it. `resume`: the
     /// Claude session to continue (a revision of a delivery), or empty.
     Start { id: u32, machine: String, session: String, resume: String },
-    /// Accept of a task on a worktree branch: merge `branch` into origin's
+    /// Accept of a task on a branch: merge `branch` into origin's
     /// main from `~/<project>` on `machine`, then the task is done, if it is
     /// still in the review of the delivery at `at`. On a conflict it goes
     /// back to its agent to rebase.

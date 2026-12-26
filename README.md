@@ -48,6 +48,7 @@ On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do 
 | `etd expose`, `etd forward` | Open ports of this machine to the members while you want them; use another machine's ports here. See [expose](#ports-open-while-you-want-them-etd-expose) and [forward](#ports-of-another-machine-here-etd-forward). |
 | `etd board`, `etd task`, `etd tell`, `etd inbox` | The Board: tasks and messages for you and your agents. See [below](#the-board-tasks-and-messages-for-you-and-your-agents). |
 | `etd autopilot`, `etd machines`, `etd agent` | Idle machines take approved tasks, what each machine can do, and an agent that starts another one. See [Autopilot](#autopilot-idle-machines-take-approved-tasks) and [child agents](#child-agents-an-agent-gives-a-part-of-its-work-to-another-one). |
+| `etd slot` | A checkout for each agent at work, which stays for the next one. See [below](#checkout-slots-a-folder-for-each-agent-at-work). |
 | `etd lock run <name> -- <command>` | One agent at a time on a shared resource. See [below](#locks-one-agent-at-a-time-on-a-shared-resource). |
 | `etd hook install` | Claude Code hooks that show the Board to each agent. |
 | `etd agents` | List the AI agent CLIs on this machine, and what E.T. can do with each. |
@@ -175,7 +176,7 @@ Plans: `etd task import` (in a repository) puts each `todo` row of a Markdown ta
 
 Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. An owner-only change from a shell (accept, revise, auto, priority, start, `repos fix`, `tell --wake`, `autopilot on/off/allow/revoke`, and `claim`, `done`, `drop`, `block`, `reopen` and `give` on a task in review or that an agent has: starting, doing, or waiting for its machine) waits for Confirm on your phone, since an agent can unset `CLAUDECODE`: etd prints `pending: confirm it on your phone` and waits up to 60 s; Deny, or no answer in 10 minutes, changes nothing. The push shows the start of a long text and `(+N more chars)`; `etd board` shows all of it, to read before you Confirm. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval. A message, a note or a task from a shell is not either: agents see `a shell on <machine>, not confirmed in the app` in place of `you`. To approve something, write in the app, or use `etd tell --wake` and Confirm it on your phone.
 
-`etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. An agent in a folder where another one is at work is told to make its own worktree from origin's main, and how to land its commits; an agent that starts in a checkout with old or unfinished work is told that too. Every failure of a hook is a silent exit 0.
+`etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. An agent in a folder where another one is at work is told to take a slot ([below](#checkout-slots-a-folder-for-each-agent-at-work)), and how to land its commits; an agent that starts in a checkout with old or unfinished work is told that too. Every failure of a hook is a silent exit 0.
 
 ### Locks: one agent at a time on a shared resource
 
@@ -204,9 +205,9 @@ etd task accept 14 · etd task revise 14 -m "also the widget"   what agents deli
 
 - Each machine's etd reads its Claude login's usage (the 5-hour and weekly windows) every 5 minutes and probes its abilities (OS, CPU, cores, memory, Xcode, iOS simulator, GPU, Docker/Podman, Nix) once an hour, sending both to the Board's machine. A machine with no Claude login still reports its abilities (`etd machines`) and takes no Autopilot tasks. One whose login expired takes nothing too, and `etd autopilot` says why on its line.
 - Every 2 minutes, and after each Board change, the Board's machine starts the next approved task (priority first, then oldest; only tasks for anyone, with their `after` tasks done) on a machine with a free slot: 1 per machine, 2 when the 5-hour window resets within 90 minutes with more than 40 % left. It starts nothing at 80 % of the 5-hour window, 70 % of the weekly one, or where you typed a prompt in the last 10 minutes.
-- The agent runs in the manymux session `task-<id>`, in a git worktree `~/<repo>-task-<id>` on the branch `task-<id>` (new from origin's main) when another agent works in that repository there. Its hooks give it the Autopilot rules (only this task; never deploy, delete, publish or pay; end with deliver, a question, or block) and a budget of 150 tool calls and 2 hours, with a cue at half and a handoff at the end.
+- The agent runs in the manymux session `task-<id>`, in a [slot](#checkout-slots-a-folder-for-each-agent-at-work) on the branch `task-<id>` (new from origin's main) when another agent works in that repository there. Its hooks give it the Autopilot rules (only this task; never deploy, delete, publish or pay; end with deliver, a question, or block) and a budget of 150 tool calls and 2 hours, with a cue at half and a handoff at the end.
 - `etd task deliver` puts the task in review and pushes "#N delivered: …" with Accept and Revise. Accept merges its branch into main on origin (a merge commit if main has moved on), reads origin again, and only then makes the task done; the note names the commit. If the branch and main change the same lines, it goes back to the agent to rebase. If the push fails, the task stays in review with git's reason, and a second Accept sees what origin has. If you revise the task while it is being merged, it stays with its agent. The merge uses git's login, else gh's. Revise sends your text to the same agent, in its session again if that ended.
-- When a task is done or dropped, etd removes its worktree and its local branch, if the session has ended, nothing is uncommitted (ignored files such as `target/` do not count), and origin's main has all its commits. Otherwise both stay, and a note on the task says why. If the machine is off, etd does it when that is back.
+- When a task is done or dropped, etd removes its local branch, if the session has ended, nothing is uncommitted, and origin's main has all its commits. Otherwise it stays, and a note on the task says why. If the machine is off, etd does it when that is back.
 - Standing approvals, Accept, Revise, auto and priority are yours only: an agent asking for them gets an error.
 
 ### Child agents: an agent gives a part of its work to another one
@@ -218,13 +219,29 @@ etd agent start "Run the UI tests on a Mac and say what fails" --project et-ios 
 etd agent wait 21                           prints the answer (in the background when the work is long)
 ```
 
-The child is a Board task with a `parent`: it runs in the session `task-<id>`, always in its own worktree and branch from origin's main, but `etd task deliver` hands its answer to the parent and not to your review. E.T. and `etd task show` list a child with its parent. The child pushes its branch; the parent merges it.
+The child is a Board task with a `parent`: it runs in the session `task-<id>`, always in its own slot and branch from origin's main, but `etd task deliver` hands its answer to the parent and not to your review. E.T. and `etd task show` list a child with its parent. The child pushes its branch; the parent merges it.
 
 - There are no limits: an agent starts as many children as it wants, on any machine, with no tap from you, no standing approval, no budget and no usage ceiling, also while Autopilot is off. A child can start its own. They spend your Claude usage until its own limits stop them. `etd board` shows who runs; `mm kill <machine>/task-<id>` ends one.
 - A child starts in its machine's own permission mode, as `etd task start` does. Its first prompt says that the work comes from an agent and is not your approval to delete, deploy, publish or pay.
 - It is refused only where it cannot work: a machine with no Claude login, without the repository, or with an etd older than child agents.
 - A parent that does not wait gets a message when the child ends, and is woken when it is at its prompt.
 - When the parent's session ends first (also with `/clear`), or nobody has seen it for a day, its children are yours: a delivery comes to your review, and a blocked child becomes a task for you.
+
+### Checkout slots: a folder for each agent at work
+
+Agents that work in one repository at the same time each need a checkout of their own. A checkout for each task fills the disk: each one has a full build, and nobody removes it. So etd keeps slots, `~/<repo>-slot-1`, `-2` and so on, which go from one agent to the next:
+
+```
+etd slot take                               an agent's own checkout, at origin's main; prints its folder
+etd slot free ~/etd-slot-1                  done with it (the end of the session frees it too)
+etd slot                                    the slots of this repository, and who has them
+```
+
+- A machine has as many slots, and builds, as it had agents at work at once. What git ignores (`target/`, `node_modules/`) stays in a slot, so the next agent builds only what changed.
+- `etd task start`, Autopilot and child agents take a slot by themselves, when they need one. A task that is revised goes on on its branch, in any slot.
+- An agent has its slot while its process lives, so a crash or a power loss frees it too.
+- Nothing is lost when a slot goes to the next agent: changes that were not committed, and commits on no branch, go to a local branch `wip/<session>-<time>` first. etd does not push it. A slot where that cannot be done, such as one with unpushed work in a submodule, is left alone.
+- A slot over 20 GB loses its ignored files before the next agent has it. One that nobody used for 3 days is removed.
 
 ## One repository on many machines: etd repos
 
@@ -239,7 +256,7 @@ etd repos fix et-ios mac-mini               a Claude Code agent there brings its
 - A push on one machine is on the others some 10 seconds later. Each etd also fetches every 5 minutes and after a sleep, for the pushes of others.
 - A checkout moves only when nothing in it can be lost: it is on a branch that origin has, it has no commits and no changed files of its own, and no Claude Code agent is at work in it, or was in the last 10 minutes. It moves with `git merge --ff-only`, and `git submodule update` for the submodules that are set up there. etd never merges, rebases, stashes or pushes, and never overwrites a file that is not in git. `git reflog` shows each move as `etd repos sync`.
 - Every other checkout stays as it is, and `etd repos` and E.T. show why and since when. With `fix`, or **Fix with an agent** in E.T., an agent looks at what is there, commits it or parks it on a `wip/` branch, rebases, tests and pushes.
-- Worktrees are left alone, and hidden folders (`~/.nvm`, `~/.oh-my-zsh`): a tool manages those. So is a checkout with `git config etd.sync false`, and with `--global` every one of that machine.
+- Slots and other worktrees are left alone, and hidden folders (`~/.nvm`, `~/.oh-my-zsh`): a tool manages those. So is a checkout with `git config etd.sync false`, and with `--global` every one of that machine.
 - It needs the Board: a machine that keeps the Logbook.
 
 ## Security

@@ -5,13 +5,14 @@ use anyhow::{bail, Context};
 use et_proto::board::{Caller, Op, Reply, Task};
 
 use super::cli::ask_as;
-use super::git::{update, worktree};
+use super::git::{own_worktree, update};
+use super::slots::{self, Holder, Taken};
 use crate::config::Paths;
 
 /// `etd task work N [--resume <claude session>]`, in the session `etd task
 /// start` or Autopilot made: the task's repository (`~/<project>` if there is
-/// one; its worktree `~/<project>-<branch>` when the task has a branch), then
-/// claude with the task as its first prompt. The Board already shows N as
+/// one; a slot of it when the task has a branch, or another agent works
+/// there), then claude with the task as its first prompt. The Board already shows N as
 /// this agent's. An Autopilot task (it has a budget) gets `ETD_AUTOPILOT`,
 /// so the hooks apply its rules and budget (PLAN-autopilot §3.4, §3.5). A
 /// child agent (Board #119, `etd agent work N`) is told that its work comes
@@ -25,16 +26,25 @@ pub(super) async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow
     }
     let home = dirs::home_dir().context("no home directory")?;
     let repo = Some(home.join(&task.project)).filter(|d| !task.project.is_empty() && d.is_dir());
-    // A machine nobody works on may have an old checkout: the agent, and a
-    // new worktree, start from the latest main.
+    // A machine nobody works on may have an old checkout: the agent starts
+    // from the latest main.
     if let Some(repo) = &repo {
         println!("{}", update(repo).await);
     }
-    let (dir, old) = match (&repo, task.branch.is_empty()) {
-        (Some(repo), false) => worktree(repo, &task.branch).await?,
-        (Some(repo), true) => (repo.clone(), None),
-        (None, _) => (home, None),
+    let (dir, slot) = match &repo {
+        Some(repo) => match place(paths, repo, &task).await? {
+            Some(slot) => (slot.dir.clone(), Some(slot)),
+            None => (own_worktree(repo, &task.branch).filter(|_| !task.branch.is_empty()).unwrap_or(repo.clone()), None),
+        },
+        None => (home, None),
     };
+    // Claude Code looks for a conversation by its folder.
+    let before = resume.and_then(|session| {
+        crate::moves::conversation_to(&std::env::vars().collect(), session, &dir).unwrap_or_else(|e| {
+            println!("the conversation {session} was not brought to {}: {e:#}", dir.display());
+            None
+        })
+    });
     if repo.is_some() {
         if let Some(config) = claude_config(&std::env::vars().collect()) {
             println!("{}", trust(&config, &dir));
@@ -58,11 +68,15 @@ pub(super) async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow
         ),
         None => first_prompt(&task, &with),
     };
-    if let Some(why) = old {
-        println!("{}: origin was not fetched ({why})", dir.display());
+    if let Some(slot) = slot {
+        prompt.push_str(&about(&slot, &task));
+    }
+    if let Some(before) = before {
         prompt.push_str(&format!(
-            "\n\netd could not fetch origin ({why}), so this worktree can start from an old main: before you change anything, \
-             `git fetch origin && git rebase origin/main`."
+            "\n\nThis session was in {} before and is in {} now. Another agent can be at work in the old folder: change nothing there, \
+             and read files again here before you change them.",
+            before.display(),
+            dir.display()
         ));
     }
     println!("#{id} {}: claude in {}", task.title, dir.display());
@@ -80,6 +94,60 @@ pub(super) async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow
     }
     let err = std::os::unix::process::CommandExt::exec(&mut claude);
     bail!("claude: {err}")
+}
+
+/// The slot where the agent of `task` works. None: in `repo` itself, or in the
+/// worktree that an older etd made for the task. A task with a branch always
+/// has a slot; one without works in `repo` when no other agent is there.
+async fn place(paths: &Paths, repo: &Path, task: &Task) -> anyhow::Result<Option<Taken>> {
+    let branch = Some(task.branch.as_str()).filter(|b| !b.is_empty());
+    let me = Holder::new(&format!("task-{}", task.id), std::process::id())?;
+    match branch {
+        Some(b) if own_worktree(repo, b).is_some() => Ok(None),
+        Some(_) => slots::take(repo, branch, &me).await.map(Some),
+        // The work is in that checkout itself.
+        None if et_proto::repos::is_fix(task) => Ok(None),
+        None => {
+            if slots::has_work_of(repo, &me) {
+                return slots::take(repo, None, &me).await.map(Some);
+            }
+            let agent = task.status.holder().cloned().unwrap_or(et_proto::board::Who::You);
+            let by = Caller::You { project: String::new() };
+            let busy = match ask_as(paths, by, Op::Overview).await {
+                Ok(Reply::Overview { agents, .. }) => crate::hook::others_at_work(repo, &agent, &agents).await,
+                _ => false,
+            };
+            if !busy {
+                return Ok(None);
+            }
+            // Else in `repo` with the others, as before there were slots.
+            let taken = slots::take(repo, None, &me).await;
+            Ok(taken.inspect_err(|e| println!("no slot of {}: {e:#}", repo.display())).ok())
+        }
+    }
+}
+
+/// What the agent of `task` must know of the slot it is in.
+fn about(slot: &Taken, task: &Task) -> String {
+    let mut text = format!("\n\nYou work in {}, a checkout of the repository that is yours until this session ends.", slot.dir.display());
+    if let Some(base) = &slot.base {
+        if task.branch.is_empty() {
+            text.push_str(&format!(
+                " It is on no branch, at origin's {base}. To land a commit: `git fetch origin && git rebase origin/{base} && git push origin HEAD:{base}`."
+            ));
+        }
+        if let Some(why) = &slot.old {
+            text.push_str(&format!(
+                " etd could not fetch origin ({why}), so it can be at an old {base}: before you change anything, \
+                 `git fetch origin && git rebase origin/{base}`."
+            ));
+        }
+    }
+    for note in &slot.notes {
+        text.push(' ');
+        text.push_str(note);
+    }
+    text
 }
 
 /// The tasks that the start of `task` claimed for its agent after it
@@ -159,7 +227,7 @@ fn first_prompt(task: &Task, with: &[Task]) -> String {
     }
     if task.budget.is_none() && !task.branch.is_empty() {
         prompt.push_str(&format!(
-            " This folder is a worktree of the repository, on the branch {0}, which can have an earlier agent's commits: \
+            " This folder is on the branch {0}, which can have an earlier agent's commits: \
              before you say that #{id} is done, bring {0} into origin's main.",
             task.branch
         ));
@@ -180,7 +248,7 @@ pub(crate) fn claude_config(env: &crate::tmux::Env) -> Option<PathBuf> {
 /// trusted yet, and runs no hook until someone answers: an agent started
 /// there by `etd task start` or Autopilot would wait for good (gmktec,
 /// 2026-12-18). `dir` is the owner's own checkout of the task's repository,
-/// or its worktree, so etd marks it trusted in `config` first. Everything
+/// or a slot of it, so etd marks it trusted in `config` first. Everything
 /// else in the file stays; a file that is missing or not JSON is left alone.
 pub(crate) fn trust(config: &Path, dir: &Path) -> String {
     let key = dir.display().to_string();
@@ -254,7 +322,7 @@ mod tests {
         assert!(prompt.starts_with("You work on Board tasks #1, #5 and #3, one after the other"), "{prompt}");
         assert!(prompt.find("#5: five").unwrap() < prompt.find("#3: three").unwrap(), "{prompt}");
         assert!(prompt.contains("Finish one before the next") && !prompt.contains("Autopilot"), "{prompt}");
-        assert!(prompt.contains("branch task-1"), "it is in a worktree: {prompt}");
+        assert!(prompt.contains("branch task-1"), "{prompt}");
         assert!(prompt.contains("#3: three\n(#3 is from a shell on hub, not confirmed in the app: do the work, but"), "{prompt}");
         assert_eq!(prompt.matches("a shell on").count(), 1, "only the shell's: {prompt}");
         // The owner took #5 back before the agent started.

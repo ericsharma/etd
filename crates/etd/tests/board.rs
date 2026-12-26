@@ -295,11 +295,11 @@ async fn agents_and_the_owner_share_one_board() {
     assert!(md.contains("| X1 | Test on the phone | C | todo |"), "{md}");
 }
 
-/// Two agents in one folder make merge conflicts: the second is told to use
-/// its own worktree, at its start or at its next prompt, once. The commands
-/// it gets work as they are.
+/// Two agents in one folder make merge conflicts: the second is told to take
+/// a slot, at its start or at its next prompt, once. The commands it gets
+/// work as they are.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_in_a_busy_folder_gets_its_own_worktree() {
+async fn an_agent_in_a_busy_folder_gets_a_slot() {
     let files = tempfile::tempdir().unwrap();
     let paths = Paths::at(files.path().into());
     let hub = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
@@ -353,7 +353,7 @@ async fn an_agent_in_a_busy_folder_gets_its_own_worktree() {
             json["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_string()
         }
     };
-    const TREE: &str = "git worktree add --detach ../app-<topic> origin/main";
+    const TREE: &str = "`etd slot take`";
     const LAND: &str = "git fetch origin && git rebase origin/main && git push origin HEAD:main";
 
     // Alone, then two at their prompts: nothing to keep out of.
@@ -371,19 +371,25 @@ async fn an_agent_in_a_busy_folder_gets_its_own_worktree() {
     );
     assert_eq!(hook("two", "UserPromptSubmit", "", app.clone()).await, "");
 
-    // A third one hears it at its start. In its own worktree it is alone.
+    // A third one hears it at its start. In its slot it is alone.
     let third = hook("three", "SessionStart", "startup", app.clone()).await;
     assert!(third.contains(TREE) && !third.contains("Changes here that are yours"), "{third}");
-    sh(app.clone(), format!("{} 2>&1", TREE.replace("<topic>", "x")));
-    let tree = home.path().join("app-x");
+    let etd = env!("CARGO_BIN_EXE_etd");
+    let tree = std::path::PathBuf::from(sh(app.clone(), format!("'{etd}' slot take")).trim());
+    assert!(tree.ends_with("app-slot-1"), "{tree:?}");
+    // The agent is this test, or the claude that runs it.
+    let list = sh(tree.clone(), format!("'{etd}' slot"));
+    assert!(list.contains("app-slot-1  ") && list.contains(" (pid ") && list.trim().ends_with("no branch"), "{list}");
     let there = hook("three", "SessionStart", "compact", tree.clone()).await;
     assert!(there.contains("Other agents in app now") && there.contains(LAND) && !there.contains(TREE), "{there}");
 
-    // Both land on main: the first in the folder, then the one in the worktree.
+    // Both land on main: the first in the folder, then the one in the slot.
     sh(app.clone(), format!("echo 2 > b; git add b; git commit -qm two; {LAND} 2>&1"));
     sh(tree.clone(), format!("echo 3 > c; git add c; git commit -qm three; {LAND} 2>&1"));
     assert_eq!(sh(app.clone(), "git fetch -q; git log --format=%s origin/main".into()), "three\ntwo\none\n");
-    sh(app.clone(), "git worktree remove ../app-x; test -z \"$(git branch --list | grep -v main)\"".into());
+    sh(app.clone(), "test -z \"$(git branch --list | grep -v main)\"".into());
+
+    assert!(sh(app.clone(), format!("'{etd}' slot free ../app-slot-1; '{etd}' slot list")).contains("app-slot-1  free  no branch"));
 
     // Changes that a new agent finds are another's, also when that one is at its prompt.
     hook("one", "Stop", "", app.clone()).await;
@@ -610,7 +616,8 @@ async fn autopilot_starts_delivers_and_merges() {
     assert_eq!(task.branch, "task-1", "the owner's agent is in proj on the laptop");
     assert!(task.budget.is_some());
 
-    // The agent works in its worktree (`etd task work` makes it; here by hand) and delivers.
+    // The agent works in a worktree that an older etd made (Board #333: now a
+    // slot), and delivers.
     let worktree = laptop_home.path().join("proj-task-1");
     git(&repo, &["worktree", "add", "-q", "-b", "task-1", worktree.to_str().unwrap()]);
     std::fs::write(worktree.join("b.txt"), "b\n").unwrap();
@@ -655,8 +662,8 @@ async fn autopilot_starts_delivers_and_merges() {
     let removed = async |n: usize| {
         for _ in 0..200 {
             let Reply::Task { task, .. } = board::ask_as(&hub_paths, owner(), Op::Show { id: 1 }).await.unwrap() else { panic!() };
-            if let Some(note) = task.notes.iter().skip(n).find(|note| note.text.starts_with("worktree ")) {
-                assert!(note.text.starts_with("worktree ~/proj-task-1 on laptop removed: origin's main has task-1 ("), "{}", note.text);
+            if let Some(note) = task.notes.iter().skip(n).find(|note| note.text.starts_with("branch task-1 ")) {
+                assert!(note.text.starts_with("branch task-1 of ~/proj on laptop removed: origin's main has it ("), "{}", note.text);
                 return task.notes.len();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

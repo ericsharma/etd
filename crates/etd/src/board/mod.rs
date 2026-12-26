@@ -13,13 +13,15 @@
 //! Here: which machine keeps the Board, and the way of a request there. Then
 //! `store` (the record, its file and its pushes), `gate` (Confirm, and what
 //! an answer asks for), `dispatch` (starts, wakes and Autopilot's rounds),
-//! `git` (worktrees, merges), `exec` (a script on any machine), `work` (the
+//! `git` (merges, branches of closed tasks), `slots` (the checkouts agents work
+//! in), `exec` (a script on any machine), `work` (the
 //! agent of a task) and `cli` (the commands).
 mod cli;
 mod dispatch;
 mod exec;
 mod gate;
 mod git;
+pub(crate) mod slots;
 mod store;
 #[cfg(test)]
 mod testing;
@@ -44,6 +46,7 @@ pub use cli::{ask_as, caller, cli, USAGE};
 pub(crate) use dispatch::end_script;
 pub use dispatch::{autopilot, syncs, BURST};
 pub(crate) use git::{checkout_of, lands_on, project_of, TRUNKS};
+pub use slots::cli as slot_cli;
 pub use store::{live_tick, set_activities, set_env, set_pushes, BoardPush};
 pub(crate) use work::{claude_config, trust};
 

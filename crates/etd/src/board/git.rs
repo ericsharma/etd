@@ -1,9 +1,8 @@
-//! The Board's git: Accept's merge, the worktree of a task and its removal,
-//! and which repository a folder is in.
+//! The Board's git: Accept's merge, the removal of a closed task's branch, and
+//! which repository a folder is in. Where agents work: `slots`.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context};
 use et_proto::board::{Board, Change, Cleanup, Reply, Status, Task};
 
 use super::dispatch::runs_script;
@@ -108,7 +107,7 @@ fn merged_note(machine: &str, project: &str, branch: &str, output: &str) -> Stri
     note
 }
 
-/// Accept of a worktree branch (PLAN-autopilot D6): `merge_script` on
+/// Accept of a task's branch (PLAN-autopilot D6): `merge_script` on
 /// `machine`. Done only when origin's main has the branch. On a conflict the
 /// task goes back to its agent to rebase; on any other failure it stays in
 /// review with git's reason, and nothing changed. The script takes a while:
@@ -168,18 +167,20 @@ pub(super) async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str
     Reply::Error { error: format!("#{id} stays in review: etd does not see {branch} in origin's main ({why})") }
 }
 
-/// The cleanup script's words before the reason why the worktree stays.
+/// The cleanup script's words before the reason why the branch stays.
 const KEPT: &str = "etd: kept:";
 
 /// The cleanup script's words before the branch's tip once all is removed.
 const REMOVED: &str = "etd: removed:";
 
-/// Removes the worktree `~/<project>-task-<id>` and the branch `task-<id>` of
-/// a closed task (Board #98), only when nothing is lost: its session ended, no
-/// changes (ignored files such as `target/` do not count), and origin's main
-/// has all its commits. Else it says why and changes nothing. No worktree and
-/// no branch: no words. The branch follows origin's main before `git branch
-/// -d`: git compares with that then, not with this checkout's HEAD.
+/// Removes the branch `task-<id>` of a closed task (Board #98), only when
+/// nothing is lost: its session ended, no changes (ignored files such as
+/// `target/` do not count), and origin's main has all its commits. A slot that
+/// is still on the branch stays, and leaves it (`etd slot leave`); a worktree
+/// `~/<project>-task-<id>` of an older etd goes. Else it says why and changes
+/// nothing. No worktree and no branch: no words. The branch follows origin's
+/// main before `git branch -d`: git compares with that then, not with this
+/// checkout's HEAD.
 fn cleanup_script(id: u32, project: &str) -> String {
     let git = shell_git();
     format!(
@@ -188,6 +189,8 @@ fn cleanup_script(id: u32, project: &str) -> String {
          {git}\n\
          tree=~/{project}-task-{id}\n\
          tip=$(git rev-parse -q --verify 'refs/heads/task-{id}^{{commit}}')\n\
+         slot=$(git for-each-ref --format='%(worktreepath)' refs/heads/task-{id})\n\
+         case \"$slot\" in *-slot-[0-9]*) tree=$slot;; *) slot=;; esac\n\
          [ -e \"$tree\" ] || [ -n \"$tip\" ] || exit 0\n\
          i=0\n\
          while {}; do\n\
@@ -207,11 +210,12 @@ fn cleanup_script(id: u32, project: &str) -> String {
          git merge-base --is-ancestor $commit refs/remotes/origin/$main || kept \"origin's $main does not have its commit $(git rev-parse --short $commit)\"\n\
          done\n\
          {} && kept 'its session task-{id} runs again'\n\
-         if [ -e \"$tree\" ]; then why=$(git worktree remove --force \"$tree\" 2>&1) || kept \"git worktree remove said: $why\"\n\
+         if [ -n \"$slot\" ]; then why=$(etd slot leave \"$slot\" task-{id} 2>&1) || kept \"$why\"\n\
+         elif [ -e \"$tree\" ]; then why=$(git worktree remove --force \"$tree\" 2>&1) || kept \"git worktree remove said: $why\"\n\
          else git worktree prune; fi\n\
          if [ -n \"$tip\" ]; then\n\
          git branch -q --set-upstream-to=origin/$main task-{id} >/dev/null 2>&1\n\
-         why=$(git branch -d -- task-{id} 2>&1) || kept \"the worktree is gone, but git branch -d said: $why\"\n\
+         why=$(git branch -d -- task-{id} 2>&1) || kept \"git branch -d said: $why\"\n\
          fi\n\
          echo \"{REMOVED} $(git rev-parse --short ${{tip:-$head}})\"",
         runs_script(&format!("task-{id}")),
@@ -219,16 +223,16 @@ fn cleanup_script(id: u32, project: &str) -> String {
     )
 }
 
-/// The task's note after `cleanup_script`, and whether the worktree is gone.
+/// The task's note after `cleanup_script`, and whether the branch is gone.
 /// Nothing there: no note.
 fn cleanup_note(cleanup: &Cleanup, ran: anyhow::Result<(Option<i32>, String)>) -> (Option<String>, bool) {
     let Cleanup { id, machine, project } = cleanup;
-    let place = format!("worktree ~/{project}-task-{id} on {machine}");
+    let place = format!("branch task-{id} of ~/{project} on {machine}");
     let why = match ran {
         Ok((Some(0), output)) => match (output.split_once(KEPT), output.split_once(REMOVED)) {
             (Some((_, why)), _) => why.to_string(),
             (_, Some((_, tip))) => {
-                return (Some(format!("{place} removed: origin's main has task-{id} ({})", tip.trim())), true);
+                return (Some(format!("{place} removed: origin's main has it ({})", tip.trim())), true);
             }
             _ => return (None, true),
         },
@@ -241,7 +245,7 @@ fn cleanup_note(cleanup: &Cleanup, ran: anyhow::Result<(Option<i32>, String)>) -
     (Some(format!("{place} stays: {why}")), false)
 }
 
-/// Removes a closed task's worktree if nothing is lost; the note says what
+/// Removes a closed task's branch if nothing is lost; the note says what
 /// happened. If the machine is off, it waits until that is back.
 pub(super) async fn clean(here: &Here<'_>, store: &Store, cleanup: &Cleanup) {
     let Cleanup { id, machine, project } = cleanup;
@@ -295,18 +299,18 @@ pub(crate) fn checkout_of(dir: &Path) -> Option<&Path> {
 }
 
 /// What `git <args>` prints in `repo`. None: git says no.
-fn git(repo: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
+pub(super) fn git(repo: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
     let out = std::process::Command::new("git").arg("-C").arg(repo).args(args).output()?;
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
 /// `repo` has the ref `name`.
-fn has(repo: &Path, name: &str) -> anyhow::Result<bool> {
+pub(super) fn has(repo: &Path, name: &str) -> anyhow::Result<bool> {
     Ok(git(repo, &["rev-parse", "--verify", "--quiet", name])?.is_some())
 }
 
 /// `branch` of origin, as a checkout last saw it.
-fn on_origin(branch: &str) -> String {
+pub(super) fn on_origin(branch: &str) -> String {
     format!("refs/remotes/origin/{branch}")
 }
 
@@ -320,7 +324,7 @@ pub(crate) fn lands_on(checkout: &Path) -> Option<String> {
 
 /// The names origin's main branch can have in `repo`, the likeliest first:
 /// its default branch (`origin/HEAD`), then `TRUNKS`.
-fn trunks(repo: &Path) -> Vec<String> {
+pub(super) fn trunks(repo: &Path) -> Vec<String> {
     let head = git(repo, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok().flatten();
     let head = head.as_deref().and_then(|h| h.strip_prefix("origin/")).map(String::from);
     let mut names: Vec<String> = head.into_iter().collect();
@@ -347,7 +351,12 @@ pub(super) async fn update(repo: &Path) -> String {
 }
 
 /// `git <args>` in `repo`, which asks its remote; else why it failed.
-async fn remote_git(repo: &Path, args: &[&str]) -> Result<(), String> {
+pub(super) async fn remote_git(repo: &Path, args: &[&str]) -> Result<(), String> {
+    remote_git_in(repo, args, UPDATE_TIMEOUT).await
+}
+
+/// `remote_git` that may take `limit`.
+pub(super) async fn remote_git_in(repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
     let git = tokio::process::Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -357,53 +366,22 @@ async fn remote_git(repo: &Path, args: &[&str]) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
-    match tokio::time::timeout(UPDATE_TIMEOUT, git).await {
+    match tokio::time::timeout(limit, git).await {
         Ok(Ok(out)) if out.status.success() => Ok(()),
         Ok(Ok(out)) => {
             let why = String::from_utf8_lossy(&out.stderr);
             Err(why.lines().last().map_or(format!("git {} failed", args[0]), |line| line.trim().to_string()))
         }
         Ok(Err(e)) => Err(format!("git: {e}")),
-        Err(_) => Err(format!("git {} took more than {} s", args[0], UPDATE_TIMEOUT.as_secs())),
+        Err(_) => Err(format!("git {} took more than {} s", args[0], limit.as_secs())),
     }
 }
 
-/// The worktree `<repo>-<branch>` next to `repo`, on `branch`. A new branch
-/// starts from origin's main, not from the checkout's HEAD: a worktree is for
-/// a checkout where another agent works (D6), and that agent's commits that
-/// are not pushed yet would go into this branch, then into main at Accept.
-/// Without an origin it starts from HEAD. Origin is fetched first (`update`
-/// pulls the checkout's own branch, which can fail or have another remote);
-/// if that fails, the answer also says why the start can be an old one.
-pub(super) async fn worktree(repo: &Path, branch: &str) -> anyhow::Result<(PathBuf, Option<String>)> {
-    let name = repo.file_name().context("a repository folder")?.to_string_lossy().into_owned();
-    let dir = repo.with_file_name(format!("{name}-{branch}"));
-    if dir.join(".git").exists() {
-        return Ok((dir, None));
-    }
-    let mut old = None;
-    let mut add = std::process::Command::new("git");
-    add.arg("-C").arg(repo).args(["worktree", "add"]);
-    if has(repo, &format!("refs/heads/{branch}"))? {
-        add.arg(&dir).arg(branch);
-    } else {
-        // No upstream: a plain `git push` there must not aim at main.
-        add.args(["--no-track", "-b", branch]).arg(&dir);
-        if git(repo, &["remote", "get-url", "origin"])?.is_some() {
-            old = remote_git(repo, &["fetch", "--quiet", "origin"]).await.err();
-        }
-        for start in trunks(repo).iter().map(|t| on_origin(t)) {
-            if has(repo, &start)? {
-                add.arg(start);
-                break;
-            }
-        }
-    }
-    let out = add.output()?;
-    if !out.status.success() {
-        bail!("git worktree add {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok((dir, old))
+/// The worktree `<repo>-<branch>` next to `repo`, which an etd before the
+/// slots (Board #333) made for the task of `branch`: its agent goes on there.
+pub(super) fn own_worktree(repo: &Path, branch: &str) -> Option<PathBuf> {
+    let name = repo.file_name()?.to_string_lossy();
+    Some(repo.with_file_name(format!("{name}-{branch}"))).filter(|dir| dir.join(".git").exists())
 }
 
 #[cfg(test)]
@@ -540,47 +518,6 @@ mod tests {
         std::fs::create_dir_all(&lone).unwrap();
         git(&lone, &["init", "-q"]);
         assert!(update(&lone).await.contains("not updated"));
-    }
-
-    /// D6: a new worktree has origin's main, and nothing that another agent
-    /// committed in the checkout and did not push.
-    #[tokio::test]
-    async fn a_new_worktree_starts_from_origins_main() {
-        let dir = tempfile::tempdir().unwrap();
-        let (origin, clone, other) = (dir.path().join("origin"), dir.path().join("clone"), dir.path().join("other"));
-        std::fs::create_dir_all(&origin).unwrap();
-        git(&origin, &["init", "-q", "--bare"]);
-        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
-        let commit = |repo: &Path, file: &str| {
-            std::fs::write(repo.join(file), "x\n").unwrap();
-            git(repo, &["add", "."]);
-            git(repo, &["commit", "-q", "-m", file]);
-        };
-        commit(&clone, "a.txt");
-        // No origin's main yet: from HEAD.
-        assert!(worktree(&clone, "task-1").await.unwrap().0.join("a.txt").exists());
-        git(&clone, &["push", "-q", "origin", "HEAD:main"]);
-        git(&clone, &["branch", "-q", "--set-upstream-to=origin/main"]);
-        // Origin moves on; the agent in the checkout has a commit it did not push.
-        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
-        commit(&other, "landed.txt");
-        git(&other, &["push", "-q", "origin", "HEAD:main"]);
-        commit(&clone, "not-pushed.txt");
-        // Its origin/main is old (`update` failed, Board #267).
-        let (tree, old) = worktree(&clone, "task-2").await.unwrap();
-        assert_eq!(old, None);
-        assert!(tree.join("landed.txt").exists(), "it has origin's main");
-        assert!(!tree.join("not-pushed.txt").exists(), "not the other agent's commit");
-        let upstream = std::process::Command::new("git").arg("-C").arg(&tree).args(["rev-parse", "--abbrev-ref", "@{u}"]).output().unwrap();
-        assert!(!upstream.status.success(), "a plain push must not aim at main");
-        // Asked for again (a revision): the same worktree, with its work.
-        commit(&tree, "work.txt");
-        assert_eq!(worktree(&clone, "task-2").await.unwrap(), (tree.clone(), None));
-        assert!(tree.join("work.txt").exists());
-        // Origin does not answer: from the main it knows, and it says so.
-        git(&clone, &["remote", "set-url", "origin", dir.path().join("nowhere").to_str().unwrap()]);
-        let (tree, old) = worktree(&clone, "task-3").await.unwrap();
-        assert!(tree.join("landed.txt").exists() && old.is_some(), "{old:?}");
     }
 
     /// Accept's script on real repositories: done only when origin's main
@@ -721,9 +658,9 @@ mod tests {
     }
 
     /// The cleanup of a closed task on real repositories (Board #98): the
-    /// worktree and the branch go only when nothing is lost.
+    /// branch, and a worktree of an older etd, go only when nothing is lost.
     #[tokio::test]
-    async fn cleanup_removes_only_a_worktree_that_origin_has() {
+    async fn cleanup_removes_only_a_branch_that_origin_has() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let (origin, repo, other, bin) = (home.join("origin"), home.join("etd"), home.join("other"), home.join("bin"));
@@ -781,7 +718,7 @@ mod tests {
         };
         let stays = |(note, gone): (Option<String>, bool), id: u32, why: &str| {
             let note = note.unwrap();
-            assert!(!gone && note.starts_with(&format!("worktree ~/etd-task-{id} on gmktec stays: ")), "{note}");
+            assert!(!gone && note.starts_with(&format!("branch task-{id} of ~/etd on gmktec stays: ")), "{note}");
             assert!(note.contains(why), "{note}");
             assert_eq!(there(id), (true, true), "the work stays");
         };
@@ -791,7 +728,7 @@ mod tests {
         merge(1);
         let (note, gone) = clean(1).await;
         let note = note.unwrap();
-        assert!(gone && note.starts_with("worktree ~/etd-task-1 on gmktec removed: origin's main has task-1 ("), "{note}");
+        assert!(gone && note.starts_with("branch task-1 of ~/etd on gmktec removed: origin's main has it ("), "{note}");
         assert_eq!(there(1), (false, false));
         assert_eq!(clean(1).await, (None, true), "nothing there: no note");
 
@@ -828,10 +765,26 @@ mod tests {
         assert!(clean(2).await.1);
         assert_eq!(there(2), (false, false));
 
+        // In a slot: that stays with its build, on no branch.
+        crate::testing::script(&bin, "etd", "[ \"$1 $2 $4\" = 'slot leave task-4' ] && git -C \"$3\" switch -q --detach");
+        let slot = home.join("etd-slot-1");
+        git(&repo, &["worktree", "add", "-q", "-b", "task-4", slot.to_str().unwrap()]);
+        commit_file(&slot, "4.txt", "x\n");
+        git(&slot, &["push", "-q", "origin", "task-4"]);
+        let note = clean(4).await.0.unwrap();
+        assert!(note.contains("origin's main does not have its commit") && there(4).1, "{note}");
+        merge(4);
+        std::fs::write(slot.join("4.txt"), "changed\n").unwrap();
+        let note = clean(4).await.0.unwrap();
+        assert!(note.contains("4.txt") && there(4).1, "{note}");
+        git(&slot, &["checkout", "-q", "4.txt"]);
+        let (note, gone) = clean(4).await;
+        assert!(gone && !there(4).1 && slot.join("4.txt").exists(), "{note:?}");
+
         // The machine does not answer.
         let cleanup = Cleanup { id: 3, machine: "gmktec".into(), project: "etd".into() };
         let (note, gone) = cleanup_note(&cleanup, Err(anyhow::anyhow!("gmktec did not answer in 90 s")));
-        assert_eq!((note.as_deref(), gone), (Some("worktree ~/etd-task-3 on gmktec stays: gmktec did not answer in 90 s"), false));
+        assert_eq!((note.as_deref(), gone), (Some("branch task-3 of ~/etd on gmktec stays: gmktec did not answer in 90 s"), false));
     }
 
     /// Origin's default branch is neither main nor master: Accept merges into

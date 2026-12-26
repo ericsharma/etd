@@ -158,13 +158,13 @@ pub const USAGE: &str = "\
   etd inbox [--peek]           your messages; marked read unless --peek
   etd task deliver N -m \"<what changed, commit, how checked>\"
                                hand in N for the owner's review (PLAN-autopilot)
-  etd task accept N            (you) the delivery is good: done; a worktree branch is merged
+  etd task accept N            (you) the delivery is good: done; its branch is merged
   etd task revise N -m text    (you) back to the agent that delivered it, with your text
   etd task auto|priority N [on|off]
                                (you) Autopilot may start N / starts it first
   etd agent start \"<prompt>\" [--project P] [--on <machine>]
                                (an agent only) a child agent does a part of your work, in its
-                               own worktree of P (default: this repository) from origin's main:
+                               own checkout of P (default: this repository) from origin's main:
                                push what it needs first, and say all it must know. Default: on
                                this machine. As many as you want; a child can start its own
   etd agent wait N [--json]    waits until child N ends and prints its answer. Run it in the

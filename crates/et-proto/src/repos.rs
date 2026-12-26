@@ -13,7 +13,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
-    first_chars, session_ok, Action, Agent, Board, Caller, NewTask, Op, Outcome, Reply, Who, MAX_NAME, MAX_PATH, MAX_REPOS,
+    first_chars, session_ok, Action, Agent, Board, Caller, NewTask, Op, Outcome, Reply, Task, Who, MAX_NAME, MAX_PATH, MAX_REPOS,
 };
 
 /// A machine that said nothing for this long is not shown.
@@ -229,6 +229,12 @@ pub struct CheckoutView {
 /// The ref of a task that brings a checkout level.
 fn fix_ref(machine: &str, name: &str) -> String {
     format!("repos:{machine}/{name}")
+}
+
+/// `task` brings a checkout level (`Op::ReposFix`): its agent works in that
+/// checkout itself.
+pub fn is_fix(task: &Task) -> bool {
+    task.refs.iter().any(|r| r.starts_with("repos:"))
 }
 
 /// `agent` is at work in the checkout `dir`: also in a submodule there, but

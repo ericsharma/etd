@@ -136,14 +136,14 @@ fn as_a_child(task: &Task, me: &Who, change: Change) -> Result<Change, String> {
     }
 }
 
-/// `task` was closed just now: its worktrees are to be removed.
+/// `task` was closed just now: its branch is to be removed.
 fn closed(task: &mut Task, started_on: &[String], now: u64) {
     if task.trees.is_empty() {
         started_on.iter().for_each(|machine| task.tree_on(machine));
     }
     task.trees.iter_mut().for_each(|t| (t.tried, t.off) = (None, false));
     if task.trees.is_empty() && !task.branch.is_empty() {
-        let text = format!("a worktree of {} may be left: etd does not know on which machine", task.branch);
+        let text = format!("the branch {} may be left: etd does not know on which machine", task.branch);
         task.notes.push(Note::new(Who::You, now, text));
     }
 }

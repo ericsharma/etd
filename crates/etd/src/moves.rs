@@ -419,6 +419,44 @@ fn project_folder(cwd: &Path) -> String {
     cwd.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
+/// Claude's conversation `session` of this machine, for claude started in
+/// `dir`: it looks for one by its folder. The newest copy goes there, with
+/// what is beside it; the others stay under another name. The folder it was
+/// in; None: `dir`.
+pub(crate) fn conversation_to(env: &Env, session: &str, dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let dir = dir.canonicalize()?;
+    let projects = claude_dir(env)?.join("projects");
+    let name = format!("{session}.jsonl");
+    let new = projects.join(project_folder(&dir)).join(&name);
+    let copies = retention::entries(&projects).map(|(_, p)| p.join(&name));
+    let mut copies: Vec<_> = copies.filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).collect();
+    copies.sort();
+    let (_, newest) = copies.last().context("no such conversation here")?;
+    if *newest == new {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(newest)?;
+    let cwd = |line: &str| Some(PathBuf::from(serde_json::from_str::<serde_json::Value>(line).ok()?.get("cwd")?.as_str()?));
+    let before = text.lines().find_map(cwd).context("a conversation with no folder")?;
+    let text = relocate(&text, &[&before], &dir)?;
+    let beside = newest.with_extension("");
+    for file in et_proto::files::walk(&beside).unwrap_or_default() {
+        let to = new.with_extension("").join(file.strip_prefix(&beside)?);
+        private::make_dir(to.parent().context("no folder")?)?;
+        std::fs::copy(&file, to)?;
+    }
+    let other_name = |old: &Path| std::fs::rename(old, old.with_extension(format!("jsonl.before-{}", config::now_secs())));
+    private::make_dir(new.parent().context("no folder")?)?;
+    if new.exists() {
+        other_name(&new)?;
+    }
+    private::write(&new, text.as_bytes())?;
+    for (_, old) in copies.iter().filter(|(_, old)| *old != new) {
+        other_name(old)?;
+    }
+    Ok(Some(before))
+}
+
 /// The claude in this machine's manymux session.
 async fn claude_in(env: &Env, session: &str) -> anyhow::Result<Option<Live>> {
     let sessions = mm::sessions(env).await?;
@@ -2625,6 +2663,33 @@ mod tests {
         assert_eq!(shell("/bin/zsh"), ("/bin/zsh".into(), "cd x && y".into()));
         assert_eq!(shell(""), ("/bin/sh".into(), "cd x && y".into()));
         assert_eq!(shell("/opt/homebrew/bin/fish"), ("/bin/sh".into(), "export PATH='/a b:/c'; cd x && y".into()));
+    }
+
+    /// A task that is revised can go on in another slot (Board #333).
+    #[test]
+    fn a_conversation_follows_its_agent_to_another_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let (one, two) = (root.join("app-slot-1"), root.join("app-slot-2"));
+        for dir in [&one, &two] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let env = Env::from([("CLAUDE_CONFIG_DIR".into(), root.join("claude").display().to_string())]);
+        let file = |dir: &Path| root.join("claude/projects").join(project_folder(dir)).join("s-1.jsonl");
+        assert!(conversation_to(&env, "s-1", &two).is_err(), "there is none");
+        let results = file(&one).with_extension("").join("tool-results");
+        std::fs::create_dir_all(&results).unwrap();
+        std::fs::write(results.join("long.txt"), "long").unwrap();
+        std::fs::write(file(&one), format!("{{\"type\":\"mode\"}}\n{{\"type\":\"user\",\"cwd\":\"{}\"}}\n", one.display())).unwrap();
+
+        assert_eq!(conversation_to(&env, "s-1", &one).unwrap(), None, "it is there");
+        assert_eq!(conversation_to(&env, "s-1", &two).unwrap(), Some(one.clone()));
+        let text = std::fs::read_to_string(file(&two)).unwrap();
+        assert!(text.contains(&format!("\"cwd\":\"{}\"", two.display())) && !text.contains("slot-1"), "{text}");
+        assert_eq!(std::fs::read_to_string(file(&two).with_extension("").join("tool-results/long.txt")).unwrap(), "long");
+        assert!(!file(&one).exists(), "one conversation, one place");
+        // And back.
+        assert_eq!(conversation_to(&env, "s-1", &one).unwrap(), Some(two));
     }
 
     #[test]

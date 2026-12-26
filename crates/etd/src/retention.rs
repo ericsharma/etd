@@ -8,7 +8,8 @@
 //! - log lines of delivered files that are gone, and files that a stopped
 //!   etd was about to send (files.rs);
 //! - old backups of the agents' instruction files (agentcfg.rs) and of
-//!   Claude Code's settings, and the hooks' marks (hook/).
+//!   Claude Code's settings, and the hooks' marks (hook/);
+//! - checkout slots that no agent used for days (board/slots.rs).
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -47,11 +48,12 @@ pub async fn run(state: Arc<State>) {
 type Clean = fn(&Paths, u64) -> anyhow::Result<usize>;
 
 fn clean(paths: &Paths, now: u64) {
-    let parts: [(&str, Clean); 4] = [
+    let parts: [(&str, Clean); 5] = [
         ("moves", crate::moves::clean),
         ("deliveries", crate::files::clean),
         ("backups of instruction files", crate::agentcfg::clean),
         ("the hooks' files", crate::hook::clean),
+        ("checkout slots", crate::board::slots::clean),
     ];
     for (what, clean) in parts {
         match clean(paths, now) {

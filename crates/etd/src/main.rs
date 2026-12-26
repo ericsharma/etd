@@ -75,6 +75,8 @@ usage:
                                one agent at a time on a shared resource (mac-mini/xcode,
                                trigkey/deploy): waits for the lock on the Board, runs the
                                command, gives the lock back; `etd lock help` for more
+  etd slot take|free|list      a checkout for each agent at work, which stays for the next one
+                               (~/<repo>-slot-<n>); `etd slot help` for more
   etd repos [sync|fix]         keeps each repository level on all your machines: how far each
                                checkout is from origin; `etd repos help` for more
   etd move [--dry-run] [--repo <folder>] [<machine>/]<session> <machine>
@@ -600,6 +602,7 @@ async fn main() -> anyhow::Result<()> {
         // Run by `etd move`, not by people: not in the usage text.
         ["move-in", rest @ ..] => etd::moves::cli_in(&paths, rest).await,
         ["move-out", rest @ ..] => etd::moves::cli_out(&paths, rest).await,
+        ["slot", rest @ ..] => etd::board::slot_cli(rest).await,
         ["repos", rest @ ..] => etd::repos::cli(&paths, rest).await,
         // Run by Claude Code: never an error, whatever happens.
         ["hook", "claude"] => {

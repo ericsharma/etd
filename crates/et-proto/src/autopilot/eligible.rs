@@ -207,7 +207,7 @@ impl Board {
     }
 
     /// Another agent works in `project` on `machine`, or is about to (D6: then
-    /// a worktree). One just started has not reported yet: its task counts.
+    /// a slot). One just started has not reported yet: its task counts.
     pub(super) fn shared_repo(&self, machine: &str, project: &str, now: u64) -> bool {
         let there = |t: &Task| {
             let holder = t.status.holder().filter(|_| t.project == project);
