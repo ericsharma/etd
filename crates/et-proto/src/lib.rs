@@ -34,6 +34,7 @@ pub mod relays;
 pub mod repos;
 /// et-udp/1: UDP port forwards, on their own connection.
 pub mod signed;
+pub mod time;
 pub mod udp;
 pub mod waiting;
 

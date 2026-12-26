@@ -417,7 +417,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         state.set_notify_command(command);
     }
     let router = serve(endpoint.clone(), state.clone());
-    // The Board's pushes, where it is kept (board.rs): this machine's push command.
+    // The Board's pushes, where it is kept (`board`): this machine's push command.
     {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         crate::board::set_pushes(&state.paths, tx);

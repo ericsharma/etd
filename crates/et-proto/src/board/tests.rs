@@ -1,0 +1,823 @@
+use super::*;
+use crate::autopilot::Budget;
+use crate::children::Parent;
+
+fn agent(session: &str, project: &str) -> Caller {
+    Caller::Agent { session: session.into(), claude_session: String::new(), project: project.into(), cwd: String::new() }
+}
+
+fn you() -> Caller {
+    Caller::You { project: String::new() }
+}
+
+fn add(board: &mut Board, by: Caller, machine: &str, title: &str, for_: Option<&str>) -> Outcome {
+    let task = NewTask {
+        title: title.into(),
+        body: String::new(),
+        project: None,
+        for_: for_.map(|w| w.parse().unwrap()),
+        after: vec![],
+        refs: vec![],
+        needs: vec![],
+        anyway: false,
+    };
+    board.apply(Ask { by, op: Op::Add { task } }, machine, 100)
+}
+
+fn change(board: &mut Board, by: Caller, machine: &str, id: u32, change: Change) -> Reply {
+    board.apply(Ask { by, op: Op::Change { id, change } }, machine, 200).reply
+}
+
+#[test]
+fn json_is_plain() {
+    let ask = Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: Some(3), text: "hi".into(), wake: false } };
+    let json = serde_json::to_string(&ask).unwrap();
+    assert_eq!(json, r#"{"by":{"kind":"agent","session":"claude","project":"etd"},"op":{"op":"tell","to":"you","task":3,"text":"hi"}}"#);
+    assert_eq!(serde_json::from_str::<Ask>(&json).unwrap(), ask);
+    let status = serde_json::to_string(&Status::Doing { by: Who::Agent("trigkey/claude".into()), since: 5 }).unwrap();
+    assert_eq!(status, r#"{"state":"doing","by":"trigkey/claude","since":5}"#);
+}
+
+#[test]
+fn a_task_for_you_from_an_agent_pushes() {
+    let mut board = Board::default();
+    let out = add(&mut board, agent("claude", "nixos-config"), "trigkey", "Reconnect Spotify", Some("you"));
+    assert_eq!(out.reply, Reply::Added { id: 1 });
+    assert_eq!(out.pushes, vec![Push::new(&Who::Agent("trigkey/claude".into()), "#1 for you: Reconnect Spotify".into(), Some(1))]);
+    assert_eq!(board.tasks[0].project, "nixos-config", "the caller's project");
+    assert!(board.agents.contains_key("trigkey/claude"), "the agent is registered");
+    // The owner's own to-do: for them, and no push.
+    let out = add(&mut board, you(), "trigkey", "Buy milk", None);
+    assert!(out.pushes.is_empty());
+    assert_eq!(board.tasks[1].for_, Who::You);
+    // An agent's task with no `for`: anyone.
+    add(&mut board, agent("claude", "etd"), "trigkey", "Write tests", None);
+    assert_eq!(board.tasks[2].for_, Who::Anyone);
+}
+
+#[test]
+fn claims_do_not_collide() {
+    let mut board = Board::default();
+    add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+    assert!(matches!(change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Claim), Reply::Changed { .. }));
+    let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
+    assert!(error.contains("being done by trigkey/a"), "{error}");
+    // Done, then a claim needs a reopen.
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Done { note: "b80b7a4".into() });
+    let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
+    assert!(error.contains("reopen"), "{error}");
+    assert_eq!(board.tasks[0].notes[0].text, "b80b7a4");
+}
+
+#[test]
+fn only_the_agent_doing_a_task_finishes_or_drops_it() {
+    let ends = || [Change::Done { note: String::new() }, Change::Drop { note: String::new() }];
+    for end in ends() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+        change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Claim);
+        let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, end.clone()) else { panic!("{end:?}") };
+        assert!(error.contains("being done by trigkey/a"), "{error}");
+        assert_eq!(board.tasks[0].status.word(), "doing");
+        assert!(matches!(change(&mut board, agent("a", "etd"), "trigkey", 1, end), Reply::Changed { .. }));
+    }
+    // An open task: any agent, as before.
+    for end in ends() {
+        let mut board = Board::default();
+        add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+        assert!(matches!(change(&mut board, agent("b", "etd"), "m1-mini", 1, end), Reply::Changed { .. }));
+    }
+}
+
+#[test]
+fn a_claim_lapses_when_its_agent_is_gone_or_unseen() {
+    let mut board = Board::default();
+    let claim = |board: &mut Board, session: &str, now: u64| {
+        board.apply(Ask { by: agent(session, "etd"), op: Op::Change { id: 1, change: Change::Claim } }, "trigkey", now).reply
+    };
+    let report = |board: &mut Board, session: &str, state: &str, now: u64| {
+        board.apply(Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+    };
+    add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
+    assert!(matches!(claim(&mut board, "a", 100), Reply::Changed { .. }));
+    let Reply::Error { error } = claim(&mut board, "b", 200) else { panic!() };
+    assert!(error.contains("being done by trigkey/a"), "a live agent keeps its claim: {error}");
+    // a's session ends: b takes the task over, and the task says so.
+    report(&mut board, "a", GONE, 300);
+    let Reply::Changed { task } = claim(&mut board, "b", 400) else { panic!() };
+    assert_eq!(task.status, Status::Doing { by: Who::Agent("trigkey/b".into()), since: 400 });
+    assert!(task.notes.last().unwrap().text.starts_with("taken over from trigkey/a"), "{:?}", task.notes);
+    // b is not seen for a day: c may take it over.
+    let Reply::Error { .. } = claim(&mut board, "c", 400 + AGENT_FRESH - 1) else { panic!("a day has not passed") };
+    assert!(matches!(claim(&mut board, "c", 400 + AGENT_FRESH), Reply::Changed { .. }));
+    // An agent Start made is unknown at first: its claim holds for a day.
+    add(&mut board, you(), "trigkey", "Second", Some("anyone"));
+    board.apply(Ask { by: you(), op: Op::Start { id: 2, on: "gmktec".into(), with: vec![] } }, "trigkey", 1000);
+    let take = |board: &mut Board, now: u64| {
+        board.apply(Ask { by: agent("d", "etd"), op: Op::Change { id: 2, change: Change::Claim } }, "trigkey", now).reply
+    };
+    let Reply::Error { error } = take(&mut board, 1001) else { panic!() };
+    assert!(error.contains("starting for gmktec/task-2"), "{error}");
+    assert!(matches!(take(&mut board, 1000 + AGENT_FRESH), Reply::Changed { .. }));
+    // The owner's claim never lapses.
+    add(&mut board, you(), "trigkey", "Mine", Some("anyone"));
+    board.apply(Ask { by: you(), op: Op::Change { id: 3, change: Change::Claim } }, "trigkey", 2000);
+    let Reply::Error { .. } = board
+        .apply(Ask { by: agent("e", "etd"), op: Op::Change { id: 3, change: Change::Claim } }, "trigkey", 2000 + 10 * AGENT_FRESH)
+        .reply
+    else {
+        panic!("the owner's claim holds")
+    };
+}
+
+#[test]
+fn done_of_your_task_pushes_and_after_waits() {
+    let mut board = Board::default();
+    add(&mut board, you(), "trigkey", "Release", Some("anyone"));
+    let task = NewTask {
+        title: "Deploy".into(),
+        body: String::new(),
+        project: None,
+        for_: None,
+        after: vec![1],
+        refs: vec![],
+        needs: vec![],
+        anyway: false,
+    };
+    board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 100);
+    let Reply::Error { error } = change(&mut board, agent("a", ""), "trigkey", 2, Change::Claim) else { panic!() };
+    assert!(error.contains("after #1"), "{error}");
+    let out =
+        board.apply(Ask { by: agent("a", ""), op: Op::Change { id: 1, change: Change::Done { note: String::new() } } }, "trigkey", 300);
+    assert_eq!(out.pushes[0].body, "Done #1: Release");
+    // Board #267: an agent's task for the owner, done by an agent.
+    add(&mut board, agent("a", ""), "trigkey", "Log in to gh", Some("you"));
+    let done = Op::Change { id: 3, change: Change::Done { note: "it was done".into() } };
+    let out = board.apply(Ask { by: agent("a", ""), op: done }, "trigkey", 400);
+    assert_eq!(out.pushes[0].body, "Done #3: Log in to gh (it was done)");
+    // Between agents: no push.
+    add(&mut board, agent("a", ""), "trigkey", "Tidy up", Some("anyone"));
+    let done = Op::Change { id: 4, change: Change::Done { note: String::new() } };
+    assert_eq!(board.apply(Ask { by: agent("b", ""), op: done }, "trigkey", 500).pushes, []);
+}
+
+/// Board #267: nothing can be typed into a Claude session outside
+/// manymux, which has a name made from its id.
+#[test]
+fn a_session_outside_manymux_is_not_woken() {
+    let outside = || Caller::Agent {
+        session: "claude-1234abcd".into(),
+        claude_session: "1234abcd-0000".into(),
+        project: String::new(),
+        cwd: String::new(),
+    };
+    let mut board = Board::default();
+    let seen = |board: &mut Board, state: &str, now| {
+        board.apply(Ask { by: outside(), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+    };
+    seen(&mut board, "done", 100);
+    let to = || "trigkey/claude-1234abcd".parse::<Who>().unwrap();
+    let tell = Op::Tell { to: to(), task: None, text: "hi".into(), wake: true };
+    let out = board.apply(Ask { by: you(), op: tell }, "trigkey", 110);
+    let Reply::Told { wake, .. } = out.reply else { panic!() };
+    assert!(out.action.is_none() && wake.contains("is not in manymux"), "{wake}");
+
+    add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
+    let act =
+        |board: &mut Board, by: Caller, change: Change| board.apply(Ask { by, op: Op::Change { id: 1, change } }, "trigkey", 200).action;
+    act(&mut board, outside(), Change::Claim);
+    act(&mut board, outside(), Change::Deliver { note: "abc".into() });
+    let revise = || Change::Revise { text: "and the test".into() };
+    // At its prompt: it reads the message at its next one.
+    assert_eq!(act(&mut board, you(), revise()), None);
+    assert_eq!(board.tasks[0].status, Status::Doing { by: to(), since: 200 });
+    // Ended: its conversation goes on in the task's own session.
+    act(&mut board, outside(), Change::Deliver { note: "def".into() });
+    seen(&mut board, GONE, 210);
+    let start = Action::Start { id: 1, machine: "trigkey".into(), session: "task-1".into(), resume: "1234abcd-0000".into() };
+    assert_eq!(act(&mut board, you(), revise()), Some(start));
+    assert_eq!(board.messages.last().unwrap().to, "trigkey/task-1".parse().unwrap());
+}
+
+/// Board #267: the owner's own delivery has no agent to tell.
+#[test]
+fn a_revision_of_your_own_delivery_is_no_message() {
+    let mut board = Board::default();
+    add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
+    change(&mut board, you(), "trigkey", 1, Change::Claim);
+    change(&mut board, you(), "trigkey", 1, Change::Deliver { note: "abc".into() });
+    let Reply::Changed { task } = change(&mut board, you(), "trigkey", 1, Change::Revise { text: "more".into() }) else { panic!() };
+    assert_eq!((task.status.word(), task.notes.last().unwrap().text.as_str()), ("doing", "revise: more"));
+    assert_eq!(board.messages, []);
+}
+
+#[test]
+fn tell_resolves_a_machine_and_inbox_marks_read() {
+    let mut board = Board::default();
+    board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Overview }, "m1-mini", 100);
+    let out = board.apply(
+        Ask {
+            by: agent("claude", "etd"),
+            op: Op::Tell { to: "m1-mini".parse().unwrap(), task: None, text: "etd is v0.0.28".into(), wake: false },
+        },
+        "trigkey",
+        110,
+    );
+    assert_eq!(out.reply, Reply::Told { id: 1, to: Who::Agent("m1-mini/et-ios".into()), wake: String::new() });
+    assert!(out.pushes.is_empty(), "agent to agent: no push");
+    let Reply::Overview { unread, .. } = board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Overview }, "m1-mini", 120).reply else {
+        panic!()
+    };
+    assert_eq!(unread, 1);
+    let Reply::Inbox { messages } = board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Inbox { peek: false } }, "m1-mini", 130).reply
+    else {
+        panic!()
+    };
+    assert_eq!(messages[0].from, Who::Agent("trigkey/claude".into()));
+    let Reply::Inbox { messages } = board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Inbox { peek: false } }, "m1-mini", 140).reply
+    else {
+        panic!()
+    };
+    assert!(messages.is_empty(), "read once");
+    // A hook's report takes the next message in the same round trip.
+    board.apply(
+        Ask {
+            by: agent("claude", "etd"),
+            op: Op::Tell { to: "m1-mini/et-ios".parse().unwrap(), task: None, text: "again".into(), wake: false },
+        },
+        "trigkey",
+        141,
+    );
+    let Reply::Inbox { messages } =
+        board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), messages: true } }, "m1-mini", 142).reply
+    else {
+        panic!()
+    };
+    assert_eq!(messages[0].text, "again");
+    assert_eq!(board.agents["m1-mini/et-ios"].state, "working");
+    // A machine with no agent seen, and a message to you.
+    let Reply::Error { error } = board
+        .apply(Ask { by: you(), op: Op::Tell { to: "gmktec".parse().unwrap(), task: None, text: "x".into(), wake: false } }, "trigkey", 150)
+        .reply
+    else {
+        panic!()
+    };
+    assert!(error.contains("no agent seen on gmktec"), "{error}");
+    let out = board.apply(
+        Ask { by: agent("claude", "etd"), op: Op::Tell { to: Who::You, task: None, text: "ready".into(), wake: false } },
+        "trigkey",
+        160,
+    );
+    assert_eq!(out.pushes[0].body, "ready");
+}
+
+#[test]
+fn an_agents_list_is_its_own_and_its_projects() {
+    let mut board = Board::default();
+    add(&mut board, you(), "trigkey", "For you", Some("you"));
+    add(&mut board, agent("a", "etd"), "trigkey", "Anyone in etd", None);
+    add(&mut board, agent("b", "et-ios"), "m1-mini", "Anyone in et-ios", None);
+    add(&mut board, you(), "trigkey", "For a", Some("trigkey/a"));
+    let Reply::Tasks { tasks } =
+        board.apply(Ask { by: agent("a", "etd"), op: Op::List { all: false, for_: None, project: None } }, "trigkey", 100).reply
+    else {
+        panic!()
+    };
+    let titles: Vec<&str> = tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, vec!["For a", "Anyone in etd"]);
+    let Reply::Tasks { tasks } =
+        board.apply(Ask { by: you(), op: Op::List { all: false, for_: None, project: None } }, "trigkey", 100).reply
+    else {
+        panic!()
+    };
+    assert_eq!(tasks[0].title, "For you", "yours first");
+    assert_eq!(tasks.len(), 4);
+}
+
+#[test]
+fn start_claims_for_the_new_agent_and_only_the_owner_starts() {
+    let mut board = Board::default();
+    add(&mut board, you(), "trigkey", "Board tab", Some("anyone"));
+    let Reply::Error { error } =
+        board.apply(Ask { by: agent("a", ""), op: Op::Start { id: 1, on: "mac-mini".into(), with: vec![] } }, "trigkey", 100).reply
+    else {
+        panic!()
+    };
+    assert!(error.contains("only the owner"), "{error}");
+    let out = board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "mac-mini".into(), with: vec![] } }, "trigkey", 100);
+    assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into(), with: vec![] });
+    assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
+    assert_eq!(board.tasks[0].status, Status::Starting { by: Who::Agent("mac-mini/task-1".into()), since: 100, with: vec![] });
+    let Reply::Error { error } =
+        board.apply(Ask { by: you(), op: Op::Start { id: 1, on: "gmktec".into(), with: vec![] } }, "trigkey", 110).reply
+    else {
+        panic!()
+    };
+    assert!(error.contains("starting for mac-mini/task-1"), "{error}");
+    // No `on`: the asker's machine. A bad name never reaches a script.
+    add(&mut board, you(), "trigkey", "Other", Some("anyone"));
+    let out = board.apply(Ask { by: you(), op: Op::Start { id: 2, on: String::new(), with: vec![] } }, "gmktec", 120);
+    assert_eq!(out.reply, Reply::Started { id: 2, machine: "gmktec".into(), session: "task-2".into(), with: vec![] });
+    add(&mut board, you(), "trigkey", "Third", Some("anyone"));
+    let Reply::Error { error } =
+        board.apply(Ask { by: you(), op: Op::Start { id: 3, on: "x; rm -rf ~".into(), with: vec![] } }, "trigkey", 130).reply
+    else {
+        panic!()
+    };
+    assert!(error.contains("not a machine name"), "{error}");
+}
+
+#[test]
+fn a_start_with_more_tasks_claims_them_all_for_one_agent_or_none() {
+    let mut board = Board::default();
+    for title in ["Lead", "Second", "Third", "Taken"] {
+        add(&mut board, you(), "trigkey", title, Some("anyone"));
+    }
+    let start = |with: Vec<u32>| Op::Start { id: 1, on: "mac-mini".into(), with };
+    let a = Who::Agent("mac-mini/task-1".into());
+    // #4 is another agent's: nothing changes, #1 included.
+    board.apply(Ask { by: agent("b", ""), op: Op::Change { id: 4, change: Change::Claim } }, "trigkey", 90);
+    let Reply::Error { error } = board.apply(Ask { by: you(), op: start(vec![2, 4]) }, "trigkey", 100).reply else { panic!() };
+    assert!(error.contains("#4 is being done by trigkey/b"), "{error}");
+    assert!(board.tasks[..3].iter().all(|t| t.status == Status::Open), "{:?}", board.tasks);
+    for twice in [vec![2, 2], vec![1, 3]] {
+        let Reply::Error { error } = board.apply(Ask { by: you(), op: start(twice) }, "trigkey", 100).reply else { panic!() };
+        assert!(error.contains("twice"), "{error}");
+    }
+    let Reply::Error { error } = board.apply(Ask { by: you(), op: start((2..12).collect()) }, "trigkey", 100).reply else { panic!() };
+    assert!(error.contains("at most 10"), "{error}");
+
+    let out = board.apply(Ask { by: you(), op: start(vec![3, 2]) }, "trigkey", 100);
+    assert_eq!(out.reply, Reply::Started { id: 1, machine: "mac-mini".into(), session: "task-1".into(), with: vec![3, 2] });
+    assert_eq!(out.action, Some(Action::Start { id: 1, machine: "mac-mini".into(), session: "task-1".into(), resume: String::new() }));
+    assert!(board.tasks[..3].iter().all(|t| matches!(&t.status, Status::Starting { by, since: 100, .. } if *by == a)));
+    assert_eq!(board.tasks[0].notes.last().unwrap().text, "started on mac-mini (task-1), then #3 and #2");
+    assert_eq!(board.tasks[1].notes.last().unwrap().text, "started on mac-mini (task-1), after #1");
+    // Its first request makes them all its own.
+    let caller = Caller::Agent { session: "task-1".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+    board.apply(Ask { by: caller, op: Op::Overview }, "mac-mini", 110);
+    assert!(board.tasks[..3].iter().all(|t| t.status == Status::Doing { by: a.clone(), since: 100 }));
+}
+
+/// Board #252: the caller's order; a task may come after one that the
+/// same agent does before it.
+#[test]
+fn start_with_preserves_order_and_allows_chained_after() {
+    let mut board = Board::default();
+    for (title, after) in [("Lead", vec![]), ("Second", vec![3]), ("Third", vec![1]), ("Fourth", vec![5]), ("Not in it", vec![])] {
+        add(&mut board, you(), "trigkey", title, Some("anyone"));
+        board.tasks.last_mut().unwrap().after = after;
+    }
+    let start = |with: Vec<u32>| Op::Start { id: 1, on: "mac-mini".into(), with };
+    for (with, says) in [(vec![2, 3], "#2 comes after #3"), (vec![3, 4], "#4 comes after #5")] {
+        let Reply::Error { error } = board.apply(Ask { by: you(), op: start(with) }, "trigkey", 100).reply else { panic!() };
+        assert!(error.contains(says), "{error}");
+        assert!(board.tasks.iter().all(|t| t.status == Status::Open));
+    }
+    let out = board.apply(Ask { by: you(), op: start(vec![3, 2]) }, "trigkey", 100);
+    assert!(matches!(&out.reply, Reply::Started { with, .. } if *with == [3, 2]), "{:?}", out.reply);
+    assert_eq!(board.tasks[0].status.with(), [3, 2]);
+    // The lead has the list; the others and a start of one task have none.
+    let json = |id: usize| serde_json::to_value(&board.tasks[id - 1].status).unwrap();
+    assert_eq!(json(1), serde_json::json!({"state": "starting", "by": "mac-mini/task-1", "since": 100, "with": [3, 2]}));
+    assert_eq!(json(3), serde_json::json!({"state": "starting", "by": "mac-mini/task-1", "since": 100}));
+
+    // The lead starts again without #2, before its agent reported: #2 is
+    // not that agent's, which would never hear of it.
+    board.apply(Ask { by: you(), op: Op::Change { id: 1, change: Change::Reopen } }, "trigkey", 110);
+    board.apply(Ask { by: you(), op: Op::Change { id: 3, change: Change::Reopen } }, "trigkey", 110);
+    board.apply(Ask { by: you(), op: start(vec![3]) }, "trigkey", 120);
+    assert_eq!((board.tasks[1].status.word(), board.tasks[2].status.word()), ("open", "starting"));
+    assert_eq!(board.tasks[1].notes.last().unwrap().text, "open again: #1 was started again without it");
+}
+
+/// Board #252: a task that Autopilot had is the owner's start now: no
+/// budget, so no Autopilot rules, no slot, and no end after the first task.
+#[test]
+fn manual_start_of_reopened_autopilot_task_with_others_handles_budget() {
+    let mut board = Board::default();
+    for title in ["Lead", "Second", "Child"] {
+        add(&mut board, you(), "trigkey", title, Some("anyone"));
+    }
+    board.tasks[0].budget = Some(Budget::new(50));
+    board.tasks[1].budget = Some(Budget::new(50));
+    let start = |id, with: Vec<u32>| Op::Start { id, on: "mac-mini".into(), with };
+    board.apply(Ask { by: you(), op: start(1, vec![2]) }, "trigkey", 100);
+    assert_eq!((&board.tasks[0].budget, &board.tasks[1].budget), (&None, &None));
+    assert!(board.running_on("mac-mini").is_empty(), "no Autopilot slot");
+
+    // A child agent's stays one (its budget only counts), and does one task.
+    let parent = Parent { by: Who::Agent("trigkey/a".into()), task: None, ended: true, waited: 0, told: false };
+    board.tasks[2].parent = Some(parent);
+    board.tasks[2].budget = Some(Budget::unlimited(50));
+    board.apply(Ask { by: you(), op: Op::Change { id: 2, change: Change::Reopen } }, "trigkey", 110);
+    for op in [start(3, vec![2]), start(2, vec![3])] {
+        let Reply::Error { error } = board.apply(Ask { by: you(), op }, "trigkey", 120).reply else { panic!() };
+        assert!(error.contains("#3 is a child agent's"), "{error}");
+    }
+    assert_eq!((board.tasks[1].status.word(), board.tasks[2].status.word()), ("open", "open"));
+    board.apply(Ask { by: you(), op: start(3, vec![]) }, "trigkey", 130);
+    assert!(board.tasks[2].budget.is_some() && board.tasks[2].status.word() == "starting", "{:?}", board.tasks[2]);
+}
+
+#[test]
+fn ids_read_as_a_list() {
+    assert_eq!(ids_text(&[]), "");
+    assert_eq!(ids_text(&[3]), "#3");
+    assert_eq!(ids_text(&[3, 4]), "#3 and #4");
+    assert_eq!(ids_text(&[3, 4, 5]), "#3, #4 and #5");
+}
+
+#[test]
+fn a_request_for_an_agent_keeps_what_is_known_of_it() {
+    let mut board = Board::default();
+    let whole = Caller::Agent { session: "fix".into(), claude_session: "u1".into(), project: "etd".into(), cwd: "/home/e/etd".into() };
+    let bare = Caller::Agent { session: "fix".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    board.apply(Ask { by: whole.clone(), op: seen("working") }, "trigkey", 100);
+    board.apply(Ask { by: bare.clone(), op: Op::Overview }, "trigkey", 200);
+    let a = board.agents["trigkey/fix"].clone();
+    assert_eq!((a.claude_session.as_str(), a.project.as_str(), a.cwd.as_str()), ("u1", "etd", "/home/e/etd"));
+    assert_eq!((a.state.as_str(), a.seen), ("working", 200));
+    // Gone: it stays gone, until it asks itself.
+    board.apply(Ask { by: whole.clone(), op: seen(GONE) }, "trigkey", 300);
+    board.apply(Ask { by: bare, op: Op::Overview }, "trigkey", 400);
+    assert_eq!((board.agents["trigkey/fix"].state.as_str(), board.agents["trigkey/fix"].seen), (GONE, 300));
+    board.apply(Ask { by: whole, op: Op::Overview }, "trigkey", 500);
+    assert_ne!(board.agents["trigkey/fix"].state, GONE);
+}
+
+/// Board #256: an `etd lock run` that outlives its session is not the
+/// next session by that name.
+#[test]
+fn lock_beat_from_gone_agent_does_not_start_new_task_or_overwrite_metadata() {
+    let mut board = Board::default();
+    add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
+    let start = || Op::Start { id: 1, on: "trigkey".into(), with: vec![] };
+    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    let lock = |keep| Op::Lock { name: "deploy".into(), token: "1".into(), label: String::new(), keep };
+    let unlock = || Op::Unlock { name: "deploy".into(), token: "1".into() };
+    let caller = |claude_session: &str, project: &str, cwd: &str| Caller::Agent {
+        session: "task-1".into(),
+        claude_session: claude_session.into(),
+        project: project.into(),
+        cwd: cwd.into(),
+    };
+    let (hook, run) = (|| caller("u1", "etd", "/home/e/etd"), || caller("", "", "/tmp"));
+    board.apply(Ask { by: you(), op: start() }, "trigkey", 100);
+    board.apply(Ask { by: hook(), op: seen("working") }, "trigkey", 110);
+    let known = board.agents["trigkey/task-1"].clone();
+    let held = |out: Outcome| matches!(out.reply, Reply::Lock { held: true, .. });
+    assert!(held(board.apply(Ask { by: run(), op: lock(false) }, "trigkey", 120)));
+    assert!(held(board.apply(Ask { by: run(), op: lock(true) }, "trigkey", 130)));
+    assert_eq!(board.agents["trigkey/task-1"], known, "a lock says nothing of its agent");
+
+    // The session ends; its run beats on while the task starts again.
+    board.apply(Ask { by: hook(), op: seen(GONE) }, "trigkey", 140);
+    board.apply(Ask { by: you(), op: Op::Change { id: 1, change: Change::Reopen } }, "trigkey", 150);
+    board.apply(Ask { by: you(), op: start() }, "trigkey", 160);
+    let gone = board.agents["trigkey/task-1"].clone();
+    for (by, op) in [(run(), lock(true)), (run(), lock(false)), (run(), unlock()), (caller("", "", ""), Op::Overview)] {
+        board.apply(Ask { by, op: op.clone() }, "trigkey", 170);
+        assert_eq!(board.tasks[0].status.word(), "starting", "{op:?}");
+        assert_eq!(board.agents["trigkey/task-1"], gone, "{op:?}");
+    }
+    board.apply(Ask { by: caller("u2", "etd", "/home/e/etd"), op: seen("idle") }, "trigkey", 180);
+    assert_eq!((board.tasks[0].status.word(), board.agents["trigkey/task-1"].claude_session.as_str()), ("doing", "u2"));
+
+    // An agent with no hooks is not known yet: it gets a lock all the same.
+    let other = Caller::Agent { session: "x".into(), claude_session: String::new(), project: String::new(), cwd: "/tmp".into() };
+    assert!(held(board.apply(Ask { by: other, op: lock(false) }, "gmktec", 190)));
+}
+
+/// Board #256: a command can run in any folder (`cd /tmp && etd task
+/// list`); only the hooks say where the session works.
+#[test]
+fn agent_cli_from_other_cwd_keeps_hook_project_and_cwd() {
+    let mut board = Board::default();
+    let caller = |claude_session: &str, project: &str, cwd: &str| Caller::Agent {
+        session: "fix".into(),
+        claude_session: claude_session.into(),
+        project: project.into(),
+        cwd: cwd.into(),
+    };
+    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    let known = |board: &Board| {
+        let a = &board.agents["trigkey/fix"];
+        (a.claude_session.clone(), a.project.clone(), a.cwd.clone(), a.seen)
+    };
+    let is = |claude_session: &str, project: &str, cwd: &str, at| (claude_session.into(), project.into(), cwd.into(), at);
+    // A command before any hook: what it says is all there is.
+    board.apply(Ask { by: caller("", "", "/tmp"), op: Op::Overview }, "trigkey", 90);
+    assert_eq!(known(&board), is("", "", "/tmp", 90));
+    board.apply(Ask { by: caller("u1", "etd", "/home/e/etd"), op: seen("working") }, "trigkey", 100);
+    for (by, at) in [(caller("", "", "/tmp"), 110), (caller("u9", "et-ios", "/home/e/et-ios"), 120)] {
+        board.apply(Ask { by, op: Op::Overview }, "trigkey", at);
+        assert_eq!(known(&board), is("u1", "etd", "/home/e/etd", at));
+    }
+    assert_eq!(board.agents["trigkey/fix"].state, "working");
+    // Its hook does: the session moved to another folder.
+    board.apply(Ask { by: caller("u1", "et-ios", "/home/e/et-ios"), op: seen("working") }, "trigkey", 130);
+    assert_eq!(known(&board), is("u1", "et-ios", "/home/e/et-ios", 130));
+    // Ended: what a next session by that name says is its own.
+    board.apply(Ask { by: caller("u1", "et-ios", "/home/e/et-ios"), op: seen(GONE) }, "trigkey", 140);
+    board.apply(Ask { by: caller("u2", "", "/srv"), op: Op::Overview }, "trigkey", 150);
+    assert_eq!(known(&board), is("u2", "", "/srv", 150));
+}
+
+#[test]
+fn a_stop_that_gets_messages_leaves_the_agent_working() {
+    let mut board = Board::default();
+    let stop = |board: &mut Board, now| {
+        board.apply(Ask { by: agent("a", "etd"), op: Op::Seen { state: "done".into(), messages: true } }, "trigkey", now);
+        board.agents["trigkey/a"].clone()
+    };
+    assert_eq!(stop(&mut board, 100).state, "done");
+    let tell = Op::Tell { to: "trigkey/a".parse().unwrap(), task: None, text: "one more".into(), wake: false };
+    board.apply(Ask { by: you(), op: tell }, "trigkey", 200);
+    let a = stop(&mut board, 300);
+    assert_eq!((a.state.as_str(), a.prompted), ("working", 0), "blocked, and nobody typed");
+    assert_eq!(stop(&mut board, 400).state, "done");
+    // Blocked for another reason: the hook says so itself (Board #266).
+    let works = |messages| Op::Seen { state: "working".into(), messages };
+    board.apply(Ask { by: agent("a", "etd"), op: works(false) }, "trigkey", 500);
+    assert_eq!((board.agents["trigkey/a"].state.as_str(), board.agents["trigkey/a"].prompted), ("working", 0));
+    board.apply(Ask { by: agent("a", "etd"), op: works(true) }, "trigkey", 600);
+    assert_eq!(board.agents["trigkey/a"].prompted, 600, "a prompt");
+}
+
+/// Board #250: a name in a shell script is never a flag, `.` or `..`.
+#[test]
+fn a_session_name_is_no_flag_and_no_dot_folder() {
+    let ok = ["task-7", "mac-mini", "a.b", "_internal", "etd", "4f1c2a9e-0b3d-4e5f-8a7b-1c2d3e4f5a6b"];
+    assert!(ok.iter().all(|s| session_ok(s)), "{ok:?}");
+    assert!(!["", ".", "..", "-x", "--help", ".hidden", "a b", "a/b", "a;b"].iter().any(|s| session_ok(s)));
+}
+
+#[test]
+fn a_project_is_a_folder_name() {
+    assert!(["", "etd", "My Repo", ".dotfiles"].iter().all(|p| project_ok(p)));
+    assert!(!["/tmp/clone", "..", ".", "a/b", "../x"].iter().any(|p| project_ok(p)));
+    let mut board = Board::default();
+    let task = NewTask {
+        title: "x".into(),
+        body: String::new(),
+        project: Some("/tmp/clone".into()),
+        for_: None,
+        after: vec![],
+        refs: vec![],
+        needs: vec![],
+        anyway: false,
+    };
+    assert!(matches!(board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 1).reply, Reply::Error { .. }));
+    assert!(board.tasks.is_empty());
+}
+
+#[test]
+fn wake_only_an_agent_at_its_prompt() {
+    let mut board = Board::default();
+    let report = |board: &mut Board, state: &str| {
+        board.apply(Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), messages: false } }, "mac-mini", 100);
+    };
+    let tell = |board: &mut Board, by: Caller| {
+        board.apply(
+            Ask { by, op: Op::Tell { to: "mac-mini/work".parse().unwrap(), task: None, text: "rebase".into(), wake: true } },
+            "trigkey",
+            110,
+        )
+    };
+    report(&mut board, "working");
+    let out = tell(&mut board, you());
+    assert_eq!(out.action, None);
+    let Reply::Told { wake, .. } = out.reply else { panic!() };
+    assert!(wake.contains("is working"), "{wake}");
+    report(&mut board, "needs-you");
+    assert_eq!(tell(&mut board, you()).action, None, "a typed line could answer a permission prompt");
+    report(&mut board, "done");
+    assert_eq!(tell(&mut board, you()).action, Some(Action::Wake { machine: "mac-mini".into(), session: "work".into() }));
+    let Reply::Error { error } = tell(&mut board, agent("other", "")).reply else { panic!() };
+    assert!(error.contains("only the owner wakes"), "{error}");
+    report(&mut board, GONE);
+    let out = tell(&mut board, you());
+    assert_eq!(out.action, None, "an ended session has no prompt to type into");
+    let Reply::Told { wake, .. } = out.reply else { panic!() };
+    assert!(wake.contains("session has ended"), "{wake}");
+}
+
+#[test]
+fn live_activities_follow_the_agents() {
+    let mut board = Board::default();
+    let report = |board: &mut Board, state: &str, now: u64| {
+        board.apply(Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+    };
+    let events =
+        |board: &mut Board, now: u64| board.live_events(now).into_iter().map(|e| (e.event, e.state, e.task, e.since)).collect::<Vec<_>>();
+    let ev = |event, state: &str, task: &str, since| (event, state.to_string(), task.to_string(), since);
+    report(&mut board, "idle", 100);
+    assert_eq!(events(&mut board, 100), [], "a new idle agent: no activity");
+    report(&mut board, "working", 110);
+    let started = board.live_events(110);
+    assert_eq!(started.len(), 1);
+    assert_eq!(
+        (started[0].agent.as_str(), started[0].parts(), started[0].project.as_str()),
+        ("trigkey/task-21", ("trigkey", "task-21"), "etd")
+    );
+    assert_eq!((started[0].event, started[0].state.as_str()), ("start", "working"));
+    assert_eq!(events(&mut board, 120), [], "nothing changed");
+    add(&mut board, you(), "trigkey", "Live Activities", None);
+    change(&mut board, agent("task-21", "etd"), "trigkey", 1, Change::Claim);
+    assert_eq!(events(&mut board, 200), [ev("update", "working", "#1 Live Activities", 110)], "a new task, the same state");
+    report(&mut board, "done", 300);
+    assert_eq!(events(&mut board, 300), [ev("update", "done", "#1 Live Activities", 300)]);
+    assert_eq!(events(&mut board, 300 + LIVE_DONE - 1), [], "done for a while: it stays");
+    report(&mut board, "working", 400);
+    assert_eq!(events(&mut board, 400), [ev("update", "working", "#1 Live Activities", 400)], "the same activity");
+    report(&mut board, "done", 500);
+    events(&mut board, 500);
+    assert_eq!(events(&mut board, 500 + LIVE_DONE), [ev("end", "done", "#1 Live Activities", 500)], "done for 30 minutes");
+    assert!(board.live.is_empty());
+    report(&mut board, "needs-you", 3000);
+    assert_eq!(events(&mut board, 3000), [ev("start", "needs-you", "#1 Live Activities", 3000)]);
+    assert_eq!(
+        events(&mut board, 3000 + LIVE_MAX),
+        [ev("start", "needs-you", "#1 Live Activities", 3000 + LIVE_MAX)],
+        "iOS ended the old one after 8 h"
+    );
+    report(&mut board, GONE, 40000);
+    assert_eq!(events(&mut board, 40000), [ev("end", GONE, "#1 Live Activities", 40000)], "SessionEnd ends it at once");
+    assert_eq!(events(&mut board, 40001), []);
+}
+
+#[test]
+fn old_and_gone_agents_leave_the_record() {
+    let mut board = Board::default();
+    let report = |board: &mut Board, session: &str, state: &str, now: u64| {
+        board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+    };
+    report(&mut board, "old", "idle", 100);
+    report(&mut board, "ended", "working", 100);
+    board.live_events(100);
+    report(&mut board, "ended", GONE, 200);
+    board.live_events(200);
+    report(&mut board, "busy", "working", 300);
+    let names = |board: &Board| board.agents.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(names(&board), ["trigkey/busy", "trigkey/ended", "trigkey/old"], "a gone agent stays a day: wake still says why");
+    // The owner asks a day later: the gone agent leaves the record.
+    board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 200 + AGENT_FRESH);
+    assert_eq!(names(&board), ["trigkey/busy", "trigkey/old"]);
+    // A week: the old one leaves; one with a Live Activity loses it too.
+    board.live.insert("trigkey/busy".into(), Live { started: 300, state: "working".into(), task: String::new(), since: 300 });
+    let out = board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 300 + AGENT_KEEP);
+    assert!(out.changed, "pruned: save");
+    assert!(board.agents.is_empty() && board.live.is_empty());
+    assert!(
+        !board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 300 + AGENT_KEEP).changed,
+        "nothing to prune: a read stays a read"
+    );
+    // A pruned agent that comes back is new.
+    report(&mut board, "old", "working", 400 + AGENT_KEEP);
+    assert_eq!(names(&board), ["trigkey/old"]);
+}
+
+#[test]
+fn a_gone_agent_leaves_the_overview_until_it_comes_back() {
+    let mut board = Board::default();
+    let names = |board: &mut Board| {
+        let Reply::Overview { agents, .. } = board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 120).reply else { panic!() };
+        agents.into_iter().map(|a| a.agent.name).collect::<Vec<_>>()
+    };
+    let report = |board: &mut Board, session: &str, state: &str| {
+        board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100);
+    };
+    report(&mut board, "claude-1234abcd", "idle");
+    report(&mut board, "task-7", "working");
+    assert_eq!(names(&mut board), ["trigkey/claude-1234abcd", "trigkey/task-7"]);
+    report(&mut board, "claude-1234abcd", GONE);
+    assert_eq!(names(&mut board), ["trigkey/task-7"], "SessionEnd hides it at once, not after a day");
+    assert_eq!(board.resolve("trigkey".parse().unwrap(), &Who::You, 120), Ok("trigkey/task-7".parse().unwrap()));
+    // A resumed session: any request brings it back, its state unknown
+    // until its next hook.
+    let by =
+        Caller::Agent { session: "claude-1234abcd".into(), claude_session: String::new(), project: String::new(), cwd: "/home/e".into() };
+    board.apply(Ask { by, op: Op::Inbox { peek: true } }, "trigkey", 110);
+    assert_eq!(board.agents["trigkey/claude-1234abcd"].state, "");
+    assert_eq!(names(&mut board), ["trigkey/claude-1234abcd", "trigkey/task-7"]);
+}
+/// Agents list tasks and send hooks all day: only what they change is saved.
+#[test]
+fn an_agent_that_only_looks_changes_nothing() {
+    let mut board = Board::default();
+    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    let ask = |board: &mut Board, op: Op, now: u64| board.apply(Ask { by: agent("a", "etd"), op }, "trigkey", now).changed;
+    assert!(ask(&mut board, Op::Overview, 100), "a new agent");
+    assert!(ask(&mut board, seen("working"), 101));
+    for (now, op) in [(102, Op::Overview), (103, seen("working")), (104, Op::Inbox { peek: false }), (200, Op::Show { id: 9 })] {
+        assert!(!ask(&mut board, op, now), "at {now}");
+        assert_eq!(board.agents["trigkey/a"].seen, now, "but it was seen");
+    }
+    assert!(ask(&mut board, seen("done"), 201));
+    assert!(ask(&mut board, seen(GONE), 202) && ask(&mut board, seen("idle"), 203), "it ended, and is back");
+}
+
+/// 2000 messages are kept. The oldest go first, but never one that waits
+/// to be read while others are read already.
+#[test]
+fn a_full_board_forgets_the_messages_that_were_read() {
+    let mut board = Board::default();
+    let tell = |board: &mut Board, to: &str, text: &str, read: Option<u64>| {
+        let to = Who::Agent(to.into());
+        let from = Who::You;
+        board.message(Message { id: 0, from, to, task: None, text: text.into(), at: 100, read, shell: String::new() })
+    };
+    board.apply(Ask { by: agent("a", "etd"), op: Op::Overview }, "trigkey", 100);
+    tell(&mut board, "trigkey/a", "wait for me", None);
+    tell(&mut board, "trigkey/none", "nobody reads this", None);
+    for n in 0..MAX_MESSAGES + 100 {
+        tell(&mut board, "trigkey/a", &n.to_string(), Some(100));
+    }
+    assert_eq!(board.messages.len(), MAX_MESSAGES);
+    assert_eq!((board.messages[0].text.as_str(), board.messages[1].text.as_str()), ("wait for me", "nobody reads this"));
+    assert_eq!(board.messages[2].text, "102", "the oldest that were read went");
+    // None is read: first those for an agent that is not known any more.
+    for n in 0..MAX_MESSAGES - 1 {
+        tell(&mut board, "trigkey/a", &format!("new {n}"), None);
+    }
+    assert_eq!((board.messages.len(), board.messages[0].text.as_str()), (MAX_MESSAGES, "wait for me"));
+    assert!(board.messages.iter().all(|m| m.text != "nobody reads this"));
+    tell(&mut board, "trigkey/a", "the last", None);
+    assert_eq!(board.messages[0].text, "new 0", "then the oldest");
+    assert!(board.messages.windows(2).all(|m| m[0].id < m[1].id));
+}
+
+#[test]
+fn what_a_request_brings_has_its_limits() {
+    let mut board = Board::default();
+    let refused = |board: &mut Board, by: Caller, op: Op| {
+        let before = board.clone();
+        let out = board.apply(Ask { by, op }, "trigkey", 100);
+        matches!(out.reply, Reply::Error { .. }) && !out.changed && *board == before
+    };
+    let long = "x".repeat(5000);
+    for by in [
+        Caller::Agent { session: long.clone(), claude_session: String::new(), project: String::new(), cwd: String::new() },
+        Caller::Agent { session: "a".into(), claude_session: long.clone(), project: String::new(), cwd: String::new() },
+        Caller::Agent { session: "a".into(), claude_session: String::new(), project: long.clone(), cwd: String::new() },
+        Caller::Agent { session: "a".into(), claude_session: String::new(), project: String::new(), cwd: long.clone() },
+        Caller::Agent { session: "a\nb".into(), claude_session: String::new(), project: String::new(), cwd: String::new() },
+    ] {
+        assert!(refused(&mut board, by, Op::Overview));
+    }
+    let task = |refs: Vec<String>, after: Vec<u32>, needs: Vec<String>| NewTask {
+        title: "T".into(),
+        body: String::new(),
+        project: None,
+        for_: None,
+        after,
+        refs,
+        needs,
+        anyway: true,
+    };
+    assert!(matches!(
+        board.apply(Ask { by: you(), op: Op::Add { task: task(vec![], vec![], vec![]) } }, "trigkey", 100).reply,
+        Reply::Added { .. }
+    ));
+    for task in [
+        task(vec!["r".into(); 101], vec![], vec![]),
+        task(vec![long.clone()], vec![], vec![]),
+        task(vec![], vec![1; 101], vec![]),
+        task(vec![], vec![], vec!["xcode".into(); 101]),
+    ] {
+        assert!(refused(&mut board, you(), Op::Add { task }));
+    }
+    assert!(refused(&mut board, you(), Op::Change { id: 1, change: Change::Done { note: "x".repeat(MAX_TEXT + 1) } }));
+    assert!(refused(&mut board, you(), Op::Change { id: 1, change: Change::Drop { note: "x".repeat(MAX_TEXT + 1) } }));
+
+    // etd's own reports: cut, so the rest of them still comes.
+    let names = (0..3000).map(|n| (format!("r{n:04}"), "github.com/o/r".to_string())).chain([(long.clone(), "x".into())]).collect();
+    board.apply(Ask { by: you(), op: Op::ReposHere { home: "/home/o".into(), names } }, "trigkey", 100);
+    assert_eq!(board.repos["trigkey"].checkouts.len(), 1000);
+    // Locks: many names, and a long line.
+    let lock = |name: String, token: String| Op::Lock { name, token, label: String::new(), keep: false };
+    for n in 0..500 {
+        board.apply(Ask { by: you(), op: lock(format!("l{n}"), "t".into()) }, "trigkey", 100);
+        board.apply(Ask { by: you(), op: lock("l0".into(), format!("t{n}")) }, "trigkey", 100);
+    }
+    assert_eq!((board.locks.len(), board.locks["trigkey/l0"].waiting.len()), (200, 100));
+    // Agents: those that ended leave first.
+    for n in 0..1500 {
+        let state = if n < 600 { GONE } else { "working" };
+        board.apply(Ask { by: agent(&format!("s{n}"), ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100 + n);
+    }
+    assert!(board.agents.len() == 1000 && board.agents.contains_key("trigkey/s600"), "{}", board.agents.len());
+}
+
+#[test]
+fn a_standing_approval_that_ended_leaves_the_record() {
+    let mut board = Board::default();
+    let allow = Op::Allow { project: "etd".into(), for_: None, per_day: 1, until: Some(200), on: vec![] };
+    board.apply(Ask { by: you(), op: allow }, "trigkey", 100);
+    assert!(!board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 199).changed);
+    assert_eq!(board.autopilot.approvals.len(), 1);
+    assert!(board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 200).changed);
+    assert!(board.autopilot.approvals.is_empty());
+}

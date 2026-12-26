@@ -952,7 +952,7 @@ async fn change(logbook: &Path, change_json: &str, now: u64) -> anyhow::Result<(
 
 /// `YYYY-MM-DD HH:MM UTC`.
 fn utc(secs: u64) -> String {
-    format!("{} {:02}:{:02} UTC", et_proto::autopilot::date(secs), secs % 86_400 / 3600, secs % 3600 / 60)
+    format!("{} {:02}:{:02} UTC", et_proto::time::date(secs), secs % 86_400 / 3600, secs % 3600 / 60)
 }
 
 // ---- The nightly report (A6) ----

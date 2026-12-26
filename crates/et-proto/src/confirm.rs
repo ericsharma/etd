@@ -241,7 +241,7 @@ impl Board {
                 }
                 s += &match until {
                     // Its last day: `until` itself is the end, midnight for `--until <day>`.
-                    Some(until) => format!(", until {}", crate::autopilot::date(until.saturating_sub(1))),
+                    Some(until) => format!(", until {}", crate::time::date(until.saturating_sub(1))),
                     None => ", with no end date".into(),
                 };
                 if !on.is_empty() {
@@ -470,9 +470,9 @@ mod tests {
     fn what_shows_until_date_task_id_and_truncation_indicator() {
         let board = board_with_task();
         let allow = |until| Op::Allow { project: "etd".into(), for_: None, per_day: 3, until, on: vec![] };
-        let last_day = crate::autopilot::end_of_day("2099-12-31");
+        let last_day = crate::time::end_of_day("2099-12-31");
         assert_eq!(board.what(&allow(last_day), "gmktec"), "let Autopilot run etd tasks, 3 a day, until 2099-12-31");
-        let noon = crate::autopilot::parse_time("2028-02-29T12:00:00Z");
+        let noon = crate::time::parse_time("2028-02-29T12:00:00Z");
         assert_eq!(board.what(&allow(noon), "gmktec"), "let Autopilot run etd tasks, 3 a day, until 2028-02-29");
         assert_eq!(board.what(&allow(None), "gmktec"), "let Autopilot run etd tasks, 3 a day, with no end date");
 

@@ -1,0 +1,798 @@
+//! The Board's git: Accept's merge, the worktree of a task and its removal,
+//! and which repository a folder is in.
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use et_proto::board::{Board, Change, Cleanup, Reply, Status, Task};
+
+use super::dispatch::runs_script;
+use super::exec::{exec_on, is_off};
+use super::gate::{act, as_owner, as_owner_if, Here};
+use super::store::Store;
+
+/// Accept's merge on another machine: a fetch, a push and a fetch again.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Exit code of the merge script when the branch and main change the same lines.
+const CONFLICT: i32 = 3;
+
+/// Exit code of the merge script when origin's main does not have the branch.
+const NOT_PUSHED: i32 = 4;
+
+/// The merge script's words once origin's main has the branch: then the tip,
+/// and `already` when it was there before.
+const MERGED: &str = "etd: in origin's main:";
+
+/// The merge script's words when `~/<project>` did not move to origin's main.
+const STALE: &str = "etd: checkout not updated";
+
+/// Merges `branch` into main on origin, not in a checkout, then reads origin
+/// again: the script says `MERGED` only when origin's main has the branch's
+/// tip. A branch that has all of main goes as it is; one behind main gets a
+/// merge commit, made without a worktree (`git merge-tree`). git's own login
+/// first, else gh's (a machine can have `gh auth login` and no git login).
+/// If main moved between the fetch and the push, once more from the new main.
+/// Nothing changes until origin has the branch; then the remote's copy goes,
+/// and `~/<project>` moves up to origin's main if it can. The worktree and
+/// the local branch go once the task is done (`clean`), not here: the owner
+/// may revise it during the merge (Board #267).
+fn merge_script(id: u32, project: &str, branch: &str) -> String {
+    format!(
+        "cd -- ~/{project} || exit 1\n\
+         export GIT_TERMINAL_PROMPT=0\n\
+         g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
+         tip=$(git rev-parse -q --verify 'refs/heads/{branch}^{{commit}}') || {{ echo 'there is no branch {branch} in ~/{project}'; exit 1; }}\n\
+         base= pushed=\n\
+         while :; do\n\
+         why=$(g fetch -q origin 2>&1) || {{ echo \"git fetch origin said: $why\"; exit {NOT_PUSHED}; }}\n\
+         main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master\n\
+         before=$base\n\
+         base=$(git rev-parse -q --verify refs/remotes/origin/$main) || {{ echo 'origin has no main'; exit 1; }}\n\
+         [ -z \"$pushed\" ] || [ \"$base\" != \"$before\" ] || {{ echo \"git push said: $pushed\"; exit {NOT_PUSHED}; }}\n\
+         already=\n\
+         if git merge-base --is-ancestor $tip $base; then already=already; break; fi\n\
+         if git merge-base --is-ancestor $base $tip; then new=$tip\n\
+         else\n\
+         tree=$(git merge-tree --write-tree $base $tip 2>/dev/null); rc=$?\n\
+         [ $rc -eq 1 ] && exit {CONFLICT}\n\
+         [ $rc -eq 0 ] || {{ echo 'git merge-tree failed (it needs git 2.38 or later)'; exit 1; }}\n\
+         new=$(git commit-tree $tree -p $base -p $tip -m 'Merge branch {branch} (Board #{id})' 2>&1) || {{ echo \"git commit-tree said: $new\"; exit 1; }}\n\
+         fi\n\
+         why=$(g push -q origin $new:refs/heads/$main 2>&1) && break\n\
+         [ -z \"$pushed\" ] || {{ echo \"git push said: $why\"; exit {NOT_PUSHED}; }}\n\
+         pushed=$why; [ -n \"$pushed\" ] || pushed='no reason given'\n\
+         done\n\
+         if [ -z \"$already\" ]; then\n\
+         why=$(g fetch -q origin 2>&1) || {{ echo \"the push ended, but then git fetch origin said: $why\"; exit {NOT_PUSHED}; }}\n\
+         git merge-base --is-ancestor $tip refs/remotes/origin/$main || {{ echo \"the push ended, but origin's $main does not have $tip\"; exit {NOT_PUSHED}; }}\n\
+         fi\n\
+         echo \"{MERGED} $(git rev-parse --short $tip) $already\"\n\
+         g push -q origin --delete {branch} >/dev/null 2>&1\n\
+         if [ \"$(git symbolic-ref -q --short HEAD)\" = $main ]; then git merge --ff-only -q refs/remotes/origin/$main >/dev/null 2>&1 || echo '{STALE}'; fi\n\
+         exit 0"
+    )
+}
+
+/// The note of an accepted task, from what the merge script printed.
+fn merged_note(machine: &str, project: &str, branch: &str, output: &str) -> String {
+    let words = output.split_once(MERGED).map(|(_, rest)| rest.lines().next().unwrap_or_default()).unwrap_or_default();
+    let mut words = words.split_whitespace();
+    let tip = words.next().unwrap_or("?");
+    let mut note = match words.next() {
+        Some("already") => format!("accepted; origin's main had {branch} ({tip}) already"),
+        _ => format!("accepted; {branch} ({tip}) is in origin's main: {machine} read it back from origin after the push"),
+    };
+    if output.contains(STALE) {
+        note += &format!(". ~/{project} on {machine} stays where it was (it has its own commits or changes): pull it there");
+    }
+    note
+}
+
+/// Accept of a worktree branch (PLAN-autopilot D6): `merge_script` on
+/// `machine`. Done only when origin's main has the branch. On a conflict the
+/// task goes back to its agent to rebase; on any other failure it stays in
+/// review with git's reason, and nothing changed. The script takes a while:
+/// its result is only for the review that the owner accepted, of the delivery
+/// at `at` (Board #267).
+pub(super) async fn merge(here: &Here<'_>, store: &Store, id: u32, machine: &str, project: &str, branch: &str, at: u64) -> Reply {
+    if !et_proto::board::session_ok(project) || !et_proto::board::session_ok(branch) {
+        return Reply::Error { error: format!("#{id}: {project} / {branch}: not a safe repository or branch name") };
+    }
+    let Some(merging) = store.merging(id) else {
+        return Reply::Error { error: format!("#{id} is accepted already: {branch} is being merged now") };
+    };
+    let accepted =
+        |board: &Board| board.tasks.iter().any(|t| t.id == id && matches!(&t.status, Status::Review { at: since, .. } if *since == at));
+    let moved_on = |what: String| Reply::Error { error: format!("#{id} changed after you accepted it, so it is not done: {what}") };
+    // An Accept that came just before the first one's merge ended.
+    if !accepted(&*store.board.lock().await) {
+        return moved_on(format!("{branch} was not merged"));
+    }
+    let why = match exec_on(here, store, machine, &merge_script(id, project, branch), MERGE_TIMEOUT).await {
+        Ok((Some(0), output)) => {
+            let note = merged_note(machine, project, branch, &output);
+            if let Some(out) = as_owner_if(here, store, id, Change::Done { note: note.clone() }, accepted).await {
+                return out.reply;
+            }
+            // Its agent reads there that main has the first part.
+            let text = format!("{note}. The task changed during the merge, so it is not done.");
+            as_owner(here, store, id, Change::Note { text }).await;
+            return moved_on(format!("{branch}, as it was then, is in origin's main"));
+        }
+        Ok((Some(CONFLICT), _)) => {
+            let text = format!(
+                "Accepted, but {branch} and main change the same lines: rebase {branch} on main, fix the conflicts, run the checks again, push {branch}, and deliver again."
+            );
+            let Some(out) = as_owner_if(here, store, id, Change::Revise { text }, accepted).await else {
+                return moved_on(format!("{branch} was not merged: it and main change the same lines"));
+            };
+            drop(merging);
+            return match out.action {
+                Some(action) => act(here, store, action, out.reply).await,
+                None => out.reply,
+            };
+        }
+        Ok((code, output)) => {
+            let code = code.map_or("a signal".to_string(), |c| format!("exit {c}"));
+            let output: String = output.trim().chars().take(1000).collect();
+            format!("{code}: {}", if output.is_empty() { "no reason given" } else { &output })
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    let text = format!(
+        "Accept: etd does not see {branch} in origin's main. Fix it on {machine}, then Accept again (it sees what origin has). {why}"
+    );
+    if as_owner_if(here, store, id, Change::Note { text }, accepted).await.is_none() {
+        return moved_on(format!("etd does not see {branch} in origin's main ({why})"));
+    }
+    Reply::Error { error: format!("#{id} stays in review: etd does not see {branch} in origin's main ({why})") }
+}
+
+/// The cleanup script's words before the reason why the worktree stays.
+const KEPT: &str = "etd: kept:";
+
+/// The cleanup script's words before the branch's tip once all is removed.
+const REMOVED: &str = "etd: removed:";
+
+/// Removes the worktree `~/<project>-task-<id>` and the branch `task-<id>` of
+/// a closed task (Board #98), only when nothing is lost: its session ended, no
+/// changes (ignored files such as `target/` do not count), and origin's main
+/// has all its commits. Else it says why and changes nothing. No worktree and
+/// no branch: no words. The branch follows origin's main before `git branch
+/// -d`: git compares with that then, not with this checkout's HEAD.
+fn cleanup_script(id: u32, project: &str) -> String {
+    format!(
+        "kept() {{ echo \"{KEPT} $*\"; exit 0; }}\n\
+         cd -- ~/{project} 2>/dev/null || exit 0\n\
+         export GIT_TERMINAL_PROMPT=0\n\
+         g() {{ if command -v gh >/dev/null 2>&1; then git -c 'credential.https://github.com.helper=!gh auth git-credential' \"$@\"; else git \"$@\"; fi; }}\n\
+         tree=~/{project}-task-{id}\n\
+         tip=$(git rev-parse -q --verify 'refs/heads/task-{id}^{{commit}}')\n\
+         [ -e \"$tree\" ] || [ -n \"$tip\" ] || exit 0\n\
+         i=0\n\
+         while {}; do\n\
+         i=$((i + 1)); [ $i -ge 10 ] && kept 'its session task-{id} still runs (etd looks again when that ends)'\n\
+         sleep 0.5\n\
+         done\n\
+         why=$(g fetch -q origin 2>&1) || kept \"git fetch origin said: $why\"\n\
+         main=main; git rev-parse -q --verify refs/remotes/origin/main >/dev/null || main=master\n\
+         git rev-parse -q --verify refs/remotes/origin/$main >/dev/null || kept 'origin has no main'\n\
+         head=\n\
+         if [ -e \"$tree\" ]; then\n\
+         head=$(git -C \"$tree\" rev-parse -q --verify HEAD) || kept 'it is not a git worktree'\n\
+         changes=$(git -C \"$tree\" status --porcelain --untracked-files=normal 2>&1) || kept \"git status said: $changes\"\n\
+         [ -z \"$changes\" ] || kept \"it has changes that are not committed: $(echo \"$changes\" | head -n 5 | tr '\\n' ';')\"\n\
+         fi\n\
+         for commit in $tip $head; do\n\
+         git merge-base --is-ancestor $commit refs/remotes/origin/$main || kept \"origin's $main does not have its commit $(git rev-parse --short $commit)\"\n\
+         done\n\
+         {} && kept 'its session task-{id} runs again'\n\
+         if [ -e \"$tree\" ]; then why=$(git worktree remove --force \"$tree\" 2>&1) || kept \"git worktree remove said: $why\"\n\
+         else git worktree prune; fi\n\
+         if [ -n \"$tip\" ]; then\n\
+         git branch -q --set-upstream-to=origin/$main task-{id} >/dev/null 2>&1\n\
+         why=$(git branch -d -- task-{id} 2>&1) || kept \"the worktree is gone, but git branch -d said: $why\"\n\
+         fi\n\
+         echo \"{REMOVED} $(git rev-parse --short ${{tip:-$head}})\"",
+        runs_script(&format!("task-{id}")),
+        runs_script(&format!("task-{id}"))
+    )
+}
+
+/// The task's note after `cleanup_script`, and whether the worktree is gone.
+/// Nothing there: no note.
+fn cleanup_note(cleanup: &Cleanup, ran: anyhow::Result<(Option<i32>, String)>) -> (Option<String>, bool) {
+    let Cleanup { id, machine, project } = cleanup;
+    let place = format!("worktree ~/{project}-task-{id} on {machine}");
+    let why = match ran {
+        Ok((Some(0), output)) => match (output.split_once(KEPT), output.split_once(REMOVED)) {
+            (Some((_, why)), _) => why.to_string(),
+            (_, Some((_, tip))) => {
+                return (Some(format!("{place} removed: origin's main has task-{id} ({})", tip.trim())), true);
+            }
+            _ => return (None, true),
+        },
+        Ok((code, output)) => format!("{}: {output}", code.map_or("a signal".to_string(), |c| format!("exit {c}"))),
+        // The same words each time: the task has them once.
+        Err(e) if is_off(&e) => format!("{machine} is off or asleep; etd looks again when it is back"),
+        Err(e) => format!("{e:#}"),
+    };
+    let why: String = why.trim().chars().take(1000).collect();
+    (Some(format!("{place} stays: {why}")), false)
+}
+
+/// Removes a closed task's worktree if nothing is lost; the note says what
+/// happened. If the machine is off, it waits until that is back.
+pub(super) async fn clean(here: &Here<'_>, store: &Store, cleanup: &Cleanup) {
+    let Cleanup { id, machine, project } = cleanup;
+    // Reopened and started meanwhile, its agent waits for this.
+    let _tree = store.tree(*id).await;
+    let closed = |board: &Board| board.tasks.iter().any(|t| t.id == *id && t.status.closed());
+    if !closed(&*store.board.lock().await) {
+        return; // reopened meanwhile
+    }
+    let ran = exec_on(here, store, machine, &cleanup_script(*id, project), MERGE_TIMEOUT).await;
+    let off = ran.as_ref().is_err_and(is_off);
+    let (note, gone) = cleanup_note(cleanup, ran);
+    let mut first = true;
+    if gone || off {
+        let told = |t: &Task| t.id == *id && t.notes.iter().any(|n| Some(&n.text) == note.as_ref());
+        let change = |board: &mut Board| {
+            if gone {
+                board.cleaned(cleanup);
+            } else {
+                board.cleanup_waits(cleanup);
+                first = !board.tasks.iter().any(told);
+            }
+            true
+        };
+        store.mutate_quietly(change).await;
+    }
+    if let Some(text) = note.filter(|_| first) {
+        tracing::info!("#{id}: {text}");
+        as_owner(here, store, *id, Change::Note { text }).await;
+    }
+}
+
+/// The name of the git repository folder that holds `dir`, or empty. In a
+/// git worktree (`~/etd-task-27`, PLAN-autopilot D6) the main checkout's.
+pub(crate) fn project_of(dir: &Path) -> String {
+    let Some(root) = checkout_of(dir) else { return String::new() };
+    let name = |d: &Path| d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // A worktree's `.git` is a file: `gitdir: <main>/.git/worktrees/<name>`.
+    let main = std::fs::read_to_string(root.join(".git")).ok().and_then(|text| {
+        let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        let worktrees = gitdir.parent()?;
+        let dot_git = worktrees.parent()?;
+        (worktrees.file_name()? == "worktrees" && dot_git.file_name()? == ".git").then(|| dot_git.parent().map(name))?
+    });
+    main.unwrap_or_else(|| name(root))
+}
+
+/// The git checkout (or worktree) that holds `dir`.
+pub(crate) fn checkout_of(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|d| d.join(".git").exists())
+}
+
+/// The branch of origin where the work in `checkout` lands: the checkout's
+/// own if origin has it, else main or master. None: no origin.
+pub(crate) fn lands_on(checkout: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(checkout).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let own = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let candidates = own.into_iter().chain(["main".to_string(), "master".to_string()]);
+    candidates.into_iter().find(|b| git(&["rev-parse", "--quiet", "--verify", &format!("refs/remotes/origin/{b}")]).is_some())
+}
+
+/// How long `update` may take (a slow network, a remote that does not answer).
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Best effort: `git pull --ff-only` in the checkout `repo`, with no
+/// prompt for a password or a host key. It never changes local work: git
+/// refuses a pull that is not a fast-forward or that touches changed files.
+/// Returns a line that says what it did.
+pub(super) async fn update(repo: &Path) -> String {
+    match remote_git(repo, &["pull", "--ff-only", "--quiet"]).await {
+        Ok(()) => format!("{}: up to date with its remote", repo.display()),
+        Err(why) => format!("{}: not updated ({why})", repo.display()),
+    }
+}
+
+/// `git <args>` in `repo`, which asks its remote; else why it failed.
+async fn remote_git(repo: &Path, args: &[&str]) -> Result<(), String> {
+    let git = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(UPDATE_TIMEOUT, git).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let why = String::from_utf8_lossy(&out.stderr);
+            Err(why.lines().last().map_or(format!("git {} failed", args[0]), |line| line.trim().to_string()))
+        }
+        Ok(Err(e)) => Err(format!("git: {e}")),
+        Err(_) => Err(format!("git {} took more than {} s", args[0], UPDATE_TIMEOUT.as_secs())),
+    }
+}
+
+/// The worktree `<repo>-<branch>` next to `repo`, on `branch`. A new branch
+/// starts from origin's main, not from the checkout's HEAD: a worktree is for
+/// a checkout where another agent works (D6), and that agent's commits that
+/// are not pushed yet would go into this branch, then into main at Accept.
+/// Without an origin it starts from HEAD. Origin is fetched first (`update`
+/// pulls the checkout's own branch, which can fail or have another remote);
+/// if that fails, the answer also says why the start can be an old one.
+pub(super) async fn worktree(repo: &Path, branch: &str) -> anyhow::Result<(PathBuf, Option<String>)> {
+    let name = repo.file_name().context("a repository folder")?.to_string_lossy().into_owned();
+    let dir = repo.with_file_name(format!("{name}-{branch}"));
+    if dir.join(".git").exists() {
+        return Ok((dir, None));
+    }
+    let mut old = None;
+    let git = || {
+        let mut git = std::process::Command::new("git");
+        git.arg("-C").arg(repo);
+        git
+    };
+    let has =
+        |name: &str| -> anyhow::Result<bool> { Ok(git().args(["rev-parse", "--verify", "--quiet", name]).output()?.status.success()) };
+    let mut add = git();
+    add.args(["worktree", "add"]);
+    if has(&format!("refs/heads/{branch}"))? {
+        add.arg(&dir).arg(branch);
+    } else {
+        // No upstream: a plain `git push` there must not aim at main.
+        add.args(["--no-track", "-b", branch]).arg(&dir);
+        if git().args(["remote", "get-url", "origin"]).output()?.status.success() {
+            old = remote_git(repo, &["fetch", "--quiet", "origin"]).await.err();
+        }
+        for start in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+            if has(start)? {
+                add.arg(start);
+                break;
+            }
+        }
+    }
+    let out = add.output()?;
+    if !out.status.success() {
+        bail!("git worktree add {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok((dir, old))
+}
+
+#[cfg(test)]
+mod tests {
+    use et_proto::board::{Ask, Caller, Op};
+    use et_proto::Response;
+
+    use super::super::dispatch::{came_back, round};
+    use super::super::gate::gate;
+    use super::super::testing::{git, Hub};
+    use super::*;
+    use crate::config;
+
+    /// Board #267: Accept's merge takes a while. What the owner does to the
+    /// task meanwhile holds, and a second tap merges nothing twice.
+    #[tokio::test]
+    async fn merge_does_not_close_task_revised_mid_merge() {
+        let hub = Hub::new().await;
+        hub.repository();
+        hub.delivered("hub").await;
+        hub.hold_git("push");
+        let meanwhile = async {
+            hub.held("push").await;
+            let Reply::Error { error } = hub.change(1, Change::Accept).await else { panic!("merged twice") };
+            assert!(error.contains("is being merged now"), "{error}");
+            // Its agent reads it at its next stop: it is working, says its last report.
+            hub.store.board.lock().await.agents.get_mut("hub/task-1").unwrap().state = "working".into();
+            let Reply::Changed { task } = hub.change(1, Change::Revise { text: "and the docs".into() }).await else { panic!() };
+            assert_eq!(task.status.word(), "doing");
+            hub.go("push");
+        };
+        let (accepted, ()) = tokio::join!(hub.change(1, Change::Accept), meanwhile);
+        let Reply::Error { error } = accepted else { panic!("{accepted:?}") };
+        assert!(error.contains("changed after you accepted it"), "{error}");
+        let task = hub.task().await;
+        assert_eq!(task.status.word(), "doing", "{:?}", task.notes);
+        assert!(task.notes.last().unwrap().text.contains("is in origin's main"), "its agent reads that: {:?}", task.notes);
+        assert!(hub.at("etd-task-1").exists(), "its agent works there");
+
+        // Delivered again: this Accept is for that.
+        let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-1".into(), project: "etd".into(), cwd: String::new() };
+        let deliver = Op::Change { id: 1, change: Change::Deliver { note: "docs".into() } };
+        gate(&hub.here(), Ask { by: worker, op: deliver }, "hub", false).await;
+        assert!(matches!(hub.change(1, Change::Accept).await, Reply::Changed { task } if task.status.word() == "done"));
+        // Then the dispatcher removes the worktree and the branch.
+        let round = round(&hub.store, config::now_secs()).await.unwrap();
+        clean(&hub.here(), &hub.store, &round.cleanups[0]).await;
+        assert!(!hub.at("etd-task-1").exists(), "{:?}", hub.task().await.notes);
+        assert!(hub.task().await.trees.is_empty());
+    }
+
+    /// Board #267: reopened and started while its worktree is removed, the
+    /// task's agent starts after that, and not in a folder that goes away.
+    #[tokio::test]
+    async fn a_start_waits_for_the_removal_of_its_worktree() {
+        let hub = Hub::new().await;
+        hub.repository();
+        hub.delivered("hub").await;
+        git(&hub.at("etd-task-1"), &["push", "-q", "origin", "HEAD:main"]);
+        hub.change(1, Change::Done { note: String::new() }).await;
+        let round = round(&hub.store, config::now_secs()).await.unwrap();
+        hub.hold_git("fetch");
+        let new = || std::fs::read_to_string(hub.at("mm.log")).unwrap_or_default().contains("new ");
+        let meanwhile = async {
+            hub.held("fetch").await;
+            hub.change(1, Change::Reopen).await;
+            let go = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(!new(), "the worktree is not removed yet");
+                hub.go("fetch");
+            };
+            tokio::join!(hub.ask(Op::Start { id: 1, on: "hub".into(), with: vec![] }), go);
+            assert!(new() && !hub.at("etd-task-1").exists());
+        };
+        let here = hub.here();
+        tokio::join!(clean(&here, &hub.store, &round.cleanups[0]), meanwhile);
+    }
+
+    /// Board #267: a worktree on a machine that is off is removed when that
+    /// machine is back, and the task says once that it waits.
+    #[tokio::test]
+    async fn cleanup_retries_after_machine_was_off() {
+        let hub = Hub::new().await;
+        hub.delivered("laptop").await;
+        hub.change(1, Change::Done { note: String::new() }).await;
+        let mut now = config::now_secs();
+        let notes = hub.task().await.notes.len();
+        for _ in 0..2 {
+            came_back(&hub.store, "laptop").await;
+            let cleanups = round(&hub.store, now).await.unwrap().cleanups;
+            assert_eq!(cleanups.len(), 1);
+            clean(&hub.here(), &hub.store, &cleanups[0]).await;
+            let task = hub.task().await;
+            assert_eq!((task.notes.len(), task.trees[0].off), (notes + 1, true), "{:?}", task.notes);
+            assert!(task.notes.last().unwrap().text.ends_with("stays: laptop is off or asleep; etd looks again when it is back"));
+            assert_eq!(round(&hub.store, now + 1).await.unwrap().cleanups, [], "not before it is back");
+            // Long enough after that: its next request is a reason to look again.
+            now += 3600;
+            hub.store.board.lock().await.tasks[0].trees[0].tried = Some(1);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_fast_forwards_and_never_overwrites_local_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, clone, other) = (dir.path().join("origin"), dir.path().join("clone"), dir.path().join("other"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        std::fs::write(clone.join("a.txt"), "a\n").unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "a"]);
+        git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        git(&clone, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        // Someone else pushes; the old checkout catches up.
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join("b.txt"), "b\n").unwrap();
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-q", "-m", "b"]);
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let said = update(&clone).await;
+        assert!(said.ends_with("up to date with its remote"), "{said}");
+        assert!(clone.join("b.txt").exists());
+        // A local change to a file the remote also changed: not touched.
+        std::fs::write(other.join("a.txt"), "theirs\n").unwrap();
+        git(&other, &["commit", "-q", "-am", "theirs"]);
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        std::fs::write(clone.join("a.txt"), "mine\n").unwrap();
+        let said = update(&clone).await;
+        assert!(said.contains("not updated"), "{said}");
+        assert_eq!(std::fs::read_to_string(clone.join("a.txt")).unwrap(), "mine\n");
+        // No remote at all: a line, no error.
+        let lone = dir.path().join("lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        git(&lone, &["init", "-q"]);
+        assert!(update(&lone).await.contains("not updated"));
+    }
+
+    /// D6: a new worktree has origin's main, and nothing that another agent
+    /// committed in the checkout and did not push.
+    #[tokio::test]
+    async fn a_new_worktree_starts_from_origins_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, clone, other) = (dir.path().join("origin"), dir.path().join("clone"), dir.path().join("other"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        let commit = |repo: &Path, file: &str| {
+            std::fs::write(repo.join(file), "x\n").unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", file]);
+        };
+        commit(&clone, "a.txt");
+        // No origin's main yet: from HEAD.
+        assert!(worktree(&clone, "task-1").await.unwrap().0.join("a.txt").exists());
+        git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        git(&clone, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        // Origin moves on; the agent in the checkout has a commit it did not push.
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        commit(&other, "landed.txt");
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        commit(&clone, "not-pushed.txt");
+        // Its origin/main is old (`update` failed, Board #267).
+        let (tree, old) = worktree(&clone, "task-2").await.unwrap();
+        assert_eq!(old, None);
+        assert!(tree.join("landed.txt").exists(), "it has origin's main");
+        assert!(!tree.join("not-pushed.txt").exists(), "not the other agent's commit");
+        let upstream = std::process::Command::new("git").arg("-C").arg(&tree).args(["rev-parse", "--abbrev-ref", "@{u}"]).output().unwrap();
+        assert!(!upstream.status.success(), "a plain push must not aim at main");
+        // Asked for again (a revision): the same worktree, with its work.
+        commit(&tree, "work.txt");
+        assert_eq!(worktree(&clone, "task-2").await.unwrap(), (tree.clone(), None));
+        assert!(tree.join("work.txt").exists());
+        // Origin does not answer: from the main it knows, and it says so.
+        git(&clone, &["remote", "set-url", "origin", dir.path().join("nowhere").to_str().unwrap()]);
+        let (tree, old) = worktree(&clone, "task-3").await.unwrap();
+        assert!(tree.join("landed.txt").exists() && old.is_some(), "{old:?}");
+    }
+
+    /// Accept's script on real repositories: done only when origin's main
+    /// has the branch, whatever the checkout on the agent's machine says.
+    #[tokio::test]
+    async fn accept_merges_on_origin_and_says_done_only_when_origin_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (origin, repo, other) = (home.join("origin"), home.join("etd"), home.join("other"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        let commit_file = |dir: &Path, file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).unwrap();
+            git(dir, &["add", file]);
+            git(dir, &["commit", "-q", "-m", file]);
+        };
+        commit_file(&repo, "a.txt", "a\n");
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        git(&repo, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        let mut env: crate::tmux::Env = std::env::vars().collect();
+        env.insert("HOME".into(), home.to_str().unwrap().into());
+        for (name, value) in
+            [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")]
+        {
+            env.insert(name.into(), value.into());
+        }
+        let work = |branch: &str, file: &str, text: &str| {
+            let tree = home.join(format!("etd-{branch}"));
+            git(&repo, &["worktree", "add", "-q", "-b", branch, tree.to_str().unwrap()]);
+            commit_file(&tree, file, text);
+            git(&tree, &["push", "-q", "origin", branch]);
+        };
+        // Another agent's work reaches origin's main first.
+        let elsewhere = |file: &str, text: &str| {
+            git(&other, &["pull", "-q", "--ff-only", "origin", "main"]);
+            commit_file(&other, file, text);
+            git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        };
+        let accept = async |id: u32, branch: &str| match crate::ops::exec(&env, &merge_script(id, "etd", branch)).await {
+            Response::ExecResult { output, exit_code, .. } => (exit_code, String::from_utf8_lossy(&output).into_owned()),
+            other => panic!("{other:?}"),
+        };
+        let commit = |dir: &Path, name: &str| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "-q", "--verify", name]).output().unwrap();
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let has = |dir: &Path, tip: &str| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["merge-base", "--is-ancestor", tip, "main"])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        // Main is where the branch started: it goes as it is.
+        work("task-1", "b.txt", "b\n");
+        let tip = commit(&repo, "task-1").unwrap();
+        let (code, output) = accept(1, "task-1").await;
+        assert_eq!(code, Some(0), "{output}");
+        let note = merged_note("gmktec", "etd", "task-1", &output);
+        assert_eq!(note, format!("accepted; task-1 ({}) is in origin's main: gmktec read it back from origin after the push", &tip[..7]));
+        assert_eq!(commit(&origin, "main").as_deref(), Some(tip.as_str()));
+        assert_eq!(commit(&origin, "task-1"), None, "the remote's branch is gone");
+        assert!(home.join("etd-task-1").exists() && commit(&repo, "task-1").is_some(), "the worktree goes once it is done (`clean`)");
+        assert_eq!(commit(&repo, "main"), commit(&origin, "main"), "the checkout moved up");
+
+        // Main has moved on, other lines: a merge commit on origin.
+        work("task-2", "c.txt", "c\n");
+        elsewhere("d.txt", "d\n");
+        let (tip, theirs) = (commit(&repo, "task-2").unwrap(), commit(&origin, "main").unwrap());
+        let (code, output) = accept(2, "task-2").await;
+        assert_eq!(code, Some(0), "{output}");
+        assert!(has(&origin, &tip) && has(&origin, &theirs), "origin's main has both");
+        assert_eq!(commit(&origin, "main^2").as_deref(), Some(tip.as_str()));
+        assert_eq!(commit(&repo, "main"), commit(&origin, "main"));
+
+        // Another push comes between the fetch and the push (Board #267):
+        // once more, from the new main.
+        work("task-6", "g.txt", "g\n");
+        commit_file(&other, "h.txt", "h\n");
+        let hook = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hook).unwrap();
+        let first = home.join("first");
+        let body = format!(
+            "[ -e {0} ] && exit 0\ntouch {0}\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX\n\
+             git -C {1} pull -q --rebase origin main && git -C {1} push -q origin HEAD:main",
+            first.display(),
+            other.display()
+        );
+        crate::testing::script(&hook, "pre-push", &body);
+        let tip = commit(&repo, "task-6").unwrap();
+        let (code, output) = accept(6, "task-6").await;
+        assert_eq!(code, Some(0), "{output}");
+        assert!(first.exists() && has(&origin, &tip) && has(&origin, &commit(&other, "HEAD").unwrap()), "origin's main has both");
+        std::fs::remove_file(hook.join("pre-push")).unwrap();
+
+        // Main changed the same lines: back to the agent, nothing changed.
+        work("task-3", "a.txt", "mine\n");
+        elsewhere("a.txt", "theirs\n");
+        let before = commit(&origin, "main");
+        let (code, _) = accept(3, "task-3").await;
+        assert_eq!(code, Some(CONFLICT));
+        assert_eq!(commit(&origin, "main"), before);
+        assert!(home.join("etd-task-3").exists() && commit(&repo, "task-3").is_some(), "the work stays");
+
+        // The push fails: not done, git's reason, the work stays.
+        work("task-4", "e.txt", "e\n");
+        git(&repo, &["remote", "set-url", "--push", "origin", home.join("nowhere").to_str().unwrap()]);
+        let before = commit(&origin, "main");
+        let (code, output) = accept(4, "task-4").await;
+        assert_eq!(code, Some(NOT_PUSHED), "{output}");
+        assert!(!output.contains(MERGED), "{output}");
+        assert!(output.contains("does not appear to be a git repository"), "git's reason: {output}");
+        assert_eq!(commit(&origin, "main"), before);
+        assert!(commit(&origin, "task-4").is_some(), "the copy on origin stays");
+        assert!(home.join("etd-task-4").exists() && commit(&repo, "task-4").is_some(), "the work stays");
+
+        // Someone merged it by hand: a second Accept sees that and pushes nothing.
+        git(&other, &["pull", "-q", "--no-rebase", "--no-edit", "origin", "task-4"]);
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let (code, output) = accept(4, "task-4").await;
+        assert_eq!(code, Some(0), "{output}");
+        assert!(merged_note("gmktec", "etd", "task-4", &output).starts_with("accepted; origin's main had task-4"), "{output}");
+
+        // A checkout with its own commit stays where it is, and the note says so.
+        git(&repo, &["remote", "set-url", "--push", "origin", origin.to_str().unwrap()]);
+        work("task-5", "f.txt", "f\n");
+        commit_file(&repo, "local.txt", "local\n");
+        let (code, output) = accept(5, "task-5").await;
+        assert_eq!(code, Some(0), "{output}");
+        assert!(merged_note("gmktec", "etd", "task-5", &output).ends_with("pull it there"), "{output}");
+        assert!(!has(&origin, &commit(&repo, "main").unwrap()), "local.txt is not pushed");
+    }
+
+    /// The cleanup of a closed task on real repositories (Board #98): the
+    /// worktree and the branch go only when nothing is lost.
+    #[tokio::test]
+    async fn cleanup_removes_only_a_worktree_that_origin_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (origin, repo, other, bin) = (home.join("origin"), home.join("etd"), home.join("other"), home.join("bin"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        let commit_file = |dir: &Path, file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).unwrap();
+            git(dir, &["add", file]);
+            git(dir, &["commit", "-q", "-m", file]);
+        };
+        commit_file(&repo, ".gitignore", "target/\n");
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        git(home, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        // The node's sessions: what `sessions` lists.
+        std::fs::create_dir_all(&bin).unwrap();
+        let sessions = home.join("sessions");
+        std::fs::write(&sessions, "TARGET TITLE\n").unwrap();
+        crate::testing::script(&bin, "mm", &format!("cat {}", sessions.display()));
+        let mut env: crate::tmux::Env = std::env::vars().collect();
+        env.insert("HOME".into(), home.to_str().unwrap().into());
+        env.insert("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+        // Work on task-<id>, with a build in it.
+        let work = |id: u32| {
+            let tree = home.join(format!("etd-task-{id}"));
+            git(&repo, &["worktree", "add", "-q", "-b", &format!("task-{id}"), tree.to_str().unwrap()]);
+            commit_file(&tree, &format!("{id}.txt"), "x\n");
+            std::fs::create_dir_all(tree.join("target")).unwrap();
+            std::fs::write(tree.join("target/etd"), "build").unwrap();
+            git(&tree, &["push", "-q", "-u", "origin", &format!("task-{id}")]);
+        };
+        // Merged elsewhere: `~/etd` here stays behind.
+        let merge = |id: u32| {
+            git(&other, &["pull", "-q", "--no-rebase", "--no-edit", "origin", "main", &format!("task-{id}")]);
+            git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        };
+        let clean = async |id: u32| {
+            let ran = match crate::ops::exec(&env, &cleanup_script(id, "etd")).await {
+                Response::ExecResult { output, exit_code, .. } => (exit_code, String::from_utf8_lossy(&output).into_owned()),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(ran.0, Some(0), "{}", ran.1);
+            cleanup_note(&Cleanup { id, machine: "gmktec".into(), project: "etd".into() }, Ok(ran))
+        };
+        let there = |id: u32| {
+            let branch = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "-q", "--verify", &format!("refs/heads/task-{id}")])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            (home.join(format!("etd-task-{id}")).exists(), branch)
+        };
+        let stays = |(note, gone): (Option<String>, bool), id: u32, why: &str| {
+            let note = note.unwrap();
+            assert!(!gone && note.starts_with(&format!("worktree ~/etd-task-{id} on gmktec stays: ")), "{note}");
+            assert!(note.contains(why), "{note}");
+            assert_eq!(there(id), (true, true), "the work stays");
+        };
+
+        // Merged, only ignored files besides: both go, though ~/etd is behind.
+        work(1);
+        merge(1);
+        let (note, gone) = clean(1).await;
+        let note = note.unwrap();
+        assert!(gone && note.starts_with("worktree ~/etd-task-1 on gmktec removed: origin's main has task-1 ("), "{note}");
+        assert_eq!(there(1), (false, false));
+        assert_eq!(clean(1).await, (None, true), "nothing there: no note");
+
+        // Not in origin's main, though pushed as a branch.
+        work(2);
+        stays(clean(2).await, 2, "origin's main does not have its commit");
+
+        // Merged, but a new file, then a changed one.
+        merge(2);
+        let tree = home.join("etd-task-2");
+        std::fs::write(tree.join("new.txt"), "new\n").unwrap();
+        stays(clean(2).await, 2, "not committed: ?? new.txt");
+        std::fs::remove_file(tree.join("new.txt")).unwrap();
+        std::fs::write(tree.join("2.txt"), "changed\n").unwrap();
+        stays(clean(2).await, 2, "2.txt");
+        git(&tree, &["checkout", "-q", "2.txt"]);
+
+        // Its own commit on no branch.
+        git(&tree, &["checkout", "-q", "--detach"]);
+        commit_file(&tree, "loose.txt", "loose\n");
+        stays(clean(2).await, 2, "origin's main does not have its commit");
+        git(&tree, &["checkout", "-q", "task-2"]);
+
+        // Its session runs; task-20 is another one.
+        std::fs::write(&sessions, "TARGET TITLE\ntask-2 x\n").unwrap();
+        stays(clean(2).await, 2, "its session task-2 still runs");
+        std::fs::write(&sessions, "TARGET TITLE\ntask-20 x\n").unwrap();
+
+        // origin does not answer: what it has is not known.
+        git(&repo, &["remote", "set-url", "origin", home.join("nowhere").to_str().unwrap()]);
+        stays(clean(2).await, 2, "git fetch origin said");
+        git(&repo, &["remote", "set-url", "origin", origin.to_str().unwrap()]);
+
+        assert!(clean(2).await.1);
+        assert_eq!(there(2), (false, false));
+
+        // The machine does not answer.
+        let cleanup = Cleanup { id: 3, machine: "gmktec".into(), project: "etd".into() };
+        let (note, gone) = cleanup_note(&cleanup, Err(anyhow::anyhow!("gmktec did not answer in 90 s")));
+        assert_eq!((note.as_deref(), gone), (Some("worktree ~/etd-task-3 on gmktec stays: gmktec did not answer in 90 s"), false));
+    }
+}

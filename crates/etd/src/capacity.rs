@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use et_proto::abilities::Abilities;
-use et_proto::autopilot::{parse_time, Window, NO_LOGIN};
+use et_proto::autopilot::{Window, NO_LOGIN};
 use et_proto::board::{Ask, Caller, Op, Reply};
+use et_proto::time::parse_time;
 use et_proto::Response;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
