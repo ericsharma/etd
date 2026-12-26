@@ -405,12 +405,14 @@
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
+          # No pkgs.gcc: mkShell brings the C compiler of each system. On macOS
+          # that is clang, and a program that gcc links there aborts at its first
+          # panic, also a caught one ("failed to initiate panic, error 5").
           packages = [
             pkgs.rustc
             pkgs.cargo
             pkgs.clippy
             pkgs.rustfmt
-            pkgs.gcc
             pkgs.tmux
             # The manymux tests need `mm` (they run their own node).
             self.packages.${pkgs.stdenv.hostPlatform.system}.manymux
