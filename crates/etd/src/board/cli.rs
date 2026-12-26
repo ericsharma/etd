@@ -159,7 +159,11 @@ pub const USAGE: &str = "\
                                typed line, so it reads the message now (machine off: when it is back)
   etd inbox [--peek]           your messages; marked read unless --peek
   etd task deliver N -m \"<what changed, commit, how checked>\"
-                               hand in N for the owner's review (PLAN-autopilot)
+                               hand in N for the owner's review (PLAN-autopilot); it sends the
+                               tip of the branch task-N here, which the review shows
+  etd check [--name N] -- <command> [args…]
+                               run each check (build, tests, lint) so, and commit exactly what you
+                               checked: the review shows the checks of the delivered commit
   etd task accept N            (you) the delivery is good: done; its branch is merged
   etd task revise N -m text    (you) back to the agent that delivered it, with your text
   etd task auto|priority N [on|off]

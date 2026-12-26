@@ -5,6 +5,7 @@ pub mod agents;
 pub mod answer;
 pub mod board;
 pub mod capacity;
+pub mod check;
 pub mod config;
 pub mod events;
 pub mod expose;
