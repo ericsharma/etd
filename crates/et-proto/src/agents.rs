@@ -33,8 +33,9 @@ pub struct AgentProfile {
     /// transcript).
     pub reply_marker: Option<String>,
     /// The command for one prompt with no UI and no tools: the prompt on
-    /// standard input, the answer as JSON on standard output (the Logbook's
-    /// reports; etd's logbook/model.rs). Empty: it writes none.
+    /// standard input, the answer on standard output, as JSON or (Pi) as
+    /// text (the Logbook's reports; etd's logbook/model.rs). Empty: it writes
+    /// none.
     pub headless: Vec<String>,
 }
 
@@ -319,7 +320,7 @@ pub fn builtin() -> Vec<AgentProfile> {
         // Optional (etd 005): Pi 1.12.0 (docs.earendil.com/pi/latest/cli).
         // `pi "<prompt>"` starts with a prompt; Enter sends, Shift+Enter
         // and pasted text add lines, Esc stops it, Shift+Tab changes the
-        // thinking level. It writes no reports here (plan 008).
+        // thinking level.
         AgentProfile {
             id: "pi".into(),
             name: "Pi".into(),
@@ -335,7 +336,32 @@ pub fn builtin() -> Vec<AgentProfile> {
             multiline: "bracketed-paste".into(),
             mention: Some("@".into()),
             reply_marker: None,
-            headless: Vec::new(),
+            // Only where the owner chose it, with `--provider` and `--model`
+            // (etd's logbook/pi_writer.rs). The two prompts stand in for the
+            // user's SYSTEM.md and APPEND_SYSTEM.md, which no option leaves
+            // out; `--offline` keeps it from installing packages at its
+            // start. Text, not JSON: that repeats the prompt four times and
+            // has a line for each word, and a failure ends with status 0.
+            headless: strings(&[
+                "pi",
+                "--print",
+                "--mode",
+                "text",
+                "--no-session",
+                "--no-tools",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--no-context-files",
+                "--no-approve",
+                "--offline",
+                "--system-prompt",
+                "Answer the prompt. You have no tools.",
+                "--append-system-prompt",
+                "",
+            ]),
         },
     ]
 }

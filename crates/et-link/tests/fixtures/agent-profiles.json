@@ -255,6 +255,25 @@
     "multiline": "bracketed-paste",
     "mention": "@",
     "reply_marker": null,
-    "headless": []
+    "headless": [
+      "pi",
+      "--print",
+      "--mode",
+      "text",
+      "--no-session",
+      "--no-tools",
+      "--no-extensions",
+      "--no-mcp",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-themes",
+      "--no-context-files",
+      "--no-approve",
+      "--offline",
+      "--system-prompt",
+      "Answer the prompt. You have no tools.",
+      "--append-system-prompt",
+      ""
+    ]
   }
 ]

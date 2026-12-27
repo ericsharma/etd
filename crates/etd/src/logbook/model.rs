@@ -7,17 +7,19 @@
 //! say only so much.
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use et_proto::agents::builtin;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::process::Command;
+use tokio::sync::OnceCell;
 use tracing::warn;
 
 use super::options::Settings;
+use super::pi_writer::{self, PiModel, Ready, PI};
 use crate::agents::find;
 use crate::group::{Group, GRACE};
 use crate::secrets;
@@ -26,9 +28,11 @@ use crate::tmux::Env;
 /// The most it may write to stdout, and to stderr. An answer has some 10 kB.
 const OUTPUT: u64 = 4 << 20;
 
-/// The agents that can write the reports (`Settings::writer`), the first
-/// choice first: their profile's `headless` runs them with no tools.
-/// Antigravity CLI has no way to do that, and takes a minute for a prompt.
+/// The agents that write the reports with no choice made (`Settings::writer`),
+/// the first one installed: their profile's `headless` runs them with no
+/// tools. Antigravity CLI has no way to do that, and takes a minute for a
+/// prompt. Pi can too, but only where the owner chose it (pi_writer.rs): that
+/// it is installed must not change where the transcripts go.
 pub const WRITERS: [&str; 4] = ["claude", "codex", "gemini", "grok"];
 
 /// Gemini CLI has no option for "no tools", only this setting, which it reads
@@ -45,7 +49,7 @@ const GEMINI_SETTINGS: &str = r#"{
 /// How etd runs the headless agent.
 #[derive(Debug, Clone)]
 pub struct Model {
-    /// One of `WRITERS`.
+    /// One of `WRITERS`, or `PI`.
     pub agent: String,
     pub program: String,
     pub env: Env,
@@ -53,18 +57,23 @@ pub struct Model {
     pub dir: PathBuf,
     /// Takes the secrets out of what it reads (`Settings::redacts`).
     pub redact: bool,
+    /// Pi's provider and model.
+    pub pi: Option<PiModel>,
+    /// Pi, once it is known that it can write: asked once for a run.
+    pub ready: OnceCell<Ready>,
 }
 
-/// The agent that writes and its program: `chosen`, else the first of
-/// `WRITERS` on the login `PATH`. `ETD_WATCHER_COMMAND` (the login
-/// environment's, else etd's) stands in for Claude Code.
+/// The agent that writes and its program: `chosen` (one of `WRITERS`, or
+/// `PI`), else the first of `WRITERS` on the login `PATH`.
+/// `ETD_WATCHER_COMMAND` (the login environment's, else etd's) stands in for
+/// Claude Code.
 pub(super) fn writer(env: &Env, chosen: Option<&str>) -> (String, String) {
     let command = env.get("ETD_WATCHER_COMMAND").cloned().or_else(|| std::env::var("ETD_WATCHER_COMMAND").ok());
     let command = command.filter(|c| !c.trim().is_empty());
     let profiles = builtin();
     let program = |agent: &str| profiles.iter().find(|p| p.id == agent).and_then(|p| p.launch.first().cloned());
     let installed = |agent: &&str| program(agent).is_some_and(|program| find(&program, env).is_some());
-    let agent = match chosen.filter(|agent| WRITERS.contains(agent)) {
+    let agent = match chosen.filter(|agent| WRITERS.contains(agent) || *agent == PI) {
         Some(agent) => agent,
         None if command.is_some() => "claude",
         None => WRITERS.iter().copied().find(installed).unwrap_or("claude"),
@@ -77,6 +86,10 @@ pub(super) fn writer(env: &Env, chosen: Option<&str>) -> (String, String) {
 /// neither.
 fn answer(agent: &str, stdout: &[u8]) -> Option<Result<String, String>> {
     let text = |value: &Value, pointer: &str| value.pointer(pointer).and_then(Value::as_str).map(String::from);
+    // Pi: the text of its last message alone.
+    if agent == PI {
+        return Some(String::from_utf8_lossy(stdout).into_owned()).filter(|text| !text.trim().is_empty()).map(Ok);
+    }
     // Codex: an event per line. It can say something before its answer.
     if agent == "codex" {
         let events = stdout.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok());
@@ -107,10 +120,37 @@ fn answer(agent: &str, stdout: &[u8]) -> Option<Result<String, String>> {
     }
 }
 
+/// `cmd`'s output, and whether it took `input`. After `limit`, or when nobody
+/// waits for it any more, it is stopped with all it started.
+pub(super) async fn run(cmd: &mut Command, input: &[u8], limit: Duration, program: &str) -> anyhow::Result<(Output, std::io::Result<()>)> {
+    let mut group = Group::spawn(cmd).with_context(|| format!("start {program}"))?;
+    // Under the one limit: a claude that does not read must not hold this
+    // for good, and one that ends early says why (Board #161).
+    let Ok(ran) = tokio::time::timeout(limit, group.output(input, OUTPUT)).await else {
+        group.stop(GRACE).await;
+        bail!("{program} took over {limit:?}");
+    };
+    ran.with_context(|| format!("{program} failed"))
+}
+
 impl Model {
     pub fn new(env: &Env, dir: &Path, settings: &Settings) -> Self {
         let (agent, program) = writer(env, settings.writer.as_deref());
-        Self { agent, program, env: env.clone(), dir: dir.into(), redact: settings.redacts() }
+        Self {
+            agent,
+            program,
+            env: env.clone(),
+            dir: dir.into(),
+            redact: settings.redacts(),
+            pi: settings.pi.clone(),
+            ready: OnceCell::new(),
+        }
+    }
+
+    /// Whether Pi, and nothing but the chosen model of it, can write.
+    pub(super) async fn pi(&self, limit: Duration) -> anyhow::Result<&Ready> {
+        let asked = self.ready.get_or_try_init(|| pi_writer::check(self.pi.as_ref(), &self.env, &self.dir, limit));
+        tokio::time::timeout(limit, asked).await.with_context(|| format!("pi took over {limit:?}"))?
     }
 
     /// For the texts of others in its prompt.
@@ -118,8 +158,14 @@ impl Model {
         Quote::new(self.redact)
     }
 
-    /// The program with its profile's arguments.
-    fn command(&self) -> anyhow::Result<Command> {
+    /// The program with its profile's arguments. Pi only once it is known to
+    /// be shut off.
+    async fn command(&self, limit: Duration) -> anyhow::Result<Command> {
+        if self.agent == PI {
+            let ready = self.pi(limit).await?;
+            let chosen = self.pi.as_ref().context("no model is chosen for Pi")?;
+            return Ok(pi_writer::command(&ready.program, &pi_writer::args(chosen), &self.env));
+        }
         let profile = builtin().into_iter().find(|p| p.id == self.agent).with_context(|| format!("no agent {}", self.agent))?;
         let mut cmd = Command::new(&self.program);
         cmd.args(profile.headless.iter().skip(1)).env_clear().envs(&self.env);
@@ -137,7 +183,8 @@ impl Model {
     /// One answer. After `limit`, or when nobody waits for it any more, it is
     /// stopped with all it started.
     pub(crate) async fn ask(&self, prompt: &str, limit: Duration) -> anyhow::Result<String> {
-        let mut cmd = self.command()?;
+        let began = Instant::now();
+        let mut cmd = self.command(limit).await?;
         cmd
             // Claude Code refuses to start inside another Claude Code.
             .env_remove("CLAUDECODE")
@@ -145,16 +192,13 @@ impl Model {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut group = Group::spawn(&mut cmd).with_context(|| format!("start {}", self.program))?;
-        // Under the one limit: a claude that does not read must not hold this
-        // for good, and one that ends early says why (Board #161).
-        let Ok(ran) = tokio::time::timeout(limit, group.output(prompt.as_bytes(), OUTPUT)).await else {
-            group.stop(GRACE).await;
-            bail!("{} took over {limit:?}", self.program);
-        };
-        let (out, written) = ran.with_context(|| format!("{} failed", self.program))?;
+        let left = limit.saturating_sub(began.elapsed());
+        let (out, written) = run(&mut cmd, prompt.as_bytes(), left, &self.program).await?;
         let why = match answer(&self.agent, &out.stdout) {
             Some(Ok(result)) if out.status.success() => return Ok(result.trim().to_string()),
+            // An answer that was cut short is no reason, and has the
+            // transcripts' words.
+            _ if self.agent == PI => pi_writer::last_words(&out.stderr),
             Some(Ok(why) | Err(why)) if !why.is_empty() => why,
             _ => {
                 let text = String::from_utf8_lossy(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }).trim().to_string();
@@ -162,6 +206,7 @@ impl Model {
             }
         };
         let why = match &written {
+            _ if why.is_empty() && self.agent == PI => "it said nothing".into(),
             Err(e) if why.is_empty() => format!("it did not read its prompt: {e}"),
             _ => why,
         };
@@ -279,7 +324,15 @@ mod tests {
     fn model(dir: &Path, body: &str) -> Model {
         crate::testing::script(dir, "claude", body);
         let env = [("PATH".into(), std::env::var("PATH").unwrap())].into();
-        Model { agent: "claude".into(), program: dir.join("claude").display().to_string(), env, dir: dir.into(), redact: true }
+        Model {
+            agent: "claude".into(),
+            program: dir.join("claude").display().to_string(),
+            env,
+            dir: dir.into(),
+            redact: true,
+            pi: None,
+            ready: OnceCell::new(),
+        }
     }
 
     const LONG: Duration = Duration::from_secs(20);
@@ -383,7 +436,7 @@ mod tests {
     #[test]
     fn the_first_agent_that_is_installed_writes_unless_one_is_chosen() {
         let bin = tempfile::tempdir().unwrap();
-        for name in ["codex", "grok", "agy"] {
+        for name in ["codex", "grok", "agy", "pi"] {
             crate::testing::script(bin.path(), name, "true");
         }
         let mut env: Env = [("PATH".to_string(), bin.path().display().to_string())].into();
@@ -391,10 +444,16 @@ mod tests {
         let is = |agent: &str, program: &str| (agent.to_string(), program.to_string());
         assert_eq!(of(&env, None), is("codex", "codex"));
         assert_eq!(of(&env, Some("grok")), is("grok", "grok"));
+        assert_eq!(of(&env, Some("pi")), is("pi", "pi"), "only when it is chosen");
         assert_eq!(of(&env, Some("antigravity")), is("codex", "codex"), "it cannot run without tools");
         env.insert("ETD_WATCHER_COMMAND".into(), "/x/mine".into());
         assert_eq!(of(&env, None), is("claude", "/x/mine"));
         assert_eq!(of(&env, Some("grok")), is("grok", "grok"));
+        // Pi alone: nothing goes to it.
+        let only_pi = tempfile::tempdir().unwrap();
+        crate::testing::script(only_pi.path(), "pi", "true");
+        env = [("PATH".to_string(), only_pi.path().display().to_string())].into();
+        assert_eq!(of(&env, None), is("claude", "claude"));
         env = [("PATH".to_string(), "/nonexistent".to_string())].into();
         assert_eq!(of(&env, None), is("claude", "claude"));
     }

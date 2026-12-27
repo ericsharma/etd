@@ -184,7 +184,15 @@ async fn a_run_reads_signals_asks_the_model_and_keeps_the_findings() {
     };
     let bin = tempfile::tempdir().unwrap();
     let env: Env = std::env::vars().filter(|(k, _)| k == "PATH").collect();
-    let model = Model { agent: "claude".into(), program: fake_claude(bin.path()), env, dir: tmp.path().join("model"), redact: true };
+    let model = Model {
+        agent: "claude".into(),
+        program: fake_claude(bin.path()),
+        env,
+        dir: tmp.path().join("model"),
+        redact: true,
+        pi: None,
+        ready: Default::default(),
+    };
     let run = build(&logbook, &model, vec![(entry, transcript)], snapshots(), &|_, _, _| {}).await.unwrap();
 
     let prompt = std::fs::read_to_string(bin.path().join("prompt")).unwrap();

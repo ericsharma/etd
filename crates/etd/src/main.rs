@@ -60,9 +60,10 @@ usage:
   etd logbook keep [all|[<N>d] [<N>GB]]
                                how much an archive keeps: transcripts of the last N days, the
                                newest N GB, or both; older ones are deleted (all unless set)
-  etd logbook writer [auto|<agent>]
+  etd logbook writer [auto|<agent>|pi <provider> <model>]
                                who writes an archive's reports and findings: claude, codex,
-                               gemini or grok (auto: the first one installed)
+                               gemini or grok (auto: the first one installed); or Pi, never
+                               by itself, with a model of `pi --list-models`
   etd logbook redact [on|off|archive]
                                take known secrets out of the prompts of the reports and of
                                what is sent to a session (on, the default); archive: also out
@@ -714,8 +715,7 @@ async fn main() -> anyhow::Result<()> {
         }
         ["logbook", "redact"] => etd::logbook::options::redact_cli(&paths, None),
         ["logbook", "redact", to] => etd::logbook::options::redact_cli(&paths, Some(to)),
-        ["logbook", "writer"] => etd::logbook::options::writer_cli(&paths, &etd::tmux::login_env().await, None),
-        ["logbook", "writer", to] => etd::logbook::options::writer_cli(&paths, &etd::tmux::login_env().await, Some(to)),
+        ["logbook", "writer", rest @ ..] => etd::logbook::options::writer_cli(&paths, &etd::tmux::login_env().await, rest).await,
         ["logbook", "overview"] => etd::logbook::overview::cli(&paths, false).await,
         ["logbook", "overview", "--json"] => etd::logbook::overview::cli(&paths, true).await,
         ["meta", "signals"] => etd::logbook::signals::cli(&paths).await,

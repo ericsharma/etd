@@ -1,10 +1,14 @@
 //! An archive's settings (`logbook.json`) and the commands that set them.
+use std::path::Path;
+use std::time::Duration;
+
 use anyhow::{bail, ensure, Context};
 use et_proto::agents::builtin;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::model::{self, WRITERS};
+use super::model::{Model, WRITERS};
+use super::pi_writer::{PiModel, CHOOSE, PI};
 use super::store::{Keep, Store};
 use crate::config::{self, Paths};
 use crate::tmux::Env;
@@ -21,9 +25,13 @@ pub struct Settings {
     pub keep: Keep,
     pub redact: Redact,
     /// The agent that writes the reports and the findings: the id of its
-    /// profile, one of `WRITERS`. None: the first of them that is installed.
+    /// profile, one of `WRITERS`, or `PI`. None: the first of `WRITERS`
+    /// that is installed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writer: Option<String>,
+    /// What Pi writes with, when `writer` is `PI`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi: Option<PiModel>,
 }
 
 /// Where etd takes the secrets it knows (secrets.rs) out of the transcripts.
@@ -41,7 +49,7 @@ pub enum Redact {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { archive: false, nightly: true, keep: Keep::default(), redact: Redact::default(), writer: None }
+        Self { archive: false, nightly: true, keep: Keep::default(), redact: Redact::default(), writer: None, pi: None }
     }
 }
 
@@ -90,18 +98,48 @@ pub fn redact_cli(paths: &Paths, to: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `etd logbook writer [auto|<agent>]`.
-pub fn writer_cli(paths: &Paths, env: &Env, to: Option<&str>) -> anyhow::Result<()> {
+/// How long Pi has to say whether it can write.
+const PI_CHECK: Duration = Duration::from_secs(60);
+
+/// `etd logbook writer [auto|<agent>|pi <provider> <model>]`.
+pub async fn writer_cli(paths: &Paths, env: &Env, words: &[&str]) -> anyhow::Result<()> {
     let mut s = settings(paths);
-    if let Some(to) = to {
-        s.writer = match to {
-            "auto" => None,
-            agent if WRITERS.contains(&agent) => Some(agent.into()),
-            _ => bail!("not an agent that can write the reports: {to} (auto, {})", WRITERS.join(", ")),
-        };
+    let before = s.writer.clone().filter(|writer| writer != PI);
+    let (writer, pi) = match words {
+        [] => (s.writer.clone(), s.pi.clone()),
+        ["auto"] => (None, None),
+        [PI, provider, model] => (Some(PI.into()), Some(PiModel { provider: provider.to_string(), model: model.to_string() })),
+        [PI, ..] => bail!("Pi writes only with a model that you name: {CHOOSE}"),
+        [agent] if WRITERS.contains(agent) => (Some(agent.to_string()), None),
+        _ => bail!("not an agent that can write the reports: {} (auto, {}, or {CHOOSE})", words.join(" "), WRITERS.join(", ")),
+    };
+    (s.writer, s.pi) = (writer, pi);
+    let model = Model::new(env, Path::new("/"), &s);
+    if model.agent == PI {
+        let ready = model.pi(PI_CHECK).await;
+        if let (Err(e), false) = (&ready, words.is_empty()) {
+            bail!("{e:#}\nNothing was changed.");
+        }
+        let chosen = s.pi.clone().unwrap_or_default();
+        match ready {
+            Ok(pi) => println!("Reports and findings: written by Pi {} ({})", pi.version, pi.program.display()),
+            Err(e) => println!("Reports and findings: Pi is chosen, but none can be written: {e:#}"),
+        }
+        println!("Provider: {}\nModel: {}", chosen.provider, chosen.model);
+        println!("Parts of the transcripts go to that provider, on this machine's login of Pi, and to no other.");
+        if !words.is_empty() {
+            save_settings(paths, &s)?;
+        }
+        match before {
+            Some(agent) => println!("Back to the writer before: etd logbook writer {agent}"),
+            None => println!("Back to the first one installed: etd logbook writer auto"),
+        }
+        return Ok(());
+    }
+    if !words.is_empty() {
         save_settings(paths, &s)?;
     }
-    let (agent, program) = model::writer(env, s.writer.as_deref());
+    let (agent, program) = (model.agent, model.program);
     let name = builtin().into_iter().find(|p| p.id == agent).map_or(agent, |p| p.name);
     let why = if s.writer.is_some() { "etd logbook writer auto: the first one installed" } else { "the first one installed" };
     println!("Reports and findings: written by {name} ({program}; {why})");
@@ -172,18 +210,18 @@ mod tests {
         assert_eq!(read(&serde_json::to_string(&all).unwrap()), all);
     }
 
-    #[test]
-    fn the_commands_keep_only_what_they_know() {
+    #[tokio::test]
+    async fn the_commands_keep_only_what_they_know() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::at(tmp.path().into());
         let env = Env::new();
-        writer_cli(&paths, &env, Some("codex")).unwrap();
+        writer_cli(&paths, &env, &["codex"]).await.unwrap();
         redact_cli(&paths, Some("archive")).unwrap();
-        assert!(writer_cli(&paths, &env, Some("antigravity")).is_err());
+        assert!(writer_cli(&paths, &env, &["antigravity"]).await.is_err());
         assert!(redact_cli(&paths, Some("maybe")).is_err());
         let s = settings(&paths);
         assert_eq!((s.writer.as_deref(), s.redact), (Some("codex"), Redact::Archive));
-        writer_cli(&paths, &env, Some("auto")).unwrap();
+        writer_cli(&paths, &env, &["auto"]).await.unwrap();
         assert_eq!(settings(&paths).writer, None);
     }
 

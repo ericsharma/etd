@@ -11,7 +11,8 @@
 | Logbook: archive, overview, Read | nothing is recorded | the session file, under the capture rules |
 | Live view in the app, and prompts, stops and answers from it | no | in a manymux session, since 0.0.52 |
 | A Pi without a terminal, started from the app | no | where you turn it on, since 0.0.52 |
-| Reports, Autopilot | not Pi | not Pi |
+| The Logbook's reports and findings, written by Pi | where you choose it and its model, since 0.0.52 | the same |
+| Autopilot | not Pi | not Pi |
 
 ## Why an extension
 
@@ -146,6 +147,68 @@ etd agents managed on
 
 **The Logbook** records a managed session as one in a terminal, under its name `managed/…`: the same redaction, folders left out, "do not record".
 
+## Reports
+
+An archive's reports and the meta agent's findings can be written by Pi, with a model that you choose (plan 008, Board #365). Pi is never chosen by itself: with `etd logbook writer auto` the writer is the first installed of Claude Code, Codex, Gemini CLI and Grok Build, also where Pi is the only agent. **Parts of your transcripts go to the provider that you name.** etd copies no login: Pi uses its own, on the archive machine.
+
+**Set up**, on the archive machine:
+
+1. See the models that this Pi can use, by their exact names:
+
+```sh
+pi --list-models
+```
+
+2. Choose one: its provider and its model, as the first two columns show them (here `openai` and `gpt-x` as an example):
+
+```sh
+etd logbook writer pi openai gpt-x
+```
+
+etd asks Pi whether it can do that, without a prompt and without cost. If not, it says why and changes nothing. Else it shows the provider, the model and the command that brings the writer before back. The next report uses it; nothing has to be started again.
+
+**Diagnose.** This asks Pi again and changes nothing:
+
+```sh
+etd logbook writer
+```
+
+| It says | What to do |
+|---|---|
+| `Pi is not installed here` | `pi` has to be on the PATH of your login shell on the archive machine |
+| `Pi … cannot write the reports` | etd knows Pi 1.12 and later ones of 1. Update Pi, or choose another writer |
+| `Pi has no model … of … that it can use here` | the exact names are in `pi --list-models`. An empty list: `pi auth login <provider>`. A new model: `pi update --models` |
+| `no model is chosen for Pi` | `logbook.json` names Pi without a model: choose again |
+
+A report that fails says Pi's own error, in the app and in `etd logbook report --refresh`. No other agent and no other model takes over.
+
+**Go back** to an agent, or to the first one installed:
+
+```sh
+etd logbook writer claude
+```
+
+```sh
+etd logbook writer auto
+```
+
+Both forget Pi's model. Do this before you go back to an etd before 0.0.52: that one does not know Pi as a writer and takes the first one installed.
+
+**What runs** (`crates/etd/src/logbook/pi_writer.rs`): `pi --print --mode text` with the prompt on standard input, `--provider` and `--model`, and all else shut off:
+
+| Option | Leaves out |
+|---|---|
+| `--no-tools`, `--no-mcp` | every tool, MCP servers |
+| `--no-extensions`, `--no-skills`, `--no-prompt-templates`, `--no-themes` | what you installed in Pi |
+| `--no-context-files`, `--no-approve` | `AGENTS.md`, `CLAUDE.md`, a project's `.pi` |
+| `--system-prompt`, `--append-system-prompt` | your `SYSTEM.md` and `APPEND_SYSTEM.md`, which `--no-context-files` does not |
+| `--no-session` | a session file |
+| `--offline` | installing packages at its start, and refreshing the lists of models. Requests to the model go out |
+
+- Before the first text of a run, etd asks this Pi for its version, for each of these options in `--help`, and for the exact model in `--list-models`. When one is missing, Pi gets nothing. This matters for the model: Pi takes the most similar name it knows, and sends an unknown one as it is.
+- As for the other writers: known secrets are taken out, each text stands in a block it cannot end, one time limit for all (5 minutes for a digest, 10 for a report), at most 4 MiB of answer, the whole process group ends with it, and an answer that is not the JSON is asked for once more, then refused.
+- Pi's `settings.json` and `models.json` still hold for the thinking level, retries, a proxy and your own providers.
+
 ## The Logbook
 
 A Pi session file is a tree (session format 3): each entry has an `id` and a `parentId`, and the file has every branch. A reader shows one: the path from the selected entry to the root (`et-transcript`'s `Tree`). Siblings are never shown, and a `branch_summary` (another branch, summed up) is not shown either.
@@ -158,7 +221,7 @@ A Pi session file is a tree (session format 3): each entry has an `id` and a `pa
 
 ## Limits
 
-- Reports by Pi are etd 008.
+- Reports by Pi: etd knows which model it asked for, not which one answered: a gateway (`openrouter/auto`) can pass a request on. A model id with a space in it cannot be chosen.
 - A managed session: no images, `/tree`, compaction by hand, `!command` or Pi command; no push for a dialog that waits; no Board task, child agent or Autopilot runs in one. An update of etd ends those that run. After etd was killed on macOS, a tool that left Pi's process group can stay (macOS does not show whose it was; on Linux etd finds it by its environment). `do not record` has to be known before a fork: one that is not known yet is refused.
 - `pi --no-session` has a live view too: it is no history, and nothing of it is kept.
 - Live, in a terminal: images, a change of the model and `/tree` cannot be sent. If someone types the same words in the terminal at the same time, a command can be taken for them; both are said. An extension that changes a text before Pi says it leaves its command `unknown`.

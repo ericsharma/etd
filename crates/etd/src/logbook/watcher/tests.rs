@@ -234,7 +234,7 @@ async fn reports_digest_only_what_grew_and_keep_groupings() {
 
 fn model(tmp: &Path, program: String) -> Model {
     let env = [("PATH".into(), std::env::var("PATH").unwrap())].into();
-    Model { agent: "claude".into(), program, env, dir: dir(&tmp.join("logbook")), redact: true }
+    Model { agent: "claude".into(), program, env, dir: dir(&tmp.join("logbook")), redact: true, pi: None, ready: Default::default() }
 }
 
 const NO_PROGRESS: &(dyn Fn(&str, u32, u32) + Send + Sync) = &|_, _, _| {};
