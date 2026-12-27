@@ -77,6 +77,11 @@ fn executable(path: &Path) -> bool {
     path.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
+/// The version that `program` in the login `PATH` prints.
+pub(crate) async fn installed_version(program: &str, env: &Env) -> Option<String> {
+    version(&find(program, env)?, &["--version".to_string()], env).await
+}
+
 /// The version it prints; None if it prints none in time.
 async fn version(path: &Path, args: &[String], env: &Env) -> Option<String> {
     let mut cmd = Command::new(path);

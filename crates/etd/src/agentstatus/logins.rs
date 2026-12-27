@@ -22,6 +22,8 @@ use crate::tmux::Env;
 const ASK_TIMEOUT: Duration = Duration::from_secs(8);
 /// How many of Codex's newest transcripts are looked through for its limits.
 const CODEX_FILES: usize = 30;
+/// The version for Antigravity's quota call where agy is not installed.
+const AGY_VERSION: &str = "1.4.10";
 const NOT_LOGGED_IN: &str = "Not logged in here";
 
 /// One login per agent that is logged in here or installed, in the
@@ -417,7 +419,7 @@ async fn antigravity(env: &Env, installed: bool, asker: &Asker) -> Option<AgentL
     let project = std::fs::read_to_string(dir.join("cache/default_project_id.txt")).map(|p| p.trim().to_string()).unwrap_or_default();
     let project = if project.is_empty() { text(&token, "/project_id") } else { Some(project) };
     let project = project.unwrap_or_else(|| "default-cli-project".to_string());
-    asker.usage(&mut login, antigravity_usage(access, project)).await;
+    asker.usage(&mut login, antigravity_usage(access, project, env)).await;
     Some(login)
 }
 
@@ -440,18 +442,28 @@ fn go_keyring(secret: &[u8]) -> Option<Value> {
     }
 }
 
-async fn antigravity_usage(token: String, project: String) -> Answer {
+/// The client that the quota call names, as agy names itself. The server
+/// goes by it: for an old version its answer leaves out the Gemini models'
+/// limits, with no error (Board #374). So it is the installed agy's version,
+/// and the limits are the ones that its own `/usage` shows.
+async fn agy_client(env: &Env) -> String {
+    let version = crate::agents::installed_version("agy", env).await;
+    format!("antigravity/cli/{}", version.as_deref().unwrap_or(AGY_VERSION))
+}
+
+async fn antigravity_usage(token: String, project: String, env: &Env) -> Answer {
     let client = match client() {
         Ok(client) => client,
         Err(e) => return failed(e, false),
     };
+    let agy = agy_client(env).await;
     let os = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
     let request = client
         .post("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")
         .bearer_auth(token)
         .header("content-type", "application/json")
-        .header("user-agent", format!("antigravity/hub/2.9.1 {os}/{arch}"))
+        .header("user-agent", format!("{agy} {os}/{arch}"))
         .body(serde_json::json!({ "project": project }).to_string());
     match send(request).await {
         Ok((status, body)) => antigravity_limits(status, &body),
@@ -605,6 +617,15 @@ mod tests {
         assert_eq!((text(&token, "/id_token_email"), text(&token, "/token/access_token")), (Some("a@x".into()), Some("secret".into())));
         assert_eq!(go_keyring(json.as_bytes()), Some(token));
         assert_eq!(go_keyring(b"go-keyring-base64:not base64"), None);
+    }
+
+    #[tokio::test]
+    async fn antigravitys_quota_call_names_the_installed_agy() {
+        let bin = tempfile::tempdir().unwrap();
+        let env: Env = [("PATH".to_string(), bin.path().display().to_string())].into();
+        assert_eq!(agy_client(&env).await, format!("antigravity/cli/{AGY_VERSION}"));
+        crate::testing::script(bin.path(), "agy", "echo 1.5.2");
+        assert_eq!(agy_client(&env).await, "antigravity/cli/1.5.2");
     }
 
     #[tokio::test]
