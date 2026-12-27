@@ -948,11 +948,15 @@ mod tests {
     #[test]
     fn the_arguments_of_a_process_stay_apart() {
         let mut child = std::process::Command::new("sleep").args(["30"]).spawn().unwrap();
-        // The child is there a moment before its arguments are.
+        // The child is there a moment before its arguments are. Until then it
+        // has none, or those of this process.
+        let own = args(std::process::id());
         let started = Instant::now();
         let found = loop {
             match args(child.id()) {
-                None if started.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(10)),
+                found if (found.is_none() || found == own) && started.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 found => break found,
             }
         };
