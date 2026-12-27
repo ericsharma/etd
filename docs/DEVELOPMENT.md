@@ -47,7 +47,7 @@ A test waits for a thing to happen, not for a time to pass: `until` in `crates/e
 
 - **Do not wait for CI after a normal commit.** Push and go on; a red run is the next thing to fix.
 - A newer push stops the older run, so a commit can be without a result: use a later one.
-- Before you bump etd in nixos-config, check that CI is green for that commit (Linux is enough): `gh run list --workflow ci.yml --commit <full hash>`. For a Mac, use a release: its macOS tests ran.
+- Before you bump etd in nixos-config, check that CI is green for that commit (Linux is enough): `gh run list --workflow ci.yml --commit <full hash>`. For a Mac, look at the macOS tests of a release's run (`gh run list --workflow release.yml`) or of last night's: a release does not wait for them.
 - Bump etd in nixos-config only for a release, a fix needed live now, or a test on real machines; else leave a note on the task: "on main, goes with the next bump".
 
 ## Releases
@@ -61,9 +61,11 @@ git tag -a v0.0.45 -m "etd 0.0.45"
 git push --atomic origin HEAD:main v0.0.45
 ```
 
-`release.yml` tests the tag on Linux and macOS and builds it, all at the same time. It publishes when the tests and the builds for Linux and Apple silicon are green. The build for Intel Macs is slower and follows some minutes later; until then `install.sh` cannot install that version on an Intel Mac.
+`release.yml` makes the release at once, and adds each platform's file as soon as it is built: Linux after about 4 minutes, Apple silicon 7, Intel Macs 13. It does not wait for the tests, and no platform waits for another. `install.sh` takes the newest release that has a file for its machine.
 
-It publishes nothing when a check fails, when the tag is not the version in `Cargo.toml`, or when a built `etd --version` prints another version. Then fix it on main and release the next version.
+The tests of the tag run at the same time and only report. When they are red, the release stays: put the fix on the Board (`etd task add`), and it goes into the next version.
+
+It makes no release when the tag is not the version in `Cargo.toml`, and adds no file that does not build or whose `etd --version` prints another version.
 
 A release has `etd-<version>-<target>.tar.gz` (with `.sha256`) for aarch64 and x86_64, macOS and Linux. `install.sh` finds the newest release by itself. Each file has a signed statement that this workflow built it: `gh attestation verify <file> --repo ericsharma/etd`.
 

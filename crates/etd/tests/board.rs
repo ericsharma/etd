@@ -1337,13 +1337,15 @@ etd task deliver $n -m "The answer is 42 (answer-$n.txt)$got""#
     until(3, "doing").await;
     hook("Stop").await.unwrap();
     go(3);
+    // Not `exists`: the shell makes the file before it writes the line.
+    let woken = || std::fs::read_to_string(&wakes).unwrap_or_default();
     for _ in 0..200 {
-        if wakes.exists() {
+        if !woken().is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(std::fs::read_to_string(&wakes).unwrap_or_default().trim(), "hook wake work");
+    assert_eq!(woken().trim(), "hook wake work");
     let (_, said) = hook("UserPromptSubmit").await.unwrap();
     assert!(said.contains("Your child agent #3 delivered"), "{said}");
     let (ok, said) = parent(&["agent", "wait", "3"], "").await.unwrap();

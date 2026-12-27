@@ -48,9 +48,11 @@ main() {
     fail "no prebuilt etd for a Linux with musl (Alpine). $source"
   fi
 
-  # /releases/latest skips prereleases, so ask for the newest release of any kind.
-  version=${ETD_VERSION:-$(get "https://api.github.com/repos/$repo/releases?per_page=1" |
-    sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)}
+  # /releases/latest skips prereleases, so ask for the newest ones of any kind. A
+  # release's files come one by one: take the newest that has this machine's.
+  version=${ETD_VERSION:-$(get "https://api.github.com/repos/$repo/releases?per_page=10" |
+    sed -n "s|.*\"browser_download_url\": *\"[^\"]*/download/\([^/\"]*\)/etd-[^/\"]*-$arch-$os\.tar\.gz\.sha256\".*|\1|p" |
+    head -n 1)}
   [ -n "$version" ] || fail "cannot find the newest release (GitHub API rate limit?). Set ETD_VERSION."
   # It becomes a part of a URL and of a path.
   case $version in

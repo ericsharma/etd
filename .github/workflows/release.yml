@@ -2,15 +2,16 @@
 # `etd install` needs etd-ssh next to etd: keep both in one directory (for
 # example ~/.local/bin).
 #
-# Push the tag together with its commit (docs/DEVELOPMENT.md): tests and builds
-# run at the same time, and nothing is published before they are green.
+# Push the tag together with its commit (docs/DEVELOPMENT.md). The release is
+# there at once, and each file joins it as soon as it is built. Nothing waits
+# for the tests or for another platform: what is red is fixed in the next one.
 name: release
 
 on:
   push:
     tags: ["v*"]
 
-# Only the two jobs that publish may write.
+# Only the jobs that publish may write.
 permissions:
   contents: read
 
@@ -38,7 +39,40 @@ jobs:
             exit 1
           fi
 
-  # Not main's run of the commit: the next push stops that one.
+  release:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes
+
+  # Each on its own processor, so that it can run what it built.
+  build:
+    needs: [version, release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+    # For build.yml's job that publishes; the one that builds may only read.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+      os: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+
+  # They only report. Not main's run of the commit: the next push stops that one.
   linux:
     needs: version
     uses: ./.github/workflows/ci.yml
@@ -47,73 +81,3 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       macos: true
-
-  # Each on its own processor, so that it can run what it built.
-  build:
-    needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-    uses: ./.github/workflows/build.yml
-    with:
-      tag: ${{ needs.version.outputs.tag }}
-      os: ${{ matrix.os }}
-      target: ${{ matrix.target }}
-
-  # GitHub's Intel Macs take more than twice as long, and few people need this
-  # file: the release does not wait for it.
-  build-intel:
-    needs: version
-    uses: ./.github/workflows/build.yml
-    with:
-      tag: ${{ needs.version.outputs.tag }}
-      os: macos-15-intel
-      target: x86_64-apple-darwin
-
-  release:
-    needs: [linux, macos, build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      # The signed statement that this workflow built these files:
-      # `gh attestation verify <file> --repo ericsharma/etd`.
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          # Not the Intel one, whether it is there already or not.
-          pattern: "{aarch64-*,x86_64-*-linux-*}"
-          merge-multiple: true
-      - run: sha256sum -c etd-*.sha256
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: etd-*.tar.gz
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes etd-*.tar.gz*
-
-  release-intel:
-    needs: [release, build-intel]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: x86_64-apple-darwin
-      - run: sha256sum -c etd-*.sha256
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: etd-*.tar.gz
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" etd-*.tar.gz*
