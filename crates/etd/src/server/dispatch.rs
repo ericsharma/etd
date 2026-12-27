@@ -15,7 +15,7 @@ use crate::{config, events, files, local, logbook, mm, network, ops, pair, tmux}
 const FOREGROUND_MAX: u64 = 120;
 
 pub(super) async fn serve_stream(
-    state: &State,
+    state: &std::sync::Arc<State>,
     conn: &Connection,
     peer: EndpointId,
     (kind, managed): (Kind, bool),
@@ -226,7 +226,8 @@ pub(super) async fn serve_stream(
         Request::LogSend { selection, to, session } => return log_send(state, selection, &to, session, send).await,
         Request::Agents => {
             let mut info = crate::agents::info(state.env()).await;
-            info.live = Some(state.agents_live().info(kind == Kind::Device));
+            let pi = info.agents.iter().find(|a| a.id == "pi").and_then(|a| a.version.clone());
+            info.live = Some(crate::live::info(state, kind == Kind::Device, pi.as_deref()));
             match serde_json::to_string(&info) {
                 Ok(json) => Response::Agents { json },
                 Err(e) => Response::Error(format!("{e:#}")),
@@ -236,6 +237,7 @@ pub(super) async fn serve_stream(
         Request::LiveFollow { json } => return crate::live::follow(state, peer, kind == Kind::Device, &json, send, recv).await,
         // The words of the owner, as `Answer`: a machine is told `read_only`.
         Request::LiveCommand { json } => crate::live::command(state, peer, kind == Kind::Device, &json).await,
+        Request::LiveStart { json } => crate::live::start(state, peer, kind == Kind::Device, &json).await,
         Request::AgentStatus { skip_usage } => match serde_json::to_string(&crate::agentstatus::status(state.env(), &skip_usage).await) {
             Ok(json) => Response::AgentStatus { json },
             Err(e) => Response::Error(format!("{e:#}")),
@@ -285,6 +287,7 @@ fn request_summary(request: &Request) -> String {
         Request::LiveSnapshot { json } => format!("LiveSnapshot ({} bytes)", json.len()),
         Request::LiveFollow { json } => format!("LiveFollow ({} bytes)", json.len()),
         Request::LiveCommand { json } => format!("LiveCommand ({} bytes)", json.len()),
+        Request::LiveStart { json } => format!("LiveStart ({} bytes)", json.len()),
         Request::MetaDecision { json } => format!("MetaDecision ({} bytes)", json.len()),
         // The hash is all it takes to ask for the files.
         Request::Deliver { session, .. } => format!("Deliver (session {session:?})"),
@@ -347,6 +350,7 @@ mod tests {
             Request::LiveSnapshot { json: S.into() },
             Request::LiveFollow { json: S.into() },
             Request::LiveCommand { json: S.into() },
+            Request::LiveStart { json: S.into() },
             Request::Exec { script: S.into() },
             Request::ExecOn { host: "m".into(), script: S.into() },
             Request::ConfigWrite { path: "p".into(), base: String::new(), content: S.into() },

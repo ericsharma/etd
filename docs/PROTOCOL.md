@@ -147,6 +147,7 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 49 | `LiveSnapshot { json }` | member | `LiveSnapshot { json }` | — |
 | 50 | `LiveFollow { json }` | member | `LiveEvents { json }` frames | until the asker finishes its side, or the session ends |
 | 51 | `LiveCommand { json }` | device | `LiveCommand { json }` | — |
+| 52 | `LiveStart { json }` | device | `LiveStart { json }` | — |
 
 Any request can get `Error(message)` instead.
 
@@ -285,18 +286,19 @@ et-ios `docs/PLAN-logbook-v2.md`. All answers are JSON, so new fields do not bre
 
 ### Live sessions (`LiveSnapshot`, `LiveFollow`, `LiveCommand`)
 
-What an agent in a manymux session does now, and the owner's commands to it (since 0.0.52, plans/006). The types, the limits and the one function that applies an event are in `crates/et-proto/src/live.rs`; an example of each JSON is `crates/et-link/tests/fixtures/live.json`. The requests name no agent: the first that has it is Pi, with etd's extension ([PI.md](PI.md#the-live-view)). `Agent` stays manymux's own, and an agent without this works in its terminal as before.
+What an agent does now, and the owner's commands to it (since 0.0.52, plans/006): one in a manymux session, or a [managed one](#managed-sessions-livestart), which etd started and which has no terminal. The types, the limits and the one function that applies an event are in `crates/et-proto/src/live.rs`; an example of each JSON is `crates/et-link/tests/fixtures/live.json`. The requests name no agent: the first that has it is Pi, with etd's extension ([PI.md](PI.md#the-live-view)). `Agent` stays manymux's own, and an agent without this works in its terminal as before.
 
-**Finding them.** `Agents` has `live: { versions, sessions }`. No `live`: an older etd; do not send the three requests (it answers `Error`, "does not know this request"). `versions`: the versions of the JSON here that it speaks (`[1]`). `sessions`: `instance`, `generation`, `agent` (the profile id), `pid`, `mm_session`, `session_id` (the Logbook's), `state` (`idle`, `busy`, `waiting` for the owner, `detached`: the process runs, but etd hears nothing of it), `can` (the commands that *this* asker may send now; empty: it only looks) and `withheld`.
+**Finding them.** `Agents` has `live: { versions, sessions }`. No `live`: an older etd; do not send these requests (it answers `Error`, "does not know this request"). `versions`: the versions of the JSON here that it speaks (`[1]`). `sessions`: `instance`, `generation`, `agent` (the profile id), `pid`, `mm_session`, `session_id` (the Logbook's), `state` (`idle`, `busy`, `waiting` for the owner, `detached`: the process runs, but etd hears nothing of it), `can` (the commands that *this* asker may send now; empty: it only looks), `withheld` and `managed` (the name of a managed session, whose `mm_session` is empty).
 
 **Names.** An `instance` is one process as one run of etd knows it, a random id: a new process has another one, also in a manymux session of the same name, and so has the same process after etd started again. Its `generation` goes up each time the agent connects: at `/new`, `/resume`, `/fork`, `/reload`, or after a break. Each event has the next `seq` of its generation. `{ generation, seq }` is a cursor.
 
 **The JSON.** Each request has `v` (1), at most 64 KiB in all. Each answer has `v` and `reply`:
 
-- `snapshot`: `machine`, `instance`, `generation`, `seq`, `agent`, `pid`, `session_id`, `cwd`, `can`, `withheld`, and the `view`: `status`, `aborted`, `mm_session`, `leaf`, `model`, `context`, `window`, `input`, `output`, `pending` (messages in the agent's own queue), `dialog` (one that only the terminal can answer), `text`, `tools`, `questions`, `commands`.
-- `events`: `machine`, `instance`, `generation` and the next events in order: `seq`, `at` and a `kind` (`started`, `settled`, `status`, `session`, `leaf`, `usage`, `pending`, `dialog`, `text`, `tool`, `question`, `question_closed`, `command`). An unknown `kind` changes nothing, but counts.
+- `snapshot`: `machine`, `instance`, `generation`, `seq`, `agent`, `pid`, `session_id`, `cwd`, `can`, `withheld`, `managed`, `source` (of a fork: `session_id`, `entry`, `leaf`), and the `view`: `status`, `aborted`, `failed` (the last run ended with this error), `mm_session`, `leaf`, `model`, `context`, `window`, `input`, `output`, `pending` (messages in the agent's own queue), `dialog` (one that only the terminal can answer), `text`, `tools`, `questions`, `commands`; of a managed session also `thinking`, `levels`, `models`, `forks`, `total`, `notice`.
+- `events`: `machine`, `instance`, `generation` and the next events in order: `seq`, `at` and a `kind` (`started`, `settled`, `status`, `session`, `leaf`, `usage`, `pending`, `dialog`, `text`, `tool`, `question`, `question_closed`, `command`, `thinking`, `models`, `forks`, `total`, `notice`). An unknown `kind` changes nothing, but counts.
 - `end`: the instance is over; the stream ends.
 - `command`: how a command stands.
+- `started`: the managed session that a `LiveStart` made, as in `sessions`.
 - `error`: `code` and `message`. `version` (with `versions`: ask again in one of them), `bad_request`, `gone` (no such instance now: ask `Agents` again), `busy` (16 follows of one member, 128 of all).
 
 **Following.** `LiveFollow { v, instance, cursor }`: with no cursor a snapshot, then events. With a cursor, the events after it, if all of them are still there; else (too old, of another generation, of the future) a snapshot, which takes the place of everything before. So a feed is right after a gap, a reconnect and a new conversation with no more rules; after a restart of etd it is `gone`. etd keeps the last 512 events of an instance, at most 512 KiB. A slow follower reads from those at its own pace and holds up nobody; one that takes nothing for 30 s is let go (reset). Text and the progress of tools go out at most every 100 ms, frames of one follow at most every 50 ms, with 128 KiB each unless one event is longer.
@@ -306,7 +308,7 @@ What an agent in a manymux session does now, and the owner's commands to it (sin
 - **Secrets** are taken out as for the reports (off with `etd logbook redact off` on that machine). A secret is known by its form, so the last word of a reply waits until it is whole, a private key until its end, and an event can take back some of the text (`cut`) before it adds more.
 - **"Do not record"** holds here too. `withheld`: a session that an archive does not record shows its state and its numbers, no text, tools, titles or questions. So does one of which that is not known yet: until the machine has asked the archives, while an archive it knows gives no answer, and until the capture has looked at the file of an earlier conversation. In a network with no archive nothing is withheld. A change from another machine arrives within a minute, as for the capture; what was shown goes at once, also from the events that are kept.
 
-**Commands.** `LiveCommand { v, instance, generation, id, again, kind, … }`, from a device only (a machine gets `refused`, `read_only`). `kind`: `prompt { text }` (only while it is idle), `steer { text }` and `follow_up { text }` (only while it is busy: at its next step, or when it is done), `stop`, `answer { question, choice }`. `text` is at most 32 KiB, and always text: no command, key or setting of the agent. The answer waits at most 5 s for the agent's word; the rest comes in the follow. `is`:
+**Commands.** `LiveCommand { v, instance, generation, id, again, kind, … }`, from a device only (a machine gets `refused`, `read_only`). `kind`: `prompt { text }` (only while it is idle), `steer { text }` and `follow_up { text }` (only while it is busy: at its next step, or when it is done), `stop`, `answer { question, choice }`; the ones of a managed session are [below](#managed-sessions-livestart). `text` is at most 32 KiB, and always text: no command, key or setting of the agent. The answer waits at most 5 s for the agent's word; the rest comes in the follow. `is`:
 
 | `is` | Means |
 |---|---|
@@ -320,9 +322,34 @@ What an agent in a manymux session does now, and the owner's commands to it (sin
 
 `id` is the sender's own, new for each command (at most 64 letters, digits, `-` and `_`; a UUID, say), and holds for that device in that generation. The same one again is the same command: etd answers how it stands and gives the agent nothing. So a device that got no answer asks again with the same `id` and `again: true`, and then `unknown` means that it may have arrived; it is the owner who decides to say it once more. A command for an earlier generation is never given to the present one. etd never sends anything again by itself, and never types a command into the terminal.
 
-**Questions.** An agent's side can ask the owner: `id`, `origin` (who asks), `title`, `text`, up to 10 `choices`, `expires`. It is another thing than `Answer`'s question, which is read from the end of a reply, and than the Board's Confirm: those stay as they are. The first answer wins, from a device or in the terminal; a second one is `refused`. `question_closed` says `answered`, `expired`, `cancelled` or `disconnected`, and only the first is an answer: the others never mean yes.
+**Questions.** An agent's side can ask the owner: `id`, `origin` (who asks), `title`, `text`, up to 50 `choices`, or `input` (it asks for a text), `expires`. It is another thing than `Answer`'s question, which is read from the end of a reply, and than the Board's Confirm: those stay as they are. The first answer wins, from a device or in the terminal; a second one is `refused`. `question_closed` says `answered`, `expired`, `cancelled` or `disconnected`, and only the first is an answer: the others never mean yes.
 
 **The agent's side.** Pi's extension connects to `<agent dir>/etd/etd.sock`: a socket in a folder of this user's alone, which etd listens on while the extension is installed. At each connection etd takes the process from the kernel (its user and pid), and believes the first line only if it names that process, which runs Pi at a terminal, started then, and is in a manymux session. The lines (JSON, version 1, at most 512 KiB) are between etd and the extension that it installs itself, and may change with it.
+
+### Managed sessions (`LiveStart`)
+
+An agent that etd runs itself, with no terminal and no manymux session (plans/007, [PI.md](PI.md#managed-sessions)): Pi in its RPC mode. Everything above holds for it. It exists only where the owner turned it on, and only because a device asked for it.
+
+**Finding them.** `Agents`' `live.managed`: `{ agent, ready, why, sessions }`. None: an older etd; do not send `LiveStart`. `ready`: a device can start one now. Else `why`: `off` (`etd agents managed on`), `read_only` (the asker is a machine), `not_installed`, `agent_version` (Pi 1.12 or a later 1.x is needed), `no_extension` (`etd agents setup pi --write`). `sessions`, the newest first, at most 50, one for each conversation: `name` (`managed/` and 8 hex digits, which the Logbook has as its `mm_session`), `session_id`, `cwd`, `source`, `leaf`, `state`, `instance` (while it runs), `resumable`, `trust_project`, `started`, `ended`. `state` is `running`, or how it ended: `closed` (by a device), `idle` (nothing for 24 h), `off` (turned off), `forked` (the process went on in a fork of it), `interrupted` (etd stopped), `crashed`.
+
+**Starting one.** `LiveStart { v, id, agent, cwd, model, trust_project, resume }`. `cwd`: an absolute path of a folder in the home folder. `model`: `<provider>/<model>`; without it Pi's own default. `trust_project` (false): the project's `.pi` settings and extensions are loaded. `resume`: the `session_id` of an ended one, instead of `cwd`. Answer: `started`, or `error` with `code` `off`, `read_only`, `not_installed`, `agent_version`, `no_extension`, `bad_folder`, `bad_model`, `no_session`, `running` (here or in a terminal), `full` (8 run), `id_reused`, `gone` (this id started one before etd restarted), `failed`. It takes up to a minute. The same `id` of the same device is the same start: ask again with it when no answer came. etd starts nothing by itself: not after a crash, a restart of etd or a reboot. A resume opens the conversation and says nothing to it: what a crash cut off is not done again.
+
+**More commands**, listed in `can` when Pi showed that it has them:
+
+| `kind` | |
+|---|---|
+| `answer_text { question, text }` | the answer to a question with `input` |
+| `dismiss { question }` | closes a question without one |
+| `set_model { model }` | one of the view's `models`; for this session only. `no_model` |
+| `set_thinking { level }` | one of `levels`. `no_level` |
+| `fork { entry }` | goes on in a copy of the conversation: before that user message of `forks`, or all of it. `no_entry`, `withheld`, `cancelled` |
+| `close` | ends the session, and what it does now |
+
+The middle three only while it is idle (`busy`). `done` means here that Pi confirmed it. A prompt's `done` has a `why` when it was no success: `failed` (the view's `failed` says how; a retry by Pi that worked is none) or `handled` (an extension took it and no run began). etd never changes the model by itself.
+
+**A fork** is a new generation of the same instance with another `session_id`, and its `source`. The source stays as it was and can be resumed. A fork copies the conversation only: both work in the same folder, and no change of a file is taken back.
+
+`total` is what this conversation used, in tokens, as Pi counts them: no limit of an account (those are in `AgentStatus`). Pi's own estimate of the cost is not sent.
 
 ## The local socket (`etd-ssh`)
 

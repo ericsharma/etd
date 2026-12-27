@@ -46,6 +46,9 @@ usage:
                                the hooks with which Codex, Gemini CLI or Grok Build (codex,
                                gemini, grok) tell etd that they wait for you: shows them;
                                --write adds them to the agent's own file, --undo removes them
+  etd agents managed [on|off]  whether your devices can start a Pi here that has no terminal
+                               (off unless you turn it on), and the ones there were; `off` ends
+                               those that run; Pi in a terminal stays as it is
   etd agents status            each agent's login, limits and running processes here, as JSON
                                (what the apps' Agents page shows)
   etd logbook                  show what the Logbook sends from here (and keeps, on an archive)
@@ -691,6 +694,9 @@ async fn main() -> anyhow::Result<()> {
         ["agents"] => agents().await,
         ["agents", "setup", agent, how @ ..] if how.len() < 2 => {
             etd::hook::others::setup(agent, how.first().copied(), &tmux::login_env().await)
+        }
+        ["agents", "managed", how @ ..] if how.len() < 2 => {
+            etd::live::managed_cli(&paths, &tmux::login_env().await, how.first().copied()).await
         }
         ["agents", "status"] => {
             let status = etd::agentstatus::status(&tmux::login_env().await, &[]).await;

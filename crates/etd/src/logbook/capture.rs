@@ -821,7 +821,7 @@ async fn append(archive: &Archive, net: &Net, id: &str, meta: &LogMeta, offset: 
 /// What process `pid` was started with, each argument by itself. `ps` joins
 /// them with spaces: then a prompt about `--resume <id>` looks like the flag.
 #[cfg(not(target_os = "macos"))]
-pub(super) fn args(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn args(pid: u32) -> Option<Vec<String>> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(bytes.strip_suffix(b"\0")?.split(|&b| b == 0).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect())
 }

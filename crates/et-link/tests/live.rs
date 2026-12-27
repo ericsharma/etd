@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 #[path = "../../etd/tests/support/wait.rs"]
 mod wait;
 use wait::until;
+#[path = "live/managed.rs"]
+mod managed;
 
 /// Nobody waits for it when the test passes.
 const LONG: Duration = Duration::from_secs(60);
@@ -158,6 +160,7 @@ struct Host {
     sessions: Sessions,
     dir: Arc<tempfile::TempDir>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    state: Arc<server::State>,
     _router: iroh::protocol::Router,
 }
 
@@ -177,7 +180,8 @@ impl Host {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let env: etd::tmux::Env = [
             ("HOME".to_string(), dir.path().display().to_string()),
-            ("PATH".to_string(), std::env::var("PATH").unwrap()),
+            // `bin` is empty but for the tests of managed sessions.
+            ("PATH".to_string(), format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap())),
             ("ETD_MM_SOCKET".to_string(), dir.path().join("mm.sock").display().to_string()),
         ]
         .into();
@@ -202,16 +206,22 @@ impl Host {
         let state = server::State::new(paths.clone(), env.clone());
         let router = server::serve(endpoint.clone(), state.clone());
         let watched = endpoint.clone();
+        let watching = state.clone();
         let tasks = vec![
             tokio::spawn(etd::logbook::run(state.clone())),
             tokio::spawn(etd::live::run(state.clone())),
             tokio::spawn(async move {
-                let _ = server::watch(watched, state.clone(), "test".into()).await;
+                let _ = server::watch(watched, watching, "test".into()).await;
             }),
         ];
-        let host = Self { endpoint, paths, env, sessions, dir, tasks, _router: router };
+        let host = Self { endpoint, paths, env, sessions, dir, tasks, state, _router: router };
         until("etd listens for Pi", async || std::os::unix::net::UnixStream::connect(host.socket()).is_ok()).await;
         host
+    }
+
+    /// As etd does when it stops.
+    async fn stop_managed(&self) {
+        etd::live::stop_managed(&self.state).await;
     }
 
     fn socket(&self) -> PathBuf {

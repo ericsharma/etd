@@ -10,6 +10,7 @@
 | `AgentStatus` login | Pi's providers, no plan, no limits (`usage: none`) | the same |
 | Logbook: archive, overview, Read | nothing is recorded | the session file, under the capture rules |
 | Live view in the app, and prompts, stops and answers from it | no | in a manymux session, since 0.0.52 |
+| A Pi without a terminal, started from the app | no | where you turn it on, since 0.0.52 |
 | Reports, Autopilot | not Pi | not Pi |
 
 ## Why an extension
@@ -33,7 +34,7 @@ A file whose process is gone, or whose pid another process has now, is removed. 
 
 ## The live view
 
-In a manymux session, the extension also connects to etd's socket, `<agent dir>/etd/etd.sock`, and the owner's devices see what Pi does as it happens and can send to it (plan 006, Board #361; the requests: [PROTOCOL.md](PROTOCOL.md#live-sessions-livesnapshot-livefollow-livecommand)). Only a Pi at a terminal does (`mode` `tui`), not `pi -p` or RPC. With no etd, or an older one, it tries again every 30 s at most, and Pi runs as before.
+In a manymux session, the extension also connects to etd's socket, `<agent dir>/etd/etd.sock`, and the owner's devices see what Pi does as it happens and can send to it (plan 006, Board #361; the requests: [PROTOCOL.md](PROTOCOL.md#live-sessions-livesnapshot-livefollow-livecommand)). Only a Pi at a terminal does (`mode` `tui`), not `pi -p` or RPC (etd hears its [managed sessions](#managed-sessions) another way). With no etd, or an older one, it tries again every 30 s at most, and Pi runs as before.
 
 | Pi's event | What the app sees |
 |---|---|
@@ -111,6 +112,40 @@ It removes only etd's own file. A running Pi keeps the extension until it quits 
 - **A file in `etd/live` stays after Pi was killed**: etd removes it on its next look (within 10 s) once the process is gone.
 - **Nothing is recorded**: the capture rules apply as for any agent: a paused manymux session, the archive's retention, a folder left out, and redaction before anything is stored or sent.
 
+## Managed sessions
+
+A managed session is a Pi that etd starts on this machine because you asked for it in the app (plan 007, Board #363; the requests: [PROTOCOL.md](PROTOCOL.md#managed-sessions-livestart)). It has **no terminal**: `mm ls` does not show it and nobody can attach to it. In return the app can choose its model and thinking level, fork it and answer its dialogs. A Pi in a terminal stays as it is, and is never made into one.
+
+It is off until you turn it on, on each machine by itself:
+
+```sh
+etd agents managed on
+```
+
+`etd agents managed` lists them, `etd agents managed off` ends those that run. It needs Pi 1.12 or a later 1.x and etd's extension (`etd agents setup pi --write`), which says which session file is whose; without that nothing would be recorded.
+
+**What runs.** `pi --mode rpc --no-approve --session-dir <Pi's own folder for it>` in the folder you chose (one in your home folder), with your login environment, as you. Your own settings, extensions, skills and login of Pi hold, as in a terminal. The project's `.pi` settings and extensions are not loaded, unless you say so for that session (`trust_project`, `--approve`). Pi reads the project's `AGENTS.md` and `CLAUDE.md` either way. The logins stay on the machine: the app gets the names of models, never an address, a header or a key.
+
+**Its life.**
+
+- etd owns the process: its stdin and stdout, in a process group of its own. At most 8 run at once.
+- It ends when you close it, when nothing happened for 24 hours, when you turn this off, and when etd stops, also for an update. etd closes stdin and sends SIGTERM, waits 10 s (4 s when etd itself stops), then kills what is left, with the tools it started. A manymux or tmux server that a tool started stays: other sessions can be in it.
+- When etd is killed, Pi's stdin ends and Pi with it. The next etd looks for one that is still there, ends it, and writes `interrupted`.
+- After a crash nothing starts again. **Resume** opens the same session file in a new process and sends nothing, so a command that was cut off is not run twice. It is refused while any Pi, also in a terminal, has that session. A conversation without a reply has no file yet and cannot be resumed.
+- `managed-sessions.json` in the state directory has the last 50: ids, folders, the source of a fork, the selected entry. No text.
+
+**What etd sends to Pi** is a fixed list: `prompt`, `steer`, `follow_up`, `clear_queue`, `abort`, `set_model`, `set_thinking_level`, `fork`, `clone`, questions about its state, and answers to dialogs. There is no way through it to Pi's `bash`, `export_html`, `switch_session` or the rest. A text that begins with `/` gets a space in front, so it is text and no command.
+
+- **Stop** closes the open dialogs, empties Pi's queue, then aborts: Pi would go on with what waits.
+- A **steer** that arrives when Pi has just finished is taken back and `dropped`. Pi would keep it silently for the next run.
+- **Dialogs**: `select`, `confirm`, `input` and `editor` come to the app. etd ends one a little before Pi's own time limit, and after an hour if it has none; no answer is never a yes. A dialog of another kind, with more than 50 choices or with a secret in its text field is cancelled, and a notice says so. `notify` is a notice; `setStatus`, `setWidget`, `setTitle` and `set_editor_text` are for a terminal and are left out.
+- **Retries**: Pi asks the same model again by its own setting, and a notice says so. etd never changes the model or the provider, and never sends a prompt again.
+- **stderr** goes to etd's log only (`RUST_LOG=etd=debug`), its end, without known secrets. The app sees it only when Pi did not start.
+
+**A fork** copies the conversation. Both work in the same folder, and the files stay as they are: it takes back no edit. For a folder of its own, start a new session in another checkout. A session marked "do not record" is not forked; a fork has its source's name, so the mark holds for it.
+
+**The Logbook** records a managed session as one in a terminal, under its name `managed/…`: the same redaction, folders left out, "do not record".
+
 ## The Logbook
 
 A Pi session file is a tree (session format 3): each entry has an `id` and a `parentId`, and the file has every branch. A reader shows one: the path from the selected entry to the root (`et-transcript`'s `Tree`). Siblings are never shown, and a `branch_summary` (another branch, summed up) is not shown either.
@@ -123,9 +158,10 @@ A Pi session file is a tree (session format 3): each entry has an `id` and a `pa
 
 ## Limits
 
-- Managed RPC sessions and reports by Pi are etd 007 and 008.
+- Reports by Pi are etd 008.
+- A managed session: no images, `/tree`, compaction by hand, `!command` or Pi command; no push for a dialog that waits; no Board task, child agent or Autopilot runs in one. An update of etd ends those that run. After etd was killed on macOS, a tool that left Pi's process group can stay (macOS does not show whose it was; on Linux etd finds it by its environment). `do not record` has to be known before a fork: one that is not known yet is refused.
 - `pi --no-session` has a live view too: it is no history, and nothing of it is kept.
-- Live: images, a change of the model and `/tree` cannot be sent. If someone types the same words in the terminal at the same time, a command can be taken for them; both are said. An extension that changes a text before Pi says it leaves its command `unknown`.
+- Live, in a terminal: images, a change of the model and `/tree` cannot be sent. If someone types the same words in the terminal at the same time, a command can be taken for them; both are said. An extension that changes a text before Pi says it leaves its command `unknown`.
 - The signals and the overview's questions read new lines as they come; after `/tree` they can still name a turn of the branch that was left.
 - "Send to session" reads the archive's copy, whose selected branch is the last line's: after `/tree` with no new line it sends the branch that was left.
 - A gap in the archive (`etd-gap`) is shown where it is read in order; after a branch is read again it is not shown.

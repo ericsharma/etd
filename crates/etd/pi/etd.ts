@@ -127,6 +127,7 @@ function live(pi: any, path: string, registration: (ctx: any) => any) {
   let socket: any;
   let welcome = false;
   let over = true;
+  let asks = false;
   let wait = SOON;
   let timer: any;
   let poll: any;
@@ -271,7 +272,7 @@ function live(pi: any, path: string, registration: (ctx: any) => any) {
     new Promise((resolve) => {
       const choices = question.choices;
       const good = Array.isArray(choices) && choices.length > 0 && choices.length <= 10 && new Set(choices).size === choices.length;
-      if (over || !ctx?.hasUI || !good || questions.size >= 4 || !choices.every((c) => typeof c === "string")) {
+      if (!asks || !ctx?.hasUI || !good || questions.size >= 4 || !choices.every((c) => typeof c === "string")) {
         return resolve({ choice: null, how: "cancelled" });
       }
       const ms = Math.min(Math.max(question.timeout ?? 300_000, 1000), 600_000);
@@ -369,8 +370,12 @@ function live(pi: any, path: string, registration: (ctx: any) => any) {
     });
 
   on("session_start", () => {
-    if (ctx.mode !== "tui") return;
+    // One that etd started itself (etd 007) has no terminal: etd shows its
+    // dialogs, and hears the rest from Pi's own RPC mode.
+    asks = ctx.mode === "tui" || ctx.mode === "rpc";
+    if (!asks) return;
     if (pi.getFlag?.("etd-ask")) giveTool();
+    if (ctx.mode === "rpc") return;
     [over, busy] = [false, !ctx.isIdle()];
     poll = setInterval(() => {
       try {
@@ -383,7 +388,7 @@ function live(pi: any, path: string, registration: (ctx: any) => any) {
     dial();
   });
   on("session_shutdown", () => {
-    over = true;
+    [over, asks] = [true, false];
     clearTimeout(timer);
     clearInterval(poll);
     for (const q of [...questions.values()]) q.close("disconnected");

@@ -199,8 +199,9 @@ async fn admit(state: &State, uid: u32, pid: Option<i32>, first: &[u8]) -> Resul
     };
     let had_file = said.session_file.as_deref().is_some_and(|file| Path::new(file).exists());
     let open = state.logbook().shows(&mm_session, &id, had_file);
-    let hello = Hello { session_id: id, cwd: said.cwd, mm_session, leaf: said.leaf, can: first.can, busy: first.busy, open };
-    Ok((Process { agent: "pi", pid, started: process.started, leader, had_file }, hello))
+    let hello =
+        Hello { session_id: id, cwd: said.cwd, mm_session, leaf: said.leaf, can: first.can, busy: first.busy, open, ..Default::default() };
+    Ok((Process { agent: "pi", pid, started: process.started, leader, had_file, managed: false }, hello))
 }
 
 /// Lines, none longer than `LONGEST`.

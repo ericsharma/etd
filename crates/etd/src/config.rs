@@ -71,6 +71,17 @@ impl Paths {
         self.data.join("logbook")
     }
 
+    /// Whether devices can start agents here that have no terminal
+    /// (`etd agents managed on`; live/managed.rs).
+    pub fn managed(&self) -> PathBuf {
+        self.config.join("managed.json")
+    }
+
+    /// The conversations that these had: ids and folders, no text.
+    pub fn managed_sessions(&self) -> PathBuf {
+        self.state.join("managed-sessions.json")
+    }
+
     pub fn key(&self) -> PathBuf {
         self.config.join("secret.key")
     }

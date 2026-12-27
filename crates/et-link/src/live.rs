@@ -66,10 +66,107 @@ pub struct LiveSession {
     /// runs, but etd hears nothing of it).
     pub state: String,
     /// What this device can send: "prompt", "steer", "follow_up", "stop",
-    /// "answer". Empty: it can only look.
+    /// "answer", and in a managed session also "answer_text", "dismiss",
+    /// "set_model", "set_thinking", "fork", "close". Empty: it can only look.
     pub can: Vec<String>,
     /// The session is not recorded: none of its text is sent.
     pub withheld: bool,
+    /// etd started it itself and it has no terminal: its name, "managed/…",
+    /// which the Logbook has for it too. `mm_session` is empty then. Nil: an
+    /// agent in a manymux session.
+    pub managed: Option<String>,
+}
+
+/// Where a forked conversation comes from. A fork copies the conversation
+/// only: it works in the same folder, and takes back no change of a file.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveSource {
+    pub session_id: String,
+    /// The user's message before which it left the source. Nil: it has the
+    /// whole branch.
+    pub entry: Option<String>,
+    /// The entry of the source's branch that was selected then.
+    pub leaf: Option<String>,
+}
+
+/// Whether a machine can start agents without a terminal, and those there
+/// were.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveManaged {
+    /// The profile id: "pi".
+    pub agent: String,
+    /// `live_start` can start one.
+    pub ready: bool,
+    /// Why not: "off" (the owner turns it on there: `etd agents managed
+    /// on`), "not_installed", "agent_version", "no_extension".
+    pub why: Option<String>,
+    /// The newest first, also those that ended.
+    pub sessions: Vec<LiveManagedSession>,
+}
+
+/// One conversation of a managed session.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveManagedSession {
+    pub name: String,
+    pub session_id: String,
+    pub cwd: String,
+    pub source: Option<LiveSource>,
+    pub leaf: Option<String>,
+    /// "running", or how it ended: "closed", "idle", "off", "forked",
+    /// "interrupted" (etd stopped), "crashed".
+    pub state: String,
+    /// While it runs: for `live_follow`.
+    pub instance: Option<String>,
+    /// `LiveStart.resume` takes it.
+    pub resumable: bool,
+    pub trust_project: bool,
+    /// Unix seconds.
+    pub started: u64,
+    pub ended: Option<u64>,
+}
+
+impl From<live::Source> for LiveSource {
+    fn from(s: live::Source) -> Self {
+        LiveSource { session_id: s.session_id, entry: s.entry, leaf: s.leaf }
+    }
+}
+
+impl From<live::ManagedInfo> for LiveManaged {
+    fn from(m: live::ManagedInfo) -> Self {
+        let session = |s: live::ManagedSession| LiveManagedSession {
+            name: s.name,
+            session_id: s.session_id,
+            cwd: s.cwd,
+            source: s.source.map(Into::into),
+            leaf: s.leaf,
+            state: s.state,
+            instance: s.instance,
+            resumable: s.resumable,
+            trust_project: s.trust_project,
+            started: s.started,
+            ended: s.ended,
+        };
+        LiveManaged { agent: m.agent, ready: m.ready, why: m.why, sessions: m.sessions.into_iter().map(session).collect() }
+    }
+}
+
+/// What to start with `RemoteHost.live_start`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveStart {
+    /// New for each start (a UUID). The same id again is the same start.
+    pub id: String,
+    /// The profile id: "pi".
+    pub agent: String,
+    /// The folder, absolute, in the home folder there. Nil with `resume`.
+    pub cwd: Option<String>,
+    /// "<provider>/<model>". Nil: the agent's own default.
+    pub model: Option<String>,
+    /// Load the project's own agent settings and extensions, which run as
+    /// programs there.
+    pub trust_project: bool,
+    /// The `session_id` of a managed session that ended, to go on with it.
+    /// Nothing is sent to it.
+    pub resume: Option<String>,
 }
 
 /// The reply that the agent writes now, or wrote last in this run.
@@ -109,9 +206,61 @@ pub struct LiveQuestion {
     pub origin: String,
     pub title: String,
     pub text: Option<String>,
+    /// Empty: it asks for a text (`input`).
     pub choices: Vec<String>,
+    pub input: Option<LiveInput>,
     /// Unix milliseconds, by the machine's clock. No answer after it.
     pub expires: u64,
+}
+
+/// The text that a question asks for: answer it with
+/// `LiveCommand.answerText`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveInput {
+    pub placeholder: Option<String>,
+    /// What is in the field at first.
+    pub prefill: Option<String>,
+    /// More than one line.
+    pub lines: bool,
+}
+
+/// A model that the agent can use now.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveModel {
+    /// "<provider>/<model>", as `LiveSnapshot.model`.
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub window: Option<u64>,
+}
+
+/// A message of the user before which a fork can begin.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveForkPoint {
+    /// The transcript's entry.
+    pub entry: String,
+    /// Its start, on one line.
+    pub text: String,
+}
+
+/// Tokens of the whole conversation, as the agent counts them: not a limit
+/// of an account.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveTotal {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+/// Something that the agent's side says, and that asks for nothing.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveNotice {
+    /// "info", "warning" or "error".
+    pub level: String,
+    pub text: String,
+    /// Unix milliseconds.
+    pub at: u64,
 }
 
 /// How a command stands. `state`:
@@ -119,7 +268,9 @@ pub struct LiveQuestion {
 /// - "sent": given to it; no word yet.
 /// - "queued": the agent has it, and says it later.
 /// - "started": it is in the conversation (a stop: under way). Not done.
-/// - "done": its run ended for good. `aborted`: it was stopped.
+/// - "done": its run ended for good (a model, a level, a fork: so it is
+///   now). `aborted`: it was stopped. `why`: "failed" (`LiveSnapshot.failed`
+///   says how), or "handled" (an extension took it, and no run began).
 /// - "dropped": the agent took it out of its queue; it was not said.
 /// - "unknown": nobody can say; `why` is what was known last. It is never
 ///   sent again by itself.
@@ -128,7 +279,7 @@ pub struct LiveCommandState {
     pub id: String,
     /// The device that sent it.
     pub by: String,
-    /// "prompt", "steer", "follow_up", "stop" or "answer".
+    /// As in `LiveSession.can`.
     pub kind: String,
     pub state: String,
     pub why: Option<String>,
@@ -145,6 +296,10 @@ pub struct LiveSnapshot {
     pub cwd: String,
     /// The last run was stopped.
     pub aborted: bool,
+    /// The last run ended with this error.
+    pub failed: Option<String>,
+    /// This conversation is a fork.
+    pub source: Option<LiveSource>,
     /// The entry it is at, where the conversation is a tree (Pi).
     pub leaf: Option<String>,
     pub model: Option<String>,
@@ -163,6 +318,15 @@ pub struct LiveSnapshot {
     pub questions: Vec<LiveQuestion>,
     /// The last commands of every device, without their text.
     pub commands: Vec<LiveCommandState>,
+    /// The thinking level, and those that this model has. The rest only in a
+    /// managed session.
+    pub thinking: Option<String>,
+    pub levels: Vec<String>,
+    pub models: Vec<LiveModel>,
+    pub forks: Vec<LiveForkPoint>,
+    pub total: Option<LiveTotal>,
+    /// The last one.
+    pub notice: Option<LiveNotice>,
 }
 
 /// A question that is not open any more.
@@ -198,6 +362,21 @@ pub enum LiveCommand {
     Stop,
     /// `choice`: the place in the question's choices, from 0.
     Answer { question: String, choice: u32 },
+    /// The next ones only in a managed session. For a question with `input`.
+    AnswerText { question: String, text: String },
+    /// Closes a question with no answer.
+    Dismiss { question: String },
+    /// A model of `LiveSnapshot.models`, for this session only. Only while
+    /// the agent is idle, as the next two.
+    SetModel { model: String },
+    /// A level of `LiveSnapshot.levels`.
+    SetThinking { level: String },
+    /// Goes on with a copy of the conversation: a new generation, with
+    /// another `session_id`. `entry`: before that message of
+    /// `LiveSnapshot.forks`. Nil: all of it. The files stay as they are.
+    Fork { entry: Option<String> },
+    /// Ends the session, and what it does now.
+    Close,
 }
 
 impl From<LiveCommand> for live::What {
@@ -208,6 +387,12 @@ impl From<LiveCommand> for live::What {
             LiveCommand::FollowUp { text } => live::What::FollowUp { text },
             LiveCommand::Stop => live::What::Stop,
             LiveCommand::Answer { question, choice } => live::What::Answer { question, choice },
+            LiveCommand::AnswerText { question, text } => live::What::AnswerText { question, text },
+            LiveCommand::Dismiss { question } => live::What::Dismiss { question },
+            LiveCommand::SetModel { model } => live::What::SetModel { model },
+            LiveCommand::SetThinking { level } => live::What::SetThinking { level },
+            LiveCommand::Fork { entry } => live::What::Fork { entry },
+            LiveCommand::Close => live::What::Close,
         }
     }
 }
@@ -224,6 +409,7 @@ impl From<live::LiveSession> for LiveSession {
             state: s.state,
             can: s.can,
             withheld: s.withheld,
+            managed: s.managed,
         }
     }
 }
@@ -252,6 +438,7 @@ impl From<live::Snapshot> for LiveSnapshot {
             title: q.title,
             text: q.text,
             choices: q.choices,
+            input: q.input.map(|i| LiveInput { placeholder: i.placeholder, prefill: i.prefill, lines: i.lines }),
             expires: q.expires,
         };
         LiveSnapshot {
@@ -265,10 +452,13 @@ impl From<live::Snapshot> for LiveSnapshot {
                 session_id: s.session_id,
                 can: s.can,
                 withheld: s.withheld,
+                managed: s.managed,
             },
             machine: s.machine,
             cwd: s.cwd,
             aborted: v.aborted,
+            failed: v.failed,
+            source: s.source.map(Into::into),
             leaf: v.leaf,
             model: v.model,
             context: v.context,
@@ -281,6 +471,12 @@ impl From<live::Snapshot> for LiveSnapshot {
             tools: v.tools.into_iter().map(tool).collect(),
             questions: v.questions.into_iter().map(question).collect(),
             commands: v.commands.into_iter().map(Into::into).collect(),
+            thinking: v.thinking,
+            levels: v.levels,
+            models: v.models.into_iter().map(|m| LiveModel { id: m.id, name: m.name, provider: m.provider, window: m.window }).collect(),
+            forks: v.forks.into_iter().map(|f| LiveForkPoint { entry: f.entry, text: f.text }).collect(),
+            total: v.total.map(|t| LiveTotal { input: t.input, output: t.output, cache_read: t.cache_read, cache_write: t.cache_write }),
+            notice: v.notice.map(|n| LiveNotice { level: n.level, text: n.text, at: n.at }),
         }
     }
 }
@@ -323,12 +519,25 @@ fn kind(reply: &Reply) -> &'static str {
         Reply::Events { .. } => "events",
         Reply::End => "end",
         Reply::Command { .. } => "command",
+        Reply::Started { .. } => "started",
         Reply::Error { .. } => "error",
     }
 }
 
 fn json(ask: &impl serde::Serialize) -> Result<String, LiveError> {
     serde_json::to_string(ask).map_err(|e| LinkError::Invalid { message: e.to_string() }.into())
+}
+
+/// `Agents`' `live`, if this app speaks its version.
+async fn live_info(host: &RemoteHost) -> Result<Option<live::LiveInfo>, LinkError> {
+    match host.call(Request::Agents).await? {
+        Response::Agents { json } => {
+            let info: et_proto::agents::AgentsInfo =
+                serde_json::from_str(&json).map_err(|e| LinkError::Protocol { message: format!("agents: {e}") })?;
+            Ok(info.live.filter(|live| live.versions.contains(&VERSION)))
+        }
+        other => Err(unexpected(other)),
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -338,14 +547,31 @@ impl RemoteHost {
     /// missing here (Pi without etd's extension, say) works in its terminal
     /// as before.
     pub async fn live_sessions(&self) -> Result<Option<Vec<LiveSession>>, LinkError> {
-        match self.call(Request::Agents).await? {
-            Response::Agents { json } => {
-                let info: et_proto::agents::AgentsInfo =
-                    serde_json::from_str(&json).map_err(|e| LinkError::Protocol { message: format!("agents: {e}") })?;
-                let live = info.live.filter(|live| live.versions.contains(&VERSION));
-                Ok(live.map(|live| live.sessions.into_iter().map(Into::into).collect()))
-            }
-            other => Err(unexpected(other)),
+        Ok(live_info(self).await?.map(|live| live.sessions.into_iter().map(Into::into).collect()))
+    }
+
+    /// The agents that etd there can start without a terminal, and those that
+    /// it started. None: the etd there is too old for it. Only a look: it
+    /// starts nothing.
+    pub async fn live_managed(&self) -> Result<Option<LiveManaged>, LinkError> {
+        Ok(live_info(self).await?.and_then(|live| live.managed).map(Into::into))
+    }
+
+    /// Starts an agent without a terminal, or goes on with one that ended.
+    /// Only for the owner's own choice: never for an old link, or after a
+    /// break. It takes some seconds, up to a minute. When there is no answer
+    /// (`LiveError.link`), ask again with the same `id`: it is the same
+    /// start. `Refused`'s `code`: "off", "bad_folder", "bad_model",
+    /// "no_session", "running", "full", "failed", …
+    pub async fn live_start(&self, start: LiveStart) -> Result<LiveSession, LiveError> {
+        let LiveStart { id, agent, cwd, model, trust_project, resume } = start;
+        let ask = json(&live::Start { v: VERSION, id, agent, cwd, model, trust_project, resume })?;
+        match self.call(Request::LiveStart { json: ask }).await? {
+            Response::LiveStart { json } => match answer(&json)? {
+                Reply::Started { session } => Ok((*session).into()),
+                other => Err(wrong(other)),
+            },
+            other => Err(live_unexpected(other)),
         }
     }
 

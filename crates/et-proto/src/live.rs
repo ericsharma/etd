@@ -13,6 +13,9 @@
 //! - Its **generation** goes up each time the agent connects: at its start,
 //!   and when it goes on with another conversation. The ids of commands hold
 //!   in one generation.
+//! - A **managed** session (etd 007) is one that etd started itself and owns,
+//!   with no terminal: Pi in its RPC mode. It is asked for with [`Start`],
+//!   and is a session instance as the others.
 //! - Each [`Event`] has the next **seq** of its generation. [`Snapshot`] with
 //!   the events after its `seq` applied is the snapshot of the last of them:
 //!   etd and the app make it with the same [`Snapshot::apply`].
@@ -34,8 +37,13 @@ pub const MAX_TEXT: usize = 64 * 1024;
 /// The most tools, questions, choices of one question, and commands in a view.
 pub const MAX_TOOLS: usize = 32;
 pub const MAX_QUESTIONS: usize = 4;
-pub const MAX_CHOICES: usize = 10;
+pub const MAX_CHOICES: usize = 50;
 pub const MAX_COMMANDS: usize = 16;
+/// The most models, thinking levels and places to fork from in a view: the
+/// first models, the last places.
+pub const MAX_MODELS: usize = 300;
+pub const MAX_LEVELS: usize = 16;
+pub const MAX_FORKS: usize = 50;
 
 /// `AgentsInfo::live`: what this etd can show live. Absent: an etd before
 /// 0.0.52, which knows none of the three requests.
@@ -44,6 +52,91 @@ pub const MAX_COMMANDS: usize = 16;
 pub struct LiveInfo {
     pub versions: Vec<u32>,
     pub sessions: Vec<LiveSession>,
+    /// The sessions that etd starts itself. None: an etd before 0.0.52.
+    pub managed: Option<ManagedInfo>,
+}
+
+/// Managed sessions on this machine: whether one can start, and those that
+/// were started.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ManagedInfo {
+    /// The profile id: `pi`.
+    pub agent: String,
+    /// The asker can start one now.
+    pub ready: bool,
+    /// Why not: `off` (the owner has not turned it on here), `read_only`,
+    /// `not_installed`, `agent_version` (the agent is too old, or too new to be
+    /// known), `no_extension` (etd's extension is not installed).
+    pub why: Option<String>,
+    /// The newest first. Also the ones that ended, which can be resumed.
+    pub sessions: Vec<ManagedSession>,
+}
+
+/// One conversation that a managed session had, or has.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ManagedSession {
+    /// `managed/<8 hex>`: where a manymux session has its name, in the
+    /// Logbook and for "do not record". There is no such manymux session.
+    pub name: String,
+    /// The agent's own id of the conversation: the Logbook's.
+    pub session_id: String,
+    pub cwd: String,
+    pub source: Option<Source>,
+    /// The entry it was at last.
+    pub leaf: Option<String>,
+    /// `running`, or how it ended: `closed` (by the owner), `idle` (nobody
+    /// used it for a day), `off` (turned off here), `forked` (the process
+    /// went on with a fork of it), `interrupted` (etd stopped) or `crashed`.
+    pub state: String,
+    /// While it runs.
+    pub instance: Option<String>,
+    /// It has a transcript, and does not run: `Start::resume` takes it.
+    pub resumable: bool,
+    /// The project's own agent settings and extensions were loaded.
+    pub trust_project: bool,
+    /// Unix seconds.
+    pub started: u64,
+    pub ended: Option<u64>,
+}
+
+/// Where a forked conversation comes from. A fork copies the conversation
+/// only. It works in the same folder as its source, and takes back no change
+/// of a file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Source {
+    pub session_id: String,
+    /// The user's message before which it left the source. None: it has the
+    /// whole branch, up to `leaf`.
+    pub entry: Option<String>,
+    /// The entry of the source's branch that was selected then.
+    pub leaf: Option<String>,
+}
+
+/// `LiveStart`: starts a managed session. Never changes one that runs, in a
+/// terminal or not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Start {
+    pub v: u32,
+    /// The asker's own, new for each start (`valid_id`). The same id again is
+    /// the same start: never a second process.
+    pub id: String,
+    /// The profile id: `pi`.
+    pub agent: String,
+    /// The folder it works in, in the user's home folder. Not with `resume`,
+    /// which goes on where the session was.
+    pub cwd: Option<String>,
+    /// `<provider>/<model>`. None: the agent's own default.
+    pub model: Option<String>,
+    /// Load the project's own agent settings and extensions, which run as
+    /// programs. False: they are left out, whatever was decided before.
+    pub trust_project: bool,
+    /// The `session_id` of a managed session that ended. Nothing is sent to
+    /// it: what was interrupted stays so.
+    pub resume: Option<String>,
 }
 
 /// A live session instance, in short.
@@ -66,6 +159,9 @@ pub struct LiveSession {
     pub can: Vec<String>,
     /// The owner does not record this session: no text of it is sent.
     pub withheld: bool,
+    /// etd's own session, with no terminal: its name (`ManagedSession`), and
+    /// `mm_session` is empty.
+    pub managed: Option<String>,
 }
 
 /// Where a follower is.
@@ -122,6 +218,24 @@ pub enum What {
     Stop,
     /// Answers a question of the view: `choice` is the place in its choices.
     Answer { question: String, choice: u32 },
+    /// Answers a question that asks for a text (`Question::input`).
+    AnswerText { question: String, text: String },
+    /// Closes a question with no answer.
+    Dismiss { question: String },
+    /// Goes on with a model of `View::models`, `<provider>/<model>`. For this
+    /// session only. Only while the agent is idle, as the next two.
+    SetModel { model: String },
+    /// A level of `View::levels`.
+    SetThinking { level: String },
+    /// Goes on with a copy of the conversation, which is another one: a new
+    /// generation. `entry`: before that message of `View::forks`. None: all
+    /// of the selected branch.
+    Fork {
+        #[serde(default)]
+        entry: Option<String>,
+    },
+    /// Ends a managed session, and what it does now.
+    Close,
 }
 
 impl What {
@@ -132,6 +246,12 @@ impl What {
             What::FollowUp { .. } => "follow_up",
             What::Stop => "stop",
             What::Answer { .. } => "answer",
+            What::AnswerText { .. } => "answer_text",
+            What::Dismiss { .. } => "dismiss",
+            What::SetModel { .. } => "set_model",
+            What::SetThinking { .. } => "set_thinking",
+            What::Fork { .. } => "fork",
+            What::Close => "close",
         }
     }
 }
@@ -141,8 +261,10 @@ impl What {
 /// - `sent`: given to the agent; it has not confirmed it yet.
 /// - `queued`: the agent has it in its queue.
 /// - `started`: it is in the conversation. Not done.
-/// - `done`: the run that it was in has ended for good (an answer: taken).
-///   `aborted`: the run was stopped.
+/// - `done`: the run that it was in has ended for good (an answer: taken; a
+///   model, a level or a fork: so it is now). `aborted`: the run was stopped.
+///   `why`: `failed` (the run ended with an error, `View::failed`), or
+///   `handled` (an extension of the agent took it, and no run began).
 /// - `dropped`: the agent took it out of its queue again; it was not said.
 /// - `unknown`: nobody can say if it arrived. It is never sent again by
 ///   itself.
@@ -210,8 +332,64 @@ pub struct Question {
     pub title: String,
     pub text: Option<String>,
     pub choices: Vec<String>,
+    /// It asks for a text, and has no choices.
+    pub input: Option<Input>,
     /// Unix milliseconds, by the machine's clock. No answer after it.
     pub expires: u64,
+}
+
+/// The text that a question asks for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Input {
+    pub placeholder: Option<String>,
+    /// What is in the field at first.
+    pub prefill: Option<String>,
+    /// More than one line.
+    pub lines: bool,
+}
+
+/// A model that the agent can use now, with the logins it has.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Model {
+    /// `<provider>/<model>`: what `What::SetModel` takes, and `View::model`.
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    /// Tokens that go into its context.
+    pub window: Option<u64>,
+}
+
+/// A message of the user before which a fork can begin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ForkPoint {
+    pub entry: String,
+    /// Its start, on one line.
+    pub text: String,
+}
+
+/// Tokens of the whole conversation, as the agent counts them. It is no
+/// limit of an account: `AgentLogin::limits` has those.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Total {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+/// Something that the agent's side says, and that asks for nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Notice {
+    /// `info`, `warning` or `error`.
+    pub level: String,
+    pub text: String,
+    /// Unix milliseconds.
+    pub at: u64,
 }
 
 /// What the agent does now.
@@ -223,6 +401,8 @@ pub struct View {
     pub status: String,
     /// The last run was stopped.
     pub aborted: bool,
+    /// The last run ended with this error of the agent or its provider.
+    pub failed: Option<String>,
     pub mm_session: String,
     /// The entry it is at, where the conversation is a tree.
     pub leaf: Option<String>,
@@ -242,6 +422,15 @@ pub struct View {
     pub questions: Vec<Question>,
     /// The last ones, of every device, without their text.
     pub commands: Vec<CommandState>,
+    /// The next ones only where the agent's side can tell (a managed session).
+    pub thinking: Option<String>,
+    /// What `thinking` can be with this model.
+    pub levels: Vec<String>,
+    pub models: Vec<Model>,
+    pub forks: Vec<ForkPoint>,
+    pub total: Option<Total>,
+    /// The last one.
+    pub notice: Option<Notice>,
 }
 
 /// One change of a [`View`].
@@ -254,6 +443,8 @@ pub enum Change {
     Settled {
         #[serde(default)]
         aborted: bool,
+        #[serde(default)]
+        failed: Option<String>,
     },
     Status {
         status: String,
@@ -309,6 +500,22 @@ pub enum Change {
     Command {
         command: CommandState,
     },
+    Thinking {
+        thinking: Option<String>,
+        levels: Vec<String>,
+    },
+    Models {
+        models: Vec<Model>,
+    },
+    Forks {
+        forks: Vec<ForkPoint>,
+    },
+    Total {
+        total: Option<Total>,
+    },
+    Notice {
+        notice: Notice,
+    },
     /// Of a later etd.
     #[serde(other)]
     Other,
@@ -341,10 +548,14 @@ pub struct Snapshot {
     /// As in [`LiveSession`].
     pub can: Vec<String>,
     pub withheld: bool,
+    /// As in [`LiveSession`].
+    pub managed: Option<String>,
+    /// The conversation is a fork.
+    pub source: Option<Source>,
     pub view: View,
 }
 
-/// The JSON of `LiveSnapshot`, `LiveEvents` and `LiveCommand`.
+/// The JSON of `LiveSnapshot`, `LiveEvents`, `LiveCommand` and `LiveStart`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Answer {
     pub v: u32,
@@ -372,9 +583,16 @@ pub enum Reply {
         generation: u64,
         command: CommandState,
     },
+    /// `LiveStart`: it runs.
+    Started {
+        session: Box<LiveSession>,
+    },
     /// `code`: `version` (`versions`: the ones that this etd speaks),
     /// `bad_request`, `gone` (no such instance now: it ended, or etd started
-    /// again), `busy` (too many follow already).
+    /// again), `busy` (too many follow already). Of a start: `ManagedInfo::why`,
+    /// `bad_folder`, `bad_model`, `no_session` (none to resume), `running` (it
+    /// runs, here or in a terminal), `full` (too many managed sessions),
+    /// `id_reused`, `failed` (the agent did not start).
     Error {
         code: String,
         message: String,
@@ -402,12 +620,12 @@ impl View {
     pub fn apply(&mut self, change: &Change) {
         match change.clone() {
             Change::Started => {
-                (self.status, self.aborted) = ("busy".into(), false);
+                (self.status, self.aborted, self.failed) = ("busy".into(), false, None);
                 (self.text, self.tools) = (None, Vec::new());
                 (self.input, self.output) = (0, 0);
             }
-            Change::Settled { aborted } => {
-                (self.status, self.aborted) = ("idle".into(), aborted);
+            Change::Settled { aborted, failed } => {
+                (self.status, self.aborted, self.failed) = ("idle".into(), aborted, failed);
                 if let Some(text) = &mut self.text {
                     text.done = true;
                 }
@@ -443,6 +661,11 @@ impl View {
             Change::Command { command } => {
                 put(&mut self.commands, command, |a, b| (&a.id, &a.by) == (&b.id, &b.by), MAX_COMMANDS, CommandState::is_final);
             }
+            Change::Thinking { thinking, levels } => (self.thinking, self.levels) = (thinking, levels),
+            Change::Models { models } => self.models = models,
+            Change::Forks { forks } => self.forks = forks,
+            Change::Total { total } => self.total = total,
+            Change::Notice { notice } => self.notice = Some(notice),
             Change::Other => {}
         }
     }
@@ -557,7 +780,7 @@ mod tests {
         }
         let ids: Vec<&str> = view.tools.iter().map(|t| t.id.as_str()).collect();
         assert_eq!((ids.len(), ids[0], ids[1]), (MAX_TOOLS, "0", "2"));
-        view.apply(&Change::Settled { aborted: true });
+        view.apply(&Change::Settled { aborted: true, failed: None });
         assert_eq!((view.tools[0].state.as_str(), view.state(), view.aborted), ("unknown", "idle", true));
         for n in 0..MAX_COMMANDS + 3 {
             let command = CommandState { id: n.to_string(), is: if n == 0 { "queued" } else { "done" }.into(), ..Default::default() };
@@ -588,6 +811,6 @@ mod tests {
         assert_eq!((command.what.kind(), command.again), ("follow_up", false));
         assert_eq!(command.what, What::FollowUp { text: "and then".into() });
         // No other command goes through: not a name that an agent knows.
-        assert!(serde_json::from_str::<Command>(&json.replace("follow_up", "set_model")).is_err());
+        assert!(serde_json::from_str::<Command>(&json.replace("follow_up", "bash")).is_err());
     }
 }

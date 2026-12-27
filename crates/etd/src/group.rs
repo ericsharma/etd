@@ -35,6 +35,11 @@ impl Group {
         Ok(Group { child, id })
     }
 
+    /// The child's pid, until it is known to have ended.
+    pub fn id(&self) -> Option<u32> {
+        self.id.map(|id| id as u32)
+    }
+
     pub fn child(&mut self) -> &mut Child {
         &mut self.child
     }

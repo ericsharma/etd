@@ -10,7 +10,7 @@ mm (any machine) ──MM_SSH=etd-ssh──▶ local etd ──iroh──▶ ano
 - **tmux.** etd serves tmux on its machine in control mode: one native page per window in the app.
 - **manymux.** Sessions live on their machine and survive a dropped connection. manymux reaches other machines with `ssh <host> mm agent`. etd sets `MM_SSH=etd-ssh`, which does the same through the local etd and iroh. etd keeps manymux's machine list (`hosts.toml`) equal to the network's machines, so there is no `mm add`. `mm ls` and `mm attach` on any machine reach the sessions of every machine.
 - **Pushes.** Each etd follows its own manymux node. A bell, a notification request or a failed exit in a session that nobody is attached to goes to the machines that have `ETD_NOTIFY_COMMAND` set. They run it. Set it on one machine. While the app is open, it tells the machines so, and they send no push.
-- **Live sessions.** An agent that can say what it does (Pi, with etd's extension) tells the etd on its machine over a socket there. etd keeps that state in memory, with the last events, and the app follows it and sends prompts, stops and answers ([PROTOCOL.md](PROTOCOL.md#live-sessions-livesnapshot-livefollow-livecommand)). The transcripts, and so the Logbook, are apart from it.
+- **Live sessions.** An agent that can say what it does (Pi, with etd's extension) tells the etd on its machine over a socket there. etd keeps that state in memory, with the last events, and the app follows it and sends prompts, stops and answers ([PROTOCOL.md](PROTOCOL.md#live-sessions-livesnapshot-livefollow-livecommand)). The transcripts, and so the Logbook, are apart from it. Where the owner turned it on, etd also runs a Pi itself, without a terminal, and speaks its RPC mode (`crates/etd/src/live/managed.rs`, `rpc.rs`; [PI.md](PI.md#managed-sessions)).
 - **Repositories.** Each etd tells the Board's machine how the git repositories in its home folder stand to origin. When one machine pushed, the Board's machine asks the others to fetch, and each moves its clean checkouts forward (`git merge --ff-only`). git and origin stay the only place where code is stored. See the [README](../README.md#one-repository-on-many-machines-etd-repos).
 
 ## What `etd install` changes
@@ -28,7 +28,7 @@ Keep `etd` and `etd-ssh` in the same directory.
 | What | Where |
 |---|---|
 | Keys and the network: `secret.key`, `network.json`, `network.key`, `rotations.json` (the key changes), `network.own.json` (the records this machine wrote) | the config directory: `~/.config/etd` |
-| What runs now: `status.json`, `etd.sock`, `etd.lock`, `expose.json`, `hints.json`, `deliveries.jsonl`, `proxy-password`, `moves/` | the state directory: `~/.local/state/etd` |
+| What runs now: `status.json`, `etd.sock`, `etd.lock`, `expose.json`, `hints.json`, `deliveries.jsonl`, `managed-sessions.json`, `proxy-password`, `moves/` | the state directory: `~/.local/state/etd` |
 | What it keeps for you: `board.json` (the Board, on the machine that keeps it), `config-backups/`, `logbook/` | the data directory: `~/.local/share/etd` |
 | All three | on macOS `~/Library/Application Support/etd`; with `ETD_HOME` that folder; on Linux also as `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_DATA_HOME` say |
 | Received files | `~/etd-downloads/`, or `$ETD_DOWNLOADS` |

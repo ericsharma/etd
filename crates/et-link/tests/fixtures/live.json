@@ -59,7 +59,8 @@
               "main",
               "next"
             ],
-            "expires": 1798329900000
+            "expires": 1798329900000,
+            "input": null
           }
         ],
         "commands": [
@@ -72,7 +73,45 @@
             "aborted": false,
             "at": 1798329600500
           }
-        ]
+        ],
+        "failed": "529 overloaded",
+        "thinking": "medium",
+        "levels": [
+          "off",
+          "medium",
+          "high"
+        ],
+        "models": [
+          {
+            "id": "anthropic/claude-opus-5-6",
+            "name": "Claude Opus 5.6",
+            "provider": "anthropic",
+            "window": 200000
+          }
+        ],
+        "forks": [
+          {
+            "entry": "b1c2d3e4",
+            "text": "Fix the login"
+          }
+        ],
+        "total": {
+          "input": 90000,
+          "output": 4000,
+          "cache_read": 70000,
+          "cache_write": 8000
+        },
+        "notice": {
+          "level": "info",
+          "text": "Lint passed",
+          "at": 1798329600400
+        }
+      },
+      "managed": null,
+      "source": {
+        "session_id": "01a2b58a-3c7f-76da-a73d-043ee4c1e37e",
+        "entry": "b1c2d3e4",
+        "leaf": "c2d3e4f5"
       }
     }
   },
@@ -92,7 +131,8 @@
         "seq": 43,
         "at": 1798329600643,
         "kind": "settled",
-        "aborted": true
+        "aborted": true,
+        "failed": null
       },
       {
         "seq": 44,
@@ -163,15 +203,17 @@
         "at": 1798329600652,
         "kind": "question",
         "question": {
-          "id": "q1",
+          "id": "q2",
           "origin": "ask_owner",
-          "title": "Which branch?",
-          "text": "Both build.",
-          "choices": [
-            "main",
-            "next"
-          ],
-          "expires": 1798329900000
+          "title": "Name of the branch?",
+          "text": null,
+          "choices": [],
+          "expires": 1798329900000,
+          "input": {
+            "placeholder": "feature/…",
+            "prefill": "fix-login",
+            "lines": false
+          }
         }
       },
       {
@@ -194,6 +236,65 @@
           "aborted": true,
           "at": 1798329600500
         }
+      },
+      {
+        "seq": 55,
+        "at": 1798329600655,
+        "kind": "thinking",
+        "thinking": "high",
+        "levels": [
+          "off",
+          "high"
+        ]
+      },
+      {
+        "seq": 56,
+        "at": 1798329600656,
+        "kind": "models",
+        "models": [
+          {
+            "id": "anthropic/claude-opus-5-6",
+            "name": "Claude Opus 5.6",
+            "provider": "anthropic",
+            "window": 200000
+          }
+        ]
+      },
+      {
+        "seq": 57,
+        "at": 1798329600657,
+        "kind": "forks",
+        "forks": [
+          {
+            "entry": "b1c2d3e4",
+            "text": "Fix the login"
+          },
+          {
+            "entry": "e4f5a6b7",
+            "text": "Now the tests"
+          }
+        ]
+      },
+      {
+        "seq": 58,
+        "at": 1798329600658,
+        "kind": "total",
+        "total": {
+          "input": 95000,
+          "output": 4200,
+          "cache_read": 74000,
+          "cache_write": 8000
+        }
+      },
+      {
+        "seq": 59,
+        "at": 1798329600659,
+        "kind": "notice",
+        "notice": {
+          "level": "warning",
+          "text": "The provider failed; Pi asks the same model again (1 of 3): 529 overloaded",
+          "at": 1798329600659
+        }
       }
     ]
   },
@@ -213,6 +314,34 @@
       "why": "idle",
       "aborted": false,
       "at": 1798329600500
+    }
+  },
+  {
+    "v": 1,
+    "reply": "started",
+    "session": {
+      "instance": "7a1c2f7f0e8b4c0c9d0a1b2c3d4e5f61",
+      "generation": 1,
+      "agent": "pi",
+      "pid": 4343,
+      "mm_session": "",
+      "session_id": "01a2b94c-39eb-762e-bf67-da11e2731f7a",
+      "state": "idle",
+      "can": [
+        "prompt",
+        "steer",
+        "follow_up",
+        "stop",
+        "answer",
+        "answer_text",
+        "dismiss",
+        "close",
+        "set_model",
+        "set_thinking",
+        "fork"
+      ],
+      "withheld": false,
+      "managed": "managed/0a1b2c3d"
     }
   },
   {

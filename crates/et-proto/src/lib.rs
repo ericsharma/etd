@@ -339,6 +339,11 @@ pub enum Request {
     LiveCommand {
         json: String,
     },
+    /// Devices only (since 0.0.52): starts a managed session, or goes on with
+    /// one that ended. `json`: `live::Start`. `LiveStart`.
+    LiveStart {
+        json: String,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -530,6 +535,10 @@ pub enum Response {
     },
     /// `live::Answer` as JSON: `command` or `error`.
     LiveCommand {
+        json: String,
+    },
+    /// `live::Answer` as JSON: `started` or `error`.
+    LiveStart {
         json: String,
     },
 }
@@ -775,6 +784,7 @@ mod tests {
         assert_eq!(index(&Request::LiveSnapshot { json: String::new() }), 49);
         assert_eq!(index(&Request::LiveFollow { json: String::new() }), 50);
         assert_eq!(index(&Request::LiveCommand { json: String::new() }), 51);
+        assert_eq!(index(&Request::LiveStart { json: String::new() }), 52);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }
@@ -791,5 +801,6 @@ mod tests {
         assert_eq!(index(&Response::LiveSnapshot { json: json() }), 38);
         assert_eq!(index(&Response::LiveEvents { json: json() }), 39);
         assert_eq!(index(&Response::LiveCommand { json: json() }), 40);
+        assert_eq!(index(&Response::LiveStart { json: json() }), 41);
     }
 }

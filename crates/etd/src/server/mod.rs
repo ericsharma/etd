@@ -453,6 +453,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     let status_path = state.paths.status();
     let connections = state.connections.clone();
     let state_for_pairing = state.clone();
+    let managing = state.clone();
     let watcher = tokio::spawn(watch(endpoint.clone(), state, tmux_text));
     // etd-ssh (manymux's MM_SSH) reaches the other machines through this.
     let local = local::spawn(endpoint.clone(), state_paths.clone(), connections);
@@ -475,6 +476,7 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     watcher.abort();
     local.abort();
     local::remove(&state_paths);
+    crate::live::stop_managed(&managing).await;
     let _ = std::fs::remove_file(status_path);
     router.shutdown().await?;
     Ok(())

@@ -8,9 +8,14 @@
 //! - text.rs: what of a reply that is still being written can be shown.
 //! - serve.rs: the three requests of the members.
 //!
-//! All of it is in memory: nothing here is written to a file, and nothing
+//! - managed.rs: sessions that etd starts itself, with no terminal (etd 007),
+//!   and rpc.rs: what Pi says and is told there.
+//!
+//! What an agent says is in memory: none of it is written to a file, and nothing
 //! goes to the Logbook, which reads the agent's own transcript.
 mod channel;
+mod managed;
+mod rpc;
 mod serve;
 mod session;
 mod text;
@@ -19,7 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use et_proto::live::{LiveInfo, VERSIONS};
+use et_proto::live::{LiveInfo, ManagedInfo, VERSIONS};
 use iroh::EndpointId;
 use tokio::sync::Notify;
 use tracing::{debug, info};
@@ -27,7 +32,10 @@ use tracing::{debug, info};
 use crate::logbook::{self, capture, processes};
 use crate::mm;
 use crate::server::State;
-pub(crate) use serve::{command, follow, snapshot};
+pub use managed::cli as managed_cli;
+pub(crate) use managed::sessions as managed_sessions;
+pub use managed::stop as stop_managed;
+pub(crate) use serve::{command, follow, snapshot, start};
 use session::{Asker, Hello, Session, Told};
 
 /// The text and the progress of tools go out this often at most.
@@ -47,6 +55,7 @@ pub struct Registry {
     follows: Mutex<HashMap<EndpointId, usize>>,
     /// An agent said something.
     heard: Notify,
+    managed: managed::Managed,
 }
 
 #[derive(Debug)]
@@ -58,6 +67,8 @@ struct Entry {
     /// look at it before anything of it is shown.
     had_file: bool,
     detached: Option<Instant>,
+    /// Its place is its own name, not a manymux session.
+    managed: bool,
 }
 
 /// A process that connects, as channel.rs found it to be.
@@ -68,6 +79,7 @@ struct Process {
     started: u64,
     leader: u32,
     had_file: bool,
+    managed: bool,
 }
 
 /// While an agent is connected.
@@ -115,12 +127,19 @@ impl Registry {
                 getrandom::fill(&mut id)?;
                 let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
                 let session = Arc::new(Session::new(id.clone(), process.agent, process.pid, process.started));
-                let entry = Entry { session: session.clone(), leader: process.leader, had_file: process.had_file, detached: None };
+                let entry = Entry {
+                    session: session.clone(),
+                    leader: process.leader,
+                    had_file: process.had_file,
+                    detached: None,
+                    managed: process.managed,
+                };
                 all.insert(id, entry);
                 session
             }
         };
-        info!("live: {} {} in {}: connected", process.agent, process.pid, hello.mm_session);
+        let place = hello.managed.as_ref().unwrap_or(&hello.mm_session);
+        info!("live: {} {} in {place}: connected", process.agent, process.pid);
         let generation = session.attach(hello, link);
         state.agents_live().heard.notify_one();
         Ok(Attached { state: state.clone(), session, generation })
@@ -135,9 +154,10 @@ impl Registry {
     }
 
     /// `AgentsInfo::live` for an asker.
-    pub(crate) fn info(&self, device: bool) -> LiveInfo {
+    fn info(&self, device: bool, managed: ManagedInfo) -> LiveInfo {
         LiveInfo {
             versions: VERSIONS.to_vec(),
+            managed: Some(managed),
             sessions: self.sessions().iter().filter(|s| !s.is_over()).map(|s| s.info(device)).collect(),
         }
     }
@@ -161,9 +181,14 @@ impl Registry {
     }
 }
 
+/// `AgentsInfo::live` for an asker. `pi`: the version that is installed.
+pub(crate) fn info(state: &State, device: bool, pi: Option<&str>) -> LiveInfo {
+    state.agents_live().info(device, managed::info(state, device, pi))
+}
+
 /// The live sessions, until etd stops.
 pub async fn run(state: Arc<State>) {
-    tokio::join!(channel::listen(&state), progress(&state), places(&state));
+    tokio::join!(channel::listen(&state), progress(&state), places(&state), managed::watch(&state));
 }
 
 /// What the agents said goes out, and what is too late ends.
@@ -193,8 +218,14 @@ async fn places(state: &Arc<State>) {
             continue;
         }
         // With no word of manymux, all stays as it was.
-        let Ok(sessions) = mm::sessions(state.env()).await else { continue };
+        let sessions = mm::sessions(state.env()).await.ok();
         for entry in live.all.lock().unwrap().values() {
+            if entry.managed {
+                let (name, conversation) = entry.session.place();
+                entry.session.moved("", state.logbook().shows(&name, &conversation, entry.had_file));
+                continue;
+            }
+            let Some(sessions) = &sessions else { continue };
             let name = sessions.iter().find(|(_, leader)| *leader == entry.leader).map_or("", |(name, _)| name);
             let (_, conversation) = entry.session.place();
             let open = !name.is_empty() && state.logbook().shows(name, &conversation, entry.had_file);

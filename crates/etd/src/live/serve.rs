@@ -1,9 +1,10 @@
 //! `LiveSnapshot`, `LiveFollow` and `LiveCommand`. Who may ask at all is
 //! looked at for each request before this (server/dispatch.rs): a revoked
 //! member, or a managed one on the owner's side, gets nothing.
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use et_proto::live::{Answer, Ask, Command, Reply, MAX_ASK, VERSION, VERSIONS};
+use et_proto::live::{Answer, Ask, Command, Reply, Start, MAX_ASK, VERSION, VERSIONS};
 use et_proto::{write_frame, Response};
 use iroh::endpoint::{RecvStream, SendStream};
 use iroh::EndpointId;
@@ -30,7 +31,7 @@ fn json(reply: Reply) -> String {
     serde_json::to_string(&Answer::from(reply)).unwrap_or_default()
 }
 
-fn error(code: &str, message: impl Into<String>) -> Reply {
+pub(super) fn error(code: &str, message: impl Into<String>) -> Reply {
     let versions = if code == "version" { VERSIONS.to_vec() } else { Vec::new() };
     Reply::Error { code: code.into(), message: message.into(), versions }
 }
@@ -204,6 +205,16 @@ pub(crate) async fn command(state: &State, peer: EndpointId, device: bool, ask: 
         },
     };
     Response::LiveCommand { json: json(reply) }
+}
+
+/// `LiveStart` (managed.rs).
+pub(crate) async fn start(state: &Arc<State>, peer: EndpointId, device: bool, ask: &str) -> Response {
+    let asker = Asker { id: peer.to_string(), name: crate::server::member_name(state, peer), device };
+    let reply = match read::<Start>(ask) {
+        Ok(start) => super::managed::start(state, &asker, start).await,
+        Err(e) => *e,
+    };
+    Response::LiveStart { json: json(reply) }
 }
 
 #[cfg(test)]

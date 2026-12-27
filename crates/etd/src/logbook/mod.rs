@@ -356,7 +356,9 @@ pub async fn run(state: Arc<State>) {
                     });
                 } else {
                     match mm::sessions(state.env()).await {
-                        Ok(sessions) => {
+                        Ok(mut sessions) => {
+                            // etd's own, which have no terminal (live/managed.rs).
+                            sessions.extend(crate::live::managed_sessions(&state));
                             status.transcripts = capture.tick(&sessions, &archives, &net).await;
                             let transcripts = status.transcripts.iter().map(|t| (t.session_id.clone(), !t.paused)).collect();
                             let not = capture::not_recorded(&archives, &net.me).await;

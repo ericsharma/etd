@@ -48,9 +48,10 @@ fn every_live_reply_is_in_the_fixture() {
         Reply::Events { .. } => 1,
         Reply::End => 2,
         Reply::Command { .. } => 3,
-        Reply::Error { .. } => 4,
+        Reply::Started { .. } => 4,
+        Reply::Error { .. } => 5,
     };
-    assert_eq!(answers.iter().map(place).collect::<Vec<_>>(), (0..5).collect::<Vec<_>>());
+    assert_eq!(answers.iter().map(place).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
     let place = |change: &Change| match change {
         Change::Started => 0,
         Change::Settled { .. } => 1,
@@ -65,14 +66,19 @@ fn every_live_reply_is_in_the_fixture() {
         Change::Question { .. } => 10,
         Change::QuestionClosed { .. } => 11,
         Change::Command { .. } => 12,
+        Change::Thinking { .. } => 13,
+        Change::Models { .. } => 14,
+        Change::Forks { .. } => 15,
+        Change::Total { .. } => 16,
+        Change::Notice { .. } => 17,
         Change::Other => panic!("not in etd's own"),
     };
     let (Reply::Snapshot { snapshot }, Reply::Events { events, .. }) = (&answers[0].reply, &answers[1].reply) else { panic!() };
-    assert_eq!(events.iter().map(|e| place(&e.change)).collect::<Vec<_>>(), (0..13).collect::<Vec<_>>());
+    assert_eq!(events.iter().map(|e| place(&e.change)).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
     // The events go on from the snapshot.
     let mut now = snapshot.clone();
     assert!(events.iter().all(|event| now.apply(event)));
-    assert_eq!((now.seq, now.view.state(), now.view.questions.len()), (54, "detached", 0));
+    assert_eq!((now.seq, now.view.state(), now.view.questions.len()), (59, "detached", 1));
 
     // And each request, as the app writes it.
     let commands = [
@@ -81,6 +87,13 @@ fn every_live_reply_is_in_the_fixture() {
         (r#"{"kind":"follow_up","text":"a"}"#, What::FollowUp { text: "a".into() }),
         (r#"{"kind":"stop"}"#, What::Stop),
         (r#"{"kind":"answer","question":"q","choice":1}"#, What::Answer { question: "q".into(), choice: 1 }),
+        (r#"{"kind":"answer_text","question":"q","text":"a"}"#, What::AnswerText { question: "q".into(), text: "a".into() }),
+        (r#"{"kind":"dismiss","question":"q"}"#, What::Dismiss { question: "q".into() }),
+        (r#"{"kind":"set_model","model":"a/b"}"#, What::SetModel { model: "a/b".into() }),
+        (r#"{"kind":"set_thinking","level":"high"}"#, What::SetThinking { level: "high".into() }),
+        (r#"{"kind":"fork","entry":"e"}"#, What::Fork { entry: Some("e".into()) }),
+        (r#"{"kind":"fork"}"#, What::Fork { entry: None }),
+        (r#"{"kind":"close"}"#, What::Close),
     ];
     for (json, what) in commands {
         assert_eq!(serde_json::from_str::<What>(json).unwrap(), what);

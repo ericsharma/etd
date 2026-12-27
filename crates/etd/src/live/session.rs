@@ -6,8 +6,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use et_proto::live::{
-    Change, Command, CommandState, Cursor, Event, LiveSession, Question, Reply, Snapshot, Text, Tool, View, What, MAX_CHOICES, MAX_ID,
-    MAX_INPUT, MAX_QUESTIONS,
+    Change, Command, CommandState, Cursor, Event, ForkPoint, Input, LiveSession, Model, Notice, Question, Reply, Snapshot, Source, Text,
+    Tool, Total, View, What, MAX_CHOICES, MAX_FORKS, MAX_ID, MAX_INPUT, MAX_LEVELS, MAX_MODELS, MAX_QUESTIONS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,8 @@ pub(super) const ON_THE_WAY: usize = 32;
 
 /// The kinds that an agent can say it takes.
 const KINDS: [&str; 5] = ["prompt", "steer", "follow_up", "stop", "answer"];
+/// And those of a managed session only (managed.rs).
+const MANAGED: [&str; 6] = ["answer_text", "dismiss", "set_model", "set_thinking", "fork", "close"];
 
 /// A line from the agent's side (`crates/etd/pi/etd.ts`), after its hello.
 /// Neutral, as the view: each agent's adapter makes these of its own events.
@@ -47,6 +49,9 @@ pub(super) enum Heard {
         busy: bool,
         #[serde(default)]
         aborted: bool,
+        /// The error that it ended with.
+        #[serde(default)]
+        failed: Option<String>,
     },
     /// More of the reply `id`.
     Text {
@@ -93,6 +98,8 @@ pub(super) enum Heard {
         title: String,
         text: Option<String>,
         choices: Vec<String>,
+        #[serde(default)]
+        input: Option<Input>,
         expires_ms: u64,
     },
     /// The question `id` is closed: see `Change::QuestionClosed`.
@@ -107,6 +114,23 @@ pub(super) enum Heard {
         why: Option<String>,
         #[serde(default)]
         aborted: bool,
+    },
+    Thinking {
+        thinking: Option<String>,
+        levels: Vec<String>,
+    },
+    Models {
+        models: Vec<Model>,
+    },
+    Forks {
+        forks: Vec<ForkPoint>,
+    },
+    Total {
+        total: Option<Total>,
+    },
+    Notice {
+        level: String,
+        text: String,
     },
     /// Of a later extension.
     #[serde(other)]
@@ -135,6 +159,16 @@ pub(super) enum Told {
         question: String,
         choice: u32,
     },
+    /// The next two only for a managed session.
+    AnswerText {
+        id: String,
+        question: String,
+        text: String,
+    },
+    Dismiss {
+        id: String,
+        question: String,
+    },
 }
 
 /// Who asks, as the network knows it.
@@ -158,6 +192,9 @@ pub(super) struct Hello {
     pub busy: bool,
     /// Its text may be shown (`logbook::Local::shows`).
     pub open: bool,
+    /// The name of a managed session: it has no `mm_session`.
+    pub managed: Option<String>,
+    pub source: Option<Source>,
 }
 
 /// What comes next for a follower.
@@ -197,6 +234,8 @@ struct Inner {
     /// Lines of output that no event has yet, by tool call.
     lines: BTreeMap<String, u64>,
     asked: HashMap<String, Asked>,
+    /// The places to fork from: the view has them while its text is shown.
+    forks: Vec<ForkPoint>,
     commands: HashMap<String, Sent>,
     /// Of earlier generations, the oldest first.
     before: VecDeque<(u64, HashMap<String, Sent>)>,
@@ -264,10 +303,15 @@ impl Session {
         self.lock().generation
     }
 
-    /// (manymux session, conversation)
+    /// (manymux session or the managed one's name, conversation)
     pub fn place(&self) -> (String, String) {
         let inner = self.lock();
-        (inner.view.mm_session.clone(), inner.hello.session_id.clone())
+        (inner.hello.managed.clone().unwrap_or_else(|| inner.view.mm_session.clone()), inner.hello.session_id.clone())
+    }
+
+    /// A managed session's: its text may be shown.
+    pub fn is_open(&self) -> bool {
+        self.lock().hello.open
     }
 
     /// The agent connected: a new generation. What it did not confirm before
@@ -297,8 +341,10 @@ impl Session {
                 commands: std::mem::take(&mut inner.view.commands),
                 ..Default::default()
             };
-            inner.hello =
-                Hello { can: KINDS.iter().filter(|k| hello.can.iter().any(|c| c == *k)).map(|k| k.to_string()).collect(), ..hello };
+            inner.forks.clear();
+            let more = if hello.managed.is_some() { &MANAGED[..] } else { &[] };
+            let can = KINDS.iter().chain(more).filter(|k| hello.can.iter().any(|c| c == *k)).map(|k| k.to_string()).collect();
+            inner.hello = Hello { can, ..hello };
             inner.link = Some(link);
             inner.generation
         })
@@ -387,6 +433,7 @@ impl Session {
             state: inner.view.state().into(),
             can: inner.can(device),
             withheld: !inner.hello.open,
+            managed: inner.hello.managed.clone(),
         }
     }
 
@@ -403,6 +450,8 @@ impl Session {
             cwd: inner.hello.cwd.clone(),
             can: inner.can(device),
             withheld: !inner.hello.open,
+            managed: inner.hello.managed.clone(),
+            source: inner.hello.source.clone(),
             view: inner.view.clone(),
         }
     }
@@ -477,8 +526,12 @@ fn line(text: &str, most: usize, redact: bool) -> String {
 
 impl Inner {
     fn can(&self, device: bool) -> Vec<String> {
-        let reachable = device && self.link.is_some() && !self.view.mm_session.is_empty();
+        let reachable = device && self.link.is_some() && self.has_place();
         self.hello.can.iter().filter(|_| reachable).cloned().collect()
+    }
+
+    fn has_place(&self) -> bool {
+        self.hello.managed.is_some() || !self.view.mm_session.is_empty()
     }
 
     fn push(&mut self, change: Change) {
@@ -520,6 +573,8 @@ impl Inner {
         self.unseen = self.writing.take().map(|w| w.id).or(self.unseen);
         self.lines.clear();
         (self.view.text, self.view.tools) = (None, Vec::new());
+        (self.view.failed, self.view.notice) = (None, None);
+        self.view.forks = if open { self.forks.clone() } else { Vec::new() };
         self.view.questions = match open {
             true => self.asked.values().map(|a| a.question.clone()).take(MAX_QUESTIONS).collect(),
             false => Vec::new(),
@@ -565,9 +620,11 @@ impl Inner {
                     self.push(Change::Started);
                 }
             }
-            Heard::Run { busy: false, aborted } => {
+            Heard::Run { busy: false, aborted, failed } => {
                 self.end_text(redact);
-                self.push(Change::Settled { aborted });
+                // An error can have a part of the conversation in it.
+                let failed = failed.map(|e| if open { line(&e, 500, redact) } else { "error".into() });
+                self.push(Change::Settled { aborted, failed });
             }
             Heard::Text { id, .. } if !open => self.unseen = Some(id),
             Heard::Text { id, .. } if self.unseen == Some(id) => {}
@@ -614,9 +671,42 @@ impl Inner {
                     self.push(Change::Dialog { dialog });
                 }
             }
-            Heard::Ask { id, origin, title, text, choices, expires_ms } => {
+            Heard::Thinking { thinking, mut levels } => {
+                levels.truncate(MAX_LEVELS);
+                if (&thinking, &levels) != (&self.view.thinking, &self.view.levels) {
+                    self.push(Change::Thinking { thinking, levels });
+                }
+            }
+            Heard::Models { mut models } => {
+                models.truncate(MAX_MODELS);
+                if models != self.view.models {
+                    self.push(Change::Models { models });
+                }
+            }
+            Heard::Forks { mut forks } => {
+                forks.drain(..forks.len().saturating_sub(MAX_FORKS));
+                for fork in &mut forks {
+                    fork.text = line(&fork.text, 200, redact);
+                }
+                if forks != self.forks {
+                    self.forks = forks.clone();
+                    if open {
+                        self.push(Change::Forks { forks });
+                    }
+                }
+            }
+            Heard::Total { total } => {
+                if total != self.view.total {
+                    self.push(Change::Total { total });
+                }
+            }
+            Heard::Notice { level, text } if open => {
+                let level = ["warning", "error"].into_iter().find(|l| *l == level).unwrap_or("info").into();
+                self.push(Change::Notice { notice: Notice { level, text: line(&text, 500, redact), at: now_ms() } });
+            }
+            Heard::Ask { id, origin, title, text, choices, input, expires_ms } => {
                 let known = self.asked.contains_key(&id) || id.is_empty() || id.len() > MAX_ID;
-                let good = !choices.is_empty() && choices.len() <= MAX_CHOICES && self.asked.len() < MAX_QUESTIONS;
+                let good = choices.is_empty() == input.is_some() && choices.len() <= MAX_CHOICES && self.asked.len() < MAX_QUESTIONS;
                 if known || !good {
                     return;
                 }
@@ -627,6 +717,9 @@ impl Inner {
                     title: line(&title, 300, redact),
                     text: text.map(|t| line(&t, 2000, redact)),
                     choices: choices.iter().map(|c| line(c, 200, redact)).collect(),
+                    // Its `prefill` comes back as the answer: rpc.rs lets
+                    // only one through that can be shown as it is.
+                    input,
                     expires: now_ms() + wait.as_millis() as u64,
                 };
                 self.asked.insert(id, Asked { question: question.clone(), until: Instant::now() + wait, taken: false });
@@ -639,7 +732,7 @@ impl Inner {
                 self.close(&id, how);
             }
             Heard::Command { id, is, why, aborted } => self.word(&id, &is, why, aborted),
-            Heard::Tool { .. } | Heard::Other => {}
+            Heard::Tool { .. } | Heard::Notice { .. } | Heard::Other => {}
         }
     }
 
@@ -682,9 +775,10 @@ impl Inner {
     fn word(&mut self, id: &str, is: &str, why: Option<String>, aborted: bool) {
         let busy = self.view.status == "busy";
         let Some(sent) = self.commands.get_mut(id) else { return };
-        // Done is after the run, whatever its adapter says; an answer is
-        // done when it is taken.
-        let is = if is == "done" && busy && sent.state.kind != "answer" { "started" } else { is };
+        // What goes into a run is done after it, whatever its adapter says;
+        // an answer is done when it is taken.
+        let in_a_run = ["prompt", "steer", "follow_up", "stop"].contains(&sent.state.kind.as_str());
+        let is = if is == "done" && busy && in_a_run { "started" } else { is };
         let was_unknown = sent.state.is == "unknown";
         let news = match is {
             "unknown" => !was_unknown && !sent.state.is_final(),
@@ -730,7 +824,7 @@ impl Inner {
             return not_given(asker, command, "stale", !all_known);
         }
         let Some(link) = self.link.clone() else { return refused("detached") };
-        if self.view.mm_session.is_empty() {
+        if !self.has_place() {
             return refused("no_session");
         }
         if !self.hello.can.iter().any(|can| can == command.what.kind()) {
@@ -746,14 +840,20 @@ impl Inner {
             What::Prompt { text } | What::Steer { text } | What::FollowUp { text } => {
                 Told::Do { id: key.clone(), kind: command.what.kind(), text: text.clone() }
             }
-            What::Stop => Told::Do { id: key.clone(), kind: "stop", text: String::new() },
+            What::SetModel { model: text } | What::SetThinking { level: text } => {
+                Told::Do { id: key.clone(), kind: command.what.kind(), text: text.clone() }
+            }
+            What::Fork { entry } => Told::Do { id: key.clone(), kind: "fork", text: entry.clone().unwrap_or_default() },
+            What::Stop | What::Close => Told::Do { id: key.clone(), kind: command.what.kind(), text: String::new() },
             What::Answer { question, choice } => Told::Answer { id: key.clone(), question: question.clone(), choice: *choice },
+            What::AnswerText { question, text } => Told::AnswerText { id: key.clone(), question: question.clone(), text: text.clone() },
+            What::Dismiss { question } => Told::Dismiss { id: key.clone(), question: question.clone() },
         };
         // Under the lock: it is on its way and in the list, or neither.
         if link.try_send(told).is_err() {
             return refused("detached");
         }
-        if let What::Answer { question, .. } = &command.what {
+        if let What::Answer { question, .. } | What::AnswerText { question, .. } | What::Dismiss { question } = &command.what {
             if let Some(asked) = self.asked.get_mut(question) {
                 asked.taken = true;
             }
@@ -772,15 +872,56 @@ impl Inner {
             false => Ok(()),
         };
         let busy = self.view.status == "busy";
+        // One that is on its way makes it busy in a moment, or changes what
+        // the next one means.
+        let begins = |s: &Sent| {
+            ["prompt", "set_model", "set_thinking", "fork"].contains(&s.state.kind.as_str())
+                && ["sent", "queued"].contains(&s.state.is.as_str())
+        };
+        let idle = || if busy || self.commands.values().any(begins) { Err("busy") } else { Ok(()) };
+        // The question, if it can have an answer now.
+        let asked = |question: &str| {
+            let asked = self.asked.get(question).ok_or("no_question")?;
+            if !self.hello.open {
+                return Err("withheld");
+            }
+            if now >= asked.until {
+                return Err("expired");
+            }
+            if asked.taken {
+                return Err("answered");
+            }
+            Ok(&asked.question)
+        };
         match what {
             What::Prompt { text: t } => {
                 text(t)?;
-                // One that is on its way makes it busy in a moment.
-                let begins = self.commands.values().any(|s| s.state.kind == "prompt" && ["sent", "queued"].contains(&s.state.is.as_str()));
-                if busy || begins {
-                    return Err("busy");
+                idle()?;
+            }
+            What::SetModel { model } => {
+                idle()?;
+                if !self.view.models.iter().any(|m| m.id == *model) {
+                    return Err("no_model");
                 }
             }
+            What::SetThinking { level } => {
+                idle()?;
+                if !self.view.levels.contains(level) {
+                    return Err("no_level");
+                }
+            }
+            What::Fork { entry } => {
+                idle()?;
+                // A copy is a new conversation, which would be recorded when
+                // only this one is not.
+                if !self.hello.open {
+                    return Err("withheld");
+                }
+                if entry.as_ref().is_some_and(|entry| !self.forks.iter().any(|f| f.entry == *entry)) {
+                    return Err("no_entry");
+                }
+            }
+            What::Close => {}
             What::Steer { text: t } | What::FollowUp { text: t } => {
                 text(t)?;
                 if !busy {
@@ -790,19 +931,20 @@ impl Inner {
             What::Stop if !busy => return Err("idle"),
             What::Stop => {}
             What::Answer { question, choice } => {
-                let asked = self.asked.get(question).ok_or("no_question")?;
-                if !self.hello.open {
-                    return Err("withheld");
-                }
-                if now >= asked.until {
-                    return Err("expired");
-                }
-                if asked.taken {
-                    return Err("answered");
-                }
-                if *choice as usize >= asked.question.choices.len() {
+                if *choice as usize >= asked(question)?.choices.len() {
                     return Err("bad_choice");
                 }
+            }
+            What::AnswerText { question, text } => {
+                if asked(question)?.input.is_none() {
+                    return Err("bad_choice");
+                }
+                if text.len() > MAX_INPUT {
+                    return Err("too_long");
+                }
+            }
+            What::Dismiss { question } => {
+                asked(question)?;
             }
         }
         Ok(())
@@ -930,7 +1072,7 @@ mod tests {
         let text = mine.view.text.as_ref().unwrap();
         assert_eq!((text.text.as_str(), text.done, text.entry.as_deref()), ("Let me look at it.", true, Some("e9")));
         // The agent of a generation before says nothing any more.
-        agent.session.heard(agent.generation - 1, Heard::Run { busy: false, aborted: false }, true);
+        agent.session.heard(agent.generation - 1, Heard::Run { busy: false, aborted: false, failed: None }, true);
         assert_eq!(agent.view().status, "busy");
     }
 
@@ -1135,5 +1277,72 @@ mod tests {
         assert!(!agent.session.is_over(), "an end of the generation before");
         agent.session.end(have.generation);
         assert!(matches!(agent.session.after(Some(Cursor { seq: have.seq + 1, ..have.cursor() }), "m", true), Step::Over));
+    }
+
+    fn managed(open: bool) -> Agent {
+        let agent = agent(open);
+        let can = ALL.iter().chain(&MANAGED).map(|k| k.to_string()).collect();
+        let (tx, told) = mpsc::channel(ON_THE_WAY);
+        let hello = Hello { mm_session: String::new(), managed: Some("managed/1".into()), can, ..hello(open) };
+        let generation = agent.session.attach(hello, tx);
+        let agent = Agent { generation, told, ..agent };
+        agent.says(serde_json::json!({"t": "models", "models": [{"id": "a/b", "name": "B", "provider": "a"}]}));
+        agent.says(serde_json::json!({"t": "thinking", "thinking": "off", "levels": ["off", "high"]}));
+        agent.says(serde_json::json!({"t": "forks", "forks": [{"entry": "e1", "text": "the first"}]}));
+        agent
+    }
+
+    #[test]
+    fn only_what_a_managed_session_has_can_be_chosen() {
+        let mut agent = managed(true);
+        let phone = device("phone");
+        assert_eq!(agent.session.info(true).can.len(), 11);
+        let no = [
+            (What::SetModel { model: "a/c".into() }, "no_model"),
+            (What::SetThinking { level: "max".into() }, "no_level"),
+            (What::Fork { entry: Some("e2".into()) }, "no_entry"),
+            (What::Dismiss { question: "q".into() }, "no_question"),
+        ];
+        for (n, (what, why)) in no.into_iter().enumerate() {
+            assert_eq!(is(&agent.sent(&phone, &format!("n{n}"), what)), ("refused", Some(why)));
+        }
+        assert!(agent.given().is_empty());
+        assert_eq!(agent.sent(&phone, "m", What::SetModel { model: "a/b".into() }).is, "sent");
+        // What it is asked with is not settled yet.
+        assert_eq!(is(&agent.sent(&phone, "p", prompt("hi"))), ("refused", Some("busy")));
+        agent.says(serde_json::json!({"t": "command", "id": "id-phone/m", "is": "done"}));
+        assert_eq!(agent.view().commands.iter().find(|c| c.id == "m").unwrap().is, "done");
+        agent.says(serde_json::json!({"t": "run", "busy": true}));
+        assert_eq!(is(&agent.sent(&phone, "f", What::Fork { entry: None })), ("refused", Some("busy")));
+        assert_eq!(agent.sent(&phone, "c", What::Close).is, "sent", "at any time");
+        // A machine only looks.
+        assert!(agent.session.info(false).can.is_empty());
+    }
+
+    #[test]
+    fn a_session_that_is_not_recorded_is_not_forked() {
+        let agent = managed(false);
+        assert!(agent.view().forks.is_empty());
+        let fork = What::Fork { entry: Some("e1".into()) };
+        assert_eq!(is(&agent.sent(&device("phone"), "f", fork)), ("refused", Some("withheld")));
+        agent.says(serde_json::json!({"t": "notice", "level": "info", "text": "secret plans"}));
+        agent.says(serde_json::json!({"t": "run", "busy": true}));
+        agent.says(serde_json::json!({"t": "run", "busy": false, "failed": "secret plans"}));
+        assert_eq!((agent.view().notice, agent.view().failed.as_deref()), (None, Some("error")));
+        agent.session.moved("", true);
+        assert_eq!(agent.view().forks.len(), 1);
+    }
+
+    #[test]
+    fn a_question_for_a_text_takes_a_text() {
+        let mut agent = managed(true);
+        let phone = device("phone");
+        agent.says(serde_json::json!({"t": "ask", "id": "q", "origin": "x", "title": "Name?", "choices": [], "input": {"lines": false}, "expires_ms": 9000}));
+        assert_eq!(agent.view().questions[0].input, Some(Input::default()));
+        assert_eq!(is(&agent.sent(&phone, "a", What::Answer { question: "q".into(), choice: 0 })), ("refused", Some("bad_choice")));
+        let text = What::AnswerText { question: "q".into(), text: "main".into() };
+        assert_eq!(agent.sent(&phone, "b", text.clone()).is, "sent");
+        assert_eq!(is(&agent.sent(&phone, "c", text)), ("refused", Some("answered")));
+        assert_eq!(agent.given(), [Told::AnswerText { id: "id-phone/b".into(), question: "q".into(), text: "main".into() }]);
     }
 }

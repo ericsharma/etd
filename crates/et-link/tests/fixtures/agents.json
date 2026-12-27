@@ -48,8 +48,33 @@
           "stop",
           "answer"
         ],
-        "withheld": false
+        "withheld": false,
+        "managed": null
       }
-    ]
+    ],
+    "managed": {
+      "agent": "pi",
+      "ready": false,
+      "why": "off",
+      "sessions": [
+        {
+          "name": "managed/0a1b2c3d",
+          "session_id": "01a2b94c-39eb-762e-bf67-da11e2731f7a",
+          "cwd": "/home/me/app",
+          "source": {
+            "session_id": "01a2b58a-3c7f-76da-a73d-043ee4c1e37e",
+            "entry": "b1c2d3e4",
+            "leaf": "c2d3e4f5"
+          },
+          "leaf": "d3e4f5a6",
+          "state": "crashed",
+          "instance": null,
+          "resumable": true,
+          "trust_project": false,
+          "started": 1798329600,
+          "ended": 1798329900
+        }
+      ]
+    }
   }
 }

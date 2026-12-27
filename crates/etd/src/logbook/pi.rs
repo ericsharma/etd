@@ -110,6 +110,11 @@ impl Pi {
         Some(Self::at(dir, sessions))
     }
 
+    /// Where Pi keeps its session files.
+    pub(crate) fn sessions(&self) -> &Path {
+        &self.sessions
+    }
+
     /// Each Pi that runs now with a registration that holds. One whose
     /// process is gone, or is another process now, loses its file.
     pub(crate) fn registered(&self) -> Vec<Registered> {
@@ -151,7 +156,7 @@ impl Pi {
 
     /// `file`, if it is a session file of Pi's for `session_id`: in its
     /// sessions folder, named after it, with it in its header.
-    fn session_file(&self, file: &Path, session_id: &str) -> Option<PathBuf> {
+    pub(crate) fn session_file(&self, file: &Path, session_id: &str) -> Option<PathBuf> {
         if session_id.is_empty() {
             return None;
         }
@@ -166,6 +171,14 @@ impl Pi {
         let header: serde_json::Value = serde_json::from_slice(&header).ok()?;
         (header["type"] == "session" && header["id"] == session_id).then_some(file)
     }
+}
+
+/// The entry that the Pi with this conversation is at, as its registration
+/// says now.
+pub(crate) fn leaf_of(env: &Env, session_id: &str) -> Option<String> {
+    let files = fs::read_dir(agent_dir(env)?.join("etd/live")).ok()?;
+    let mine = |r: &Registration| r.session_id.as_deref() == Some(session_id) && alive(r.pid);
+    files.flatten().filter_map(|entry| own_file(&entry.path())).find(mine)?.leaf
 }
 
 /// A registration in a file of this user's own that nobody else can write,
