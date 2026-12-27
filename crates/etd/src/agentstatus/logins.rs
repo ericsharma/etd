@@ -413,6 +413,9 @@ async fn antigravity(env: &Env, installed: bool, asker: &Asker) -> Option<AgentL
         return Some(without_usage(login, "Antigravity CLI is not logged in here: run agy to log in"));
     };
     login.email = text(&token, "/id_token_email");
+    // agy writes it for a Google Cloud login with a license, not for a
+    // personal Google account.
+    login.plan = text(&token, "/tier_display_name");
     let Some(access) = text(&token, "/token/access_token") else {
         return Some(without_usage(login, "Antigravity CLI is not logged in here: run agy to log in"));
     };
@@ -643,6 +646,10 @@ mod tests {
         fs::create_dir_all(&agy).unwrap();
         fs::write(agy.join("antigravity-oauth-token"), r#"{"id_token_email":"a@x","token":{"access_token":"secret"}}"#).unwrap();
         let login = antigravity(&env, false, &asker).await.unwrap();
-        assert_eq!((login.email.as_deref(), login.usage.as_str()), (Some("a@x"), "skipped"));
+        assert_eq!((login.email.as_deref(), login.plan, login.usage.as_str()), (Some("a@x"), None, "skipped"));
+        let licensed = r#"{"id_token_email":"a@x","tier_display_name":"Some Plan","token":{"access_token":"secret"}}"#;
+        fs::write(agy.join("antigravity-oauth-token"), licensed).unwrap();
+        let login = antigravity(&env, false, &asker).await.unwrap();
+        assert_eq!((login.plan.as_deref(), login.usage.as_str()), (Some("Some Plan"), "skipped"));
     }
 }
