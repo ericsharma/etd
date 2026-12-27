@@ -479,6 +479,7 @@ fn accept_of_a_branch_merges_first() {
         })
     );
     assert_eq!(board.tasks[0].status.word(), "review", "done after the merge");
+    assert_eq!(board.tasks[0].updated, NOW + 1, "unchanged until the merge ends");
 }
 
 /// et-ios PLAN-review §3.1, §3.2: the delivery keeps its branch's tip, a

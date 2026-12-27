@@ -39,7 +39,11 @@ impl Board {
                 }
             }
         }
-        task.updated = now;
+        // An Accept of a branch changes the task only once the merge ends: a
+        // branch that moved after the owner looked leaves it as it was.
+        if !matches!(action, Some(Action::Merge { .. })) {
+            task.updated = now;
+        }
         let task = task.clone();
         if let Some((to, text)) = message {
             self.message(Message { id: 0, from: me.clone(), to, task: Some(task.id), text, at: now, read: None, shell });
