@@ -312,6 +312,14 @@ pub enum Request {
         after: Option<String>,
         limit: u32,
     },
+    /// Any member (since 0.0.49): each agent's login, limits and running
+    /// processes on this machine (et-ios plans/004 Phase B). The usage APIs
+    /// of the agents in `skip_usage` (profile ids) are not asked: another
+    /// machine asks for that login, or it waits out a rate limit.
+    /// `AgentStatus`.
+    AgentStatus {
+        skip_usage: Vec<String>,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -488,6 +496,10 @@ pub enum Response {
     LogPage {
         page: logbook::LogPage,
         next: Option<String>,
+    },
+    /// `agents::AgentStatus` as JSON.
+    AgentStatus {
+        json: String,
     },
 }
 
@@ -704,6 +716,7 @@ mod tests {
         assert_eq!(index(&Request::Answer { session, ask_id, text }), 44);
         assert_eq!(index(&Request::NetworkMoved { chain: Vec::new() }), 46);
         assert_eq!(index(&Request::LogPage { list: logbook::LogListKind::Sessions, since: 0, after: None, limit: 0 }), 47);
+        assert_eq!(index(&Request::AgentStatus { skip_usage: Vec::new() }), 48);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }

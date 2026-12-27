@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Process {
+pub(crate) struct Process {
     pub pid: u32,
     pub parent: u32,
     /// Unix seconds.
@@ -14,7 +14,7 @@ pub(super) struct Process {
 
 /// The processes of `program`. One that started itself again (Gemini CLI,
 /// Codex's npm package) is there once: the last of them does the work.
-pub(super) fn running(program: &str) -> Vec<Process> {
+pub(crate) fn running(program: &str) -> Vec<Process> {
     without_starters(os::processes(|args| runs(args, program)))
 }
 

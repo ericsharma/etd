@@ -65,6 +65,84 @@ pub struct AgentsInfo {
     pub agents: Vec<AgentOnMachine>,
 }
 
+/// One usage limit of a login: Claude's `five_hour`, `seven_day`,
+/// `seven_day_opus`; Codex's `codex-5h`, `codex-weekly`; Grok's
+/// `grok-weekly`; Antigravity's quota groups (`gemini-5h`, `3p-weekly`, …).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AgentLimit {
+    pub name: String,
+    /// Used, 0 to 100.
+    pub percent: f64,
+    /// Unix seconds: when it starts again.
+    pub resets: Option<u64>,
+}
+
+/// An agent's login on one machine, and its limits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AgentLogin {
+    /// The profile id.
+    pub agent: String,
+    /// The account's own id, where the agent has one (Claude's account UUID,
+    /// Codex's ChatGPT account).
+    pub account: Option<String>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub org: Option<String>,
+    /// "Max 20x", "Plus", "SuperGrok", "API key".
+    pub plan: Option<String>,
+    pub limits: Vec<AgentLimit>,
+    /// Where `limits` come from: `api` (the agent's usage API, asked by
+    /// etd), `transcript` (the last that the agent wrote itself), `skipped`
+    /// (not asked: `skip_usage`), `none` (no usage report: the agent has no
+    /// usage API, `error` says so).
+    pub usage: String,
+    /// Unix seconds: when `limits` were true.
+    pub as_of: Option<u64>,
+    /// Why `limits` are empty: not logged in, the login expired, the ask
+    /// failed, no usage report.
+    pub error: Option<String>,
+    /// The usage API said "rate limited": etd asks again in 5 minutes.
+    pub rate_limited: bool,
+}
+
+/// A running agent process.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentProcess {
+    /// The profile id.
+    pub agent: String,
+    pub pid: u32,
+    pub ppid: u32,
+    /// Empty: not known (no prompt yet, or no transcript of its own).
+    pub session_id: String,
+    pub cwd: String,
+    /// The manymux session it runs in; empty: none (its session ended, or
+    /// it runs outside manymux).
+    pub mm_session: String,
+    /// The model of its last reply.
+    pub model: Option<String>,
+    /// Tokens in its context at its last reply; 0: not known.
+    pub context: u64,
+    /// `busy`, `waiting` (for the owner: a permission prompt, or a question
+    /// that its last reply ends with) or `idle`; empty: not known.
+    pub state: String,
+    pub version: Option<String>,
+    /// Unix seconds: its last change (its transcript, or Claude's state).
+    pub updated: Option<u64>,
+}
+
+/// The answer to `AgentStatus`: every agent's login, limits and processes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AgentStatus {
+    /// One per agent that is logged in here or installed (then `error` says
+    /// that it is not logged in).
+    pub logins: Vec<AgentLogin>,
+    pub processes: Vec<AgentProcess>,
+}
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
@@ -265,6 +343,15 @@ mod tests {
         assert_eq!(version_in("grok 0.2.11 (3247ce8f8)").as_deref(), Some("0.2.11"));
         assert_eq!(version_in("v1.2.3").as_deref(), Some("1.2.3"));
         assert_eq!(version_in("no version here"), None);
+    }
+
+    #[test]
+    fn a_status_decodes_with_fields_left_out_and_added() {
+        let json = r#"{"logins":[{"agent":"codex","limits":[{"name":"codex-5h","percent":12.5}],"later":1}],"processes":[{"agent":"grok","pid":7}]}"#;
+        let status: AgentStatus = serde_json::from_str(json).unwrap();
+        assert_eq!(status.logins[0].limits[0], AgentLimit { name: "codex-5h".into(), percent: 12.5, resets: None });
+        assert_eq!((status.logins[0].usage.as_str(), status.logins[0].rate_limited), ("", false));
+        assert_eq!((status.processes[0].pid, status.processes[0].state.as_str()), (7, ""));
     }
 
     #[test]

@@ -161,7 +161,7 @@ pub(super) fn by_folder(process: &Process, all: &[Process], files: impl IntoIter
 }
 
 /// Unix seconds: when `path` was last written.
-pub(super) fn written(path: &Path) -> Option<u64> {
+pub(crate) fn written(path: &Path) -> Option<u64> {
     let time = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
 }

@@ -160,6 +160,21 @@ async fn agents_and_their_files() {
     let (_, got) = pair.asked(host.agents(), &[Response::Agents { json: "[".into() }]).await;
     assert!(matches!(got, Err(LinkError::Protocol { .. })), "{got:?}");
 
+    let status = r#"{"logins":[{"agent":"codex","email":"o@x","plan":"Plus","usage":"transcript","as_of":5,
+        "limits":[{"name":"codex-5h","percent":7.5,"resets":9}]},{"agent":"gemini","usage":"none","error":"No usage report"}],
+        "processes":[{"agent":"claude","pid":7,"ppid":1,"session_id":"s","mm_session":"m","state":"waiting","context":1000}]}"#;
+    let skip = vec!["grok".to_string()];
+    let (asked, got) = pair.asked(host.agent_status(skip.clone()), &[Response::AgentStatus { json: status.into() }]).await;
+    assert_eq!(asked, Request::AgentStatus { skip_usage: skip });
+    let got = got.unwrap();
+    let codex = &got.logins[0];
+    assert_eq!((codex.plan.as_deref(), codex.usage.as_str(), codex.as_of), (Some("Plus"), "transcript", Some(5)));
+    assert_eq!((codex.limits[0].name.as_str(), codex.limits[0].percent, codex.limits[0].resets), ("codex-5h", 7.5, Some(9)));
+    assert_eq!((got.logins[1].error.as_deref(), got.logins[1].limits.len()), (Some("No usage report"), 0));
+    let claude = &got.processes[0];
+    assert_eq!((claude.pid, claude.mm_session.as_str(), claude.state.as_str(), claude.context), (7, "m", "waiting", 1000));
+    assert_eq!((claude.model.as_deref(), claude.cwd.as_str()), (None, ""));
+
     let (asked, got) = pair.asked(host.agent_config(), &[Response::AgentConfig { json: json() }]).await;
     assert_eq!((asked, got.unwrap()), (Request::AgentConfig, json()));
     let write = host.config_write("~/.claude/CLAUDE.md".into(), "sha".into(), "Be brief.".into());

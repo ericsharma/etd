@@ -46,6 +46,8 @@ usage:
                                the hooks with which Codex, Gemini CLI or Grok Build (codex,
                                gemini, grok) tell etd that they wait for you: shows them;
                                --write adds them to the agent's own file, --undo removes them
+  etd agents status            each agent's login, limits and running processes here, as JSON
+                               (what the apps' Agents page shows)
   etd logbook                  show what the Logbook sends from here (and keeps, on an archive)
   etd logbook archive on|off   make this machine keep the AI agents' transcripts of the network
   etd logbook report [--refresh]
@@ -689,6 +691,11 @@ async fn main() -> anyhow::Result<()> {
         ["agents"] => agents().await,
         ["agents", "setup", agent, how @ ..] if how.len() < 2 => {
             etd::hook::others::setup(agent, how.first().copied(), &tmux::login_env().await)
+        }
+        ["agents", "status"] => {
+            let status = etd::agentstatus::status(&tmux::login_env().await, &[]).await;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
         }
         ["logbook"] => logbook_status(&paths),
         ["logbook", "report"] => logbook_report(&paths, false).await,

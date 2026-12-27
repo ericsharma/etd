@@ -266,7 +266,7 @@ pub(super) fn trimmed(text: Option<&str>) -> Option<String> {
 }
 
 /// The whole lines in the last `max` bytes of `path`.
-pub(super) fn tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let from = file.metadata()?.len().saturating_sub(max);
     file.seek(SeekFrom::Start(from))?;

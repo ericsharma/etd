@@ -29,6 +29,11 @@ getrandom = "0.3"
 # Which part of an instruction file is code (agentcfg.rs).
 pulldown-cmark = { version = "0.13", default-features = false }
 qrcode = { version = "0.14", default-features = false }
+# The agents' usage APIs (agentstatus): the client and the TLS that iroh
+# builds already, with the web's root certificates.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 # The manymux protocol (client core, no PTYs): etd reads its own event feed
 # for notifications. Same commit as nixos-config's manymux input (v0.2.2).
 manymux = { git = "https://github.com/rayfish/manymux", rev = "ee00f0786ea67ad65e780a9b47e554461f009c50", default-features = false }

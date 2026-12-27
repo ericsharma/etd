@@ -2,6 +2,7 @@
 pub mod abilities;
 pub mod agentcfg;
 pub mod agents;
+pub mod agentstatus;
 pub mod answer;
 pub mod board;
 pub mod capacity;

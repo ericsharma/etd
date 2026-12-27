@@ -228,6 +228,10 @@ pub(super) async fn serve_stream(
             Ok(json) => Response::Agents { json },
             Err(e) => Response::Error(format!("{e:#}")),
         },
+        Request::AgentStatus { skip_usage } => match serde_json::to_string(&crate::agentstatus::status(state.env(), &skip_usage).await) {
+            Ok(json) => Response::AgentStatus { json },
+            Err(e) => Response::Error(format!("{e:#}")),
+        },
         Request::LogOverview { since } => logbook::overview::serve(state, since).await,
         Request::LogSignals { since } => logbook::signals::serve(state, since).await,
         Request::AgentConfig => crate::agentcfg::info(state.env()).await,
@@ -297,6 +301,7 @@ fn request_summary(request: &Request) -> String {
         | Request::Report { .. }
         | Request::LogSend { .. }
         | Request::Agents
+        | Request::AgentStatus { .. }
         | Request::LogOverview { .. }
         | Request::LogSignals { .. }
         | Request::AgentConfig
