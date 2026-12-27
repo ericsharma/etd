@@ -384,13 +384,14 @@ mod tests {
         assert!(own_file(&link).is_none());
     }
 
-    /// A program named `pi` (a copy of `sleep`), as Pi 1.12.0 names itself.
-    fn run_pi(bin: &Path, cwd: &Path) -> std::process::Child {
-        let pi = bin.join("pi");
-        if !pi.exists() {
-            fs::copy("/bin/sleep", &pi).unwrap();
-        }
-        std::process::Command::new(pi).arg("60").current_dir(cwd).spawn().unwrap()
+    /// A process named `pi`, as Pi 1.12.0 names itself. It waits on its stdin,
+    /// so it ends with the test. Not a copy of `sleep`: NixOS has no
+    /// /bin/sleep, and there `sleep` is one program with many names.
+    fn run_pi(cwd: &Path) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut pi = std::process::Command::new("bash");
+        pi.arg0("pi").args(["-c", "read _"]).stdin(std::process::Stdio::piped());
+        pi.current_dir(cwd).spawn().unwrap()
     }
 
     fn register(home: &Home, process: &Process, file: &Path, session_id: &str, started: u64) -> PathBuf {
@@ -405,9 +406,8 @@ mod tests {
     #[test]
     fn two_pis_in_one_folder_each_with_its_own_session() {
         let mut home = home();
-        let bin = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
-        let mut children = [run_pi(bin.path(), folder.path()), run_pi(bin.path(), folder.path())];
+        let mut children = [run_pi(folder.path()), run_pi(folder.path())];
         let pids: Vec<u32> = children.iter().map(|c| c.id()).collect();
         let started = std::time::Instant::now();
         let found = loop {
