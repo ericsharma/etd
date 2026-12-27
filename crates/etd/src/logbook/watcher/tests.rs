@@ -33,9 +33,9 @@ fn digests_see_prompts_replies_and_one_line_per_tool() {
 #[test]
 fn an_unknown_agent_keeps_its_own_name() {
     let mut out = Rendered::default();
-    out.read("pi", JSONL.as_bytes());
+    out.read("later", JSONL.as_bytes());
     assert_eq!(out.text, "");
-    assert_eq!(["", "claude", "codex", "pi"].map(agent_name), ["Claude", "Claude", "Codex", "pi"]);
+    assert_eq!(["", "claude", "codex", "pi", "later"].map(agent_name), ["Claude", "Claude", "Codex", "Pi", "later"]);
 }
 
 fn render(jsonl: &[u8]) -> String {

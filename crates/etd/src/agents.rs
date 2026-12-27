@@ -48,6 +48,16 @@ async fn on_machine(profile: &AgentProfile, env: &Env) -> AgentOnMachine {
     };
     agent.version = version(&path, &profile.version_args, env).await.or_else(|| Some(String::new()));
     agent.path = Some(path.display().to_string());
+    if profile.id == "pi" {
+        // Only with etd's extension: without it, which file is whose nobody
+        // can say (logbook/pi.rs).
+        if crate::logbook::pi::installed(env) {
+            (agent.transcript, agent.state) = (true, "transcript".into());
+        } else {
+            agent.setup_hint = Some("etd agents setup pi --write".into());
+        }
+        return agent;
+    }
     if let Some(state) = state_source(&profile.id) {
         agent.transcript = true;
         agent.state = state.into();
@@ -98,7 +108,7 @@ mod tests {
 
         let info = look(&env).await;
         let by_id = |id: &str| info.agents.iter().find(|a| a.id == id).unwrap().clone();
-        assert_eq!(info.agents.len(), 5);
+        assert_eq!(info.agents.len(), 6);
         let claude = by_id("claude");
         assert_eq!(
             (claude.version.as_deref(), claude.transcript, claude.state.as_str(), claude.alerts),
@@ -110,5 +120,22 @@ mod tests {
         assert_eq!((codex.alerts, codex.setup_hint.as_deref()), (false, Some("etd agents setup codex --write")));
         assert_eq!(by_id("grok").version.as_deref(), Some(""));
         assert_eq!(by_id("gemini").version, None);
+        // No Pi: the others are as they were.
+        assert_eq!(by_id("pi"), AgentOnMachine { id: "pi".into(), state: "none".into(), ..Default::default() });
+    }
+
+    #[tokio::test]
+    async fn pi_reads_its_transcripts_only_with_etds_extension() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "pi", "echo 1.12.0");
+        let env: Env =
+            [("PATH".to_string(), bin.path().display().to_string()), ("HOME".to_string(), bin.path().display().to_string())].into();
+        let pi = |info: AgentsInfo| info.agents.into_iter().find(|a| a.id == "pi").unwrap();
+        let before = pi(look(&env).await);
+        assert_eq!((before.version.as_deref(), before.transcript, before.state.as_str()), (Some("1.12.0"), false, "none"));
+        assert_eq!((before.alerts, before.setup_hint.as_deref()), (false, Some("etd agents setup pi --write")));
+        crate::logbook::pi::setup(Some("--write"), &env).unwrap();
+        let after = pi(look(&env).await);
+        assert_eq!((after.transcript, after.state.as_str(), after.setup_hint), (true, "transcript", None));
     }
 }

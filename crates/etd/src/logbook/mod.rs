@@ -20,6 +20,7 @@ pub(crate) mod model;
 pub mod options;
 pub mod overview;
 mod page;
+pub mod pi;
 pub(crate) mod processes;
 pub mod reader;
 pub(crate) mod results;

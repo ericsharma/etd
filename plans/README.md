@@ -12,7 +12,7 @@ numbers are local to each repository. Board numbers are shared.
 | 002 | [Only the owner moves a delivered task out of review](002-review-is-the-owners.md) | P1 | S | — | DONE |
 | 003 | [Managed machines: Dad's Mac reaches nothing of yours](003-managed-machines.md) | P1 | M | — | CODE DONE; rollout is the owner's (Board #107) |
 | 004 | [Share transcript parsing between etd and EtLink](004-shared-agent-events.md) | P1 | L | #337 | DONE 2026-12-26 (Board #358) |
-| 005 | [Discover Pi and archive its active conversation branch](005-pi-terminal.md) | P1 | L | #358 | TODO (Board #359) |
+| 005 | [Discover Pi and archive its active conversation branch](005-pi-terminal.md) | P1 | L | #358 | DONE 2026-12-26 (Board #359; docs/PI.md) |
 | 006 | [Stream agent state and route commands through the Pi extension](006-live-agent-controls.md) | P1 | L | #360 | TODO (Board #361) |
 | 007 | [Run optional Pi RPC sessions under etd](007-managed-pi.md) | P2 | L | #362 | TODO (Board #363) |
 | 008 | [Offer Pi as an opt-in writer for Logbook reports](008-pi-reports.md) | P2 | M | #359 | TODO (Board #365) |

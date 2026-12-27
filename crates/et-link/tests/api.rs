@@ -144,7 +144,7 @@ async fn a_lan_page_a_question_and_the_board() {
 async fn agents_and_their_files() {
     let profiles = et_link::agent_profiles();
     let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["claude", "codex", "gemini", "grok", "antigravity"]);
+    assert_eq!(ids, ["claude", "codex", "gemini", "grok", "antigravity", "pi"]);
     assert!(profiles.iter().all(|p| !p.launch.is_empty() && !p.keys.is_empty() && p.mark.chars().count() == 1), "{profiles:?}");
 
     let pair = Pair::new().await;

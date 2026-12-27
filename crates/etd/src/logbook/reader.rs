@@ -11,6 +11,7 @@ use super::codex::Codex;
 use super::gemini::Gemini;
 use super::grok::Grok;
 use super::jsonl::{self, Kind, Said};
+use super::pi::Pi;
 use super::processes::{self, Process};
 use crate::tmux::Env;
 
@@ -57,6 +58,10 @@ pub fn all(env: &Env) -> Vec<Box<dyn Reader>> {
         readers.push(Box::new(Grok::at(dir("GROK_HOME", ".grok"))));
         readers.push(Box::new(Antigravity::at(home.join(".gemini/antigravity-cli"))));
     }
+    // Only what etd's extension registered (pi.rs).
+    if let Some(pi) = Pi::from_env(env) {
+        readers.push(Box::new(pi));
+    }
     readers
 }
 
@@ -65,7 +70,7 @@ pub fn all(env: &Env) -> Vec<Box<dyn Reader>> {
 pub fn state_source(id: &str) -> Option<&'static str> {
     match id {
         "claude" | "grok" => Some("own"),
-        "codex" | "gemini" | "antigravity" => Some("transcript"),
+        "codex" | "gemini" | "antigravity" | "pi" => Some("transcript"),
         _ => None,
     }
 }
@@ -81,10 +86,10 @@ const TAIL: u64 = 256 * 1024;
 /// `busy` or `idle` by the end of a transcript, for an agent that does not
 /// say it itself. Read again only when the file has another size.
 #[derive(Debug, Default)]
-pub(super) struct States(HashMap<PathBuf, (u64, &'static str)>);
+pub(crate) struct States(HashMap<PathBuf, (u64, &'static str)>);
 
 impl States {
-    pub fn of(&mut self, agent: &str, transcript: &Path) -> String {
+    pub(crate) fn of(&mut self, agent: &str, transcript: &Path) -> String {
         let size = std::fs::metadata(transcript).map_or(0, |m| m.len());
         if let Some((_, state)) = self.0.get(transcript).filter(|(read, _)| *read == size) {
             return (*state).into();

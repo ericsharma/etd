@@ -66,6 +66,29 @@ struct GeminiTokens {
     input: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct Pi {
+    message: PiMessage,
+}
+
+#[derive(Deserialize)]
+struct PiMessage {
+    role: Option<String>,
+    model: Option<String>,
+    usage: Option<PiTokens>,
+}
+
+/// Tokens only: what a provider says a reply cost says nothing about a
+/// subscription.
+#[derive(Deserialize)]
+struct PiTokens {
+    input: Option<u64>,
+    #[serde(rename = "cacheRead")]
+    cache_read: Option<u64>,
+    #[serde(rename = "cacheWrite")]
+    cache_write: Option<u64>,
+}
+
 impl Usage {
     /// What one line says about it.
     pub(crate) fn of(agent: Agent, line: &str) -> Option<Self> {
@@ -85,6 +108,14 @@ impl Usage {
             (Agent::Gemini, "gemini") => {
                 let line: Gemini = serde_json::from_str(line).ok()?;
                 (Some(line.model?), line.tokens.and_then(|tokens| tokens.input))
+            }
+            (Agent::Pi, "message") => {
+                let line: Pi = serde_json::from_str(line).ok()?;
+                if line.message.role.as_deref() != Some("assistant") {
+                    return None;
+                }
+                let tokens = |t: PiTokens| [t.input, t.cache_read, t.cache_write].into_iter().flatten().fold(0, u64::saturating_add);
+                (line.message.model, line.message.usage.map(tokens))
             }
             _ => return None,
         };

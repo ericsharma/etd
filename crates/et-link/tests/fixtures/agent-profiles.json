@@ -228,5 +228,33 @@
       "json",
       "-p"
     ]
+  },
+  {
+    "id": "pi",
+    "name": "Pi",
+    "mark": "P",
+    "accent": "lavender",
+    "launch": [
+      "pi"
+    ],
+    "processes": [
+      "pi"
+    ],
+    "version_args": [
+      "--version"
+    ],
+    "keys": [
+      "esc",
+      "⇧tab",
+      "↑",
+      "↓",
+      "tab",
+      "enter",
+      "^C"
+    ],
+    "multiline": "bracketed-paste",
+    "mention": "@",
+    "reply_marker": null,
+    "headless": []
   }
 ]

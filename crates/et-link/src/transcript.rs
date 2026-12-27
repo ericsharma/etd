@@ -106,11 +106,13 @@ struct State {
     start: Option<u64>,
     /// The byte after the last line.
     next: u64,
+    /// The last chunk's `live`.
+    live: bool,
 }
 
 impl State {
     fn new(agent: Agent) -> Self {
-        Self { turns: Turns::new(agent), start: None, next: 0 }
+        Self { turns: Turns::new(agent), start: None, next: 0, live: false }
     }
 }
 
@@ -150,9 +152,23 @@ impl LogReader {
             state.start.get_or_insert(at);
             at += line.len() as u64 + 1;
         }
-        state.next = chunk.offset;
+        (state.next, state.live) = (chunk.offset, chunk.live);
         let first = state.turns.changed();
         LogChange { first: first as u32, turns: state.turns.all()[first..].iter().map(LogTurn::from).collect(), reset, live: chunk.live }
+    }
+
+    /// Shows the branch that ends at the entry `leaf`: Pi is there now
+    /// (`AgentProcess::leaf`), also after `/tree` with no new prompt. The
+    /// change has the turns that are not the same as before. When `leaf` is
+    /// not in the lines read, it has no turns: follow from an earlier byte
+    /// with a new reader, and select it there. Other agents have no
+    /// branches: nothing changes.
+    pub fn select(&self, leaf: String) -> LogChange {
+        let mut state = self.state();
+        state.turns.select(&leaf);
+        let first = state.turns.changed();
+        let turns = state.turns.all()[first..].iter().map(LogTurn::from).collect();
+        LogChange { first: first as u32, turns, reset: false, live: state.live }
     }
 
     /// All turns so far, the oldest first.

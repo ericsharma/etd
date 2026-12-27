@@ -136,6 +136,12 @@ pub struct AgentProcess {
     pub version: Option<String>,
     /// Unix seconds: its last change.
     pub updated: Option<u64>,
+    /// The entry that it is at, where its session file is a tree (Pi): give
+    /// it to `LogReader::select` to show that branch.
+    pub leaf: Option<String>,
+    /// What its machine cannot do for it: "transcript" (no session file that
+    /// is surely its own), "branch" (which branch it is on). Empty: all.
+    pub missing: Vec<String>,
 }
 
 /// Every agent's login, limits and processes on one machine.
@@ -173,6 +179,8 @@ impl From<et_proto::agents::AgentStatus> for AgentStatus {
             state: p.state,
             version: p.version,
             updated: p.updated,
+            leaf: p.leaf,
+            missing: p.missing,
         });
         AgentStatus { logins: logins.collect(), processes: processes.collect() }
     }

@@ -909,3 +909,61 @@ async fn ctrl_c_on_a_report_ends_claude_too() {
     });
     ended.await.expect("etd and claude end");
 }
+
+/// A Pi that etd's extension registered (a copy of `sleep` named `pi`, as
+/// Pi names its process), in the manymux session of this test's process.
+fn pi_with_extension(home: &Path, bin: &Path, session_id: &str, file: Option<&Path>) -> Child {
+    use std::os::unix::fs::PermissionsExt;
+    let pi = bin.join("pi");
+    if !pi.exists() {
+        std::fs::copy("/bin/sleep", &pi).unwrap();
+    }
+    let child = Command::new(&pi).arg("60").spawn().unwrap();
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let live = home.join(".pi/agent/etd/live");
+    std::fs::create_dir_all(&live).unwrap();
+    let path = live.join(format!("{}.json", child.id()));
+    let json = serde_json::json!({"etd": 1, "pid": child.id(), "started": started, "session_id": session_id,
+        "session_file": file, "leaf": null, "cwd": "/w"});
+    std::fs::write(&path, json.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    child
+}
+
+/// Pi under the capture rules: nothing of a paused session leaves the
+/// machine, and `pi --no-session` makes no history at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pi_session_is_recorded_only_as_the_owner_allows() {
+    let book = MemoryLookup::new();
+    let (wire, net) = (Wire::start(&book).await, gmktec(&book).await);
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let folder = home.path().join(".pi/agent/sessions/--w--");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(format!("2026-12-27T03-27-45-279Z_{X}.jsonl"));
+    std::fs::write(&file, format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{X}\",\"cwd\":\"/w\"}}\n{SECRET}")).unwrap();
+    let env: etd::tmux::Env = [("HOME".to_string(), home.path().display().to_string())].into();
+    let reader = || etd::logbook::pi::Pi::from_env(&env).unwrap();
+    let me = in_session("secret", std::process::id());
+
+    let mut ephemeral = pi_with_extension(home.path(), bin.path(), Y, None);
+    let mut capture = Capture::new(vec![Box::new(reader())], std::env::vars().collect());
+    assert!(capture.tick(&me, &wire.list(&[]), &net).await.is_empty(), "--no-session: nothing to record");
+    ephemeral.kill().unwrap();
+    ephemeral.wait().unwrap();
+
+    let mut pi = pi_with_extension(home.path(), bin.path(), X, Some(&file));
+    let mut capture = Capture::new(vec![Box::new(reader())], std::env::vars().collect());
+    let statuses = capture.tick(&me, &wire.list(&["secret"]), &net).await;
+    assert_eq!(statuses.iter().map(|s| (s.session_id.as_str(), s.paused)).collect::<Vec<_>>(), [(X, true)]);
+    assert_eq!(wire.text(), "", "paused: nothing leaves");
+
+    // Recorded again: only what Pi writes from then on.
+    capture.tick(&me, &wire.list(&[]), &net).await;
+    append(&file, "{\"open\":1}\n");
+    capture.tick(&me, &wire.list(&[]), &net).await;
+    assert_eq!(wire.text(), "{\"open\":1}\n");
+    assert!(wire.seen.lock().unwrap().iter().all(|(id, _, _)| id == X), "only the registered session");
+    pi.kill().unwrap();
+    pi.wait().unwrap();
+}

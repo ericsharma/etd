@@ -28,9 +28,15 @@ fn without_starters(all: Vec<Process>) -> Vec<Process> {
     all.into_iter().filter(|p| !starters.contains(&p.pid)).collect()
 }
 
+/// Scripts that are known by their package: the file has another name.
+/// Pi's is `…/node_modules/@earendil-works/pi-coding-agent/dist/cli.js`
+/// (Nix's package starts that one), until Pi names its process `pi`.
+const PACKAGES: [(&str, &str); 1] = [("pi", "/node_modules/@earendil-works/pi-coding-agent/")];
+
 /// Whether a process with these arguments runs `program`: itself, or as a
-/// script (`node …/bin/gemini`). Not a server of it (`codex app-server`):
-/// that one has everybody's conversations.
+/// script (`node …/bin/gemini`), by the file's name only: `pipeline` and
+/// `copilot` are not `pi`. Not a server of it (`codex app-server`): that one
+/// has everybody's conversations.
 fn runs(args: &[String], program: &str) -> bool {
     let name = |arg: &String| Path::new(arg).file_name().map(|n| n.to_string_lossy().trim_end_matches(".js").to_string());
     let Some(first) = args.first().and_then(name) else { return false };
@@ -39,6 +45,7 @@ fn runs(args: &[String], program: &str) -> bool {
     } else if ["node", "bun", "deno"].contains(&first.as_str()) {
         match args.iter().skip(1).position(|arg| !arg.starts_with('-')) {
             Some(script) if name(&args[script + 1]).is_some_and(|n| n == program) => script + 1,
+            Some(script) if PACKAGES.iter().any(|(of, dir)| *of == program && args[script + 1].contains(dir)) => script + 1,
             _ => return false,
         }
     } else {
@@ -206,6 +213,27 @@ mod tests {
         assert!(runs("/usr/bin/node /x/bundle/gemini.js", "gemini"));
         assert!(!runs("codex app-server", "codex") && !runs("node /x/codex.js mcp-server", "codex"));
         assert!(!runs("vim codex", "codex") && !runs("node server.js gemini", "gemini") && !runs("node", "gemini"));
+    }
+
+    #[test]
+    fn pi_by_its_name_or_its_package_only() {
+        let runs = |line: &str| runs(&line.split(' ').map(String::from).collect::<Vec<_>>(), "pi");
+        // Pi 1.12.0 names its process `pi`; before that, `node <script>`.
+        assert!(runs("pi") && runs("/usr/local/bin/pi --mode rpc") && runs("node /usr/local/bin/pi -c"));
+        assert!(runs(
+            "/nix/store/x-nodejs/bin/node /nix/store/y-pi-1.12.0/lib/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+        ));
+        for not in [
+            "pipeline",
+            "copilot",
+            "/x/bin/copilot",
+            "node /x/pipeline.js",
+            "pip install pi",
+            "node /x/node_modules/@github/copilot/index.js",
+        ] {
+            assert!(!runs(not), "{not}");
+        }
+        assert!(!runs("node /x/node_modules/@earendil-works/pi-coding-agent/dist/cli.js app-server"));
     }
 
     #[test]

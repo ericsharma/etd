@@ -1,6 +1,6 @@
 # What a transcript says
 
-`crates/et-transcript` reads the lines that the AI agents write: Claude Code, Codex, Gemini CLI, Grok Build and Antigravity CLI. etd reads its archive with it (the overview, the questions, the signals, the reports, "Send to session"), and the apps read what they follow with it, through `LogReader` in et-link. So a turn has the same id and the same text on both sides.
+`crates/et-transcript` reads the lines that the AI agents write: Claude Code, Codex, Gemini CLI, Grok Build, Antigravity CLI and Pi. etd reads its archive with it (the overview, the questions, the signals, the reports, "Send to session"), and the apps read what they follow with it, through `LogReader` in et-link. So a turn has the same id and the same text on both sides.
 
 Only lines go in. Files, processes and logins stay in etd: `crates/etd/src/logbook/<agent>.rs` finds an agent's transcript, `crates/etd/src/agentstatus` its login and limits. Nothing here changes `et/1` or what the archive keeps: the agents' own bytes, at the same offsets.
 
@@ -18,6 +18,7 @@ turns.replaceSubrange(Int(change.first)..., with: change.turns)
 - **After a lost connection**: follow from `reader.nextOffset()` and go on with the same reader.
 - **The end of a transcript only**: follow from any byte. The archive begins at the next whole line. What comes before the first prompt is the turn `leading`, with an empty prompt. When the last line is longer than what was asked for, no line comes, and `startOffset()` is nil: ask from farther back.
 - **Load earlier**: follow from an earlier byte with a new reader, and show its turns once a change is `live`. What both readers have is the same; only `leading` becomes the end of the turn that it belongs to. There is nothing before `startOffset()` 0.
+- **Pi**: its file is a tree, and the turns are one branch of it. Give `AgentProcess.leaf` to `reader.select(leaf:)` when it changes; the change has the turns from `first` on. A leaf before what was read gives no turns: load earlier. See [Pi](PI.md).
 - **A missing chunk**: a chunk that does not go on where the last one ended starts the reader again, from that chunk. The change then has `reset`, and `startOffset()` says from where. The same happens when the archive's copy became shorter.
 
 The older calls (`logbookFollow` and its `LogChunk`, `logbookSend`) are as they were.
@@ -28,8 +29,8 @@ The older calls (`logbookFollow` and its `LogChunk`, `logbookSend`) are as they 
 |---|---|
 | Source and session | `LogKey`: the machine's name in the network, and the agent's session id, as `AgentProcess.sessionId` has it. With the id of a turn it names that turn everywhere |
 | Turn | the entry of its prompt. `LogSelection.turns` and a signal's `turn` name it. `leading`: not a name outside the reader; etd does not send it |
-| Entry (`LogPart.entry`) | the agent's name for a line: Claude Code's `uuid`; Codex's item id, else the line's time; Gemini CLI's message id; Grok Build's `eventId`; Antigravity's `<step_index>@<created_at>`. `ask_id` and a signal's `uuid` name it |
-| Parent (`LogTurn.parent`) | the entry that the prompt goes on from: Claude Code's `parentUuid`. The other agents write none |
+| Entry (`LogPart.entry`) | the agent's name for a line: Claude Code's `uuid`; Codex's item id, else the line's time; Gemini CLI's message id; Grok Build's `eventId`; Antigravity's `<step_index>@<created_at>`; Pi's entry `id`. `ask_id` and a signal's `uuid` name it |
+| Parent (`LogTurn.parent`) | the entry that the prompt goes on from: Claude Code's `parentUuid`, Pi's `parentId`. The other agents write none |
 | Tool call | the agent's id for the call. Antigravity: the number of the step with its result |
 | Part (`LogPart.id`) | a tool call's id, else the entry |
 
@@ -73,9 +74,9 @@ The Swift parser can also guess the agent from the lines. `logReader` cannot: th
 ## Limits
 
 - A prompt with only an image starts no turn.
-- After Claude Code's rewind, both branches are in the turns, in the order of the file. `parent` says where each goes on.
+- After Claude Code's rewind, both branches are in the turns, in the order of the file. `parent` says where each goes on. Pi's are not: one branch only.
 - In a chunk with a broken byte (no UTF-8), the places of the lines before it are up to 2 bytes off for each. This matters only for ids with `@<byte>`.
-- Gemini CLI, Grok Build and Antigravity CLI: checked with made-up lines in their shapes, not with an archive.
+- Gemini CLI, Grok Build and Antigravity CLI: checked with made-up lines in their shapes, not with an archive. Pi: made-up lines in the shapes of its documentation (session format 3) and of Pi 1.12.0's own code; no reply of a model was recorded.
 
 ## Tests
 

@@ -10,7 +10,7 @@ use et_link::{log_reader, LogChunk, LogContent, LogKey, LogOutcome, LogPart, Log
 use etd::logbook::store::read_lines;
 use serde_json::{json, Value};
 
-const AGENTS: [&str; 5] = ["claude", "codex", "gemini", "grok", "antigravity"];
+const AGENTS: [&str; 6] = ["claude", "codex", "gemini", "grok", "antigravity", "pi"];
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/transcripts").join(name)
@@ -229,4 +229,42 @@ fn only_a_missing_part_starts_the_reader_again() {
     // The archive's copy is shorter now.
     assert!(app.read(&reader, chunk(10, &[])));
     assert_eq!((ids(&app).len(), reader.start_offset(), reader.next_offset()), (0, None, 10));
+}
+
+/// Pi's `/tree` selects another entry and writes no line: the app shows the
+/// branch that `AgentProcess::leaf` names, and never two of them.
+#[test]
+fn a_pi_branch_that_was_selected_without_a_new_prompt() {
+    let (reader, _) = read("pi", follow(&fixture("pi.jsonl"), 0, 1 << 20));
+    let prompts = |turns: &[LogTurn]| turns.iter().map(|turn| turn.prompt.clone()).collect::<Vec<_>>();
+    let said = |turns: &[LogTurn]| -> Vec<String> {
+        let texts = turns.iter().flat_map(|turn| &turn.parts).filter_map(|part| match &part.content {
+            LogContent::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        texts.collect()
+    };
+    let last = reader.turns();
+    assert_eq!(prompts(&last), ["Fix the build", "yes"]);
+    assert!(said(&last).iter().all(|text| !text.contains("Sibling")));
+
+    let other = reader.select("a0000004".into());
+    assert_eq!((other.first, other.reset), (0, false));
+    assert_eq!(prompts(&reader.turns()), ["Fix the build", "Try the other way"]);
+    assert_eq!(said(&reader.turns()).last().map(String::as_str), Some("Sibling words, not on the page."));
+    assert!(said(&reader.turns()).iter().all(|text| text != "yes"));
+
+    // The same entry again changes nothing.
+    assert_eq!(reader.select("a0000004".into()).turns, []);
+    let back = reader.select("a0000006".into());
+    assert_eq!(reader.turns(), last);
+    assert_eq!(back.turns, last);
+    // An entry before the lines read: no turns; read from farther back.
+    assert!(reader.select("earlier".into()).turns.is_empty() && reader.turns().is_empty());
+
+    // Other agents have no branches.
+    let (claude, _) = read("claude", follow(&fixture("claude.jsonl"), 0, 1 << 20));
+    let before = claude.turns();
+    assert!(claude.select("a1".into()).turns.is_empty());
+    assert_eq!(claude.turns(), before);
 }

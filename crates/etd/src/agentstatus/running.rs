@@ -34,8 +34,20 @@ pub(super) async fn all(env: &Env) -> Vec<AgentProcess> {
 /// Newest change first.
 fn look(env: &Env) -> Vec<AgentProcess> {
     let mut found = crate::logbook::claude::dir(env).map(|dir| claude(&dir)).unwrap_or_default();
-    for mut reader in reader::all(env).into_iter().filter(|r| r.agent() != "claude") {
+    for mut reader in reader::all(env).into_iter().filter(|r| !["claude", "pi"].contains(&r.agent())) {
         found.extend(reader.live().into_iter().map(other));
+    }
+    found.extend(
+        crate::logbook::pi::Pi::from_env(env).map(|pi| pi.registered().into_iter().map(pi_process).collect::<Vec<_>>()).unwrap_or_default(),
+    );
+    // A Pi without etd's extension: its terminal works, its transcript is
+    // nobody's for sure.
+    for process in processes::running("pi") {
+        if !found.iter().any(|f| f.pid == process.pid) {
+            let cwd = process.cwd.display().to_string();
+            let missing = vec!["transcript".into(), "branch".into()];
+            found.push(AgentProcess { agent: "pi".into(), pid: process.pid, ppid: process.parent, cwd, missing, ..Default::default() });
+        }
     }
     // Those with no transcript of their own yet.
     for (agent, program) in [("codex", "codex"), ("gemini", "gemini"), ("grok", "grok"), ("antigravity", "agy")] {
@@ -125,6 +137,25 @@ fn other(live: Live) -> AgentProcess {
         updated: reader::written(&live.transcript),
         ..Default::default()
     }
+}
+
+/// A Pi that etd's extension registered: the model and context of the last
+/// reply on the branch that it is at.
+fn pi_process(pi: crate::logbook::pi::Registered) -> AgentProcess {
+    let mut process = AgentProcess { agent: "pi".into(), pid: pi.pid, session_id: pi.session_id, cwd: pi.cwd, ..Default::default() };
+    if let Some(transcript) = &pi.transcript {
+        let lines = match &pi.leaf {
+            Some(leaf) => crate::logbook::pi::branch_tail(transcript, leaf, TAIL),
+            None => jsonl::tail(transcript, TAIL),
+        };
+        let last = jsonl::Usage::last("pi", &lines.unwrap_or_default());
+        (process.model, process.context) = (last.model, last.context.unwrap_or(0));
+        let state = reader::States::default().of("pi", transcript);
+        process.state = waiting(if state == "unknown" { "" } else { &state }, "pi", transcript);
+        process.updated = reader::written(transcript);
+    }
+    (process.leaf, process.missing) = (pi.leaf, pi.missing);
+    process
 }
 
 /// An idle agent whose last reply ends with a question waits for the owner.

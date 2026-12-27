@@ -17,6 +17,15 @@
       "state": "none",
       "alerts": false,
       "setup_hint": "Install Codex"
+    },
+    {
+      "id": "pi",
+      "version": "1.12.0",
+      "path": "/usr/local/bin/pi",
+      "transcript": false,
+      "state": "none",
+      "alerts": false,
+      "setup_hint": "etd agents setup pi --write"
     }
   ]
 }

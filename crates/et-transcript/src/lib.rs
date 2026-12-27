@@ -1,5 +1,5 @@
 //! What the transcripts of the AI agents say (docs/TRANSCRIPTS.md): the lines
-//! of Claude Code, Codex, Gemini CLI, Grok Build and Antigravity CLI, as the
+//! of Claude Code, Codex, Gemini CLI, Grok Build, Antigravity CLI and Pi, as the
 //! same `Event`s (event.rs), and the turns that those make (turns.rs). etd
 //! reads its archive with it, and the app what it follows (et-link), so a
 //! turn is the same to both.
@@ -13,12 +13,14 @@ mod event;
 mod formats;
 mod gemini;
 mod grok;
+mod pi;
 mod turns;
 mod usage;
 
 #[cfg(any(test, feature = "testing"))]
 pub use event::testing;
 pub use event::{events, from_the_end, str_at, telling, title, Event, Kind, Outcome, Part, Reading, Said};
+pub use pi::{branch_events, Added, Tree};
 pub use turns::{summary, Content, Turn, TurnPart, Turns, LEADING};
 pub use usage::Usage;
 
@@ -30,10 +32,12 @@ pub enum Agent {
     Gemini,
     Grok,
     Antigravity,
+    /// An optional sixth (etd 005): its file is a tree (pi.rs).
+    Pi,
 }
 
 impl Agent {
-    pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Gemini, Self::Grok, Self::Antigravity];
+    pub const ALL: [Self; 6] = [Self::Claude, Self::Codex, Self::Gemini, Self::Grok, Self::Antigravity, Self::Pi];
 
     /// By the id of its profile (`LogMeta::agent`). Empty is Claude Code: an
     /// archive from before there was another one can have none. None: an agent
@@ -52,6 +56,7 @@ impl Agent {
             Self::Gemini => "gemini",
             Self::Grok => "grok",
             Self::Antigravity => "antigravity",
+            Self::Pi => "pi",
         }
     }
 }
@@ -77,7 +82,7 @@ mod tests {
         let line = br#"{"type":"user","uuid":"u1","message":{"content":"hi"}}"#;
         let title = br#"{"type":"ai-title","aiTitle":"Fix the build"}"#;
         assert_eq!((events("", line).len(), title_of("", title)), (1, Some("Fix the build".into())));
-        for unknown in ["pi", "Claude", "claude "] {
+        for unknown in ["Pi", "pipeline", "copilot", "Claude", "claude "] {
             assert_eq!(Agent::of(unknown), None);
             assert!(events(unknown, line).is_empty(), "{unknown:?} is not Claude Code");
             assert_eq!(title_of(unknown, title), None);

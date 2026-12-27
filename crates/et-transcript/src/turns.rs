@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::event::{telling, Event, Kind, Outcome, Part, Reading, Said};
+use crate::pi::{Added, Tree};
 use crate::{Agent, Usage};
 
 /// The id of the turn whose prompt is before the first line.
@@ -93,6 +94,8 @@ pub struct Turns {
     part_ids: HashSet<String>,
     /// The model that replies now.
     model: Option<String>,
+    /// Pi's entries, all branches: the turns are those of the selected one.
+    tree: Option<Tree>,
 }
 
 impl Turns {
@@ -110,6 +113,7 @@ impl Turns {
             turn_ids: HashSet::new(),
             part_ids: HashSet::new(),
             model: None,
+            tree: (agent == Agent::Pi).then(Tree::default),
         }
     }
 
@@ -129,6 +133,45 @@ impl Turns {
 
     /// Takes in one line, which starts at the byte `at`.
     pub fn line(&mut self, at: u64, line: &[u8]) {
+        if let Some(tree) = &mut self.tree {
+            match tree.add(at, line) {
+                Added::Read => {}
+                Added::Branch => return self.rebuild(),
+                Added::Skip => return,
+            }
+        }
+        self.take(at, line);
+    }
+
+    /// Selects the entry that Pi is at now (its extension says so, etd's
+    /// `AgentProcess::leaf`): the turns are its branch from then on, also
+    /// after `/tree` with no new prompt. Returns whether it is in the lines
+    /// read; if not, read from farther back. Other agents have no branches.
+    pub fn select(&mut self, leaf: &str) -> bool {
+        let Some(tree) = &mut self.tree else { return false };
+        let (known, changed) = tree.select(leaf);
+        if changed {
+            self.rebuild();
+        }
+        known
+    }
+
+    /// Reads the selected branch again: the turns of another one go, and
+    /// those that both have stay as they were (`changed`).
+    fn rebuild(&mut self) {
+        let Some(tree) = self.tree.take() else { return };
+        let before = std::mem::take(&mut self.turns);
+        let changed = self.changed;
+        *self = Self { no_output: self.no_output, tree: None, ..Self::new(self.agent) };
+        for (at, line) in tree.branch() {
+            self.take(at, line);
+        }
+        self.tree = Some(tree);
+        let same = before.iter().zip(&self.turns).take_while(|(old, new)| old == new).count();
+        self.changed = changed.min(same);
+    }
+
+    fn take(&mut self, at: u64, line: &[u8]) {
         if self.agent == Agent::Gemini {
             // All that a message says, each time it is written.
             self.reading = Reading::default();
@@ -159,9 +202,10 @@ impl Turns {
         std::mem::replace(&mut self.changed, end).clamp(self.taken, end) - self.taken
     }
 
-    /// Gives away the turns that have one after them.
+    /// Gives away the turns that have one after them. Of Pi, none: a later
+    /// line can select another branch.
     pub fn take_finished(&mut self) -> std::vec::Drain<'_, Turn> {
-        let finished = self.turns.len().saturating_sub(1);
+        let finished = if self.tree.is_some() { 0 } else { self.turns.len().saturating_sub(1) };
         self.taken += finished;
         self.turns.drain(..finished)
     }
@@ -366,12 +410,13 @@ mod tests {
 
     use super::*;
 
-    const ALL: [(Agent, &str); 5] = [
+    const ALL: [(Agent, &str); 6] = [
         (Agent::Claude, include_str!("../../et-link/tests/fixtures/transcripts/claude.jsonl")),
         (Agent::Codex, include_str!("../../et-link/tests/fixtures/transcripts/codex.jsonl")),
         (Agent::Gemini, include_str!("../../et-link/tests/fixtures/transcripts/gemini.jsonl")),
         (Agent::Grok, include_str!("../../et-link/tests/fixtures/transcripts/grok.jsonl")),
         (Agent::Antigravity, include_str!("../../et-link/tests/fixtures/transcripts/antigravity.jsonl")),
+        (Agent::Pi, include_str!("../../et-link/tests/fixtures/transcripts/pi.jsonl")),
     ];
 
     fn turns(agent: Agent, at: u64, jsonl: &str) -> Vec<Turn> {

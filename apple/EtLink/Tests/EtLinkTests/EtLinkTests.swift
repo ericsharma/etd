@@ -148,4 +148,18 @@ final class EtLinkTests: XCTestCase {
             }, expected, test.name)
         }
     }
+
+    /// Pi's `/tree` writes no line: the app selects the branch that
+    /// `AgentProcess.leaf` names, and shows no other.
+    func testPiShowsTheSelectedBranch() throws {
+        let text = try String(decoding: fixture("transcripts/pi.jsonl"), as: UTF8.self)
+        let lines = text.split(separator: "\n").map(String.init)
+        let reader = try XCTUnwrap(logReader(key: LogKey(machine: "hub", sessionId: "s1"), agent: "pi"))
+        _ = reader.read(chunk: LogChunk(offset: UInt64(text.utf8.count), lines: lines, live: true))
+        XCTAssertEqual(reader.turns().map(\.prompt), ["Fix the build", "yes"])
+        let change = reader.select(leaf: "a0000004")
+        XCTAssertEqual(change.first, 0)
+        XCTAssertEqual(reader.turns().map(\.prompt), ["Fix the build", "Try the other way"])
+        XCTAssertNil(logReader(key: LogKey(machine: "hub", sessionId: "s1"), agent: "pipeline"))
+    }
 }

@@ -1,5 +1,5 @@
 //! One reading of a transcript's lines. Each agent has its own lines
-//! (claude.rs, codex.rs, gemini.rs, grok.rs, antigravity.rs, and etd's own
+//! (claude.rs, codex.rs, gemini.rs, grok.rs, antigravity.rs, pi.rs, and etd's own
 //! `etd-gap`); here they are all the same `Event`s. JSON is read as JSON:
 //! spaces and the order of the keys do not matter.
 use std::borrow::Cow;
@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{antigravity, claude, codex, gemini, grok, Agent};
+use crate::{antigravity, claude, codex, gemini, grok, pi, Agent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -183,12 +183,18 @@ impl Reading {
             Agent::Gemini => gemini::events(self, line),
             Agent::Grok => grok::events(self, line),
             Agent::Antigravity => antigravity::events(line),
+            // Each line as it is: `Turns` and `events` keep one branch.
+            Agent::Pi => pi::events(line),
         }
     }
 }
 
 /// The events of a whole transcript, or of a part that nothing goes before.
+/// Of Pi's, the branch that it opens (pi.rs).
 pub fn events(agent: &str, jsonl: &[u8]) -> Vec<Event> {
+    if Agent::of(agent) == Some(Agent::Pi) {
+        return pi::branch_events(jsonl, None);
+    }
     Reading::default().events(agent, jsonl).collect()
 }
 
@@ -257,7 +263,7 @@ pub fn title(agent: &str, jsonl: &[u8]) -> Option<String> {
     match Agent::of(agent)? {
         Agent::Claude => from_the_end(jsonl, "ai-title").find_map(|entry| trimmed(str_at(&entry, "/aiTitle"))),
         Agent::Gemini => gemini::title(jsonl),
-        Agent::Codex | Agent::Grok | Agent::Antigravity => None,
+        Agent::Codex | Agent::Grok | Agent::Antigravity | Agent::Pi => None,
     }
 }
 

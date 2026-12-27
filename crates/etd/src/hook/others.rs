@@ -201,7 +201,8 @@ pub fn setup(id: &str, how: Option<&str>, env: &Env) -> anyhow::Result<()> {
         match id {
             "claude" => bail!("Claude Code: `etd hook install`"),
             "antigravity" => bail!("Antigravity CLI has no hook for its permission prompts, so etd has nothing to set up"),
-            _ => bail!("not an agent with hooks: {id} (codex, gemini or grok)"),
+            "pi" => return crate::logbook::pi::setup(how, env),
+            _ => bail!("not an agent with hooks: {id} (codex, gemini, grok or pi)"),
         }
     };
     let file = file(agent, env)?;

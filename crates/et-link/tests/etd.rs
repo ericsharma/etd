@@ -271,13 +271,13 @@ async fn the_archive_and_the_app_have_the_same_turns() {
     }
 
     // An agent of a later version: recorded, and not taken for Claude Code.
-    append("pi", 0, "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"Fix it\"}}\n").await;
-    let seen = session("pi").await;
-    assert_eq!((seen["agent"].as_str(), seen["prompts"].as_u64(), seen["asked"].as_str()), (Some("pi"), Some(0), None));
-    assert!(log_reader(key("pi"), "pi".into()).is_none());
-    let turns = LogSelection::Turns { key: key("pi"), turn_ids: vec!["u1".into()] };
+    append("later", 0, "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"Fix it\"}}\n").await;
+    let seen = session("later").await;
+    assert_eq!((seen["agent"].as_str(), seen["prompts"].as_u64(), seen["asked"].as_str()), (Some("later"), Some(0), None));
+    assert!(log_reader(key("later"), "later".into()).is_none());
+    let turns = LogSelection::Turns { key: key("later"), turn_ids: vec!["u1".into()] };
     match host.logbook_send(turns, "hub".into(), String::new(), Arc::new(Quiet)).await {
-        Err(LinkError::Remote { message }) => assert!(message.contains("cannot read the transcripts of \"pi\""), "{message}"),
+        Err(LinkError::Remote { message }) => assert!(message.contains("cannot read the transcripts of \"later\""), "{message}"),
         other => panic!("{other:?}"),
     }
 }

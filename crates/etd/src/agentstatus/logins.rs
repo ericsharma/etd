@@ -32,7 +32,8 @@ pub(super) async fn all(env: &Env, asker: &Asker) -> Vec<AgentLogin> {
         tokio::join!(claude(env, asker), grok(env, installed("grok"), asker), antigravity(env, installed("agy"), asker));
     let codex = codex(env, installed("codex"));
     let gemini = gemini(env, installed("gemini"));
-    [claude, codex, gemini, grok, agy].into_iter().flatten().collect()
+    let pi = pi(env, installed("pi"));
+    [claude, codex, gemini, grok, agy, pi].into_iter().flatten().collect()
 }
 
 fn login(agent: &str) -> AgentLogin {
@@ -318,6 +319,24 @@ fn gemini(env: &Env, installed: bool) -> Option<AgentLogin> {
         return Some(without_usage(login, NOT_LOGGED_IN));
     }
     Some(without_usage(login, "No usage report: Gemini CLI has no documented usage API"))
+}
+
+// MARK: Pi
+
+/// Pi signs in to providers (`auth.json`: one entry for each), and pays them
+/// by the token. What a reply cost says nothing about a subscription: no
+/// plan, no limits. Only the names of the entries are read.
+fn pi(env: &Env, installed: bool) -> Option<AgentLogin> {
+    let auth = read_json(&crate::logbook::pi::agent_dir(env)?.join("auth.json"));
+    let providers = auth.as_ref().and_then(Value::as_object).map_or(0, |entries| entries.len());
+    if providers == 0 && !installed {
+        return None;
+    }
+    let login = login("pi");
+    if providers == 0 {
+        return Some(without_usage(login, NOT_LOGGED_IN));
+    }
+    Some(without_usage(login, "No usage report: Pi pays its providers by the token, which is no subscription's limit"))
 }
 
 // MARK: Grok Build

@@ -665,7 +665,7 @@
     ]
   },
   {
-    "agent": "pi",
+    "agent": "pipeline",
     "chunks": [
       {
         "lines": [
@@ -678,5 +678,86 @@
     "name": "an agent that this version does not know",
     "swift": "Read as Claude Code's.",
     "turns": null
+  },
+  {
+    "agent": "pi",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-12-25T10:00:00.000Z\",\"cwd\":\"/w\"}",
+          "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}",
+          "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":{\"command\":\"make\"}}],\"stopReason\":\"toolUse\"}}",
+          "{\"type\":\"message\",\"id\":"
+        ],
+        "live": true,
+        "offset": 476
+      },
+      {
+        "lines": [
+          "not json",
+          "{\"type\":\"message\",\"id\":\"x1\",\"parentId\":\"a1\",\"timestamp\":\"t\",\"message\":{\"role\":7}}",
+          "{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"x1\",\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Stop and look at the tests\"}}",
+          "{\"type\":\"message\",\"id\":\"r1\",\"parentId\":\"u2\",\"timestamp\":\"2026-12-25T10:00:04.000Z\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}}",
+          "{\"type\":\"message\",\"id\":\"a2\",\"parentId\":\"r1\",\"timestamp\":\"2026-12-25T10:00:05.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Built; now the tests.\"}],\"stopReason\":\"stop\"}}"
+        ],
+        "live": true,
+        "offset": 1118
+      }
+    ],
+    "name": "Pi: broken entries, and a tool's result after the next prompt",
+    "next_offset": 1118,
+    "resets": [
+      false,
+      false
+    ],
+    "start_offset": 0,
+    "swift": "Not read: it does not know Pi.",
+    "turns": [
+      {
+        "context": null,
+        "ended": false,
+        "id": "u1",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "tool": {
+                "name": "bash",
+                "outcome": "done",
+                "output": "ok",
+                "summary": "make"
+              }
+            },
+            "entry": "a1",
+            "id": "c1",
+            "time_ms": 1798192802000
+          }
+        ],
+        "prompt": "Fix the build",
+        "time_ms": 1798192801000
+      },
+      {
+        "context": null,
+        "ended": true,
+        "id": "u2",
+        "model": null,
+        "note": false,
+        "parent": "x1",
+        "parts": [
+          {
+            "content": {
+              "text": "Built; now the tests."
+            },
+            "entry": "a2",
+            "id": "a2",
+            "time_ms": 1798192805000
+          }
+        ],
+        "prompt": "Stop and look at the tests",
+        "time_ms": 1798192803000
+      }
+    ]
   }
 ]

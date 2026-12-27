@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AgentProfile {
-    /// `claude`, `codex`, `gemini`, `grok`: also `LogMeta::agent`.
+    /// `claude`, `codex`, `gemini`, `grok`, `antigravity`, `pi`: also
+    /// `LogMeta::agent`.
     pub id: String,
     pub name: String,
     /// One letter, shown on the accent color (D8: no vendor logos).
@@ -33,7 +34,7 @@ pub struct AgentProfile {
     pub reply_marker: Option<String>,
     /// The command for one prompt with no UI and no tools: the prompt on
     /// standard input, the answer as JSON on standard output (the Logbook's
-    /// reports; etd's logbook/model.rs).
+    /// reports; etd's logbook/model.rs). Empty: it writes none.
     pub headless: Vec<String>,
 }
 
@@ -131,6 +132,12 @@ pub struct AgentProcess {
     pub version: Option<String>,
     /// Unix seconds: its last change (its transcript, or Claude's state).
     pub updated: Option<u64>,
+    /// The entry that it is at in its session file, where the agent's file
+    /// is a tree (Pi: its extension says it). A reader shows that branch.
+    pub leaf: Option<String>,
+    /// What etd cannot do for it, and why not: `transcript` (no session file
+    /// that is surely its own), `branch` (which branch it is on). Empty: all.
+    pub missing: Vec<String>,
 }
 
 /// The answer to `AgentStatus`: every agent's login, limits and processes.
@@ -306,6 +313,27 @@ pub fn builtin() -> Vec<AgentProfile> {
             // for the watcher. `-p` takes the prompt.
             headless: strings(&["agy", "--output-format", "json", "-p"]),
         },
+        // Optional (etd 005): Pi 1.12.0 (docs.earendil.com/pi/latest/cli).
+        // `pi "<prompt>"` starts with a prompt; Enter sends, Shift+Enter
+        // and pasted text add lines, Esc stops it, Shift+Tab changes the
+        // thinking level. It writes no reports here (plan 008).
+        AgentProfile {
+            id: "pi".into(),
+            name: "Pi".into(),
+            mark: "P".into(),
+            accent: "lavender".into(),
+            launch: strings(&["pi"]),
+            // A node script: `node …/bin/pi`, or with its package's own
+            // name for the script (`node …/@earendil-works/pi-coding-agent/
+            // dist/cli.js`, etd's logbook/processes.rs).
+            processes: strings(&["pi"]),
+            version_args: strings(&["--version"]),
+            keys: strings(&["esc", "⇧tab", "↑", "↓", "tab", "enter", "^C"]),
+            multiline: "bracketed-paste".into(),
+            mention: Some("@".into()),
+            reply_marker: None,
+            headless: Vec::new(),
+        },
     ]
 }
 
@@ -328,7 +356,7 @@ mod tests {
     fn builtin_ids_are_unique_and_complete() {
         let all = builtin();
         let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["claude", "codex", "gemini", "grok", "antigravity"]);
+        assert_eq!(ids, ["claude", "codex", "gemini", "grok", "antigravity", "pi"]);
         for p in &all {
             assert_eq!(p.mark.chars().count(), 1, "{}", p.id);
             assert!(!p.launch.is_empty() && !p.processes.is_empty() && !p.keys.is_empty(), "{}", p.id);
@@ -342,6 +370,8 @@ mod tests {
         assert_eq!(version_in("0.66.0\n").as_deref(), Some("0.66.0"));
         assert_eq!(version_in("grok 0.2.11 (3247ce8f8)").as_deref(), Some("0.2.11"));
         assert_eq!(version_in("v1.2.3").as_deref(), Some("1.2.3"));
+        // Pi 1.12.0 prints its version alone.
+        assert_eq!(version_in("1.12.0\n").as_deref(), Some("1.12.0"));
         assert_eq!(version_in("no version here"), None);
     }
 
