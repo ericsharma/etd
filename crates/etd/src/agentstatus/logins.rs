@@ -414,7 +414,7 @@ async fn antigravity(env: &Env, installed: bool, asker: &Asker) -> Option<AgentL
     };
     login.email = text(&token, "/id_token_email");
     // agy writes it for a Google Cloud login with a license, not for a
-    // personal Google account.
+    // personal Google account: that one's plan comes from `loadCodeAssist`.
     login.plan = text(&token, "/tier_display_name");
     let Some(access) = text(&token, "/token/access_token") else {
         return Some(without_usage(login, "Antigravity CLI is not logged in here: run agy to log in"));
@@ -445,7 +445,7 @@ fn go_keyring(secret: &[u8]) -> Option<Value> {
     }
 }
 
-/// The client that the quota call names, as agy names itself. The server
+/// The client that both calls name, as agy names itself. The server
 /// goes by it: for an old version its answer leaves out the Gemini models'
 /// limits, with no error (Board #374). So it is the installed agy's version,
 /// and the limits are the ones that its own `/usage` shows.
@@ -454,6 +454,8 @@ async fn agy_client(env: &Env) -> String {
     format!("antigravity/cli/{}", version.as_deref().unwrap_or(AGY_VERSION))
 }
 
+/// Its quota, and its plan from `loadCodeAssist`: the token of a personal
+/// Google account has no `tier_display_name`.
 async fn antigravity_usage(token: String, project: String, env: &Env) -> Answer {
     let client = match client() {
         Ok(client) => client,
@@ -462,16 +464,35 @@ async fn antigravity_usage(token: String, project: String, env: &Env) -> Answer 
     let agy = agy_client(env).await;
     let os = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
-    let request = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")
-        .bearer_auth(token)
-        .header("content-type", "application/json")
-        .header("user-agent", format!("{agy} {os}/{arch}"))
-        .body(serde_json::json!({ "project": project }).to_string());
-    match send(request).await {
-        Ok((status, body)) => antigravity_limits(status, &body),
+    let ask = |method: &str, body: Value| {
+        client
+            .post(format!("https://cloudcode-pa.googleapis.com/v1internal:{method}"))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .header("user-agent", format!("{agy} {os}/{arch}"))
+            .body(body.to_string())
+    };
+    let platform = format!("{os}_{arch}").to_uppercase();
+    let metadata = serde_json::json!({ "ideType": "ANTIGRAVITY", "platform": platform, "pluginType": "GEMINI" });
+    let (quota, tier) = tokio::join!(
+        send(ask("retrieveUserQuotaSummary", serde_json::json!({ "project": project }))),
+        send(ask("loadCodeAssist", serde_json::json!({ "cloudaicompanionProject": project, "metadata": metadata })))
+    );
+    let plan = tier.ok().and_then(|(_, body)| antigravity_plan(&body));
+    match quota {
+        Ok((status, body)) => match antigravity_limits(status, &body) {
+            Answer::Limits { limits, .. } => Answer::Limits { limits, plan },
+            failure => failure,
+        },
         Err(e) => failed(e, false),
     }
+}
+
+/// The plan in `loadCodeAssist`'s answer: the paid tier's name ("Google AI
+/// Pro", as agy's header shows it). The current tier's is "Antigravity"
+/// for every login, so no plan.
+fn antigravity_plan(body: &Value) -> Option<String> {
+    text(body.get("response").unwrap_or(body), "/paidTier/name")
 }
 
 fn antigravity_limits(status: u16, body: &Value) -> Answer {
@@ -548,6 +569,13 @@ mod tests {
             failed("Antigravity CLI login expired: open agy here to renew it", false)
         );
         assert_eq!(antigravity_limits(429, &json!({"error": {"code": 429, "message": "quota"}})), failed("quota", true));
+
+        let free = json!({"currentTier": {"id": "free-tier", "name": "Antigravity"}, "cloudaicompanionProject": "aicode-consumers"});
+        assert_eq!(antigravity_plan(&free), None);
+        let mut paid = free.clone();
+        paid["paidTier"] = json!({"id": "g1-pro-tier", "name": "Google AI Pro", "description": "Google AI Pro"});
+        assert_eq!(antigravity_plan(&paid).as_deref(), Some("Google AI Pro"));
+        assert_eq!(antigravity_plan(&json!({"error": {"code": 401}})), None);
     }
 
     fn jwt(claims: &Value) -> String {
