@@ -334,6 +334,15 @@ async fn a_managed_machine_holds_no_key_and_reaches_only_managed_members() {
     assert!(matches!(call(&app_to_c, hello()).await.unwrap(), Response::HostInfo(_)));
     let app_to_b = app_ep.connect(b.endpoint.id(), ALPN).await.unwrap();
     assert!(matches!(call(&app_to_b, hello()).await.unwrap(), Response::Error(_)));
+    // Not even what an agent does there (live sessions), nor a word to it.
+    let json = || r#"{"v":1,"instance":"i","generation":1,"id":"c","kind":"stop"}"#.to_string();
+    for live in [Request::LiveSnapshot { json: json() }, Request::LiveFollow { json: json() }, Request::LiveCommand { json: json() }] {
+        match call(&app_to_b, live).await.unwrap() {
+            Response::Error(e) => assert!(e.contains("managed"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(call(&app_to_c, Request::LiveSnapshot { json: json() }).await.unwrap(), Response::LiveSnapshot { .. }));
 
     // The owner's machines and phone still reach Dad's Mac.
     let phone_to_c = phone_ep.connect(c_id, ALPN).await.unwrap();
