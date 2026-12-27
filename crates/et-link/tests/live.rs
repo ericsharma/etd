@@ -880,7 +880,7 @@ async fn the_real_pi() {
     let work = host.dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     let mut command = Command::new("node");
-    command.arg(cli).args(["--offline", "--no-mcp", "--no-context-files", "--provider", "fake", "--model", "echo", "-e"]);
+    command.arg(cli).args(["--etd-ask", "--offline", "--no-mcp", "--no-context-files", "--provider", "fake", "--model", "echo", "-e"]);
     command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/model.ts")).current_dir(&work).env_clear();
     command.envs([
         ("HOME", host.dir.path().display().to_string()),
@@ -921,6 +921,17 @@ async fn the_real_pi() {
         ("bash", Some("echo one; echo two"), "done", 2)
     );
     assert_eq!(seen.text.unwrap().text, "The command ran. ");
+
+    // The model asks the owner (`--etd-ask`), and has the app's answer.
+    on_phone.send("q", prompt("ask me")).await;
+    let seen = when(&feed, "the question", |u| !u.snapshot.questions.is_empty()).await;
+    let asked = &seen.questions[0];
+    assert_eq!((asked.origin.as_str(), asked.title.as_str(), seen.session.state.as_str()), ("ask_owner", "Which one?", "waiting"));
+    assert_eq!(seen.dialog, None, "it is a question, not another dialog");
+    let answer = LiveCommand::Answer { question: asked.id.clone(), choice: 1 };
+    assert_eq!(stands(&on_phone.send("q1", answer).await), ("done", None));
+    let seen = when(&feed, "it goes on", |u| done(u, "q")).await;
+    assert_eq!((seen.text.unwrap().text.as_str(), seen.questions.len()), ("The owner chose: that ", 0));
 
     // A steer goes in at the next step, and is done with the run.
     on_phone.send("s", prompt("be slow")).await;

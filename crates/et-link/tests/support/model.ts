@@ -6,8 +6,9 @@ import { createServer } from "node:http";
 const answer = (messages: any[]) => {
   const last = messages[messages.length - 1];
   const said = typeof last.content === "string" ? last.content : (last.content ?? []).map((c: any) => c.text ?? "").join("");
-  if (last.role === "tool") return { words: ["The", "command", "ran."], wait: 1 };
-  if (said.includes("run it")) return { call: { command: "echo one; echo two" }, words: [], wait: 1 };
+  if (last.role === "tool") return { words: said.startsWith("The owner") ? [said] : ["The", "command", "ran."], wait: 1 };
+  if (said.includes("run it")) return { call: ["bash", { command: "echo one; echo two" }], words: [], wait: 1 };
+  if (said.includes("ask me")) return { call: ["ask_owner", { question: "Which one?", choices: ["this", "that"] }], words: [], wait: 1 };
   if (said.includes("slow")) return { words: Array.from({ length: 60 }, (_, n) => `word${n}`), wait: 50 };
   return { words: ["You", "said:", said], wait: 1 };
 };
@@ -27,7 +28,8 @@ export default async function (pi: any) {
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
     if (call) {
-      send({ tool_calls: [{ index: 0, id: "call1", type: "function", function: { name: "bash", arguments: JSON.stringify(call) } }] });
+      const [name, args] = call;
+      send({ tool_calls: [{ index: 0, id: "call1", type: "function", function: { name, arguments: JSON.stringify(args) } }] });
     }
     send({}, call ? "tool_calls" : "stop");
     response.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "echo", choices: [], usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 } })}\n\n`);
