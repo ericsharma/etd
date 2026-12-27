@@ -1,0 +1,682 @@
+[
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"p1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"On it.\"}],\"stop_reason\":null}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"make\"}}],\"stop_reason\":null}}"
+        ],
+        "live": false,
+        "offset": 508
+      },
+      {
+        "lines": [
+          "{\"type\":\"attachment\",\"uuid\":\"n1\",\"timestamp\":\"2026-12-25T10:00:04.000Z\",\"attachment\":{\"type\":\"queued_command\",\"commandMode\":\"task-notification\",\"prompt\":\"a task ended\"}}",
+          "{\"type\":\"attachment\",\"uuid\":\"q1\",\"parentUuid\":\"a2\",\"timestamp\":\"2026-12-25T10:00:04.000Z\",\"attachment\":{\"type\":\"queued_command\",\"commandMode\":\"prompt\",\"humanTurn\":true,\"prompt\":\"And run the tests\"}}"
+        ],
+        "live": false,
+        "offset": 877
+      },
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"r1\",\"timestamp\":\"2026-12-25T10:00:05.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"make: no rule\",\"is_error\":true}]}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-12-25T10:00:06.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Both done.\"}],\"stop_reason\":\"end_turn\"}}"
+        ],
+        "live": true,
+        "offset": 1242
+      }
+    ],
+    "name": "a tool's result comes in the next chunk, and after the owner's next message",
+    "next_offset": 1242,
+    "resets": [
+      false,
+      false,
+      false
+    ],
+    "start_offset": 0,
+    "turns": [
+      {
+        "context": null,
+        "ended": false,
+        "id": "p1",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "text": "On it."
+            },
+            "entry": "a1",
+            "id": "a1",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": {
+              "tool": {
+                "name": "Bash",
+                "outcome": "failed",
+                "output": "make: no rule",
+                "summary": "make"
+              }
+            },
+            "entry": "a2",
+            "id": "t1",
+            "time_ms": 1798192803000
+          }
+        ],
+        "prompt": "Fix the build",
+        "time_ms": 1798192801000
+      },
+      {
+        "context": null,
+        "ended": true,
+        "id": "q1",
+        "model": null,
+        "note": false,
+        "parent": "a2",
+        "parts": [
+          {
+            "content": {
+              "text": "Both done."
+            },
+            "entry": "a3",
+            "id": "a3",
+            "time_ms": 1798192806000
+          }
+        ],
+        "prompt": "And run the tests",
+        "time_ms": 1798192804000
+      }
+    ]
+  },
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"p1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"On it.\"}],\"stop_reason\":null}}",
+          "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"c1\",\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"compactMetadata\":{\"trigger\":\"auto\"}}"
+        ],
+        "live": false,
+        "offset": 438
+      },
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"s1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"message\":{\"role\":\"user\",\"content\":\"This session is being continued. A summary: …\"},\"isCompactSummary\":true}",
+          "{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-12-25T10:00:04.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fixed.\"}],\"stop_reason\":\"end_turn\"}}",
+          "{\"type\":\"user\",\"uuid\":\"p2\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:05.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Push it\"}}"
+        ],
+        "live": true,
+        "offset": 936
+      }
+    ],
+    "name": "the conversation is compacted within a turn",
+    "next_offset": 936,
+    "resets": [
+      false,
+      false
+    ],
+    "start_offset": 0,
+    "swift": "`ended` of p1 is false: a new prompt takes it back in Claude Code's turns. The compaction is not said.",
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "p1",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "text": "On it."
+            },
+            "entry": "a1",
+            "id": "a1",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": {
+              "compacted": {
+                "trigger": "auto"
+              }
+            },
+            "entry": "c1",
+            "id": "c1",
+            "time_ms": 1798192803000
+          },
+          {
+            "content": {
+              "text": "Fixed."
+            },
+            "entry": "a2",
+            "id": "a2",
+            "time_ms": 1798192804000
+          }
+        ],
+        "prompt": "Fix the build",
+        "time_ms": 1798192801000
+      },
+      {
+        "context": null,
+        "ended": false,
+        "id": "p2",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [],
+        "prompt": "Push it",
+        "time_ms": 1798192805000
+      }
+    ]
+  },
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"p1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"make\"}}],\"stop_reason\":null}}"
+        ],
+        "live": false,
+        "offset": 342
+      },
+      {
+        "lines": [
+          "{\"type\":\"etd-gap\",\"skipped\":96}",
+          "{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-12-25T10:00:04.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fixed.\"}],\"stop_reason\":\"end_turn\"}}"
+        ],
+        "live": true,
+        "offset": 546
+      }
+    ],
+    "name": "lines were not recorded (etd-gap)",
+    "next_offset": 546,
+    "resets": [
+      false,
+      false
+    ],
+    "start_offset": 0,
+    "swift": "The gap is not said.",
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "p1",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "tool": {
+                "name": "Bash",
+                "outcome": null,
+                "output": null,
+                "summary": "make"
+              }
+            },
+            "entry": "a1",
+            "id": "t1",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": "gap",
+            "entry": "",
+            "id": "@342",
+            "time_ms": null
+          },
+          {
+            "content": {
+              "text": "Fixed."
+            },
+            "entry": "a2",
+            "id": "a2",
+            "time_ms": 1798192804000
+          }
+        ],
+        "prompt": "Fix the build",
+        "time_ms": 1798192801000
+      }
+    ]
+  },
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"p1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"On it.\"}],\"stop_reason\":null}}"
+        ],
+        "live": false,
+        "offset": 303
+      },
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"r1\",\"timestamp\":\"2026-12-25T10:00:04.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\",\"is_error\":false}]}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-12-25T10:00:05.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fixed.\"}],\"stop_reason\":\"end_turn\"}}",
+          "{\"type\":\"user\",\"uuid\":\"p2\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:06.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Push it\"}}"
+        ],
+        "live": true,
+        "offset": 990
+      }
+    ],
+    "name": "a chunk is missing: the reader starts again after it",
+    "next_offset": 990,
+    "resets": [
+      false,
+      true
+    ],
+    "start_offset": 508,
+    "swift": "It takes the lines for one text, and does not see that some are missing.",
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "leading",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "text": "Fixed."
+            },
+            "entry": "a3",
+            "id": "a3",
+            "time_ms": 1798192805000
+          }
+        ],
+        "prompt": "",
+        "time_ms": null
+      },
+      {
+        "context": null,
+        "ended": false,
+        "id": "p2",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [],
+        "prompt": "Push it",
+        "time_ms": 1798192806000
+      }
+    ]
+  },
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [],
+        "live": true,
+        "offset": 90000
+      },
+      {
+        "lines": [
+          "{\"type\":\"assistant\",\"uuid\":\"a9\",\"timestamp\":\"2026-12-25T10:00:08.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"The end of a turn.\"}],\"stop_reason\":\"end_turn\"}}",
+          "{\"type\":\"user\",\"uuid\":\"p2\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:09.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Next\"}}"
+        ],
+        "live": true,
+        "offset": 95312
+      }
+    ],
+    "name": "the first bytes read are inside a long line",
+    "next_offset": 95312,
+    "resets": [
+      false,
+      false
+    ],
+    "start_offset": 95000,
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "leading",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "text": "The end of a turn."
+            },
+            "entry": "a9",
+            "id": "a9",
+            "time_ms": 1798192808000
+          }
+        ],
+        "prompt": "",
+        "time_ms": null
+      },
+      {
+        "context": null,
+        "ended": false,
+        "id": "p2",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [],
+        "prompt": "Next",
+        "time_ms": 1798192809000
+      }
+    ]
+  },
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",",
+          "not json",
+          "null",
+          "[1]",
+          "\"x\"",
+          "",
+          "{\"type\":7}",
+          "{\"type\":\"new-kind\",\"text\":\"x\"}"
+        ],
+        "live": false,
+        "offset": 81
+      },
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"p1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"private\"}],\"stop_reason\":null}}",
+          "{\"type\":\"user\",\"uuid\":\"m1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"user\",\"content\":\"for the agent only\"},\"isMeta\":true}",
+          "{\"type\":\"assistant\",\"uuid\":\"s1\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"a subagent's\"}],\"stop_reason\":null},\"isSidechain\":true}",
+          "{\"type\":\"user\",\"uuid\":\"k1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/cost</command-name>\"}}"
+        ],
+        "live": true,
+        "offset": 898
+      }
+    ],
+    "name": "broken lines, and lines of other kinds",
+    "next_offset": 898,
+    "resets": [
+      false,
+      false
+    ],
+    "start_offset": 0,
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "p1",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [],
+        "prompt": "Fix the build",
+        "time_ms": 1798192801000
+      }
+    ]
+  },
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",\"message\":{\"content\":\"Fix the build\"}}",
+          "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"On it.\"}]}}"
+        ],
+        "live": true,
+        "offset": 131
+      }
+    ],
+    "name": "lines without an id are named by their place",
+    "next_offset": 131,
+    "resets": [
+      false
+    ],
+    "start_offset": 0,
+    "swift": "A new random id at each reading for the prompt, and \"<turn>-<number>\" for the text.",
+    "turns": [
+      {
+        "context": null,
+        "ended": false,
+        "id": "@0",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "text": "On it."
+            },
+            "entry": "",
+            "id": "@54",
+            "time_ms": null
+          }
+        ],
+        "prompt": "Fix the build",
+        "time_ms": null
+      }
+    ]
+  },
+  {
+    "agent": "claude",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"p1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}",
+          "{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"make\"}}],\"stop_reason\":null}}",
+          "{\"type\":\"user\",\"uuid\":\"r1\",\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"The user doesn't want to proceed with this tool use. The tool use was rejected\",\"is_error\":true}]}}",
+          "{\"type\":\"user\",\"uuid\":\"i1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}"
+        ],
+        "live": true,
+        "offset": 787
+      }
+    ],
+    "name": "the owner stops a tool",
+    "next_offset": 787,
+    "resets": [
+      false
+    ],
+    "start_offset": 0,
+    "swift": "The stop is not said; the refused call is an error.",
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "p1",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "tool": {
+                "name": "Bash",
+                "outcome": "denied",
+                "output": "The user doesn't want to proceed with this tool use. The tool use was rejected",
+                "summary": "make"
+              }
+            },
+            "entry": "a1",
+            "id": "t1",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": "interrupted",
+            "entry": "i1",
+            "id": "i1",
+            "time_ms": 1798192803000
+          }
+        ],
+        "prompt": "Fix the build",
+        "time_ms": 1798192801000
+      }
+    ]
+  },
+  {
+    "agent": "gemini",
+    "chunks": [
+      {
+        "lines": [
+          "{\"id\":\"m1\",\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"type\":\"user\",\"content\":[{\"text\":\"Read a and b\"}]}",
+          "{\"id\":\"m2\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"type\":\"gemini\",\"content\":\"Reading\",\"model\":\"gemini-3-pro\",\"toolCalls\":[{\"id\":\"c1\",\"name\":\"read_file\",\"args\":{\"absolute_path\":\"/c1\"},\"status\":\"executing\"}]}"
+        ],
+        "live": false,
+        "offset": 308
+      },
+      {
+        "lines": [
+          "{\"id\":\"m2\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"type\":\"gemini\",\"content\":\"Reading them.\",\"model\":\"gemini-3-pro\",\"toolCalls\":[{\"id\":\"c1\",\"name\":\"read_file\",\"args\":{\"absolute_path\":\"/c1\"},\"status\":\"success\",\"result\":[{\"functionResponse\":{\"response\":{\"output\":\"a\"}}}]},{\"id\":\"c2\",\"name\":\"read_file\",\"args\":{\"absolute_path\":\"/c2\"},\"status\":\"executing\"}]}",
+          "{\"id\":\"m3\",\"timestamp\":\"2026-12-25T10:00:04.000Z\",\"type\":\"gemini\",\"content\":\"One moment.\",\"model\":\"gemini-3-pro\"}"
+        ],
+        "live": false,
+        "offset": 776
+      },
+      {
+        "lines": [
+          "{\"id\":\"m2\",\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"type\":\"gemini\",\"content\":\"Reading them.\",\"model\":\"gemini-3-pro\",\"toolCalls\":[{\"id\":\"c1\",\"name\":\"read_file\",\"args\":{\"absolute_path\":\"/c1\"},\"status\":\"success\",\"result\":[{\"functionResponse\":{\"response\":{\"output\":\"a\"}}}]},{\"id\":\"c2\",\"name\":\"read_file\",\"args\":{\"absolute_path\":\"/c2\"},\"status\":\"success\",\"result\":[{\"functionResponse\":{\"response\":{\"output\":\"b\"}}}]}]}"
+        ],
+        "live": true,
+        "offset": 1188
+      }
+    ],
+    "name": "a message is written again, in other chunks and after another one",
+    "next_offset": 1188,
+    "resets": [
+      false,
+      false,
+      false
+    ],
+    "start_offset": 0,
+    "swift": "The last line gives a second text and second calls: only the last message is known again.",
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "m1",
+        "model": "gemini-3-pro",
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "text": "Reading them."
+            },
+            "entry": "m2",
+            "id": "m2",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": {
+              "tool": {
+                "name": "read_file",
+                "outcome": "done",
+                "output": "a",
+                "summary": "/c1"
+              }
+            },
+            "entry": "m2",
+            "id": "c1",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": {
+              "tool": {
+                "name": "read_file",
+                "outcome": "done",
+                "output": "b",
+                "summary": "/c2"
+              }
+            },
+            "entry": "m2",
+            "id": "c2",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": {
+              "text": "One moment."
+            },
+            "entry": "m3",
+            "id": "m3",
+            "time_ms": 1798192804000
+          }
+        ],
+        "prompt": "Read a and b",
+        "time_ms": 1798192801000
+      }
+    ]
+  },
+  {
+    "agent": "codex",
+    "chunks": [
+      {
+        "lines": [
+          "{\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Fix the build\"}}",
+          "{\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"On it.\"}]}}"
+        ],
+        "live": false,
+        "offset": 283
+      },
+      {
+        "lines": [
+          "{\"timestamp\":\"2026-12-25T10:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Fixed.\"}]}}",
+          "{\"timestamp\":\"2026-12-25T10:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}"
+        ],
+        "live": true,
+        "offset": 541
+      }
+    ],
+    "name": "two lines of one millisecond",
+    "next_offset": 541,
+    "resets": [
+      false,
+      false
+    ],
+    "start_offset": 0,
+    "swift": "The second text's id is \"<turn>-1\": its number in the turn, which changes when the turn is read from its middle.",
+    "turns": [
+      {
+        "context": null,
+        "ended": true,
+        "id": "2026-12-25T10:00:01.000Z",
+        "model": null,
+        "note": false,
+        "parent": null,
+        "parts": [
+          {
+            "content": {
+              "text": "On it."
+            },
+            "entry": "2026-12-25T10:00:02.000Z",
+            "id": "2026-12-25T10:00:02.000Z",
+            "time_ms": 1798192802000
+          },
+          {
+            "content": {
+              "text": "Fixed."
+            },
+            "entry": "2026-12-25T10:00:02.000Z",
+            "id": "2026-12-25T10:00:02.000Z@283",
+            "time_ms": 1798192802000
+          }
+        ],
+        "prompt": "Fix the build",
+        "time_ms": 1798192801000
+      }
+    ]
+  },
+  {
+    "agent": "pi",
+    "chunks": [
+      {
+        "lines": [
+          "{\"type\":\"user\",\"uuid\":\"p1\",\"parentUuid\":null,\"timestamp\":\"2026-12-25T10:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Fix the build\"}}"
+        ],
+        "live": true,
+        "offset": 137
+      }
+    ],
+    "name": "an agent that this version does not know",
+    "swift": "Read as Claude Code's.",
+    "turns": null
+  }
+]

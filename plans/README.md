@@ -11,7 +11,7 @@ numbers are local to each repository. Board numbers are shared.
 | 001 | [One missed answer does not make a machine lose the Board](001-keep-the-board-machine.md) | P1 | S | — | DONE |
 | 002 | [Only the owner moves a delivered task out of review](002-review-is-the-owners.md) | P1 | S | — | DONE |
 | 003 | [Managed machines: Dad's Mac reaches nothing of yours](003-managed-machines.md) | P1 | M | — | CODE DONE; rollout is the owner's (Board #107) |
-| 004 | [Share transcript parsing between etd and EtLink](004-shared-agent-events.md) | P1 | L | #337 | TODO (Board #358) |
+| 004 | [Share transcript parsing between etd and EtLink](004-shared-agent-events.md) | P1 | L | #337 | DONE (Board #358); the apps move to it with et-ios 010 |
 | 005 | [Discover Pi and archive its active conversation branch](005-pi-terminal.md) | P1 | L | #358 | TODO (Board #359) |
 | 006 | [Stream agent state and route commands through the Pi extension](006-live-agent-controls.md) | P1 | L | #360 | TODO (Board #361) |
 | 007 | [Run optional Pi RPC sessions under etd](007-managed-pi.md) | P2 | L | #362 | TODO (Board #363) |

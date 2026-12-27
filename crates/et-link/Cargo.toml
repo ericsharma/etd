@@ -16,6 +16,7 @@ path = "uniffi-bindgen.rs"
 
 [dependencies]
 et-proto = { path = "../et-proto" }
+et-transcript = { path = "../et-transcript" }
 iroh.workspace = true
 tokio.workspace = true
 anyhow.workspace = true

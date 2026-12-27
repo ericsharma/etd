@@ -149,41 +149,17 @@ fn grok_asks(transcript: &Path) -> bool {
 }
 
 /// The model of the last reply in a transcript, and the tokens of its
-/// context then (what went in: the cached part too).
+/// context then: what the app has for the last turn (et-transcript).
 fn last_reply(agent: &str, transcript: &Path) -> (Option<String>, u64) {
     let Ok(lines) = jsonl::tail(transcript, TAIL) else { return (None, 0) };
-    let lines: Vec<Value> = lines.split(|&b| b == b'\n').rev().filter_map(|line| serde_json::from_slice(line).ok()).collect();
-    let number = |value: &Value, pointer: &str| value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
-    let model = |value: &Value, pointer: &str| value.pointer(pointer).and_then(Value::as_str).map(str::to_string);
-    match agent {
-        "claude" => lines
-            .iter()
-            .filter(|line| line.get("type").and_then(Value::as_str) == Some("assistant"))
-            .find(|line| line.pointer("/message/model").and_then(Value::as_str).is_some_and(|m| m != "<synthetic>"))
-            .map(|line| {
-                let tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
-                (model(line, "/message/model"), tokens.iter().map(|t| number(line, &format!("/message/usage/{t}"))).sum())
-            })
-            .unwrap_or_default(),
-        "codex" => {
-            let is = |line: &&Value, kind: &str| line.get("type").and_then(Value::as_str) == Some(kind);
-            let turn = lines.iter().find(|line| is(line, "turn_context"));
-            let count =
-                lines.iter().filter(|line| is(line, "event_msg")).find(|line| line.pointer("/payload/info/last_token_usage").is_some());
-            (turn.and_then(|t| model(t, "/payload/model")), count.map_or(0, |c| number(c, "/payload/info/last_token_usage/input_tokens")))
-        }
-        "gemini" => lines
-            .iter()
-            .find(|line| line.get("type").and_then(Value::as_str) == Some("gemini") && line.get("model").is_some())
-            .map(|line| (model(line, "/model"), number(line, "/tokens/input")))
-            .unwrap_or_default(),
-        _ => (None, 0),
-    }
+    let last = jsonl::Usage::last(agent, &lines);
+    (last.model, last.context.unwrap_or(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logbook::reader::Reader;
     use serde_json::json;
     use std::fs;
 
@@ -211,6 +187,10 @@ mod tests {
         assert_eq!((process.pid, process.session_id.as_str(), process.cwd.as_str()), (me, session, "/x"));
         assert_eq!((process.state.as_str(), process.version.as_deref(), process.updated), ("waiting", Some("2.1.4"), Some(1_798_000_000)));
         assert_eq!((process.model.as_deref(), process.context), (Some("claude-opus-5-5"), 1015));
+        // The Logbook records the same process under the same session id: the
+        // one the app reads its turns by, with the machine's name.
+        let live = crate::logbook::claude::Claude::at(dir.path().into()).live();
+        assert_eq!(live.iter().map(|l| (l.pid, l.session_id.as_str(), l.cwd.as_str())).collect::<Vec<_>>(), [(me, session, "/x")]);
     }
 
     #[test]

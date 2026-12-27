@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 et-proto = { path = "../et-proto" }
+et-transcript = { path = "../et-transcript" }
 iroh.workspace = true
 # Asks the router to forward `ETD_PORT` (portmap.rs); off unless it is set.
 portmapper = { version = "0.20", default-features = false }
@@ -39,6 +40,7 @@ webpki-roots = "1"
 manymux = { git = "https://github.com/rayfish/manymux", rev = "ee00f0786ea67ad65e780a9b47e554461f009c50", default-features = false }
 
 [dev-dependencies]
+et-transcript = { path = "../et-transcript", features = ["testing"] }
 tempfile = "3"
 # A relay in the tests (tests/support/relay.rs).
 iroh-relay = { version = "1.7", default-features = false, features = ["server"] }

@@ -60,6 +60,8 @@
             "etd"
             "-p"
             "et-proto"
+            "-p"
+            "et-transcript"
             "--lib"
           ];
           # The tests run git on local repositories, and ps (answer, slots).

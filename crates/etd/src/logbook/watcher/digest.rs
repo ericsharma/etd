@@ -40,10 +40,13 @@ fn tool_line(name: &str, input: &Value) -> String {
     format!("- tool {name}: {}\n", text::cut(what, 120))
 }
 
-/// The name of the agent `id` in a prompt: "Claude", "Codex", "Grok".
+/// The name of the agent `id` in a prompt: "Claude", "Codex", "Grok"; of one
+/// without a profile, its id.
 pub(super) fn agent_name(id: &str) -> String {
+    // An archive from before there was another one.
+    let id = if id.is_empty() { "claude" } else { id };
     let profile = et_proto::agents::builtin().into_iter().find(|p| p.id == id);
-    let name = profile.map_or_else(|| "Claude".into(), |p| p.name);
+    let name = profile.map_or_else(|| id.into(), |p| p.name);
     name.split(' ').next().unwrap_or_default().into()
 }
 
@@ -141,7 +144,7 @@ pub(super) fn digest_prompt(quote: &Quote, e: &Entry, previous: Option<&str>, ex
 /// lines), and how far that is.
 pub(super) fn exchanges(agent: &str, path: &Path, from: u64, to: u64) -> std::io::Result<(u64, String)> {
     let mut out = Rendered::default();
-    let to = jsonl::read_on(path, from, to, |lines| out.read(agent, lines))?;
+    let to = jsonl::read_on(path, from, to, |_, lines| out.read(agent, lines))?;
     Ok((to, out.text))
 }
 

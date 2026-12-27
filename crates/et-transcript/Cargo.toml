@@ -1,0 +1,15 @@
+[package]
+name = "et-transcript"
+description = "What the lines of the AI agents' transcripts say: the same for etd's archive and for the app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Helpers for the tests of the crates that use this one.
+testing = []
+
+[dependencies]
+et-proto = { path = "../et-proto" }
+serde.workspace = true
+serde_json = "1"

@@ -6,6 +6,7 @@
 //!   `SSHConnection` calls: hello (findTmux), sessions, exec (run), upload,
 //!   open_control (openControlChannel).
 //! - [`ControlStream`]: `tmux -C` bytes; it backs the app's `ControlChannel`.
+//! - [`LogReader`]: a transcript of the Logbook as turns.
 //! - [`RemoteHost::send_files`]: files to a machine's `~/etd-downloads/`.
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -25,9 +26,11 @@ mod fetch;
 mod logbook;
 mod mm;
 mod stores;
+mod transcript;
 pub use agents::*;
 pub use logbook::*;
 pub use mm::*;
+pub use transcript::*;
 
 uniffi::setup_scaffolding!();
 

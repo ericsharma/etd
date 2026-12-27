@@ -2,9 +2,9 @@
 //! places in each transcript where the owner interrupted, denied a tool or
 //! corrected the agent, and where tools failed. Found with no model.
 //!
-//! Each signal names its turn as the app's `Transcript.parse` does (the
-//! `uuid` of the last owner prompt before it, `leading` before the first),
-//! so the app can jump to it. Each transcript is read once:
+//! Each signal names its turn as the app has it (et-transcript: the `uuid` of
+//! the last owner prompt before it, `leading` before the first), so the app
+//! can jump to it. Each transcript is read once:
 //! `signals.json` keeps how far it is read, the scan's state, and what was
 //! found.
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
-use super::jsonl::{self, Event, Kind, Outcome, Part, Reading, Said};
+use super::jsonl::{self, Event, Kind, Outcome, Part, Reading, Said, LEADING};
 use super::store::{Entry, Store};
 use super::{on_an_archive, page};
 use crate::config::{self, Paths};
@@ -29,11 +29,9 @@ use crate::text::cut;
 const EXCERPT: usize = 300;
 /// Failures of one tool call in a row that make a `repeat-error`.
 const REPEATS: u32 = 3;
-/// The turn id before the first prompt (the app's `Transcript.leadingTurnID`).
-const LEADING: &str = "leading";
 /// Goes up when `Scan` reads the same lines in another way: each transcript
-/// is then read again (1: Board #265).
-const READS: u32 = 1;
+/// is then read again (1: Board #265; 2: `Event::queued`).
+const READS: u32 = 2;
 
 /// One signal (B's JSON in PLAN-logbook-v2 §8, B5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,7 +234,9 @@ impl Scan {
         // A new turn: the signals about how the owner answered go in it.
         let (replied, question) = (self.replied, self.last_line.take());
         self.replied = false;
-        self.pending.clear();
+        if !event.queued {
+            self.pending.clear();
+        }
         if replied && is_correction(&text) {
             self.add("correction", key, event, &text);
         }
@@ -270,7 +270,7 @@ pub(crate) fn scan(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Resu
             *scan = Scan { reads: READS, ..Default::default() };
         }
         let before = scan.offset;
-        scan.offset = jsonl::read_on(file, before, e.bytes, |lines| scan.read(&e.meta.agent, &key, lines))?;
+        scan.offset = jsonl::read_on(file, before, e.bytes, |_, lines| scan.read(&e.meta.agent, &key, lines))?;
         changed |= scan.offset != before;
         out.insert(key, scan.found.clone());
     }
@@ -490,6 +490,23 @@ mod tests {
             let found = scan_of(&[prompt("p1", "start"), says("Shall I run it?"), line.clone(), prompt("p2", "yes")]);
             assert_eq!(kinds(&found), [("asked-needlessly", "p2")], "{line}");
         }
+    }
+
+    /// A message written while the agent worked starts a turn, and the calls
+    /// before it still get their results.
+    #[test]
+    fn a_queued_prompt_is_a_turn_and_ends_no_call() {
+        let mut queued = json!({"type":"attachment","uuid":"q1","attachment":{"type":"queued_command","prompt":"no, not that one"}});
+        let lines = |queued: &Value| {
+            let (call, result) = (call("t1", "make"), result("r1", "t1", "x", true));
+            [prompt("p1", "start"), says("On it."), call, queued.clone(), result, prompt("p2", "go on")]
+        };
+        // Without the owner's mark it is the program's.
+        assert_eq!(kinds(&scan_of(&lines(&queued))), [("tool-error", "p1")]);
+        queued["attachment"]["humanTurn"] = true.into();
+        let found = scan_of(&lines(&queued));
+        assert_eq!(kinds(&found), [("correction", "q1"), ("tool-error", "q1")]);
+        assert_eq!(found[1].excerpt, "Bash: make → x");
     }
 
     #[test]

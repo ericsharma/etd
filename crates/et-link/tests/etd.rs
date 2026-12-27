@@ -4,7 +4,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use et_link::{Link, LinkError, LogKey, LogSelection, RemoteHost, ReportProgress, SendProgress};
+use et_link::{log_reader, Link, LinkError, LogContent, LogKey, LogSelection, RemoteHost, ReportProgress, SendProgress};
 use et_proto::logbook::LogMeta;
 use et_proto::network::Kind;
 use et_proto::{read_frame, write_frame, Request, Response, ALPN};
@@ -181,4 +181,103 @@ async fn the_logbook_of_an_archive() {
     let turns = LogSelection::Turns { key, turn_ids: vec!["u1".into()] };
     let sent = host.logbook_send(turns, "nobody".into(), String::new(), Arc::new(Quiet)).await;
     assert!(matches!(sent, Err(LinkError::Remote { .. })), "{sent:?}");
+}
+
+/// What the archive says about a transcript, and the turns that the app reads
+/// of it (et-transcript): the same prompt and reply, the same question, and
+/// each signal and each "Send to session" names a turn that the app has.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_archive_and_the_app_have_the_same_turns() {
+    let (hub, book, host, _link) = hub_and_app().await;
+    let laptop = SecretKey::generate();
+    network::admit(&hub.paths, hub.endpoint.id(), laptop.public(), "laptop", Kind::Machine).unwrap();
+    let laptop = Endpoint::builder(presets::Minimal).secret_key(laptop).address_lookup(book).bind().await.unwrap();
+    let conn = laptop.connect(hub.endpoint.id(), ALPN).await.unwrap();
+    let append = async |agent: &str, offset: usize, bytes: &str| {
+        let meta = LogMeta { agent: agent.into(), mm_session: agent.into(), cwd: "/w".into(), status: "idle".into(), ..Default::default() };
+        let request =
+            Request::LogAppend { session_id: format!("s-{agent}"), meta, offset: offset as u64, bytes: bytes.as_bytes().to_vec() };
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &request).await.unwrap();
+        send.finish().unwrap();
+        let end = (offset + bytes.len()) as u64;
+        assert_eq!(read_frame(&mut recv).await.unwrap(), Some(Response::LogAck { offset: end }));
+    };
+    let key = |agent: &str| LogKey { machine: "laptop".into(), session_id: format!("s-{agent}") };
+    let session = async |agent: &str| {
+        let overview = json(&host.logbook_overview(0).await.unwrap());
+        let sessions = overview["sessions"].as_array().unwrap();
+        sessions.iter().find(|s| s["key"] == format!("laptop/s-{agent}")).unwrap().clone()
+    };
+    let text = |part: &et_link::LogPart| match &part.content {
+        LogContent::Text { text } => Some(text.clone()),
+        _ => None,
+    };
+
+    let queued = r#"{"type":"attachment","uuid":"q1","attachment":{"type":"queued_command","humanTurn":true,"prompt":"And push it, yes"}}"#;
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/transcripts");
+    for agent in ["claude", "codex", "gemini", "grok", "antigravity"] {
+        let mut lines = std::fs::read_to_string(fixtures.join(format!("{agent}.jsonl"))).unwrap();
+        if agent == "claude" {
+            lines.push_str(&format!("{queued}\n"));
+        }
+        // Up to the question that ends the first turn, if there is one.
+        let answer = lines.split_inclusive('\n').take_while(|line| !line.contains("yes")).map(str::len).sum::<usize>();
+        append(agent, 0, &lines[..answer]).await;
+        let stream = host.logbook_follow(key(agent), 0).await.unwrap();
+        let reader = log_reader(key(agent), agent.into()).unwrap();
+        while !reader.read(stream.next().await.unwrap()).live {}
+        let first = reader.turns();
+        let ask = session(agent).await;
+        if agent != "claude" {
+            let asked = first[0].parts.iter().find(|part| Some(part.entry.as_str()) == ask["ask_id"].as_str());
+            let asked = asked.and_then(text).unwrap_or_else(|| panic!("{agent}: {ask}"));
+            assert!(asked.ends_with(ask["ask"].as_str().unwrap()), "{agent}: {asked}");
+        }
+
+        // The rest, live.
+        append(agent, answer, &lines[answer..]).await;
+        while reader.next_offset() < lines.len() as u64 {
+            assert!(!reader.read(stream.next().await.unwrap()).reset);
+        }
+        stream.close();
+        let turns = reader.turns();
+        assert_eq!(turns[0].id, first[0].id, "{agent}");
+        let seen = session(agent).await;
+        assert_eq!(seen["prompts"], turns.len(), "{agent}: {seen}");
+        assert_eq!(seen["asked"], turns.last().unwrap().prompt, "{agent}");
+        let said = turns.iter().flat_map(|turn| &turn.parts).filter_map(text).next_back().unwrap();
+        assert_eq!(seen["said"], said, "{agent}");
+        assert!(seen["ask"].is_null(), "{agent}: it is answered");
+
+        let signals = json(&host.logbook_signals(0).await.unwrap());
+        let signals = signals["signals"].as_array().unwrap().iter().filter(|s| s["key"] == seen["key"]);
+        let signals: Vec<_> = signals.collect();
+        assert!(!signals.is_empty(), "{agent}");
+        for signal in signals {
+            let turn = turns.iter().find(|turn| signal["turn"] == turn.id).unwrap_or_else(|| panic!("{agent}: {signal}"));
+            if ["interrupt", "compact"].contains(&signal["kind"].as_str().unwrap()) {
+                assert!(turn.parts.iter().any(|part| signal["uuid"] == part.entry), "{agent}: {signal}");
+            }
+        }
+
+        let selection = LogSelection::Turns { key: key(agent), turn_ids: turns.iter().map(|turn| turn.id.clone()).collect() };
+        let sent = host.logbook_send(selection, "hub".into(), String::new(), Arc::new(Quiet)).await.unwrap();
+        let doc = std::fs::read_to_string(&sent.paths[0]).unwrap();
+        for turn in &turns {
+            assert!(doc.contains(&format!("\n\n{}\n\n### ", turn.prompt)), "{agent}: {doc}");
+            assert!(turn.parts.iter().filter_map(text).all(|text| doc.contains(&text)), "{agent}: {doc}");
+        }
+    }
+
+    // An agent of a later version: recorded, and not taken for Claude Code.
+    append("pi", 0, "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"Fix it\"}}\n").await;
+    let seen = session("pi").await;
+    assert_eq!((seen["agent"].as_str(), seen["prompts"].as_u64(), seen["asked"].as_str()), (Some("pi"), Some(0), None));
+    assert!(log_reader(key("pi"), "pi".into()).is_none());
+    let turns = LogSelection::Turns { key: key("pi"), turn_ids: vec!["u1".into()] };
+    match host.logbook_send(turns, "hub".into(), String::new(), Arc::new(Quiet)).await {
+        Err(LinkError::Remote { message }) => assert!(message.contains("cannot read the transcripts of \"pi\""), "{message}"),
+        other => panic!("{other:?}"),
+    }
 }

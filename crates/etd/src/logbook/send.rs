@@ -1,20 +1,20 @@
 //! "Send to session" (`LogSend`): chosen exchanges of a transcript as
-//! a Markdown file another session can read. An exchange is a prompt and
-//! the agent's text replies until the next prompt (tool calls, tool output and
-//! thinking left out), as the app's `Transcript.parse` reads it.
+//! a Markdown file another session can read. An exchange is a turn as the app
+//! has it (et-transcript), with the agent's text only: tool calls and tool
+//! output are left out.
 use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::{bail, Context};
 
-use super::jsonl::{self, Kind, Said, GAP};
+use super::jsonl::{self, Agent, Content, Turns, GAP, LEADING};
 use super::store::Entry;
 use crate::plans::open_fence;
 use crate::secrets;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
-    /// The prompt line's id (`Event::id`; Claude's `uuid`).
+    /// The turn's id in et-transcript: the prompt line's (Claude's `uuid`).
     pub id: String,
     pub prompt: String,
     /// Not the owner's prompt: a background task's note.
@@ -23,52 +23,38 @@ pub struct Turn {
     pub timestamp: Option<String>,
 }
 
-/// The exchanges of a transcript that is read in parts.
-#[derive(Default)]
-struct Turns {
-    /// What the next part's lines can say again.
-    lines: jsonl::Reading,
-    /// The exchange that is being read.
-    now: Option<Turn>,
-}
-
-impl Turns {
-    /// Takes in whole JSONL lines; `each` gets the exchanges that end in them.
-    fn read(&mut self, agent: &str, jsonl: &[u8], each: &mut impl FnMut(Turn)) {
-        for event in self.lines.events(agent, jsonl).filter(|e| !e.aside()) {
-            let text = if event.kind == Kind::Gap { GAP.into() } else { event.text() };
-            if text.is_empty() {
-                continue;
-            }
-            match event.kind {
-                Kind::User if event.starts_turn() => {
-                    let next =
-                        Turn { note: event.said == Said::Note, id: event.id, prompt: text, reply: String::new(), timestamp: event.time };
-                    self.now.replace(next).into_iter().for_each(&mut *each);
-                }
-                Kind::Assistant | Kind::Gap => {
-                    if let Some(now) = &mut self.now {
-                        if !now.reply.is_empty() {
-                            now.reply.push_str("\n\n");
-                        }
-                        now.reply.push_str(&text);
-                    }
-                }
-                _ => {}
-            }
-        }
+impl From<jsonl::Turn> for Turn {
+    fn from(turn: jsonl::Turn) -> Self {
+        let texts = turn.parts.iter().filter_map(|part| match &part.content {
+            Content::Text(text) => Some(text.as_str()),
+            Content::Gap => Some(GAP),
+            _ => None,
+        });
+        let reply = texts.collect::<Vec<_>>().join("\n\n");
+        Self { id: turn.id, prompt: turn.prompt, note: turn.note, reply, timestamp: turn.time }
     }
 }
 
 /// Gives `each` the exchanges of `agent`'s transcript `file` (`bytes` of it: what
-/// the archive's index knows), oldest first. The memory holds one at a time.
-/// As the app counts them: a background task's note is one, a slash command
-/// or an interrupt is not. Where lines are missing (`etd-gap`), the reply
-/// says so.
+/// the archive's index knows), oldest first; none of an agent that etd cannot
+/// read. The memory holds those of one `PART`. A background task's note is
+/// one, a slash command or an interrupt is not. Where lines are missing
+/// (`etd-gap`), the reply says so.
 pub fn each_turn(agent: &str, file: &Path, bytes: u64, mut each: impl FnMut(Turn)) -> std::io::Result<()> {
-    let mut turns = Turns::default();
-    jsonl::read_on(file, 0, bytes, |lines| turns.read(agent, lines, &mut each))?;
-    turns.now.into_iter().for_each(each);
+    let Some(agent) = Agent::of(agent) else { return Ok(()) };
+    let mut turns = Turns::new(agent).without_output();
+    // What comes before the first prompt is no exchange, and the app has
+    // another `LEADING` when it did not read all.
+    let mut each = |turn: jsonl::Turn| {
+        if turn.id != LEADING {
+            each(turn.into())
+        }
+    };
+    jsonl::read_on(file, 0, bytes, |at, lines| {
+        turns.read(at, lines);
+        turns.take_finished().for_each(&mut each);
+    })?;
+    turns.into_all().into_iter().for_each(each);
     Ok(())
 }
 
@@ -117,6 +103,9 @@ pub fn markdown(entry: &Entry, file: &Path, ids: &[String], redact: bool) -> any
     }
     if ids.iter().any(String::is_empty) {
         bail!("an exchange needs an id");
+    }
+    if Agent::of(&entry.meta.agent).is_none() {
+        bail!("this etd cannot read the transcripts of {:?}", entry.meta.agent);
     }
     let mut chosen: Vec<Turn> = Vec::new();
     each_turn(&entry.meta.agent, file, entry.bytes, |turn| {
@@ -297,15 +286,39 @@ mod tests {
         .concat();
         let ids = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
         let mut entry = entry();
-        entry.meta.agent = "helper".into();
         entry.meta.cwd = "/tmp/a`b".into();
         assert!(markdown(&entry, jsonl.as_bytes(), &ids(&[""]), true).is_err(), "an empty id is no exchange");
         assert!(markdown(&entry, jsonl.as_bytes(), &ids(&["i1"]), true).is_err(), "nor is an interrupt");
         let doc = markdown(&entry, jsonl.as_bytes(), &ids(&["p1", "n1"]), true).unwrap();
-        assert!(doc.contains("- Helper session `516c17a0` in `` /tmp/a`b ``\n"), "{doc}");
+        assert!(doc.contains("- Claude session `516c17a0` in `` /tmp/a`b ``\n"), "{doc}");
         // The open code block ends before the reply.
-        assert!(doc.contains("## 1. Prompt\n\nRun it:\n```sh\nmake\n```\n\n### Helper\n\nDone.\n\n[Lines are missing"), "{doc}");
+        assert!(doc.contains("## 1. Prompt\n\nRun it:\n```sh\nmake\n```\n\n### Claude\n\nDone.\n\n[Lines are missing"), "{doc}");
         assert!(doc.contains("## 2. A background task's note\n\n<task-notification>"), "{doc}");
-        assert!(!doc.contains("Claude"), "{doc}");
+        // A line without an id: the turn's id says where it is, in the app too.
+        assert!(markdown(&entry, jsonl.as_bytes(), &ids(&["@0"]), true).unwrap().contains("## 1. Prompt\n\nno id\n"));
+        // Not taken for Claude Code's lines.
+        entry.meta.agent = "helper".into();
+        let refused = markdown(&entry, jsonl.as_bytes(), &ids(&["p1"]), true).unwrap_err().to_string();
+        assert_eq!(refused, "this etd cannot read the transcripts of \"helper\"");
+    }
+
+    /// Turns that the app has, and that etd did not know before.
+    #[test]
+    fn a_message_written_while_the_agent_worked_can_be_sent() {
+        let line = |v: Value| format!("{v}\n");
+        let queued = |id: &str, human: Option<bool>| {
+            let queued = serde_json::json!({"type": "queued_command", "prompt": format!("{id} text"), "humanTurn": human});
+            line(serde_json::json!({"type": "attachment", "uuid": id, "attachment": queued}))
+        };
+        let jsonl = [
+            line(serde_json::json!({"type": "user", "uuid": "p1", "message": {"content": "fix it"}})),
+            queued("note", None),
+            queued("q1", Some(true)),
+            line(serde_json::json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "Yes."}]}})),
+        ];
+        let said: Vec<_> = turns("claude", jsonl.concat().as_bytes()).into_iter().map(|t| (t.id, t.prompt, t.reply)).collect();
+        let turn = |id: &str, prompt: &str, reply: &str| (id.to_string(), prompt.to_string(), reply.to_string());
+        assert_eq!(said, [turn("p1", "fix it", ""), turn("q1", "q1 text", "Yes.")]);
+        assert!(turns("helper", jsonl.concat().as_bytes()).is_empty());
     }
 }

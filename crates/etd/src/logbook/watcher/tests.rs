@@ -29,6 +29,15 @@ fn digests_see_prompts_replies_and_one_line_per_tool() {
     assert!(render(br#"{"type":"ai-title","aiTitle":"x"}"#).is_empty());
 }
 
+/// An agent that this etd cannot read has nothing to say, and is not Claude.
+#[test]
+fn an_unknown_agent_keeps_its_own_name() {
+    let mut out = Rendered::default();
+    out.read("pi", JSONL.as_bytes());
+    assert_eq!(out.text, "");
+    assert_eq!(["", "claude", "codex", "pi"].map(agent_name), ["Claude", "Claude", "Codex", "pi"]);
+}
+
 fn render(jsonl: &[u8]) -> String {
     let mut out = Rendered::default();
     out.read("claude", jsonl);

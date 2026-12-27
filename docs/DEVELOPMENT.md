@@ -20,12 +20,13 @@ nix build --no-link .#checks.x86_64-linux.module
 | Crate | What |
 |---|---|
 | `crates/et-proto` | The wire types, framing and the network document: [PROTOCOL.md](PROTOCOL.md) |
+| `crates/et-transcript` | What the lines of the agents' transcripts say, for etd and the apps: [TRANSCRIPTS.md](TRANSCRIPTS.md) |
 | `crates/etd` | The daemon and its CLI, `etd-ssh` (manymux's `MM_SSH`), and `etd-probe` (a test client) |
 | `crates/et-link` | The app's side, for Swift through UniFFI |
 
 A test waits for a thing to happen, not for a time to pass: `until` in `crates/etd/tests/support/wait.rs`. A fixed `sleep` is only for what must *not* happen, or for an order that a slow machine cannot break.
 
-`crates/et-link/tests/fixtures/*.json` has an example of each JSON that etd sends to the app, with every field. `tests/contract.rs` there checks that etd's types read and write exactly that, and the Swift tests read the same files. A new field, or a new kind of Board reply, goes into them too.
+`crates/et-link/tests/fixtures/*.json` has an example of each JSON that etd sends to the app, with every field. `tests/contract.rs` there checks that etd's types read and write exactly that, and the Swift tests read the same files. A new field, or a new kind of Board reply, goes into them too. `fixtures/transcripts/` has the transcripts and their turns ([TRANSCRIPTS.md](TRANSCRIPTS.md#tests)).
 
 ## The app's library
 

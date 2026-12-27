@@ -49,8 +49,8 @@ struct Seen {
 }
 
 /// Goes up when `Seen` finds more in the same lines: live transcripts are
-/// then read again (1: `ask`; 2: Board #265; 3: `asking`).
-const READS: u32 = 3;
+/// then read again (1: `ask`; 2: Board #265; 3: `asking`; 4: `Event::queued`).
+const READS: u32 = 4;
 
 /// One transcript in the `Overview` JSON (§4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +176,7 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
             *seen = Seen { reads: READS, ..Default::default() };
         }
         let before = seen.offset;
-        seen.offset = jsonl::read_on(file, before, e.bytes, |lines| seen.read(&e.meta.agent, lines))?;
+        seen.offset = jsonl::read_on(file, before, e.bytes, |_, lines| seen.read(&e.meta.agent, lines))?;
         changed |= seen.offset != before;
         let (headline, from) = match (goals.get(&key), &e.title, &seen.first_prompt) {
             (Some(goal), _, _) => (Some(goal.clone()), Some("digest")),
@@ -324,6 +324,17 @@ mod tests {
             ]),
         );
         assert_eq!(seen.prompts, 2);
+        // Written while the agent worked; and the same line for a task's note.
+        let queued = |attachment: Value| serde_json::json!({"type": "attachment", "uuid": "q", "attachment": attachment}).to_string();
+        let mut more = seen.clone();
+        more.read(
+            "claude",
+            &jsonl(&[
+                queued(serde_json::json!({"type": "queued_command", "humanTurn": true, "prompt": "and lint"})),
+                queued(serde_json::json!({"type": "queued_command", "prompt": "<task-notification>done</task-notification>"})),
+            ]),
+        );
+        assert_eq!((more.prompts, more.asked.as_deref()), (3, Some("and lint")));
         assert_eq!(seen.first_prompt.as_deref(), Some("fix the login"));
         assert_eq!(seen.asked.as_deref(), Some("run the tests"));
         assert_eq!(seen.said.as_deref(), Some("All 12 tests pass."));

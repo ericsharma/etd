@@ -1,0 +1,461 @@
+{
+  "antigravity": [
+    {
+      "context": null,
+      "ended": true,
+      "id": "1@2026-12-25T10:00:01Z",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "text": "On it."
+          },
+          "entry": "2@2026-12-25T10:00:02Z",
+          "id": "2@2026-12-25T10:00:02Z",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "run_command",
+              "outcome": "failed",
+              "output": "Encountered error in step execution: make: no rule",
+              "summary": "make"
+            }
+          },
+          "entry": "2@2026-12-25T10:00:02Z",
+          "id": "3",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "replace_file_content",
+              "outcome": "denied",
+              "output": "User rejected this step for execution.",
+              "summary": "Makefile"
+            }
+          },
+          "entry": "2@2026-12-25T10:00:02Z",
+          "id": "4",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "text": "Fixed. Should I push it?"
+          },
+          "entry": "7@2026-12-25T10:00:07Z",
+          "id": "7@2026-12-25T10:00:07Z",
+          "time_ms": 1798192807000
+        },
+        {
+          "content": {
+            "compacted": {
+              "trigger": null
+            }
+          },
+          "entry": "9@2026-12-25T10:00:09Z",
+          "id": "9@2026-12-25T10:00:09Z",
+          "time_ms": 1798192809000
+        }
+      ],
+      "prompt": "Fix the build",
+      "time_ms": 1798192801000
+    },
+    {
+      "context": null,
+      "ended": false,
+      "id": "10@2026-12-25T10:00:10Z",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "tool": {
+              "name": "run_command",
+              "outcome": null,
+              "output": null,
+              "summary": "git push"
+            }
+          },
+          "entry": "11@2026-12-25T10:00:11Z",
+          "id": "12",
+          "time_ms": 1798192811000
+        }
+      ],
+      "prompt": "yes",
+      "time_ms": 1798192810000
+    }
+  ],
+  "claude": [
+    {
+      "context": null,
+      "ended": true,
+      "id": "p1",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "text": "Running them."
+          },
+          "entry": "a1",
+          "id": "a1",
+          "time_ms": null
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "Bash",
+              "outcome": "done",
+              "output": "Test run with 12 tests passed",
+              "summary": "swift test"
+            }
+          },
+          "entry": "a2",
+          "id": "toolu_1",
+          "time_ms": null
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "Read",
+              "outcome": "failed",
+              "output": "line 1\n[image]",
+              "summary": "/Users/x/et/Package.swift"
+            }
+          },
+          "entry": "a3",
+          "id": "toolu_2",
+          "time_ms": null
+        },
+        {
+          "content": {
+            "text": "All 12 pass."
+          },
+          "entry": "a4",
+          "id": "a4",
+          "time_ms": null
+        },
+        {
+          "content": "interrupted",
+          "entry": "i1",
+          "id": "i1",
+          "time_ms": null
+        }
+      ],
+      "prompt": "Run the tests",
+      "time_ms": 1793181600000
+    },
+    {
+      "context": null,
+      "ended": false,
+      "id": "p2",
+      "model": null,
+      "note": false,
+      "parent": "i1",
+      "parts": [
+        {
+          "content": {
+            "tool": {
+              "name": "Bash",
+              "outcome": null,
+              "output": null,
+              "summary": "git commit -am 'feat: x'"
+            }
+          },
+          "entry": "a5",
+          "id": "toolu_3",
+          "time_ms": null
+        }
+      ],
+      "prompt": "Now commit",
+      "time_ms": 1793181900000
+    }
+  ],
+  "codex": [
+    {
+      "context": null,
+      "ended": true,
+      "id": "2026-12-25T10:00:01.000Z",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "text": "On it."
+          },
+          "entry": "2026-12-25T10:00:02.000Z",
+          "id": "2026-12-25T10:00:02.000Z",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "exec_command",
+              "outcome": "failed",
+              "output": "make: no rule\n",
+              "summary": "make"
+            }
+          },
+          "entry": "2026-12-25T10:00:03.000Z",
+          "id": "c1",
+          "time_ms": 1798192803000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "apply_patch",
+              "outcome": "denied",
+              "output": "patch rejected by user",
+              "summary": "Makefile"
+            }
+          },
+          "entry": "2026-12-25T10:00:05.000Z",
+          "id": "c2",
+          "time_ms": 1798192805000
+        },
+        {
+          "content": {
+            "text": "Fixed. Should I push it?"
+          },
+          "entry": "2026-12-25T10:00:07.000Z",
+          "id": "2026-12-25T10:00:07.000Z",
+          "time_ms": 1798192807000
+        },
+        {
+          "content": {
+            "compacted": {
+              "trigger": null
+            }
+          },
+          "entry": "2026-12-25T10:00:09.000Z",
+          "id": "2026-12-25T10:00:09.000Z",
+          "time_ms": 1798192809000
+        }
+      ],
+      "prompt": "Fix the build",
+      "time_ms": 1798192801000
+    },
+    {
+      "context": null,
+      "ended": true,
+      "id": "m2",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "tool": {
+              "name": "shell",
+              "outcome": null,
+              "output": null,
+              "summary": "git push"
+            }
+          },
+          "entry": "2026-12-25T10:00:11.000Z",
+          "id": "c3",
+          "time_ms": 1798192811000
+        },
+        {
+          "content": "interrupted",
+          "entry": "2026-12-25T10:00:12.000Z",
+          "id": "2026-12-25T10:00:12.000Z",
+          "time_ms": 1798192812000
+        }
+      ],
+      "prompt": "yes",
+      "time_ms": 1798192810000
+    }
+  ],
+  "gemini": [
+    {
+      "context": null,
+      "ended": true,
+      "id": "m1",
+      "model": "gemini-3-pro",
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "text": "On it."
+          },
+          "entry": "m2",
+          "id": "m2",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "run_shell_command",
+              "outcome": "failed",
+              "output": "make: no rule",
+              "summary": "make"
+            }
+          },
+          "entry": "m2",
+          "id": "c1",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "replace",
+              "outcome": "denied",
+              "output": "[Operation Cancelled] Reason: User cancelled tool execution.",
+              "summary": "Makefile"
+            }
+          },
+          "entry": "m2",
+          "id": "c2",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "text": "Fixed. Should I push it?"
+          },
+          "entry": "m4",
+          "id": "m4",
+          "time_ms": 1798192807000
+        }
+      ],
+      "prompt": "Fix the build",
+      "time_ms": 1798192801000
+    },
+    {
+      "context": null,
+      "ended": true,
+      "id": "m6",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "tool": {
+              "name": "run_shell_command",
+              "outcome": null,
+              "output": null,
+              "summary": "git push"
+            }
+          },
+          "entry": "m7",
+          "id": "c3",
+          "time_ms": 1798192811000
+        },
+        {
+          "content": "interrupted",
+          "entry": "m8",
+          "id": "m8",
+          "time_ms": 1798192812000
+        }
+      ],
+      "prompt": "yes",
+      "time_ms": 1798192810000
+    }
+  ],
+  "grok": [
+    {
+      "context": null,
+      "ended": true,
+      "id": "s-2",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "text": "On it."
+          },
+          "entry": "s-4",
+          "id": "s-4",
+          "time_ms": 1798192802000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "run_terminal_command",
+              "outcome": "failed",
+              "output": "make: no rule",
+              "summary": "make"
+            }
+          },
+          "entry": "s-5",
+          "id": "c1",
+          "time_ms": 1798192803000
+        },
+        {
+          "content": {
+            "tool": {
+              "name": "search_replace",
+              "outcome": "denied",
+              "output": "User rejected the execution of this tool",
+              "summary": "Makefile"
+            }
+          },
+          "entry": "s-9",
+          "id": "c2",
+          "time_ms": 1798192805000
+        },
+        {
+          "content": {
+            "text": "Fixed. Should I push it?"
+          },
+          "entry": "s-11",
+          "id": "s-11",
+          "time_ms": 1798192807000
+        },
+        {
+          "content": {
+            "compacted": {
+              "trigger": "auto"
+            }
+          },
+          "entry": "s-13",
+          "id": "s-13",
+          "time_ms": 1798192809000
+        }
+      ],
+      "prompt": "Fix the build",
+      "time_ms": 1798192801000
+    },
+    {
+      "context": null,
+      "ended": true,
+      "id": "s-14",
+      "model": null,
+      "note": false,
+      "parent": null,
+      "parts": [
+        {
+          "content": {
+            "tool": {
+              "name": "run_terminal_command",
+              "outcome": null,
+              "output": null,
+              "summary": "git push"
+            }
+          },
+          "entry": "s-15",
+          "id": "c3",
+          "time_ms": 1798192811000
+        },
+        {
+          "content": "interrupted",
+          "entry": "s-16",
+          "id": "s-16",
+          "time_ms": 1798192812000
+        }
+      ],
+      "prompt": "yes",
+      "time_ms": 1798192810000
+    }
+  ]
+}

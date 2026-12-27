@@ -96,4 +96,56 @@ final class EtLinkTests: XCTestCase {
         host.close()
         await link.shutdown()
     }
+
+    /// A transcript in chunks, as the archive sends it, and its turns (docs/TRANSCRIPTS.md).
+    func testTranscriptsHaveTheFixturesTurns() throws {
+        struct Chunk: Decodable {
+            var offset: UInt64
+            var lines: [String]
+            var live: Bool
+        }
+        struct Case: Decodable {
+            var name, agent: String
+            var chunks: [Chunk]
+            var resets: [Bool]?
+            var next_offset: UInt64?
+            var start_offset: UInt64?
+            var turns: [Turn]?
+        }
+        struct Turn: Decodable, Equatable {
+            var id, prompt: String
+            var ended: Bool
+            var time_ms: UInt64?
+            var parts: [Part]
+        }
+        struct Part: Decodable, Equatable {
+            var id, entry: String
+            var time_ms: UInt64?
+        }
+        let key = LogKey(machine: "hub", sessionId: "s1")
+        let cases = try JSONDecoder().decode([Case].self, from: fixture("transcripts/cases.json"))
+        XCTAssertFalse(cases.isEmpty)
+        for test in cases {
+            guard let expected = test.turns else {
+                XCTAssertNil(logReader(key: key, agent: test.agent), test.name)
+                continue
+            }
+            let reader = try XCTUnwrap(logReader(key: key, agent: test.agent), test.name)
+            var turns: [LogTurn] = []
+            var resets: [Bool] = []
+            for chunk in test.chunks {
+                let change = reader.read(chunk: LogChunk(offset: chunk.offset, lines: chunk.lines, live: chunk.live))
+                turns.replaceSubrange(Int(change.first)..., with: change.turns)
+                resets.append(change.reset)
+            }
+            XCTAssertEqual(resets, test.resets, test.name)
+            XCTAssertEqual(turns, reader.turns(), test.name)
+            XCTAssertEqual(reader.startOffset(), test.start_offset, test.name)
+            XCTAssertEqual(reader.nextOffset(), test.next_offset, test.name)
+            XCTAssertEqual(turns.map { turn in
+                Turn(id: turn.id, prompt: turn.prompt, ended: turn.ended, time_ms: turn.timeMs,
+                     parts: turn.parts.map { Part(id: $0.id, entry: $0.entry, time_ms: $0.timeMs) })
+            }, expected, test.name)
+        }
+    }
 }

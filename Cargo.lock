@@ -1002,6 +1002,7 @@ version = "0.0.50"
 dependencies = [
  "anyhow",
  "et-proto",
+ "et-transcript",
  "etd",
  "iroh",
  "iroh-blobs",
@@ -1037,6 +1038,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "et-transcript"
+version = "0.0.50"
+dependencies = [
+ "et-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "etd"
 version = "0.0.50"
 dependencies = [
@@ -1045,6 +1055,7 @@ dependencies = [
  "data-encoding",
  "dirs",
  "et-proto",
+ "et-transcript",
  "getrandom 0.3.4",
  "iroh",
  "iroh-blobs",
