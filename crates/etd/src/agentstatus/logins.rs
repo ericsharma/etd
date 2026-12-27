@@ -1,8 +1,8 @@
 //! Each agent's login on this machine, from its own files (and, for Claude
-//! Code on macOS, the Keychain), and its limits: from its usage API where it
-//! has one (Claude Code, Grok Build, Antigravity CLI: the calls that their own
-//! usage panels make), from what it writes itself (Codex: the limits in its
-//! transcripts), or none (Gemini CLI).
+//! Code and Antigravity CLI on macOS, the Keychain), and its limits: from
+//! its usage API where it has one (Claude Code, Grok Build, Antigravity CLI:
+//! the calls that their own usage panels make), from what it writes itself
+//! (Codex: the limits in its transcripts), or none (Gemini CLI).
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -138,17 +138,21 @@ async fn claude(env: &Env, asker: &Asker) -> Option<AgentLogin> {
 
 async fn claude_credentials(env: &Env, dir: &Path) -> Option<Value> {
     if cfg!(target_os = "macos") {
-        let secret = keychain("Claude Code-credentials", env).await?;
+        let secret = keychain("Claude Code-credentials", None, env).await?;
         return serde_json::from_slice(&secret).ok();
     }
     read_json(&dir.join(".credentials.json"))
 }
 
-/// A generic password of the login Keychain: on standard output, never in
-/// an argument.
-async fn keychain(service: &str, env: &Env) -> Option<Vec<u8>> {
+/// A generic password of the login Keychain (of one account, when given):
+/// on standard output, never in an argument.
+async fn keychain(service: &str, account: Option<&str>, env: &Env) -> Option<Vec<u8>> {
     let mut cmd = Command::new("/usr/bin/security");
-    cmd.args(["find-generic-password", "-s", service, "-w"]);
+    cmd.args(["find-generic-password", "-s", service]);
+    if let Some(account) = account {
+        cmd.args(["-a", account]);
+    }
+    cmd.arg("-w");
     cmd.env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let output = run_with_group_timeout(&mut cmd, Duration::from_secs(5), GRACE).await.ok()?;
     output.status.success().then_some(output.stdout)
@@ -371,19 +375,19 @@ fn grok_limits(status: u16, body: &Value) -> Answer {
 
 // MARK: Antigravity CLI
 
-/// Its login in its token file (on Linux); its quota from the call of its
-/// `/usage` (with agy's own token, never refreshed here). On macOS agy keeps
-/// its login in the Keychain under a name not known here: no usage report.
+/// Its login in the Keychain on macOS, else in its token file (where agy
+/// goes when it has no keyring); its quota from the call of its `/usage`
+/// (with agy's own token, never refreshed here).
 async fn antigravity(env: &Env, installed: bool, asker: &Asker) -> Option<AgentLogin> {
     let dir = crate::ops::home(env).ok()?.join(".gemini/antigravity-cli");
-    let token = read_json(&dir.join("antigravity-oauth-token"));
+    let token = match antigravity_keychain(env).await {
+        Some(token) => Some(token),
+        None => read_json(&dir.join("antigravity-oauth-token")),
+    };
     let mut login = login("antigravity");
     let Some(token) = token else {
         if !installed {
             return None;
-        }
-        if cfg!(target_os = "macos") {
-            return Some(without_usage(login, "No usage report: Antigravity CLI keeps its login in the macOS Keychain here"));
         }
         return Some(without_usage(login, "Antigravity CLI is not logged in here: run agy to log in"));
     };
@@ -392,9 +396,29 @@ async fn antigravity(env: &Env, installed: bool, asker: &Asker) -> Option<AgentL
         return Some(without_usage(login, "Antigravity CLI is not logged in here: run agy to log in"));
     };
     let project = std::fs::read_to_string(dir.join("cache/default_project_id.txt")).map(|p| p.trim().to_string()).unwrap_or_default();
-    let project = if project.is_empty() { "default-cli-project".to_string() } else { project };
+    let project = if project.is_empty() { text(&token, "/project_id") } else { Some(project) };
+    let project = project.unwrap_or_else(|| "default-cli-project".to_string());
     asker.usage(&mut login, antigravity_usage(access, project)).await;
     Some(login)
+}
+
+/// agy's login on macOS: go-keyring's item of the login Keychain (service
+/// `gemini`, account `antigravity`, as agy 1.4.10 names it), the JSON of its
+/// token file.
+async fn antigravity_keychain(env: &Env) -> Option<Value> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    go_keyring(&keychain("gemini", Some("antigravity"), env).await?)
+}
+
+/// A value as go-keyring stores it on macOS: base64 behind its prefix.
+fn go_keyring(secret: &[u8]) -> Option<Value> {
+    let secret = secret.trim_ascii();
+    match secret.strip_prefix(b"go-keyring-base64:") {
+        Some(encoded) => serde_json::from_slice(&data_encoding::BASE64.decode(encoded).ok()?).ok(),
+        None => serde_json::from_slice(secret).ok(),
+    }
 }
 
 async fn antigravity_usage(token: String, project: String) -> Answer {
@@ -552,6 +576,16 @@ mod tests {
         let login = gemini(&env, false).unwrap();
         assert_eq!((login.email.as_deref(), login.usage.as_str(), login.limits.len()), (Some("o@x"), "none", 0));
         assert_eq!(login.error.as_deref(), Some("No usage report: Gemini CLI has no documented usage API"));
+    }
+
+    #[test]
+    fn antigravity_login_as_go_keyring_stores_it() {
+        let json = r#"{"id_token_email":"a@x","token":{"access_token":"secret"}}"#;
+        let stored = format!("go-keyring-base64:{}\n", data_encoding::BASE64.encode(json.as_bytes()));
+        let token = go_keyring(stored.as_bytes()).unwrap();
+        assert_eq!((text(&token, "/id_token_email"), text(&token, "/token/access_token")), (Some("a@x".into()), Some("secret".into())));
+        assert_eq!(go_keyring(json.as_bytes()), Some(token));
+        assert_eq!(go_keyring(b"go-keyring-base64:not base64"), None);
     }
 
     #[tokio::test]
