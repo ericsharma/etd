@@ -822,9 +822,10 @@ impl Terminal {
     fn start(command: &mut Command) -> Self {
         use std::os::fd::FromRawFd;
         let (mut master, mut tty) = (0, 0);
-        let size = libc::winsize { ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
+        let mut size = libc::winsize { ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
         // SAFETY: the two numbers are ours; no name and no termios are given.
-        let made = unsafe { libc::openpty(&mut master, &mut tty, std::ptr::null_mut(), std::ptr::null(), &size) };
+        // (Mutable pointers: macOS has them so.)
+        let made = unsafe { libc::openpty(&mut master, &mut tty, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) };
         assert_eq!(made, 0, "openpty");
         // SAFETY: both were just opened, and nothing else has them.
         let (keys, tty) = unsafe { (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(tty)) };
