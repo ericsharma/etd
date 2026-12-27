@@ -69,7 +69,17 @@ if [ -n "$out" ]; then cat "$DIR/www/${url##*/}" > "$out"; else cat "$DIR/www/${
         assert!(tar.status().unwrap().success());
         let sum = data_encoding::HEXLOWER.encode(&Sha256::digest(std::fs::read(self.at("www").join(TAR)).unwrap()));
         self.serve(&format!("{TAR}.sha256"), &format!("{sum}  {TAR}\n"));
-        self.serve("releases?per_page=1", "[{\n  \"tag_name\": \"v9.9.9\",\n}]\n");
+        self.newest(&[("v9.9.9", "x86_64-unknown-linux-gnu")]);
+    }
+
+    /// GitHub's list of releases, the newest first: each a tag and the one
+    /// platform that it has a file for.
+    fn newest(&self, releases: &[(&str, &str)]) {
+        let list = releases.iter().map(|(tag, target)| {
+            let url = format!("https://github.com/ericsharma/etd/releases/download/{tag}/etd-{tag}-{target}.tar.gz");
+            format!("  \"tag_name\": \"{tag}\",\n  \"browser_download_url\": \"{url}\"\n  \"browser_download_url\": \"{url}.sha256\"\n")
+        });
+        self.serve("releases?per_page=10", &list.collect::<String>());
     }
 
     fn serve(&self, name: &str, text: &str) {
@@ -129,9 +139,26 @@ fn a_version_is_only_a_version() {
         m.refuses(Some(bad), "not a version");
     }
     assert!(!m.at("curl.log").exists(), "nothing is downloaded for it");
-    m.serve("releases?per_page=1", "\"tag_name\": \"v1/../../x\"\n");
-    m.refuses(None, "not a version");
-    m.serve("releases?per_page=1", "{}\n");
+    for bad in ["latest", "v1 -o x", "v1;x"] {
+        m.newest(&[(bad, "x86_64-unknown-linux-gnu")]);
+        m.refuses(None, "not a version");
+    }
+    m.newest(&[("v1/../../x", "x86_64-unknown-linux-gnu")]);
+    m.refuses(None, "cannot find the newest release");
+    m.serve("releases?per_page=10", "{}\n");
+    m.refuses(None, "cannot find the newest release");
+}
+
+/// A release's files come one by one (release.yml).
+#[test]
+fn a_release_without_a_file_for_this_machine_is_skipped() {
+    let m = Machine::new();
+    let older = ("v9.9.9", "x86_64-unknown-linux-gnu");
+    m.newest(&[("v9.9.11", "aarch64-apple-darwin"), ("v9.9.10", "aarch64-unknown-linux-gnu"), older, ("v9.9.8", older.1)]);
+    let out = m.install(None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("installed v9.9.9 to"));
+    m.newest(&[("v9.9.11", "aarch64-apple-darwin")]);
     m.refuses(None, "cannot find the newest release");
 }
 
