@@ -25,6 +25,7 @@ pub mod children;
 pub mod confirm;
 pub mod files;
 pub mod hints;
+pub mod live;
 pub mod locks;
 pub mod logbook;
 pub mod network;
@@ -320,6 +321,24 @@ pub enum Request {
     AgentStatus {
         skip_usage: Vec<String>,
     },
+    /// Any member (since 0.0.52, as the next two): a live session instance
+    /// as it is now. `json`: `live::Ask`. `LiveSnapshot`. Which there are:
+    /// `Agents`, `live`. Not `Agent`, which is only manymux.
+    LiveSnapshot {
+        json: String,
+    },
+    /// Any member: what a live session instance does, from `live::Ask`'s
+    /// cursor on, as `LiveEvents` frames until the asker finishes its side
+    /// or the instance ends.
+    LiveFollow {
+        json: String,
+    },
+    /// Devices only: a prompt, a steer, a follow-up, a stop, or the answer to
+    /// a question, for a live session instance. `json`: `live::Command`.
+    /// `LiveCommand`.
+    LiveCommand {
+        json: String,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -501,6 +520,18 @@ pub enum Response {
     AgentStatus {
         json: String,
     },
+    /// `live::Answer` as JSON: `snapshot` or `error`.
+    LiveSnapshot {
+        json: String,
+    },
+    /// `live::Answer` as JSON: `snapshot`, `events`, `end` or `error`.
+    LiveEvents {
+        json: String,
+    },
+    /// `live::Answer` as JSON: `command` or `error`.
+    LiveCommand {
+        json: String,
+    },
 }
 
 /// A LAN web page a machine offers to the app (`ETD_LAN_BOOKMARKS`).
@@ -588,6 +619,20 @@ pub fn encode<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Takes the first whole frame out of `buf`, which has what arrived so far.
+/// None: more has to come. For a reader that can be cancelled at any time.
+pub fn take_frame<T: DeserializeOwned>(buf: &mut Vec<u8>) -> anyhow::Result<Option<T>> {
+    let Some((len, rest)) = buf.split_first_chunk::<4>() else { return Ok(None) };
+    let len = u32::from_be_bytes(*len) as usize;
+    if len > MAX_FRAME {
+        bail!("frame too large: {len} bytes");
+    }
+    let Some(body) = rest.get(..len) else { return Ok(None) };
+    let frame = postcard::from_bytes(body).context("decode frame")?;
+    buf.drain(..4 + len);
+    Ok(Some(frame))
+}
+
 pub async fn write_frame<T: Serialize>(send: &mut SendStream, value: &T) -> anyhow::Result<()> {
     send.write_all(&encode(value)?).await.context("write frame")?;
     Ok(())
@@ -644,6 +689,16 @@ mod tests {
         assert_eq!(u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize, bytes.len() - 4);
         let back: ControlFrame = postcard::from_bytes(&bytes[4..]).unwrap();
         assert_eq!(back, frame);
+        // The same in pieces, with the next one behind it.
+        let mut buf = Vec::new();
+        for byte in &bytes {
+            assert!(take_frame::<ControlFrame>(&mut buf).unwrap().is_none());
+            buf.push(*byte);
+        }
+        buf.extend_from_slice(&bytes);
+        assert_eq!(take_frame(&mut buf).unwrap(), Some(frame.clone()));
+        assert_eq!((take_frame(&mut buf).unwrap(), buf.len()), (Some(frame), 0));
+        assert!(take_frame::<ControlFrame>(&mut vec![0xff; 5]).is_err());
     }
 
     /// Gives out `sent` bytes and records the largest buffer it was asked to fill.
@@ -717,7 +772,24 @@ mod tests {
         assert_eq!(index(&Request::NetworkMoved { chain: Vec::new() }), 46);
         assert_eq!(index(&Request::LogPage { list: logbook::LogListKind::Sessions, since: 0, after: None, limit: 0 }), 47);
         assert_eq!(index(&Request::AgentStatus { skip_usage: Vec::new() }), 48);
+        assert_eq!(index(&Request::LiveSnapshot { json: String::new() }), 49);
+        assert_eq!(index(&Request::LiveFollow { json: String::new() }), 50);
+        assert_eq!(index(&Request::LiveCommand { json: String::new() }), 51);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
+    }
+
+    #[test]
+    fn response_numbers() {
+        let index = |r: &Response| postcard::to_allocvec(r).unwrap()[0];
+        let json = String::new;
+        assert_eq!(index(&Response::Pong), 3);
+        assert_eq!(index(&Response::Error(json())), 4);
+        assert_eq!(index(&Response::Agents { json: json() }), 24);
+        assert_eq!(index(&Response::Answered { typed: true }), 35);
+        assert_eq!(index(&Response::AgentStatus { json: json() }), 37);
+        assert_eq!(index(&Response::LiveSnapshot { json: json() }), 38);
+        assert_eq!(index(&Response::LiveEvents { json: json() }), 39);
+        assert_eq!(index(&Response::LiveCommand { json: json() }), 40);
     }
 }

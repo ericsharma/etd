@@ -29,7 +29,8 @@ pub async fn info(env: &Env) -> AgentsInfo {
     info
 }
 
-/// Asks each built-in agent now, all at once; in the built-in order.
+/// Asks each built-in agent now, all at once; in the built-in order. What
+/// runs live is the daemon's to say (server/dispatch.rs).
 pub async fn look(env: &Env) -> AgentsInfo {
     let mut tasks = tokio::task::JoinSet::new();
     for (i, profile) in builtin().into_iter().enumerate() {
@@ -38,7 +39,7 @@ pub async fn look(env: &Env) -> AgentsInfo {
     }
     let mut agents = tasks.join_all().await;
     agents.sort_by_key(|(i, _)| *i);
-    AgentsInfo { agents: agents.into_iter().map(|(_, agent)| agent).collect() }
+    AgentsInfo { agents: agents.into_iter().map(|(_, agent)| agent).collect(), live: None }
 }
 
 async fn on_machine(profile: &AgentProfile, env: &Env) -> AgentOnMachine {

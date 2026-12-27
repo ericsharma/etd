@@ -236,7 +236,7 @@ pub(crate) async fn accepted<T, F: Future<Output = std::io::Result<T>>>(what: &s
 fn remove_socket(path: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => Ok(std::fs::remove_file(path)?),
-        Ok(_) => bail!("ETD_SOCKET: {} exists and is not a socket", path.display()),
+        Ok(_) => bail!("{} exists and is not a socket", path.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("look at {}", path.display())),
     }
@@ -252,16 +252,23 @@ fn listen(path: &Path, state: &Path) -> anyhow::Result<UnixListener> {
     et_proto::private::make_dir(dir).with_context(|| format!("make {}", dir.display()))?;
     if dir == state {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    } else {
-        let meta = std::fs::metadata(dir)?;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-            bail!(
-                "ETD_SOCKET: {} is not private to this user (mode {:o}); put the socket in a directory of its own with mode 700",
-                dir.display(),
-                meta.mode() & 0o7777
-            );
-        }
+    }
+    listen_private(path).context("ETD_SOCKET")
+}
+
+/// Listens on `path` in a directory that is this user's alone already, or
+/// does not exist yet.
+pub(crate) fn listen_private(path: &Path) -> anyhow::Result<UnixListener> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    et_proto::private::make_dir(dir).with_context(|| format!("make {}", dir.display()))?;
+    let meta = std::fs::metadata(dir)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        bail!(
+            "{} is not private to this user (mode {:o}); put the socket in a directory of its own with mode 700",
+            dir.display(),
+            meta.mode() & 0o7777
+        );
     }
     // One that an etd which stopped left behind.
     remove_socket(path)?;

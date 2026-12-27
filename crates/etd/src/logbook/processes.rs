@@ -18,8 +18,13 @@ pub(crate) fn running(program: &str) -> Vec<Process> {
     without_starters(os::processes(|args| runs(args, program)))
 }
 
+/// Process `pid`, if it runs `program`, also when it started another one.
+pub(crate) fn one(pid: u32, program: &str) -> Option<Process> {
+    os::processes(|args| runs(args, program)).into_iter().find(|p| p.pid == pid)
+}
+
 /// Whether process `pid` runs `program`.
-pub(super) fn is(pid: u32, program: &str) -> bool {
+pub(crate) fn is(pid: u32, program: &str) -> bool {
     super::capture::args(pid).is_some_and(|args| runs(&args, program))
 }
 

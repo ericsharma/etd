@@ -27,5 +27,29 @@
       "alerts": false,
       "setup_hint": "etd agents setup pi --write"
     }
-  ]
+  ],
+  "live": {
+    "versions": [
+      1
+    ],
+    "sessions": [
+      {
+        "instance": "5f0c2f7f0e8b4c0c9d0a1b2c3d4e5f60",
+        "generation": 2,
+        "agent": "pi",
+        "pid": 4242,
+        "mm_session": "fix-login",
+        "session_id": "01a2b58a-3c7f-76da-a73d-043ee4c1e37e",
+        "state": "busy",
+        "can": [
+          "prompt",
+          "steer",
+          "follow_up",
+          "stop",
+          "answer"
+        ],
+        "withheld": false
+      }
+    ]
+  }
 }

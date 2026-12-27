@@ -7,7 +7,7 @@ The source of truth is `crates/et-proto/src/lib.rs` (requests) and `crates/et-pr
 - iroh QUIC, ALPN `et/1`. Both ends are identified by their iroh keys (TLS 1.3).
 - One connection per app session; machines also connect to each other. Each operation opens one bidirectional stream.
 - Framing: a big-endian `u32` length, then a [postcard](https://docs.rs/postcard) body. Frames over 16 MiB are refused.
-- The first frame on a stream is a `Request`. etd answers with one `Response` frame. Some requests get more than one (`Progress`, `ReportProgress`, `LogChunk`, `ForwardLog`), `Blobs` gets none, and some carry more data on the same stream: the last column of [Requests](#requests).
+- The first frame on a stream is a `Request`. etd answers with one `Response` frame. Some requests get more than one (`Progress`, `ReportProgress`, `LogChunk`, `ForwardLog`, `LiveEvents`), `Blobs` gets none, and some carry more data on the same stream: the last column of [Requests](#requests).
 
 ## Changes to the protocol
 
@@ -144,6 +144,9 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 46 | `NetworkMoved { chain }` | machine with the key, to a managed machine | `Pong` | — |
 | 47 | `LogPage { list, since, after, limit }` | member (archive) | `LogPage { page, next }` | — |
 | 48 | `AgentStatus { skip_usage }` | member | `AgentStatus { json }` | — |
+| 49 | `LiveSnapshot { json }` | member | `LiveSnapshot { json }` | — |
+| 50 | `LiveFollow { json }` | member | `LiveEvents { json }` frames | until the asker finishes its side, or the session ends |
+| 51 | `LiveCommand { json }` | device | `LiveCommand { json }` | — |
 
 Any request can get `Error(message)` instead.
 
@@ -273,12 +276,53 @@ et-ios `docs/PLAN-logbook-v2.md`. All answers are JSON, so new fields do not bre
 
 ### Agents (`Agents`, `AgentStatus`)
 
-- `Agents`: the AI agents of this machine (et-ios `docs/PLAN-multi-agent.md`), as JSON (`et_proto::agents::AgentsInfo`), so new fields do not break older peers. `agents`: one entry per built-in profile (`claude`, `codex`, `gemini`, `grok`, `antigravity`, `pi`; an older etd has no `pi`): `id`, `version` (null: not installed), `path`, `transcript` (the Logbook reads it), `state` (`own`, `hooks`, `transcript` or `none`: where its live state comes from), `alerts` ("needs you" reaches etd: its hooks are there, and for Codex also trusted), `setup_hint` (what to do for a missing part, mostly a command). Pi's `transcript` is true only with etd's Pi extension installed (`etd agents setup pi --write`, [Pi](PI.md)). The machine finds each launch command in its login `PATH` and runs it with `--version` (at most 5 s); the answer is kept for 60 s.
+- `Agents`: the AI agents of this machine (et-ios `docs/PLAN-multi-agent.md`), as JSON (`et_proto::agents::AgentsInfo`), so new fields do not break older peers. `agents`: one entry per built-in profile (`claude`, `codex`, `gemini`, `grok`, `antigravity`, `pi`; an older etd has no `pi`): `id`, `version` (null: not installed), `path`, `transcript` (the Logbook reads it), `state` (`own`, `hooks`, `transcript` or `none`: where its live state comes from), `alerts` ("needs you" reaches etd: its hooks are there, and for Codex also trusted), `setup_hint` (what to do for a missing part, mostly a command). Pi's `transcript` is true only with etd's Pi extension installed (`etd agents setup pi --write`, [Pi](PI.md)). The machine finds each launch command in its login `PATH` and runs it with `--version` (at most 5 s); the answer is kept for 60 s. `live` (since 0.0.52, never older than the answer): what this etd shows live, see [Live sessions](#live-sessions-livesnapshot-livefollow-livecommand).
 - `AgentStatus { skip_usage }` (since 0.0.49): each agent's login, limits and running processes on this machine, for the apps' Agents page (et-ios `plans/004-universal-agent-plumbing.md` Phase B), as JSON (`et_proto::agents::AgentStatus`). `etd agents status` prints it.
   - `logins`: one per agent that is logged in here or installed: `agent`, `account` (Claude's account UUID, Codex's ChatGPT account), `email`, `name`, `org`, `plan` ("Max 20x", "Plus", "API key", Grok's tier, Antigravity CLI's Google AI plan (`loadCodeAssist`'s `paidTier`), else its token's `tier_display_name`), `limits` (`name`, `percent` used, `resets` in Unix seconds), `usage`, `as_of` (Unix seconds: when the limits were true), `error` (not logged in, login expired, the ask failed, no usage report), `rate_limited`.
   - `usage` says where the limits come from. `api`: the agent's own usage call, with its own token (Claude Code: `api.anthropic.com/api/oauth/usage`; Grok Build: its billing and settings calls; Antigravity CLI: `retrieveUserQuotaSummary`, and `loadCodeAssist` for its plan), asked at most every 50 s per login, and after "rate limited" not for 5 minutes, however many devices ask. `transcript`: what the agent wrote itself (Codex: the `rate_limits` of the last `token_count` in its newest transcripts). `skipped`: the agent is in `skip_usage` (the app asks each login from one machine, and keeps the last limits). `none`: no usage report (Gemini CLI has no documented usage API; Pi pays its providers by the token, and a cost is not a subscription's limit), never an estimate.
   - A token is read from the agent's own file (Claude Code on macOS: the Keychain, by `security find-generic-password`, whose output it is; Antigravity CLI on macOS: the same, service `gemini`, account `antigravity`, base64 behind go-keyring's `go-keyring-base64:`), sent only to that agent's API in a header, and never put in a process's arguments.
   - `processes`: `agent`, `pid`, `ppid`, `session_id`, `cwd`, `mm_session` (the manymux session whose leader it descends from; empty: none), `model` and `context` (tokens in) of its last reply, `state` (`busy`, `waiting`, `idle`; empty: not known), `version`, `updated` (Unix seconds), `leaf` (since 0.0.51: the entry of its session file that it is at, where that file is a tree: Pi's, from etd's extension; `LogReader::select` shows that branch), `missing` (since 0.0.51: what etd cannot do for it, `transcript` and `branch`; empty: all). Claude Code's come from its pid files, with its own state; the others' from the Logbook's readers (state by the transcript's end; Grok's permission prompt by its `events.jsonl`), and any process of theirs with no transcript yet. A Pi comes from what etd's extension registered (checked: [Pi](PI.md)); one without it has `missing` `transcript` and `branch`, and no `session_id`. An idle agent whose last reply ends with a question is `waiting`.
+
+### Live sessions (`LiveSnapshot`, `LiveFollow`, `LiveCommand`)
+
+What an agent in a manymux session does now, and the owner's commands to it (since 0.0.52, plans/006). The types, the limits and the one function that applies an event are in `crates/et-proto/src/live.rs`; an example of each JSON is `crates/et-link/tests/fixtures/live.json`. The requests name no agent: the first that has it is Pi, with etd's extension ([PI.md](PI.md#the-live-view)). `Agent` stays manymux's own, and an agent without this works in its terminal as before.
+
+**Finding them.** `Agents` has `live: { versions, sessions }`. No `live`: an older etd; do not send the three requests (it answers `Error`, "does not know this request"). `versions`: the versions of the JSON here that it speaks (`[1]`). `sessions`: `instance`, `generation`, `agent` (the profile id), `pid`, `mm_session`, `session_id` (the Logbook's), `state` (`idle`, `busy`, `waiting` for the owner, `detached`: the process runs, but etd hears nothing of it), `can` (the commands that *this* asker may send now; empty: it only looks) and `withheld`.
+
+**Names.** An `instance` is one process as one run of etd knows it, a random id: a new process has another one, also in a manymux session of the same name, and so has the same process after etd started again. Its `generation` goes up each time the agent connects: at `/new`, `/resume`, `/fork`, `/reload`, or after a break. Each event has the next `seq` of its generation. `{ generation, seq }` is a cursor.
+
+**The JSON.** Each request has `v` (1), at most 64 KiB in all. Each answer has `v` and `reply`:
+
+- `snapshot`: `machine`, `instance`, `generation`, `seq`, `agent`, `pid`, `session_id`, `cwd`, `can`, `withheld`, and the `view`: `status`, `aborted`, `mm_session`, `leaf`, `model`, `context`, `window`, `input`, `output`, `pending` (messages in the agent's own queue), `dialog` (one that only the terminal can answer), `text`, `tools`, `questions`, `commands`.
+- `events`: `machine`, `instance`, `generation` and the next events in order: `seq`, `at` and a `kind` (`started`, `settled`, `status`, `session`, `leaf`, `usage`, `pending`, `dialog`, `text`, `tool`, `question`, `question_closed`, `command`). An unknown `kind` changes nothing, but counts.
+- `end`: the instance is over; the stream ends.
+- `command`: how a command stands.
+- `error`: `code` and `message`. `version` (with `versions`: ask again in one of them), `bad_request`, `gone` (no such instance now: ask `Agents` again), `busy` (16 follows of one member, 128 of all).
+
+**Following.** `LiveFollow { v, instance, cursor }`: with no cursor a snapshot, then events. With a cursor, the events after it, if all of them are still there; else (too old, of another generation, of the future) a snapshot, which takes the place of everything before. So a feed is right after a gap, a reconnect and a new conversation with no more rules; after a restart of etd it is `gone`. etd keeps the last 512 events of an instance, at most 512 KiB. A slow follower reads from those at its own pace and holds up nobody; one that takes nothing for 30 s is let go (reset). Text and the progress of tools go out at most every 100 ms, frames of one follow at most every 50 ms, with 128 KiB each unless one event is longer.
+
+**What is in it.** The reply as it is written (its last 64 KiB; `skipped` bytes before), tool calls with their name, command or file (300 characters) and number of lines, tokens, questions, and the last 16 commands without their text. Never the thinking, a tool's output, or an agent's own events: the transcript has the rest, and `text.entry` is its entry there. Live state is only in memory: none of it is written to a file, and nothing of it goes to the Logbook.
+
+- **Secrets** are taken out as for the reports (off with `etd logbook redact off` on that machine). A secret is known by its form, so the last word of a reply waits until it is whole, a private key until its end, and an event can take back some of the text (`cut`) before it adds more.
+- **"Do not record"** holds here too. `withheld`: a session that an archive does not record shows its state and its numbers, no text, tools, titles or questions. So does one of which that is not known yet: until the machine has asked the archives, while an archive it knows gives no answer, and until the capture has looked at the file of an earlier conversation. In a network with no archive nothing is withheld. A change from another machine arrives within a minute, as for the capture; what was shown goes at once, also from the events that are kept.
+
+**Commands.** `LiveCommand { v, instance, generation, id, again, kind, … }`, from a device only (a machine gets `refused`, `read_only`). `kind`: `prompt { text }` (only while it is idle), `steer { text }` and `follow_up { text }` (only while it is busy: at its next step, or when it is done), `stop`, `answer { question, choice }`. `text` is at most 32 KiB, and always text: no command, key or setting of the agent. The answer waits at most 5 s for the agent's word; the rest comes in the follow. `is`:
+
+| `is` | Means |
+|---|---|
+| `refused` | Nothing was given to the agent. `why`: `read_only`, `busy`, `idle`, `compacting`, `detached`, `no_session` (its manymux session ended), `unsupported`, `empty`, `too_long`, `bad_id`, `id_reused`, `stale`, `gone`, `full`, `error`; of an answer `no_question`, `expired`, `answered`, `bad_choice`, `withheld` |
+| `sent` | Given to the agent, which has not said anything about it |
+| `queued` | The agent has it |
+| `started` | It is in the conversation (a stop: under way). This is no completion |
+| `done` | The run that it was in ended for good, and the agent is idle (an answer: taken). `aborted`: it was stopped |
+| `dropped` | The agent took it out of its queue: it was not said |
+| `unknown` | Nobody can say. `why`: what was known last (`sent`, `queued`, `started`), or `gone`, `stale`. A later word of the agent still counts |
+
+`id` is the sender's own, new for each command (at most 64 letters, digits, `-` and `_`; a UUID, say), and holds for that device in that generation. The same one again is the same command: etd answers how it stands and gives the agent nothing. So a device that got no answer asks again with the same `id` and `again: true`, and then `unknown` means that it may have arrived; it is the owner who decides to say it once more. A command for an earlier generation is never given to the present one. etd never sends anything again by itself, and never types a command into the terminal.
+
+**Questions.** An agent's side can ask the owner: `id`, `origin` (who asks), `title`, `text`, up to 10 `choices`, `expires`. It is another thing than `Answer`'s question, which is read from the end of a reply, and than the Board's Confirm: those stay as they are. The first answer wins, from a device or in the terminal; a second one is `refused`. `question_closed` says `answered`, `expired`, `cancelled` or `disconnected`, and only the first is an answer: the others never mean yes.
+
+**The agent's side.** Pi's extension connects to `<agent dir>/etd/etd.sock`: a socket in a folder of this user's alone, which etd listens on while the extension is installed. At each connection etd takes the process from the kernel (its user and pid), and believes the first line only if it names that process, which runs Pi at a terminal, started then, and is in a manymux session. The lines (JSON, version 1, at most 512 KiB) are between etd and the extension that it installs itself, and may change with it.
 
 ## The local socket (`etd-ssh`)
 

@@ -80,6 +80,15 @@ impl Archive {
     }
 }
 
+/// This machine's manymux sessions that one of the archives does not record.
+pub(super) async fn not_recorded(archives: &[Archive], me: &str) -> HashSet<String> {
+    let mut all = HashSet::new();
+    for archive in archives {
+        all.extend(archive.paused(me).await.paused);
+    }
+    all
+}
+
 /// What an archive does not record (`Archive::paused`).
 struct List {
     paused: HashSet<String>,

@@ -30,17 +30,18 @@ const SLACK: u64 = 2;
 /// The most of a session file that is read for a branch before its tail.
 const WHOLE: u64 = 256 << 20;
 
-/// What the extension writes.
+/// What the extension writes, and says when it connects (live/channel.rs).
 #[derive(Debug, Clone, Deserialize)]
-struct Registration {
-    etd: u32,
-    pid: u32,
-    started: u64,
-    session_id: Option<String>,
-    session_file: Option<String>,
-    leaf: Option<String>,
+pub(crate) struct Registration {
     #[serde(default)]
-    cwd: String,
+    etd: u32,
+    pub pid: u32,
+    pub started: u64,
+    pub session_id: Option<String>,
+    pub session_file: Option<String>,
+    pub leaf: Option<String>,
+    #[serde(default)]
+    pub cwd: String,
 }
 
 /// A Pi that its extension registered, and that runs now.
@@ -80,6 +81,11 @@ pub(crate) fn agent_dir(env: &Env) -> Option<PathBuf> {
 /// Where the extension goes.
 pub(crate) fn extension_file(env: &Env) -> Option<PathBuf> {
     Some(agent_dir(env)?.join("extensions/etd.ts"))
+}
+
+/// Where etd listens for the extension (live/channel.rs).
+pub(crate) fn socket_file(env: &Env) -> Option<PathBuf> {
+    Some(agent_dir(env)?.join("etd/etd.sock"))
 }
 
 /// Whether etd's extension is installed for Pi.
@@ -226,10 +232,14 @@ pub fn setup(how: Option<&str>, env: &Env) -> anyhow::Result<()> {
     let theirs = file.exists() && !ours(&file);
     match how {
         None => {
+            let own = agent_dir(env).context("no home folder")?.join("etd");
             println!("Pi: this extension tells etd which session each Pi process writes, and where in it Pi is.");
+            println!("In a manymux session it also tells etd here what Pi does as it happens, and gives Pi the prompts,");
+            println!("the stops and the answers that you send from your own devices.");
             println!(
-                "It writes only {}, and sends nothing.\n",
-                agent_dir(env).context("no home folder")?.join("etd/live/<pid>.json").display()
+                "It writes only {}, and talks only to etd's socket {}.\n",
+                own.join("live/<pid>.json").display(),
+                own.join("etd.sock").display()
             );
             println!("{EXTENSION}");
             println!("File: {}\nInstall it: etd agents setup pi --write\nRemove it: etd agents setup pi --undo", file.display());

@@ -7,6 +7,7 @@
 //!   open_control (openControlChannel).
 //! - [`ControlStream`]: `tmux -C` bytes; it backs the app's `ControlChannel`.
 //! - [`LogReader`]: a transcript of the Logbook as turns.
+//! - [`LiveFeed`]: what an agent does now, and [`LiveCommand`]s to it.
 //! - [`RemoteHost::send_files`]: files to a machine's `~/etd-downloads/`.
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -23,11 +24,13 @@ use tokio::sync::{watch, Mutex};
 mod agentcfg;
 mod agents;
 mod fetch;
+mod live;
 mod logbook;
 mod mm;
 mod stores;
 mod transcript;
 pub use agents::*;
+pub use live::*;
 pub use logbook::*;
 pub use mm::*;
 pub use transcript::*;

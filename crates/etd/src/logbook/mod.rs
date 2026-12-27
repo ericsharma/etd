@@ -31,7 +31,7 @@ pub mod signals;
 pub mod store;
 pub mod watcher;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -139,8 +139,22 @@ pub struct Local {
     appended: Arc<Notify>,
     /// The archives' names, and when they were found.
     names: std::sync::Mutex<Option<(Instant, Vec<String>)>>,
+    /// None: the capture has not asked the archives yet, or one gives no
+    /// answer.
+    recorded: std::sync::Mutex<Option<Recorded>>,
     /// Reports (watcher/).
     pub(crate) watcher: Arc<watcher::Watcher>,
+}
+
+/// What the owner lets be recorded, as the capture last found it.
+#[derive(Debug, Default)]
+struct Recorded {
+    /// No archive: nothing is recorded, and nobody said "do not record".
+    archives: bool,
+    /// This machine's manymux sessions that an archive does not record.
+    not: HashSet<String>,
+    /// Each transcript that the capture follows: whether it is recorded.
+    transcripts: HashMap<String, bool>,
 }
 
 /// `LogArchives` answers from the capture's last look if it is this fresh.
@@ -153,6 +167,23 @@ impl Local {
             .get_or_try_init(|| async move { Ok(Arc::new(Mutex::new(Store::open(&dir)?.with_settings(paths.clone())))) })
             .await
             .cloned()
+    }
+
+    /// Whether what `mm_session` shows may go to the owner's app as it comes
+    /// (live/): not if one archive does not record it, and not while that is
+    /// not known. `had_file`: the conversation is an earlier one, so the
+    /// capture has to say first if it was not recorded in another session.
+    pub(crate) fn shows(&self, mm_session: &str, session_id: &str, had_file: bool) -> bool {
+        let recorded = self.recorded.lock().unwrap();
+        let Some(recorded) = recorded.as_ref() else { return false };
+        if !recorded.archives {
+            return true;
+        }
+        !recorded.not.contains(mm_session) && recorded.transcripts.get(session_id).copied().unwrap_or(!had_file)
+    }
+
+    fn set_recorded(&self, recorded: Option<Recorded>) {
+        *self.recorded.lock().unwrap() = recorded;
     }
 
     fn set_names(&self, names: Vec<String>) {
@@ -285,7 +316,10 @@ pub async fn run(state: Arc<State>) {
             network::load(state.paths()).ok().flatten().and_then(|s| s.network.member(&state.endpoint().id()).map(|m| m.name.to_string()));
         let mut status = Status { updated: config::now_secs(), ..Default::default() };
         match me {
-            None => status.note = Some("this machine is not in a network".into()),
+            None => {
+                status.note = Some("this machine is not in a network".into());
+                state.logbook().set_recorded(None);
+            }
             Some(me) => {
                 let net = Net { endpoint: state.endpoint().clone(), connections: state.connections().clone(), me };
                 if ticks.is_multiple_of(DISCOVER_EVERY) {
@@ -311,7 +345,10 @@ pub async fn run(state: Arc<State>) {
                 }
                 ticks = ticks.wrapping_add(1);
                 status.archives = names.clone();
+                // One that is silent can have its own "do not record".
+                let all = names.iter().all(|name| archives.iter().any(|a| a.name(&net.me) == name));
                 if archives.is_empty() {
+                    state.logbook().set_recorded(all.then(Recorded::default));
                     status.note = Some(if names.is_empty() {
                         "no archive in the network (etd logbook archive on)".into()
                     } else {
@@ -319,7 +356,12 @@ pub async fn run(state: Arc<State>) {
                     });
                 } else {
                     match mm::sessions(state.env()).await {
-                        Ok(sessions) => status.transcripts = capture.tick(&sessions, &archives, &net).await,
+                        Ok(sessions) => {
+                            status.transcripts = capture.tick(&sessions, &archives, &net).await;
+                            let transcripts = status.transcripts.iter().map(|t| (t.session_id.clone(), !t.paused)).collect();
+                            let not = capture::not_recorded(&archives, &net.me).await;
+                            state.logbook().set_recorded(all.then_some(Recorded { archives: true, not, transcripts }));
+                        }
                         Err(e) => status.note = Some(format!("{e:#}")),
                     }
                 }

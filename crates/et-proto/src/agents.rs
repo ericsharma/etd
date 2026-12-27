@@ -64,6 +64,9 @@ pub struct AgentOnMachine {
 pub struct AgentsInfo {
     /// One per built-in profile, installed or not.
     pub agents: Vec<AgentOnMachine>,
+    /// What this etd shows live, and which sessions it can now (`live`).
+    /// None: an etd before 0.0.52.
+    pub live: Option<crate::live::LiveInfo>,
 }
 
 /// One usage limit of a login: Claude's `five_hour`, `seven_day`,

@@ -83,6 +83,8 @@ pub struct State {
     proxy: OnceLock<Arc<crate::proxy::Proxy>>,
     /// Agents' questions answered from the app.
     answered: crate::answer::Answered,
+    /// The agents that report what they do now (live/).
+    agents_live: crate::live::Registry,
     /// The event feed of this machine's manymux node is open (events.rs).
     follows: AtomicBool,
 }
@@ -128,6 +130,7 @@ impl State {
             hints: OnceLock::new(),
             proxy: OnceLock::new(),
             answered: Default::default(),
+            agents_live: Default::default(),
             follows: AtomicBool::new(false),
         })
     }
@@ -212,6 +215,10 @@ impl State {
     /// This machine sends pushes with `command`.
     pub fn set_notify_command(&self, command: String) {
         let _ = self.notify.set(command);
+    }
+
+    pub(crate) fn agents_live(&self) -> &crate::live::Registry {
+        &self.agents_live
     }
 
     pub(crate) fn answered(&self) -> &crate::answer::Answered {
@@ -436,6 +443,8 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
         tokio::spawn(events::follow(state.clone()));
         // The Logbook: agents' transcripts to the archives (logbook/).
         tokio::spawn(logbook::run(state.clone()));
+        // The agents' state as it changes, and the app's commands (live/).
+        tokio::spawn(crate::live::run(state.clone()));
         // Agents whose session ended without its hook: gone on the Board (sweep.rs).
         tokio::spawn(crate::sweep::run(state.clone()));
     } else {
@@ -490,7 +499,7 @@ pub(crate) struct Peer {
 }
 
 /// The network's name for a member, else its short id.
-fn member_name(state: &State, id: EndpointId) -> String {
+pub(crate) fn member_name(state: &State, id: EndpointId) -> String {
     network::load(&state.paths)
         .ok()
         .flatten()

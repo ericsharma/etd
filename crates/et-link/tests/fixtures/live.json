@@ -1,0 +1,227 @@
+[
+  {
+    "v": 1,
+    "reply": "snapshot",
+    "snapshot": {
+      "machine": "trigkey",
+      "instance": "5f0c2f7f0e8b4c0c9d0a1b2c3d4e5f60",
+      "generation": 2,
+      "seq": 41,
+      "agent": "pi",
+      "pid": 4242,
+      "session_id": "01a2b58a-3c7f-76da-a73d-043ee4c1e37e",
+      "cwd": "/home/me/app",
+      "can": [
+        "prompt",
+        "steer",
+        "follow_up",
+        "stop",
+        "answer"
+      ],
+      "withheld": false,
+      "view": {
+        "status": "busy",
+        "aborted": false,
+        "mm_session": "fix-login",
+        "leaf": "a1b2c3d4",
+        "model": "anthropic/claude-opus-5-6",
+        "context": 52000,
+        "window": 200000,
+        "input": 51000,
+        "output": 900,
+        "pending": true,
+        "dialog": null,
+        "text": {
+          "id": 3,
+          "text": "The tests pass. ",
+          "skipped": 0,
+          "done": false,
+          "entry": null
+        },
+        "tools": [
+          {
+            "id": "t1",
+            "name": "bash",
+            "title": "cargo test",
+            "state": "running",
+            "lines": 12,
+            "started": 1798329600100,
+            "ended": null
+          }
+        ],
+        "questions": [
+          {
+            "id": "q1",
+            "origin": "ask_owner",
+            "title": "Which branch?",
+            "text": "Both build.",
+            "choices": [
+              "main",
+              "next"
+            ],
+            "expires": 1798329900000
+          }
+        ],
+        "commands": [
+          {
+            "id": "c1",
+            "by": "phone",
+            "kind": "prompt",
+            "is": "started",
+            "why": null,
+            "aborted": false,
+            "at": 1798329600500
+          }
+        ]
+      }
+    }
+  },
+  {
+    "v": 1,
+    "reply": "events",
+    "machine": "trigkey",
+    "instance": "5f0c2f7f0e8b4c0c9d0a1b2c3d4e5f60",
+    "generation": 2,
+    "events": [
+      {
+        "seq": 42,
+        "at": 1798329600642,
+        "kind": "started"
+      },
+      {
+        "seq": 43,
+        "at": 1798329600643,
+        "kind": "settled",
+        "aborted": true
+      },
+      {
+        "seq": 44,
+        "at": 1798329600644,
+        "kind": "status",
+        "status": "detached"
+      },
+      {
+        "seq": 45,
+        "at": 1798329600645,
+        "kind": "session",
+        "mm_session": "login"
+      },
+      {
+        "seq": 46,
+        "at": 1798329600646,
+        "kind": "leaf",
+        "leaf": "b2c3d4e5"
+      },
+      {
+        "seq": 47,
+        "at": 1798329600647,
+        "kind": "usage",
+        "model": "anthropic/claude-opus-5-6",
+        "context": 53000,
+        "window": 200000,
+        "input": 52000,
+        "output": 1000
+      },
+      {
+        "seq": 48,
+        "at": 1798329600648,
+        "kind": "pending",
+        "pending": false
+      },
+      {
+        "seq": 49,
+        "at": 1798329600649,
+        "kind": "dialog",
+        "dialog": "confirm"
+      },
+      {
+        "seq": 50,
+        "at": 1798329600650,
+        "kind": "text",
+        "id": 3,
+        "cut": 6,
+        "add": "are green.",
+        "done": true,
+        "entry": "c3d4e5f6"
+      },
+      {
+        "seq": 51,
+        "at": 1798329600651,
+        "kind": "tool",
+        "tool": {
+          "id": "t1",
+          "name": "bash",
+          "title": "cargo test",
+          "state": "done",
+          "lines": 40,
+          "started": 1798329600100,
+          "ended": 1798329609000
+        }
+      },
+      {
+        "seq": 52,
+        "at": 1798329600652,
+        "kind": "question",
+        "question": {
+          "id": "q1",
+          "origin": "ask_owner",
+          "title": "Which branch?",
+          "text": "Both build.",
+          "choices": [
+            "main",
+            "next"
+          ],
+          "expires": 1798329900000
+        }
+      },
+      {
+        "seq": 53,
+        "at": 1798329600653,
+        "kind": "question_closed",
+        "id": "q1",
+        "how": "expired"
+      },
+      {
+        "seq": 54,
+        "at": 1798329600654,
+        "kind": "command",
+        "command": {
+          "id": "c1",
+          "by": "phone",
+          "kind": "prompt",
+          "is": "done",
+          "why": null,
+          "aborted": true,
+          "at": 1798329600500
+        }
+      }
+    ]
+  },
+  {
+    "v": 1,
+    "reply": "end"
+  },
+  {
+    "v": 1,
+    "reply": "command",
+    "generation": 2,
+    "command": {
+      "id": "c2",
+      "by": "phone",
+      "kind": "steer",
+      "is": "refused",
+      "why": "idle",
+      "aborted": false,
+      "at": 1798329600500
+    }
+  },
+  {
+    "v": 1,
+    "reply": "error",
+    "code": "version",
+    "message": "etd 0.0.52 speaks live version 1, not 2",
+    "versions": [
+      1
+    ]
+  }
+]

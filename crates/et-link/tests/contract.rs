@@ -37,6 +37,56 @@ fn etds_types_read_and_write_the_fixtures() {
     same::<MetaRun>("meta.json");
 }
 
+/// The live view: each reply, and each kind of change in the events.
+#[test]
+fn every_live_reply_is_in_the_fixture() {
+    use et_proto::live::{Answer, Change, Reply, What};
+    let answers: Vec<Answer> = same("live.json");
+    // A new one does not compile here: add it to the file too.
+    let place = |answer: &Answer| match &answer.reply {
+        Reply::Snapshot { .. } => 0,
+        Reply::Events { .. } => 1,
+        Reply::End => 2,
+        Reply::Command { .. } => 3,
+        Reply::Error { .. } => 4,
+    };
+    assert_eq!(answers.iter().map(place).collect::<Vec<_>>(), (0..5).collect::<Vec<_>>());
+    let place = |change: &Change| match change {
+        Change::Started => 0,
+        Change::Settled { .. } => 1,
+        Change::Status { .. } => 2,
+        Change::Session { .. } => 3,
+        Change::Leaf { .. } => 4,
+        Change::Usage { .. } => 5,
+        Change::Pending { .. } => 6,
+        Change::Dialog { .. } => 7,
+        Change::Text { .. } => 8,
+        Change::Tool { .. } => 9,
+        Change::Question { .. } => 10,
+        Change::QuestionClosed { .. } => 11,
+        Change::Command { .. } => 12,
+        Change::Other => panic!("not in etd's own"),
+    };
+    let (Reply::Snapshot { snapshot }, Reply::Events { events, .. }) = (&answers[0].reply, &answers[1].reply) else { panic!() };
+    assert_eq!(events.iter().map(|e| place(&e.change)).collect::<Vec<_>>(), (0..13).collect::<Vec<_>>());
+    // The events go on from the snapshot.
+    let mut now = snapshot.clone();
+    assert!(events.iter().all(|event| now.apply(event)));
+    assert_eq!((now.seq, now.view.state(), now.view.questions.len()), (54, "detached", 0));
+
+    // And each request, as the app writes it.
+    let commands = [
+        (r#"{"kind":"prompt","text":"a"}"#, What::Prompt { text: "a".into() }),
+        (r#"{"kind":"steer","text":"a"}"#, What::Steer { text: "a".into() }),
+        (r#"{"kind":"follow_up","text":"a"}"#, What::FollowUp { text: "a".into() }),
+        (r#"{"kind":"stop"}"#, What::Stop),
+        (r#"{"kind":"answer","question":"q","choice":1}"#, What::Answer { question: "q".into(), choice: 1 }),
+    ];
+    for (json, what) in commands {
+        assert_eq!(serde_json::from_str::<What>(json).unwrap(), what);
+    }
+}
+
 #[test]
 fn every_board_reply_is_in_the_fixture() {
     let replies: Vec<Reply> = same("board.json");

@@ -224,10 +224,18 @@ pub(super) async fn serve_stream(
         Request::Report { refresh } => return logbook::watcher::serve(state, refresh, send).await,
         Request::Grouping { change_json } => logbook::watcher::grouping(state, &change_json).await,
         Request::LogSend { selection, to, session } => return log_send(state, selection, &to, session, send).await,
-        Request::Agents => match serde_json::to_string(&crate::agents::info(state.env()).await) {
-            Ok(json) => Response::Agents { json },
-            Err(e) => Response::Error(format!("{e:#}")),
-        },
+        Request::Agents => {
+            let mut info = crate::agents::info(state.env()).await;
+            info.live = Some(state.agents_live().info(kind == Kind::Device));
+            match serde_json::to_string(&info) {
+                Ok(json) => Response::Agents { json },
+                Err(e) => Response::Error(format!("{e:#}")),
+            }
+        }
+        Request::LiveSnapshot { json } => crate::live::snapshot(state, kind == Kind::Device, &json),
+        Request::LiveFollow { json } => return crate::live::follow(state, peer, kind == Kind::Device, &json, send, recv).await,
+        // The words of the owner, as `Answer`: a machine is told `read_only`.
+        Request::LiveCommand { json } => crate::live::command(state, peer, kind == Kind::Device, &json).await,
         Request::AgentStatus { skip_usage } => match serde_json::to_string(&crate::agentstatus::status(state.env(), &skip_usage).await) {
             Ok(json) => Response::AgentStatus { json },
             Err(e) => Response::Error(format!("{e:#}")),
@@ -274,6 +282,9 @@ fn request_summary(request: &Request) -> String {
         Request::Answer { session, ask_id, text } => format!("Answer to {ask_id} in {session} ({} bytes)", text.len()),
         Request::Board { json } => format!("Board ({} bytes)", json.len()),
         Request::Grouping { change_json } => format!("Grouping ({} bytes)", change_json.len()),
+        Request::LiveSnapshot { json } => format!("LiveSnapshot ({} bytes)", json.len()),
+        Request::LiveFollow { json } => format!("LiveFollow ({} bytes)", json.len()),
+        Request::LiveCommand { json } => format!("LiveCommand ({} bytes)", json.len()),
         Request::MetaDecision { json } => format!("MetaDecision ({} bytes)", json.len()),
         // The hash is all it takes to ask for the files.
         Request::Deliver { session, .. } => format!("Deliver (session {session:?})"),
@@ -333,6 +344,9 @@ mod tests {
             Request::NotifyAsk { note, ask },
             Request::Grouping { change_json: S.into() },
             Request::MetaDecision { json: S.into() },
+            Request::LiveSnapshot { json: S.into() },
+            Request::LiveFollow { json: S.into() },
+            Request::LiveCommand { json: S.into() },
             Request::Exec { script: S.into() },
             Request::ExecOn { host: "m".into(), script: S.into() },
             Request::ConfigWrite { path: "p".into(), base: String::new(), content: S.into() },
