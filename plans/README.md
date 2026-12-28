@@ -16,7 +16,7 @@ numbers are local to each repository. Board numbers are shared.
 | 006 | [Stream agent state and route commands through the Pi extension](006-live-agent-controls.md) | P1 | L | #360 | DONE 2026-12-27 (Board #361; docs/PROTOCOL.md, docs/PI.md) |
 | 007 | [Run optional Pi RPC sessions under etd](007-managed-pi.md) | P2 | L | #362 | DONE 2026-12-27 (Board #363; docs/PI.md "Managed sessions") |
 | 008 | [Offer Pi as an opt-in writer for Logbook reports](008-pi-reports.md) | P2 | M | #359 | DONE 2026-12-27 (Board #365; docs/PI.md "Reports") |
-| 009 | [Evaluate Pi for Board workers and crash recovery offline](009-pi-autopilot-evaluation.md) | P2 | M | #364 | TODO (Board #366) |
+| 009 | [Evaluate Pi for Board workers and crash recovery offline](009-pi-autopilot-evaluation.md) | P2 | M | #364 | DONE 2026-12-28 (Board #366; docs/PI-WORKER.md): RPC deferred, Durable rejected for now, nothing in etd |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJECTED (with one-line reason)
 

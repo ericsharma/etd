@@ -12,7 +12,7 @@
 | Live view in the app, and prompts, stops and answers from it | no | in a manymux session, since 0.0.52 |
 | A Pi without a terminal, started from the app | no | where you turn it on, since 0.0.52 |
 | The Logbook's reports and findings, written by Pi | where you choose it and its model, since 0.0.52 | the same |
-| Autopilot | not Pi | not Pi |
+| Autopilot | not Pi ([why](PI-WORKER.md)) | not Pi |
 
 ## Why an extension
 
@@ -219,7 +219,7 @@ A Pi session file is a tree (session format 3): each entry has an `id` and a `pa
 - **The end of a file only**: the selected branch in it is the entries that lead to the selected one. When that entry is before what was read, etd reads the file from farther back (`branch_tail`); the app follows from an earlier byte with a new reader.
 - **Another branch**: the turns are read again from the branch's lines, and a change says from which turn on they differ (`LogChange::first`).
 - **Shown**: prompts, the agent's text, tool calls and their results (also a result that comes after the next prompt), stops (`aborted`), API errors, compactions. Not shown: thinking, images, the owner's own `!command`, extensions' messages.
-- **Model and context**: of the last reply on the branch, tokens only. Pi's `cost` is what a provider billed, not a subscription's limit, and is not read.
+- **Model and context**: of the last reply on the branch, tokens only. Pi computes `cost` from its own list of prices: it is no bill and no subscription's limit, and is not read.
 
 ## Limits
 
