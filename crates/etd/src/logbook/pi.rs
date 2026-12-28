@@ -410,6 +410,8 @@ mod tests {
     /// A process named `pi`, as Pi 1.12.0 names itself. It waits on its stdin,
     /// so it ends with the test. Not a copy of `sleep`: NixOS has no
     /// /bin/sleep, and there `sleep` is one program with many names.
+    /// And macOS kills a copy of its own programs outside their folder, up to
+    /// 0.1 s after the start: a test then loses its Pi halfway (Board #377).
     fn run_pi(cwd: &Path) -> std::process::Child {
         use std::os::unix::process::CommandExt;
         let mut pi = std::process::Command::new("bash");
