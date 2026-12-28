@@ -827,7 +827,7 @@ pub(crate) fn args(pid: u32) -> Option<Vec<String>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn args(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn args(pid: u32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, libc::c_int::try_from(pid).ok()?];
     // macOS's limit for arguments and environment together (`ARG_MAX`).
     let mut buf = vec![0u8; 1024 * 1024];

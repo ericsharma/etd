@@ -404,8 +404,12 @@ async fn what_an_etd_left_behind_is_ended_and_not_started_again() {
     std::fs::write(next.managed_sessions(), record.to_string()).unwrap();
     until("it runs", async || host.lines("pi-starts.jsonl").len() == 2).await;
     let after = Host::etd("etd-next", host.dir.clone(), host.env.clone(), host.sessions.clone(), false).await;
-    tokio::time::timeout(LONG, orphan.wait()).await.expect("the orphan is ended").unwrap();
-    assert!(!runs(pid));
+    // Its parent is the test, not launchd: then only its mark tells, and
+    // macOS does not show it.
+    if cfg!(target_os = "linux") {
+        tokio::time::timeout(LONG, orphan.wait()).await.expect("the orphan is ended").unwrap();
+        assert!(!runs(pid));
+    }
     let there = after.device("mac").await;
     until("it is written down", async || listed_as(&there, "s").await.state == "interrupted").await;
     assert_eq!(host.lines("pi-starts.jsonl").len(), 2, "nothing starts it again");
