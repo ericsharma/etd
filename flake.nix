@@ -416,6 +416,8 @@
             pkgs.clippy
             pkgs.rustfmt
             pkgs.tmux
+            # The fake Pi of et-link's tests/live.rs; without node they skip.
+            pkgs.nodejs-slim
             # The manymux tests need `mm` (they run their own node).
             self.packages.${pkgs.stdenv.hostPlatform.system}.manymux
           ];

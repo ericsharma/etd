@@ -50,6 +50,12 @@ impl Host {
     }
 }
 
+/// The fake Pi is a script for node (`Array.at`: 16.6). Without node, etd
+/// says that Pi is not installed.
+fn fake_pi_runs() -> bool {
+    has_node(16, 6)
+}
+
 fn new(id: &str, host: &Host) -> LiveStart {
     let cwd = Some(host.work().display().to_string());
     LiveStart { id: id.into(), agent: "pi".into(), cwd, model: None, trust_project: false, resume: None }
@@ -118,6 +124,9 @@ async fn to_the_end(feed: &LiveFeed) -> LiveSnapshot {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_managed_session_starts_once_and_only_when_asked() {
+    if !fake_pi_runs() {
+        return;
+    }
     let host = Host::start().await;
     let (phone, mac) = tokio::join!(host.device("phone"), host.device("mac"));
     host.install(include_str!("../support/rpc_pi.js"));
@@ -190,6 +199,9 @@ async fn a_managed_session_starts_once_and_only_when_asked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn it_is_driven_as_any_live_session() {
+    if !fake_pi_runs() {
+        return;
+    }
     let host = Host::managed().await;
     let (phone, mac) = tokio::join!(host.device("phone"), host.device("mac"));
     let session = phone.live_start(new("a", &host)).await.unwrap();
@@ -247,6 +259,9 @@ async fn it_is_driven_as_any_live_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn its_dialogs_come_to_the_owner() {
+    if !fake_pi_runs() {
+        return;
+    }
     let host = Host::managed().await;
     let (phone, mac) = tokio::join!(host.device("phone"), host.device("mac"));
     let session = phone.live_start(new("a", &host)).await.unwrap();
@@ -286,6 +301,9 @@ async fn its_dialogs_come_to_the_owner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_leaves_its_source_as_it_was() {
+    if !fake_pi_runs() {
+        return;
+    }
     let host = Host::managed().await;
     let phone = host.device("phone").await;
     let source = phone.live_start(new("a", &host)).await.unwrap();
@@ -336,6 +354,9 @@ async fn a_fork_leaves_its_source_as_it_was() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_is_said_and_nothing_is_done_again() {
+    if !fake_pi_runs() {
+        return;
+    }
     let mut host = Host::managed().await;
     let phone = host.device("phone").await;
     let session = phone.live_start(new("a", &host)).await.unwrap();
@@ -383,6 +404,9 @@ async fn a_crash_is_said_and_nothing_is_done_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_an_etd_left_behind_is_ended_and_not_started_again() {
+    if !fake_pi_runs() {
+        return;
+    }
     let host = Host::managed().await;
     let phone = host.device("phone").await;
     let session = phone.live_start(new("a", &host)).await.unwrap();
@@ -418,6 +442,9 @@ async fn what_an_etd_left_behind_is_ended_and_not_started_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_that_fails_says_why() {
+    if !fake_pi_runs() {
+        return;
+    }
     let host = Host::managed().await;
     let phone = host.device("phone").await;
     std::fs::write(host.dir.path().join("pi-breaks"), "").unwrap();
@@ -437,6 +464,9 @@ async fn code_of(phone: &RemoteHost, id: &str, host: &Host) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn do_not_record_holds_for_a_managed_session() {
+    if !fake_pi_runs() {
+        return;
+    }
     let host = Host::managed_as(true).await;
     let phone = host.device("phone").await;
     let session = phone.live_start(new("a", &host)).await.unwrap();

@@ -34,6 +34,19 @@ const LONG: Duration = Duration::from_secs(60);
 const SECRET: &str = "ghp_a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXyZ";
 const ID: &str = "01a2b58a-3c7f-76da-a73d-043ee4c1e37e";
 
+/// Whether PATH has this version of `node` or a later one. If not, it says
+/// that the test is skipped.
+fn has_node(major: u32, minor: u32) -> bool {
+    let version = Command::new("node").arg("--version").output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let version = version.unwrap_or_default();
+    let mut parts = version.trim().trim_start_matches('v').split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+    let there = (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (major, minor);
+    if !there {
+        eprintln!("skipped: no node {major}.{minor} or later on PATH ({version:?})");
+    }
+    there
+}
+
 /// The agent's process: what the test says goes to etd's socket, and back.
 #[test]
 #[ignore = "the fake agent of the other tests"]
@@ -686,11 +699,7 @@ async fn a_session_that_is_not_recorded_shows_only_that_it_works() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_extension_drives_pi_and_never_holds_it_up() {
     // It reads TypeScript by itself since 22.18.
-    let version = Command::new("node").arg("--version").output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    let version = version.unwrap_or_default();
-    let mut parts = version.trim().trim_start_matches('v').split('.').map(|n| n.parse::<u32>().unwrap_or(0));
-    if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (22, 18) {
-        eprintln!("skipped: no node 22.18 or later on PATH ({version:?})");
+    if !has_node(22, 18) {
         return;
     }
     let mut host = Host::start().await;
