@@ -177,7 +177,9 @@ pub(crate) async fn command(state: &State, peer: EndpointId, device: bool, ask: 
     let asker = Asker { id: peer.to_string(), name: crate::server::member_name(state, peer), device };
     let reply = match read::<Command>(ask) {
         Err(e) => *e,
-        Ok(command) => match state.agents_live().get(&command.instance) {
+        // One that is over is gone, as Agents says, also before `end_gone`
+        // drops it: a retry gets no answer of before.
+        Ok(command) => match state.agents_live().get(&command.instance).filter(|s| !s.is_over()) {
             None if !device => Reply::Command { generation: command.generation, command: not_given(&asker, &command, "read_only", false) },
             None => Reply::Command { generation: command.generation, command: not_given(&asker, &command, "gone", true) },
             Some(session) => {
