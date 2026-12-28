@@ -83,6 +83,7 @@ impl Codex {
                 cwd: process.cwd.to_string_lossy().into(),
                 status: self.states.of("codex", &transcript),
                 transcript,
+                leaf: None,
             })
         });
         live.collect()

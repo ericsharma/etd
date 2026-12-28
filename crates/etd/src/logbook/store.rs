@@ -45,6 +45,9 @@ pub struct Entry {
     /// The agent's own title (Claude's last `ai-title` line).
     #[serde(default)]
     pub title: Option<String>,
+    /// The entry that Pi is at, when that is not the last line's (`LogLeaf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<String>,
 }
 
 impl Entry {
@@ -52,6 +55,12 @@ impl Entry {
     /// signals.
     pub fn key(&self) -> String {
         key(&self.machine, &self.session_id)
+    }
+
+    /// The entry that the agent is at while it runs, when that is not the
+    /// last line's. Pi opens a file at its last line again.
+    pub fn leaf(&self) -> Option<&str> {
+        self.leaf.as_deref().filter(|_| self.meta.status != "gone")
     }
 }
 
@@ -282,6 +291,7 @@ impl Store {
             last: now,
             changed: now,
             title: None,
+            leaf: None,
         });
         // Not recorded, and it has another name now: still not recorded.
         let session = format!("{machine}/{}", meta.mm_session);
@@ -420,6 +430,19 @@ impl Store {
         Ok(())
     }
 
+    /// `LogLeaf` from `machine`: for a transcript that is here only.
+    pub fn set_leaf(&mut self, machine: &str, session_id: &str, leaf: Option<String>, now: u64) -> anyhow::Result<()> {
+        if leaf.as_ref().is_some_and(|leaf| leaf.is_empty() || leaf.len() > 64 || leaf.chars().any(char::is_control)) {
+            bail!("not an entry: {leaf:?}");
+        }
+        let Some(entry) = self.index.entries.get_mut(&key(machine, session_id)) else { return Ok(()) };
+        if entry.leaf != leaf {
+            (entry.leaf, entry.changed) = (leaf, now);
+            self.save()?;
+        }
+        Ok(())
+    }
+
     pub fn entry(&self, machine: &str, session_id: &str) -> Option<&Entry> {
         self.index.entries.get(&key(machine, session_id))
     }
@@ -462,6 +485,24 @@ mod tests {
         store.append("gmktec", ID, meta("gone"), 0, b"", 2).unwrap();
         let entry = store.entry("gmktec", ID).unwrap();
         assert_eq!((entry.meta.status.as_str(), entry.meta.previous.as_deref()), ("gone", Some("a1")));
+    }
+
+    /// Pi's entry holds while it runs: a file that it opens again is at its
+    /// last line.
+    #[test]
+    fn pis_entry_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.set_leaf("gmktec", ID, Some("b1".into()), 1).unwrap();
+        assert!(store.entry("gmktec", ID).is_none(), "only for a transcript that is here");
+        store.append("gmktec", ID, meta("idle"), 0, b"{}\n", 1).unwrap();
+        store.set_leaf("gmktec", ID, Some("b1".into()), 5).unwrap();
+        assert!(store.set_leaf("gmktec", ID, Some(String::new()), 6).is_err());
+        let store = Store::open(dir.path()).unwrap();
+        let entry = store.entry("gmktec", ID).unwrap();
+        assert_eq!((entry.leaf(), entry.changed), (Some("b1"), 5), "kept, and a change for `since`");
+        let gone = Entry { meta: meta("gone"), ..entry.clone() };
+        assert_eq!(gone.leaf(), None);
     }
 
     #[test]
@@ -702,6 +743,7 @@ mod tests {
             last,
             changed: last,
             title: None,
+            leaf: None,
         };
         let all = [entry("a", 1, DAY), entry("b", 2, 10 * DAY), entry("c", 2, 20 * DAY), entry("d", 9, 30 * DAY)];
         let expired = |days, gb, all: &[Entry]| -> Vec<String> {

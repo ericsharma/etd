@@ -42,6 +42,7 @@ impl Antigravity {
                 cwd: process.cwd.to_string_lossy().into(),
                 status: self.states.of("antigravity", &transcript),
                 transcript,
+                leaf: None,
             })
         });
         live.collect::<Vec<_>>()

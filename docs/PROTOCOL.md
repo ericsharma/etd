@@ -148,6 +148,7 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 50 | `LiveFollow { json }` | member | `LiveEvents { json }` frames | until the asker finishes its side, or the session ends |
 | 51 | `LiveCommand { json }` | device | `LiveCommand { json }` | — |
 | 52 | `LiveStart { json }` | device | `LiveStart { json }` | — |
+| 53 | `LogLeaf { session_id, leaf }` | machine | `Pong` | — |
 
 Any request can get `Error(message)` instead.
 
@@ -245,6 +246,7 @@ How etd finds the transcript of a running agent (`logbook/<agent>.rs`): Claude C
 
 - An agent belongs to the manymux session whose leader process is its parent (or the parent of its parent, and so on). An agent in no live session is not sent.
 - `LogAppend` carries whole JSONL lines of the transcript `session_id`, from `offset` in the file on the source machine. The archive keys it by the sender's member name and answers how far into that file it is (`LogAck`). Empty `bytes` asks only for that offset (and updates `meta`). An `offset` above the archive's skips bytes: the archive writes `{"type":"etd-gap","skipped":N}` in their place. An `offset` below writes nothing. A line longer than 15 MiB does not fit a frame: the source skips it. When the archive's own file lost its end, the archive writes a gap line for it too, and does not ask again (some of those lines may be of a paused time).
+- `LogLeaf` (since 0.0.52): the entry that Pi is at in transcript `session_id`, when that is not its last line's (`/tree` with no new line, [Pi](PI.md#the-logbook)); None: the last line's again. The archive keeps it with the transcript and reads that branch for "Send to session" and the overview while the transcript is not `gone`. The source sends it after the lines, once to each archive after it starts, and when it changes. An archive before 0.0.52 answers `Error`: the source does not send it again until it changes.
 - `meta` (`LogMeta`): `agent`, `mm_session`, `cwd`, `repo` (the `origin` URL, else the repository root), `branch`, `status` (`busy`, `idle`, or `gone`), `previous` (the transcript before it in the same manymux session). The archive keeps a known `previous` when a later `meta` has none.
 - A resumed agent (`claude --resume <id>`, from its command line) writes a new transcript without the old one: the source also sends transcript `<id>` whole, as `gone`, and the new one gets `previous = <id>`. If the source does not know the session `<id>` ran in, it sends it only to an archive whose `LogInfo.paused` is empty.
 - `LogInfo.paused`: the asker's manymux sessions that the archive does not record. The source skips their new lines (a gap); the lines never leave the machine. This follows the conversation: the source keeps the sessions that each transcript ran in (`logbook-names.json`). A renamed session stays paused, and a conversation of a paused session that goes on in another one (`claude --resume`) is not sent, and keeps the paused session's name in `meta`, until the archive records that session again.

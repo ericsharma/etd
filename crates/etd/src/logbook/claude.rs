@@ -111,6 +111,7 @@ impl Reader for Claude {
                 cwd: file.cwd,
                 status: status(file.status.as_deref()),
                 transcript,
+                leaf: None,
             });
         }
         live.sort_by_key(|l| l.pid);

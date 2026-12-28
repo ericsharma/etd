@@ -181,6 +181,7 @@ async fn a_run_reads_signals_asks_the_model_and_keeps_the_findings() {
         last: now,
         changed: now,
         title: None,
+        leaf: None,
     };
     let bin = tempfile::tempdir().unwrap();
     let env: Env = std::env::vars().filter(|(k, _)| k == "PATH").collect();
@@ -686,7 +687,10 @@ fn contexts_are_of_the_newest_signals_only() {
         std::fs::write(&file, &lines).unwrap();
         let bytes = lines.len() as u64;
         let (machine, session_id, meta) = ("m".into(), id.into(), Default::default());
-        entries.push((Entry { machine, session_id, meta, offset: bytes, bytes, first: 0, last: 0, changed: 0, title: None }, file));
+        entries.push((
+            Entry { machine, session_id, meta, offset: bytes, bytes, first: 0, last: 0, changed: 0, title: None, leaf: None },
+            file,
+        ));
     };
     transcript("old", 1);
     transcript("new", WITH_CONTEXT);

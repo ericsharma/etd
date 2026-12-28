@@ -2261,7 +2261,7 @@ mod tests {
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{\"type\":\"session-owner\",\"organizationUuid\":\"o\"}\n").unwrap();
         let cwd = root.display().to_string();
-        (root, Live { agent: "claude", pid: 0, session_id: "s".into(), cwd, status: String::new(), transcript })
+        (root, Live { agent: "claude", pid: 0, session_id: "s".into(), cwd, status: String::new(), transcript, leaf: None })
     }
 
     /// Board #262: origin gets the commits, or some of them, after `gather`.

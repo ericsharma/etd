@@ -156,6 +156,11 @@ impl Turns {
         known
     }
 
+    /// Whether Pi's entry `id` is in the lines read.
+    pub fn has(&self, id: &str) -> bool {
+        self.tree.as_ref().is_some_and(|tree| tree.has(id))
+    }
+
     /// Reads the selected branch again: the turns of another one go, and
     /// those that both have stay as they were (`changed`).
     fn rebuild(&mut self) {

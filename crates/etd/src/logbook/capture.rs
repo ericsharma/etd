@@ -203,6 +203,8 @@ struct Sent {
     /// None until the archive said where it is.
     offset: Option<u64>,
     meta: Option<LogMeta>,
+    /// Pi's entry (`LogLeaf`); None until it was sent.
+    leaf: Option<Option<String>>,
 }
 
 /// The archive answered that it does not take this transcript, or its file
@@ -264,6 +266,8 @@ struct Tracked {
     /// more of it goes out.
     given_up: bool,
     meta: LogMeta,
+    /// `Live::leaf`.
+    leaf: Option<String>,
     /// By archive name.
     sent: HashMap<String, Sent>,
     gone_since: Option<Instant>,
@@ -275,7 +279,8 @@ struct Tracked {
 
 impl Tracked {
     fn new(path: PathBuf, key: String, meta: LogMeta, gone_since: Option<Instant>) -> Self {
-        Self { path, key, given_up: false, meta, sent: HashMap::new(), gone_since, told: HashMap::new(), resting: HashMap::new() }
+        let (sent, told, resting) = (HashMap::new(), HashMap::new(), HashMap::new());
+        Self { path, key, given_up: false, meta, leaf: None, sent, gone_since, told, resting }
     }
 }
 
@@ -500,6 +505,7 @@ impl Capture {
         for (id, tracked) in &mut self.tracked {
             if !current.contains(id) && tracked.gone_since.is_none() {
                 tracked.meta.status = "gone".into();
+                tracked.leaf = None;
                 tracked.gone_since = Some(Instant::now());
             }
         }
@@ -562,6 +568,7 @@ impl Capture {
         if let Some(tracked) = self.tracked.get_mut(&agent.session_id) {
             tracked.meta.status = agent.status;
             tracked.meta.cwd = agent.cwd;
+            tracked.leaf = agent.leaf;
             (tracked.meta.repo, tracked.meta.branch) = (repo, branch);
             tracked.gone_since = None;
             if tracked.meta.mm_session != mm_session {
@@ -602,7 +609,8 @@ impl Capture {
         }
         let meta = LogMeta { previous, ..meta };
         let key = self.key_of(&agent.session_id);
-        self.tracked.insert(agent.session_id, Tracked::new(agent.transcript, key, meta, None));
+        let tracked = Tracked { leaf: agent.leaf, ..Tracked::new(agent.transcript, key, meta, None) };
+        self.tracked.insert(agent.session_id, tracked);
     }
 
     /// The transcript `agent` goes on from, from its command line.
@@ -776,6 +784,11 @@ async fn sync_one(
         offset = append(archive, net, id, meta, offset, Vec::new()).await?;
         sent.meta = Some(meta.clone());
     }
+    // After the lines: the archive has the entry then.
+    if meta.agent == "pi" && !paused && sent.leaf.as_ref() != Some(&tracked.leaf) {
+        leaf(archive, net, id, tracked.leaf.clone()).await?;
+        sent.leaf = Some(tracked.leaf.clone());
+    }
     sent.offset = Some(offset);
     Ok(Some(offset >= size))
 }
@@ -802,20 +815,41 @@ async fn append(archive: &Archive, net: &Net, id: &str, meta: &LogMeta, offset: 
         }
         Archive::There { id: machine, .. } => {
             let request = Request::LogAppend { session_id: id.into(), meta: meta.clone(), offset, bytes };
-            let asked = async {
-                let conn = net.connections.to(&net.endpoint, *machine).await?;
-                let (mut send, mut recv) = conn.open_bi().await?;
-                write_frame(&mut send, &request).await?;
-                send.finish()?;
-                read_frame::<Response>(&mut recv).await?.context("no answer")
-            };
-            match tokio::time::timeout(Duration::from_secs(30), asked).await.context("timed out")?? {
+            match ask(net, *machine, &request).await? {
                 Response::LogAck { offset } => Ok(offset),
                 Response::Error(e) => bail!(Refused(e)),
                 other => bail!("unexpected answer: {other:?}"),
             }
         }
     }
+}
+
+/// One `LogLeaf`. An archive before 0.0.52 does not know it, and reads the
+/// last line's branch.
+async fn leaf(archive: &Archive, net: &Net, id: &str, leaf: Option<String>) -> anyhow::Result<()> {
+    match archive {
+        Archive::Here { store, .. } => {
+            store.lock().await.set_leaf(&net.me, id, leaf, config::now_secs()).map_err(|e| Refused(format!("{e:#}")))?;
+        }
+        Archive::There { id: machine, .. } => match ask(net, *machine, &Request::LogLeaf { session_id: id.into(), leaf }).await? {
+            Response::Pong => {}
+            Response::Error(e) => debug!("logbook: {id}: the archive does not take Pi's entry: {e}"),
+            other => bail!("unexpected answer: {other:?}"),
+        },
+    }
+    Ok(())
+}
+
+/// `request` to the archive `machine`, and its answer.
+async fn ask(net: &Net, machine: EndpointId, request: &Request) -> anyhow::Result<Response> {
+    let asked = async {
+        let conn = net.connections.to(&net.endpoint, machine).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        write_frame(&mut send, request).await?;
+        send.finish()?;
+        read_frame::<Response>(&mut recv).await?.context("no answer")
+    };
+    tokio::time::timeout(Duration::from_secs(30), asked).await.context("timed out")?
 }
 
 /// What process `pid` was started with, each argument by itself. `ps` joins

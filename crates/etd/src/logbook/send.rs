@@ -39,8 +39,9 @@ impl From<jsonl::Turn> for Turn {
 /// the archive's index knows), oldest first; none of an agent that etd cannot
 /// read. The memory holds those of one `PART`. A background task's note is
 /// one, a slash command or an interrupt is not. Where lines are missing
-/// (`etd-gap`), the reply says so.
-pub fn each_turn(agent: &str, file: &Path, bytes: u64, mut each: impl FnMut(Turn)) -> std::io::Result<()> {
+/// (`etd-gap`), the reply says so. Of Pi, the branch at `leaf` (store.rs
+/// `Entry::leaf`), else the last line's.
+pub fn each_turn(agent: &str, file: &Path, bytes: u64, leaf: Option<&str>, mut each: impl FnMut(Turn)) -> std::io::Result<()> {
     let Some(agent) = Agent::of(agent) else { return Ok(()) };
     let mut turns = Turns::new(agent).without_output();
     // What comes before the first prompt is no exchange, and the app has
@@ -54,6 +55,9 @@ pub fn each_turn(agent: &str, file: &Path, bytes: u64, mut each: impl FnMut(Turn
         turns.read(at, lines);
         turns.take_finished().for_each(&mut each);
     })?;
+    if let Some(leaf) = leaf.filter(|leaf| turns.has(leaf)) {
+        turns.select(leaf);
+    }
     turns.into_all().into_iter().for_each(each);
     Ok(())
 }
@@ -64,7 +68,7 @@ pub(super) fn turns(agent: &str, jsonl: &[u8]) -> Vec<Turn> {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), jsonl).unwrap();
     let mut turns = Vec::new();
-    each_turn(agent, file.path(), jsonl.len() as u64, |turn| turns.push(turn)).unwrap();
+    each_turn(agent, file.path(), jsonl.len() as u64, None, |turn| turns.push(turn)).unwrap();
     turns
 }
 
@@ -108,7 +112,7 @@ pub fn markdown(entry: &Entry, file: &Path, ids: &[String], redact: bool) -> any
         bail!("this etd cannot read the transcripts of {:?}", entry.meta.agent);
     }
     let mut chosen: Vec<Turn> = Vec::new();
-    each_turn(&entry.meta.agent, file, entry.bytes, |turn| {
+    each_turn(&entry.meta.agent, file, entry.bytes, entry.leaf(), |turn| {
         if ids.contains(&turn.id) {
             chosen.push(turn);
         }
@@ -246,6 +250,7 @@ mod tests {
             last: 0,
             changed: 0,
             title: Some("Fix the build".into()),
+            leaf: None,
         }
     }
 
@@ -320,5 +325,42 @@ mod tests {
         let turn = |id: &str, prompt: &str, reply: &str| (id.to_string(), prompt.to_string(), reply.to_string());
         assert_eq!(said, [turn("p1", "fix it", ""), turn("q1", "q1 text", "Yes.")]);
         assert!(turns("helper", jsonl.concat().as_bytes()).is_empty());
+    }
+
+    /// Pi went back to its first reply with `/tree` and wrote nothing since:
+    /// the exchanges of that branch, as the app shows them.
+    #[test]
+    fn pi_sends_the_branch_it_is_at() {
+        let message = |id: &str, parent: &str, role: &str, text: &str| {
+            let content = if role == "user" { serde_json::json!(text) } else { serde_json::json!([{"type": "text", "text": text}]) };
+            let message = serde_json::json!({"role": role, "content": content, "stopReason": "stop"});
+            format!("{}\n", serde_json::json!({"type": "message", "id": id, "parentId": parent, "message": message}))
+        };
+        let jsonl = [
+            message("a1", "", "user", "Fix the build"),
+            message("b1", "a1", "assistant", "Fixed."),
+            message("p2", "b1", "user", "Deploy it"),
+            message("c2", "p2", "assistant", "Deployed."),
+            message("p3", "b1", "user", "Test it"),
+            message("c3", "p3", "assistant", "Tested."),
+        ]
+        .concat();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &jsonl).unwrap();
+        let prompts = |leaf: Option<&str>| {
+            let mut prompts = Vec::new();
+            each_turn("pi", file.path(), jsonl.len() as u64, leaf, |turn| prompts.push(turn.prompt)).unwrap();
+            prompts
+        };
+        assert_eq!(prompts(None), ["Fix the build", "Test it"]);
+        assert_eq!(prompts(Some("c2")), ["Fix the build", "Deploy it"]);
+        assert_eq!(prompts(Some("b1")), ["Fix the build"]);
+        assert_eq!(prompts(Some("later")), ["Fix the build", "Test it"], "not here yet: the last line's");
+
+        let pi = Entry { meta: LogMeta { agent: "pi".into(), status: "idle".into(), ..entry().meta }, leaf: Some("c2".into()), ..entry() };
+        let doc = markdown(&pi, jsonl.as_bytes(), &["p2".into()], false).unwrap();
+        assert!(doc.contains("Deploy it") && doc.contains("Deployed."), "{doc}");
+        let ended = Entry { meta: LogMeta { status: "gone".into(), ..pi.meta.clone() }, ..pi };
+        assert!(markdown(&ended, jsonl.as_bytes(), &["p2".into()], false).is_err(), "Pi opens it at its last line again");
     }
 }

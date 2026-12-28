@@ -30,8 +30,11 @@ const EXCERPT: usize = 300;
 /// Failures of one tool call in a row that make a `repeat-error`.
 const REPEATS: u32 = 3;
 /// Goes up when `Scan` reads the same lines in another way: each transcript
-/// is then read again (1: Board #265; 2: `Event::queued`).
-const READS: u32 = 2;
+/// is then read again (1: Board #265; 2: `Event::queued`; 3: Pi's branches).
+const READS: u32 = 3;
+/// How much of a Pi session's end is read for the branch that a line goes
+/// on from.
+const BRANCH: u64 = 16 << 20;
 
 /// One signal (B's JSON in PLAN-logbook-v2 §8, B5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +79,10 @@ struct Scan {
     /// `READS` when these lines were read.
     #[serde(default)]
     reads: u32,
+    /// Pi: the entry of the last line read. None at the start, and after
+    /// lines that are missing.
+    #[serde(default)]
+    entry: Option<String>,
 }
 
 fn cache_path(logbook: &Path) -> PathBuf {
@@ -153,25 +160,67 @@ impl Scan {
         });
     }
 
-    /// Takes in whole lines of `agent`'s transcript.
-    fn read(&mut self, agent: &str, key: &str, jsonl: &[u8]) {
+    /// Takes in whole lines of `agent`'s transcript `file`.
+    fn read(&mut self, agent: &str, key: &str, file: &Path, jsonl: &[u8]) {
         let mut reading = std::mem::take(&mut self.reading);
-        for event in reading.events(agent, jsonl).filter(|e| !e.sidechain) {
-            match event.kind {
-                Kind::Compacted => {
-                    let trigger = Some(event.text()).filter(|t| !t.is_empty()).map(|t| format!(" ({t})")).unwrap_or_default();
-                    self.add("compact", key, &event, &format!("Conversation compacted{trigger}"));
-                }
-                Kind::Gap => {
-                    self.pending.clear();
-                    (self.streak, self.replied, self.last_line) = (None, false, None);
-                }
-                Kind::Assistant if !event.aside() => self.assistant(event),
-                Kind::User if !event.aside() => self.user(key, &event),
-                _ => {}
+        if agent == "pi" {
+            for line in jsonl.split_inclusive(|&b| b == b'\n') {
+                self.branch(key, file, line);
+                reading.events(agent, line).for_each(|event| self.event(key, event));
             }
+        } else {
+            reading.events(agent, jsonl).for_each(|event| self.event(key, event));
         }
         self.reading = reading;
+    }
+
+    fn event(&mut self, key: &str, event: Event) {
+        if event.sidechain {
+            return;
+        }
+        match event.kind {
+            Kind::Compacted => {
+                let trigger = Some(event.text()).filter(|t| !t.is_empty()).map(|t| format!(" ({t})")).unwrap_or_default();
+                self.add("compact", key, &event, &format!("Conversation compacted{trigger}"));
+            }
+            Kind::Gap => {
+                self.pending.clear();
+                (self.streak, self.replied, self.last_line) = (None, false, None);
+            }
+            Kind::Assistant if !event.aside() => self.assistant(event),
+            Kind::User if !event.aside() => self.user(key, &event),
+            _ => {}
+        }
+    }
+
+    /// Pi: an entry that goes on from another one than the last line's is
+    /// on another branch (`/tree`). The scan goes on as at the end of that
+    /// branch: in its turn, after its last reply.
+    fn branch(&mut self, key: &str, file: &Path, line: &[u8]) {
+        #[derive(Deserialize)]
+        struct Head {
+            #[serde(rename = "type")]
+            kind: String,
+            id: Option<String>,
+            #[serde(rename = "parentId")]
+            parent: Option<String>,
+        }
+        let Ok(head) = serde_json::from_slice::<Head>(line) else { return };
+        if head.kind == "etd-gap" {
+            self.entry = None;
+            return;
+        }
+        let Some(id) = head.id.filter(|id| !id.is_empty() && head.kind != "session") else { return };
+        if self.entry.is_some() && head.parent != self.entry {
+            let mut there = Scan::default();
+            let lines = head.parent.as_deref().map(|parent| super::pi::branch_tail(file, parent, BRANCH).unwrap_or_default());
+            for event in jsonl::events("pi", &lines.unwrap_or_default()) {
+                there.event(key, event);
+            }
+            (self.turn, self.replied, self.last_line) = (there.turn, there.replied, there.last_line);
+            (self.pending, self.streak) = (there.pending, there.streak);
+        }
+        self.entry = Some(id);
     }
 
     fn assistant(&mut self, event: Event) {
@@ -270,7 +319,7 @@ pub(crate) fn scan(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Resu
             *scan = Scan { reads: READS, ..Default::default() };
         }
         let before = scan.offset;
-        scan.offset = jsonl::read_on(file, before, e.bytes, |_, lines| scan.read(&e.meta.agent, &key, lines))?;
+        scan.offset = jsonl::read_on(file, before, e.bytes, |_, lines| scan.read(&e.meta.agent, &key, file, lines))?;
         changed |= scan.offset != before;
         out.insert(key, scan.found.clone());
     }
@@ -374,7 +423,7 @@ mod tests {
         let jsonl: String = lines.iter().map(|l| format!("{l}\n")).collect();
         let read = |jsonl: &str| {
             let mut scan = Scan::default();
-            scan.read("claude", "gmktec/s", jsonl.as_bytes());
+            scan.read("claude", "gmktec/s", Path::new(""), jsonl.as_bytes());
             scan.found
         };
         let found = read(&jsonl);
@@ -561,6 +610,7 @@ mod tests {
             last: 0,
             changed: 0,
             title: None,
+            leaf: None,
         };
         let mut lines = vec![prompt("p1", "build it"), says("Should I deploy too?")];
         write(&lines);
@@ -581,5 +631,38 @@ mod tests {
         config::write_json(&cache_path(dir.path()), &cache).unwrap();
         let again = scan(dir.path(), &[(entry(size()), file.clone())]).unwrap();
         assert_eq!(kinds(&again["gmktec/s"]), [("asked-needlessly", "p2")]);
+    }
+
+    /// Pi: after `/tree`, a line goes on from the branch it is on, also in
+    /// a later read.
+    #[test]
+    fn a_pi_line_is_in_the_turn_of_its_own_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pi.jsonl");
+        let message = |id: &str, parent: &str, role: &str, text: &str| {
+            let content = if role == "user" { json!(text) } else { json!([{"type": "text", "text": text}]) };
+            json!({"type": "message", "id": id, "parentId": parent, "message": {"role": role, "content": content, "stopReason": "stop"}})
+        };
+        let compaction = json!({"type": "compaction", "id": "k1", "parentId": "c2", "summary": "s", "tokensBefore": 9});
+        let lines = [
+            message("a1", "", "user", "Fix the build"),
+            message("b1", "a1", "assistant", "Fixed. Shall I deploy it?"),
+            message("p2", "b1", "user", "Explain it"),
+            message("c2", "p2", "assistant", "It was the cache."),
+            // Back to the question, and a yes to it.
+            message("p3", "b1", "user", "yes"),
+            // Back to the explanation, and a compaction there.
+            compaction,
+        ];
+        let jsonl: Vec<String> = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&file, jsonl.concat()).unwrap();
+        let mut scan = Scan::default();
+        let cut = jsonl[..5].concat().len();
+        let all = jsonl.concat();
+        scan.read("pi", "m/s", &file, &all.as_bytes()[..cut]);
+        let mut scan: Scan = serde_json::from_value(serde_json::to_value(&scan).unwrap()).unwrap();
+        scan.read("pi", "m/s", &file, &all.as_bytes()[cut..]);
+        let found: Vec<(&str, &str)> = scan.found.iter().map(|s| (s.kind.as_str(), s.turn.as_str())).collect();
+        assert_eq!(found, [("asked-needlessly", "p3"), ("compact", "p2")]);
     }
 }

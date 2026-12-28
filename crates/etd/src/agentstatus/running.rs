@@ -88,7 +88,7 @@ fn claude(dir: &Path) -> Vec<AgentProcess> {
         // No transcript until the first prompt.
         if let Some(transcript) = claude_transcript(dir, &session_id) {
             (process.model, process.context) = last_reply("claude", &transcript);
-            process.state = waiting(&process.state, "claude", &transcript);
+            process.state = waiting(&process.state, "claude", &transcript, None);
         }
         process.session_id = session_id;
         found.push(process);
@@ -123,8 +123,11 @@ fn other(live: Live) -> AgentProcess {
         "idle" => "idle",
         _ => "",
     };
-    let state =
-        if live.agent == "grok" && grok_asks(&live.transcript) { "waiting".into() } else { waiting(state, live.agent, &live.transcript) };
+    let state = if live.agent == "grok" && grok_asks(&live.transcript) {
+        "waiting".into()
+    } else {
+        waiting(state, live.agent, &live.transcript, None)
+    };
     let (model, context) = last_reply(live.agent, &live.transcript);
     AgentProcess {
         agent: live.agent.into(),
@@ -151,7 +154,7 @@ fn pi_process(pi: crate::logbook::pi::Registered) -> AgentProcess {
         let last = jsonl::Usage::last("pi", &lines.unwrap_or_default());
         (process.model, process.context) = (last.model, last.context.unwrap_or(0));
         let state = reader::States::default().of("pi", transcript);
-        process.state = waiting(if state == "unknown" { "" } else { &state }, "pi", transcript);
+        process.state = waiting(if state == "unknown" { "" } else { &state }, "pi", transcript, pi.leaf.as_deref());
         process.updated = reader::written(transcript);
     }
     (process.leaf, process.missing) = (pi.leaf, pi.missing);
@@ -159,8 +162,9 @@ fn pi_process(pi: crate::logbook::pi::Registered) -> AgentProcess {
 }
 
 /// An idle agent whose last reply ends with a question waits for the owner.
-fn waiting(state: &str, agent: &str, transcript: &Path) -> String {
-    if state == "idle" && ask::waiting(agent, transcript).ok().flatten().is_some() {
+/// Pi's on the branch at `leaf`: idle, its extension has said where it is.
+fn waiting(state: &str, agent: &str, transcript: &Path, leaf: Option<&str>) -> String {
+    if state == "idle" && ask::waiting(agent, transcript, leaf).ok().flatten().is_some() {
         return "waiting".into();
     }
     state.into()

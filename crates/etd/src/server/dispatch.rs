@@ -214,6 +214,10 @@ pub(super) async fn serve_stream(
         Request::LogAppend { session_id, meta, offset, bytes } => {
             logbook::append(&state.paths, &state.logbook, &member_name(state, peer), &session_id, meta, offset, &bytes).await
         }
+        Request::LogLeaf { .. } if kind != Kind::Machine => Response::Error("only machines send transcripts".into()),
+        Request::LogLeaf { session_id, leaf } => {
+            logbook::leaf(&state.paths, &state.logbook, &member_name(state, peer), &session_id, leaf).await
+        }
         Request::LogArchives => logbook::serve::archive_names(state).await,
         Request::LogSessions { since } => logbook::serve::sessions(state, since).await,
         Request::LogPage { list, since, after, limit } => logbook::serve::page(state, list, since, after, limit).await,
@@ -312,6 +316,7 @@ fn request_summary(request: &Request) -> String {
         | Request::LogPage { .. }
         | Request::LogRead { .. }
         | Request::LogPause { .. }
+        | Request::LogLeaf { .. }
         | Request::Report { .. }
         | Request::LogSend { .. }
         | Request::Agents

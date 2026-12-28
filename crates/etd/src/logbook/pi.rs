@@ -8,9 +8,11 @@
 //! file is in Pi's sessions folder with that id in its header. Without it, a
 //! Pi runs as any program in a terminal: etd records nothing of it and says
 //! what is missing (`AgentProcess::missing`).
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context};
 use et_proto::logbook::valid_session_id;
@@ -29,6 +31,8 @@ const FORMAT: u32 = 1;
 const SLACK: u64 = 2;
 /// The most of a session file that is read for a branch before its tail.
 const WHOLE: u64 = 256 << 20;
+/// How much of a session file's end is read for its last entry.
+const LAST: u64 = 1 << 20;
 
 /// What the extension writes, and says when it connects (live/channel.rs).
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +46,9 @@ pub(crate) struct Registration {
     pub leaf: Option<String>,
     #[serde(default)]
     pub cwd: String,
+    /// Unix milliseconds: when the extension wrote it.
+    #[serde(default)]
+    pub updated: u64,
 }
 
 /// A Pi that its extension registered, and that runs now.
@@ -52,6 +59,8 @@ pub(crate) struct Registered {
     /// Empty: none (a broken file).
     pub session_id: String,
     pub leaf: Option<String>,
+    /// Unix milliseconds: when `leaf` was so.
+    pub updated: u64,
     /// None: `--no-session`, no file yet (Pi writes it with its first
     /// reply), or not one that etd believes.
     pub transcript: Option<PathBuf>,
@@ -66,6 +75,8 @@ pub struct Pi {
     /// `PI_CODING_AGENT_SESSION_DIR`, else `<dir>/sessions`.
     sessions: PathBuf,
     states: States,
+    /// By session file: its size, and its last entry then.
+    last: HashMap<PathBuf, (u64, Option<String>)>,
 }
 
 /// `$variable` of the login environment, else `default`.
@@ -101,7 +112,7 @@ fn ours(file: &Path) -> bool {
 
 impl Pi {
     pub fn at(dir: PathBuf, sessions: PathBuf) -> Self {
-        Self { dir, sessions, states: States::default() }
+        Self { dir, sessions, states: States::default(), last: HashMap::new() }
     }
 
     pub fn from_env(env: &Env) -> Option<Self> {
@@ -151,7 +162,8 @@ impl Pi {
         if registration.leaf.is_none() {
             missing.push("branch".into());
         }
-        Registered { pid: registration.pid, cwd: registration.cwd, session_id, leaf: registration.leaf, transcript, missing }
+        let Registration { pid, cwd, leaf, updated, .. } = registration;
+        Registered { pid, cwd, session_id, leaf, updated, transcript, missing }
     }
 
     /// `file`, if it is a session file of Pi's for `session_id`: in its
@@ -203,16 +215,53 @@ impl Reader for Pi {
 
     fn live(&mut self) -> Vec<Live> {
         let registered = self.registered();
-        let with_file = registered.into_iter().filter_map(|r| Some((r.transcript?, r.pid, r.session_id, r.cwd)));
+        let with_file = registered.into_iter().filter_map(|r| Some((r.transcript.clone()?, r)));
         let with_file: Vec<_> = with_file.collect();
         with_file
             .into_iter()
-            .map(|(transcript, pid, session_id, cwd)| {
+            .map(|(transcript, r)| {
                 let status = self.states.of("pi", &transcript);
-                Live { agent: "pi", pid, session_id, cwd, status, transcript }
+                let leaf = r.leaf.filter(|leaf| self.elsewhere(&transcript, leaf, r.updated));
+                Live { agent: "pi", pid: r.pid, session_id: r.session_id, cwd: r.cwd, status, transcript, leaf }
             })
             .collect()
     }
+}
+
+impl Pi {
+    /// Whether Pi is at `leaf`, and that is not the last entry of
+    /// `transcript`: `/tree` with no new line. Only a registration written
+    /// after the file's last change says so (`updated`): an entry that Pi
+    /// writes is the selected one, and the extension says so only at the
+    /// end of a turn.
+    fn elsewhere(&mut self, transcript: &Path, leaf: &str, updated: u64) -> bool {
+        let Ok(meta) = fs::metadata(transcript) else { return false };
+        let written = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(u64::MAX, |t| t.as_millis() as u64);
+        if updated < written {
+            return false;
+        }
+        let size = meta.len();
+        let last = match self.last.get(transcript) {
+            Some((at, last)) if *at == size => last.clone(),
+            _ => {
+                let last = last_entry(transcript);
+                self.last.retain(|path, _| path.exists());
+                self.last.insert(transcript.to_path_buf(), (size, last.clone()));
+                last
+            }
+        };
+        last.as_deref() != Some(leaf)
+    }
+}
+
+/// The id of the last entry of the session file `path`, as a file that Pi
+/// opens is at it.
+fn last_entry(path: &Path) -> Option<String> {
+    let mut tree = Tree::default();
+    for line in jsonl::tail(path, LAST).ok()?.split(|&b| b == b'\n') {
+        tree.add(0, line);
+    }
+    tree.leaf().map(String::from)
 }
 
 /// The lines of the branch that ends at `leaf`, from the end of `path` (a
@@ -360,6 +409,7 @@ mod tests {
             session_file: Some(file.display().to_string()),
             leaf: leaf.map(String::from),
             cwd: "/w".into(),
+            updated: 0,
         }
     }
 
@@ -513,5 +563,28 @@ mod tests {
         // `a` is before the tail: read from farther back.
         assert_eq!(texts(branch_tail(&path, "a", 120).unwrap()), ["first"]);
         assert_eq!(texts(branch_tail(&path, "c", 1 << 20).unwrap()), ["first", padding.as_str(), "sibling"]);
+    }
+
+    /// After `/tree` with no new line, Pi is at another entry than its last
+    /// line's. While it writes, the extension still says the entry of the
+    /// turn before.
+    #[test]
+    fn pi_is_elsewhere_only_after_tree_with_no_new_line() {
+        use std::io::Write;
+        let mut home = home();
+        let entry = |id: &str, parent: &str| {
+            format!(r#"{{"type":"message","id":"{id}","parentId":"{parent}","message":{{"role":"user","content":"x"}}}}"#)
+        };
+        let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let mut file = fs::OpenOptions::new().append(true).open(&home.file).unwrap();
+        writeln!(file, "{}\n{}", entry("a1", ""), entry("b1", "a1")).unwrap();
+        let (path, at) = (home.file.clone(), written(&home.file));
+        assert!(!home.pi.elsewhere(&path, "b1", at), "at its last line");
+        assert!(home.pi.elsewhere(&path, "a1", at), "/tree");
+        assert!(!home.pi.elsewhere(&path, "a1", at - 1), "the file is newer: Pi wrote b1 after it said a1");
+        writeln!(file, "{}", entry("c1", "a1")).unwrap();
+        let at = written(&path);
+        assert!(!home.pi.elsewhere(&path, "c1", at), "a new line: its last line's again");
+        assert!(home.pi.elsewhere(&path, "b1", at));
     }
 }

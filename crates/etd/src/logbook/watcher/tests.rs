@@ -149,6 +149,7 @@ fn entry(machine: &str, id: &str, bytes: u64, last: u64) -> Entry {
         last,
         changed: last,
         title: Some("Fix CI".into()),
+        leaf: None,
     }
 }
 

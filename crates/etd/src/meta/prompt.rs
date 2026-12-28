@@ -70,7 +70,7 @@ pub(super) fn contexts(entries: &[(Entry, PathBuf)], wanted: &BTreeSet<(String, 
         let mut before: Option<send::Turn> = None;
         // A wanted turn, until the next one is read.
         let mut open: Option<(String, String)> = None;
-        let read = send::each_turn(&e.meta.agent, file, e.bytes, |turn| {
+        let read = send::each_turn(&e.meta.agent, file, e.bytes, e.leaf(), |turn| {
             if let Some((id, mut text)) = open.take() {
                 let _ = writeln!(text, "  [next turn] Owner: {}", cut(&turn.prompt, 300));
                 out.insert((key.clone(), id), text);

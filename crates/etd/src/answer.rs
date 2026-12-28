@@ -66,7 +66,7 @@ pub async fn waiting(env: &Env, session: &str) -> anyhow::Result<Option<Ask>> {
     let wrote = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let agent = live.filter(|a| capture::owner(a.pid, &leaders, &table).is_some()).max_by_key(|a| wrote(&a.transcript));
     Ok(match agent {
-        Some(agent) => ask::waiting(agent.agent, &agent.transcript)?,
+        Some(agent) => ask::waiting(agent.agent, &agent.transcript, agent.leaf.as_deref())?,
         None => None,
     })
 }

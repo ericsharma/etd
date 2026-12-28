@@ -344,6 +344,14 @@ pub enum Request {
     LiveStart {
         json: String,
     },
+    /// Logbook (machines only, to an archive; since 0.0.52): the entry that
+    /// Pi is at in the transcript `session_id`, when that is not its last
+    /// line's (`/tree` with no new line). None: the last line's again.
+    /// `Pong`.
+    LogLeaf {
+        session_id: String,
+        leaf: Option<String>,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -785,6 +793,7 @@ mod tests {
         assert_eq!(index(&Request::LiveFollow { json: String::new() }), 50);
         assert_eq!(index(&Request::LiveCommand { json: String::new() }), 51);
         assert_eq!(index(&Request::LiveStart { json: String::new() }), 52);
+        assert_eq!(index(&Request::LogLeaf { session_id: String::new(), leaf: None }), 53);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }

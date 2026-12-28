@@ -225,6 +225,21 @@ pub async fn append(paths: &Paths, local: &Local, from: &str, session_id: &str, 
     }
 }
 
+/// `LogLeaf` from `from`.
+pub async fn leaf(paths: &Paths, local: &Local, from: &str, session_id: &str, leaf: Option<String>) -> Response {
+    let set = async {
+        on_an_archive(paths)?;
+        local.get(paths).await?.lock().await.set_leaf(from, session_id, leaf, config::now_secs())
+    };
+    match set.await {
+        Ok(()) => Response::Pong,
+        Err(e) => {
+            warn!("logbook: {from}/{session_id}: {e:#}");
+            Response::Error(format!("{e:#}"))
+        }
+    }
+}
+
 /// The archives of the network now, and the machines that gave no answer,
 /// each with the reason: such a machine can still be an archive.
 pub async fn archives(paths: &Paths, local: &Local, net: &Net) -> (Vec<Archive>, Vec<(String, String)>) {

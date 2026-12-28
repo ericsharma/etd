@@ -138,6 +138,15 @@ impl Seen {
     }
 }
 
+/// What the end of the branch at `leaf` of `agent`'s transcript `file` says;
+/// None when `leaf` is not in it.
+fn on_branch(agent: &str, file: &Path, leaf: &str) -> Option<Seen> {
+    let lines = super::pi::branch_tail(file, leaf, super::ask::TAIL).ok().filter(|lines| !lines.is_empty())?;
+    let mut seen = Seen::default();
+    seen.read(agent, &lines);
+    Some(seen)
+}
+
 /// The digest's "Goal:" line (watcher stage 1), if the report made one.
 fn goals(logbook: &Path) -> BTreeMap<String, String> {
     let path = logbook.join("watcher").join("digests.json");
@@ -178,13 +187,17 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
         let before = seen.offset;
         seen.offset = jsonl::read_on(file, before, e.bytes, |_, lines| seen.read(&e.meta.agent, lines))?;
         changed |= seen.offset != before;
+        // Pi is at another entry than its last line's (`/tree`): what that
+        // branch asks and says.
+        let branch = e.leaf().and_then(|leaf| on_branch(&e.meta.agent, file, leaf));
+        let at = branch.as_ref().unwrap_or(seen);
         let (headline, from) = match (goals.get(&key), &e.title, &seen.first_prompt) {
             (Some(goal), _, _) => (Some(goal.clone()), Some("digest")),
             (None, Some(title), _) => (Some(title.clone()), Some("title")),
             (None, None, Some(prompt)) => (Some(prompt.clone()), Some("prompt")),
             _ => (None, None),
         };
-        let ask = seen.asking.ask.clone().filter(|_| live);
+        let ask = at.asking.ask.clone().filter(|_| live);
         let friction = signals.get(&key).map(|s| super::signals::counts(s)).unwrap_or_default();
         sessions.push(Session {
             key,
@@ -193,8 +206,8 @@ fn build(logbook: &Path, entries: &[(Entry, PathBuf)]) -> anyhow::Result<Overvie
             mm: e.meta.mm_session.clone(),
             headline,
             headline_from: from.map(String::from),
-            asked: seen.asked.clone(),
-            said: seen.said.clone(),
+            asked: at.asked.clone(),
+            said: at.said.clone(),
             ask: ask.as_ref().map(|a| a.text.clone()),
             ask_id: ask.as_ref().map(|a| a.id.clone()),
             ask_yes: ask.is_some_and(|a| a.yes),
@@ -386,6 +399,7 @@ mod tests {
             last: 200,
             changed: 200,
             title: title.map(String::from),
+            leaf: None,
         }
     }
 
@@ -433,5 +447,36 @@ mod tests {
         assert!(o.sessions[0].trivial);
         let json = serde_json::to_value(&o).unwrap();
         assert_eq!(json["sessions"][0]["friction"], serde_json::json!({}), "no signals: an empty object");
+    }
+
+    /// Pi went back to a reply that asks, with `/tree`, and wrote nothing
+    /// since: that question waits.
+    #[test]
+    fn pis_question_on_the_branch_it_is_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pi.jsonl");
+        let message = |id: &str, parent: &str, role: &str, text: &str| {
+            let content = if role == "user" { serde_json::json!(text) } else { serde_json::json!([{"type": "text", "text": text}]) };
+            let message = serde_json::json!({"role": role, "content": content, "stopReason": "stop"});
+            format!("{}\n", serde_json::json!({"type": "message", "id": id, "parentId": parent, "message": message}))
+        };
+        let lines = [
+            message("a1", "", "user", "Fix the build"),
+            message("b1", "a1", "assistant", "Fixed. Shall I deploy it?"),
+            message("p2", "b1", "user", "Test it first"),
+            message("c2", "p2", "assistant", "Tested."),
+        ];
+        std::fs::write(&file, lines.concat()).unwrap();
+        let pi = |status: &str, leaf: Option<&str>| {
+            let mut e = entry("p", status, lines.concat().len() as u64, None);
+            (e.meta.agent, e.leaf) = ("pi".into(), leaf.map(String::from));
+            let o = build(dir.path(), &[(e, file.clone())]).unwrap();
+            let s = o.sessions[0].clone();
+            (s.asked, s.said, s.ask_id)
+        };
+        let last = (Some("Test it first".to_string()), Some("Tested.".to_string()), None);
+        assert_eq!(pi("idle", None), last);
+        assert_eq!(pi("idle", Some("b1")), (Some("Fix the build".into()), Some("Fixed. Shall I deploy it?".into()), Some("b1".into())));
+        assert_eq!(pi("idle", Some("later")), last, "not here yet: the last line's");
     }
 }

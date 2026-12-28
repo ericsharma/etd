@@ -26,6 +26,9 @@ pub struct Live {
     /// `busy` or `idle`, or what the agent says.
     pub status: String,
     pub transcript: PathBuf,
+    /// Pi: the entry it is at, when that is not its last line's (`/tree`
+    /// with no new line). None for the others.
+    pub leaf: Option<String>,
 }
 
 /// An agent whose transcripts the Logbook records.

@@ -14,7 +14,7 @@ use et_proto::logbook::Ask;
 /// Longest `Ask::text`.
 const LONGEST: usize = 300;
 /// How much of a transcript's end `waiting` reads.
-const TAIL: u64 = 1024 * 1024;
+pub(super) const TAIL: u64 = 1024 * 1024;
 
 /// What a transcript asks at its end, as far as it is read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,10 +51,16 @@ impl Asking {
     }
 }
 
-/// The question that waits at the end of `agent`'s transcript, now.
-pub fn waiting(agent: &str, transcript: &Path) -> std::io::Result<Option<Ask>> {
+/// The question that waits at the end of `agent`'s transcript, now. Of Pi,
+/// at the end of the branch at `leaf` (`Live::leaf`), else of the last
+/// line's.
+pub fn waiting(agent: &str, transcript: &Path, leaf: Option<&str>) -> std::io::Result<Option<Ask>> {
+    let lines = match leaf {
+        Some(leaf) => super::pi::branch_tail(transcript, leaf, TAIL)?,
+        None => jsonl::tail(transcript, TAIL)?,
+    };
     let mut asking = Asking::default();
-    for event in jsonl::events(agent, &jsonl::tail(transcript, TAIL)?) {
+    for event in jsonl::events(agent, &lines) {
         asking.follow(&event);
     }
     Ok(asking.ask)
@@ -372,11 +378,11 @@ mod tests {
         let filler = line("user", None, json!("x".repeat(3000))).to_string() + "\n";
         let asks = line("assistant", Some("end_turn"), json!([{"type": "text", "text": "Shall I go on?"}])).to_string() + "\n";
         std::fs::write(&path, filler.repeat(500) + &asks).unwrap();
-        assert_eq!(waiting("claude", &path).unwrap().unwrap().text, "Shall I go on?");
+        assert_eq!(waiting("claude", &path, None).unwrap().unwrap().text, "Shall I go on?");
         // Half a line (being written) changes nothing.
         std::fs::write(&path, format!("{asks}{{\"type\":\"us")).unwrap();
-        assert!(waiting("claude", &path).unwrap().is_some());
+        assert!(waiting("claude", &path, None).unwrap().is_some());
         std::fs::write(&path, format!("{asks}{filler}")).unwrap();
-        assert!(waiting("claude", &path).unwrap().is_none());
+        assert!(waiting("claude", &path, None).unwrap().is_none());
     }
 }

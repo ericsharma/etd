@@ -515,8 +515,15 @@ impl Agents {
     /// Process `pid` is agent `id` and the leader of its manymux session
     /// (`in_session`); no other agent runs.
     fn run(&self, pid: u32, id: &str, transcript: &Path, from: Option<(&str, &Path)>) {
-        let live =
-            Live { agent: "claude", pid, session_id: id.into(), cwd: "/".into(), status: "busy".into(), transcript: transcript.into() };
+        let live = Live {
+            agent: "claude",
+            pid,
+            session_id: id.into(),
+            cwd: "/".into(),
+            status: "busy".into(),
+            transcript: transcript.into(),
+            leaf: None,
+        };
         *self.0.lock().unwrap() = (vec![live], from.map(|(id, path)| (id.into(), path.into())));
     }
 
@@ -568,12 +575,16 @@ async fn the_agent_that_writes_the_reports_is_not_recorded() {
 
 /// Transcript, manymux session, bytes.
 type Sent = (String, String, Vec<u8>);
+/// Transcript, Pi's entry.
+type Leaf = (String, Option<String>);
 
 /// Stands in for the archive trigkey and keeps all that comes over the wire.
 #[derive(Clone)]
 struct Wire {
     endpoint: Endpoint,
     seen: Arc<std::sync::Mutex<Vec<Sent>>>,
+    /// Pi's entries (`LogLeaf`), by transcript.
+    leaves: Arc<std::sync::Mutex<Vec<Leaf>>>,
     /// It takes no lines of this transcript.
     refused: Arc<std::sync::Mutex<String>>,
 }
@@ -582,15 +593,22 @@ impl Wire {
     async fn start(book: &MemoryLookup) -> Self {
         let endpoint = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).address_lookup(book.clone()).bind().await.unwrap();
         book.add_endpoint_info(local_addr(&endpoint));
-        let wire = Self { endpoint, seen: Arc::default(), refused: Arc::default() };
+        let wire = Self { endpoint, seen: Arc::default(), leaves: Arc::default(), refused: Arc::default() };
         tokio::spawn({
             let wire = wire.clone();
             async move {
                 let mut reached: std::collections::HashMap<String, u64> = Default::default();
                 let conn = wire.endpoint.accept().await.unwrap().await.unwrap();
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                    let Ok(Some(Request::LogAppend { session_id, meta, offset, bytes })) = read_frame(&mut recv).await else {
-                        panic!("LogAppend")
+                    let (session_id, meta, offset, bytes) = match read_frame(&mut recv).await {
+                        Ok(Some(Request::LogAppend { session_id, meta, offset, bytes })) => (session_id, meta, offset, bytes),
+                        Ok(Some(Request::LogLeaf { session_id, leaf })) => {
+                            wire.leaves.lock().unwrap().push((session_id, leaf));
+                            write_frame(&mut send, &Response::Pong).await.unwrap();
+                            send.finish().unwrap();
+                            continue;
+                        }
+                        other => panic!("LogAppend or LogLeaf: {other:?}"),
                     };
                     let answer = if *wire.refused.lock().unwrap() == session_id {
                         Response::Error("a disk fault".into())
@@ -961,6 +979,23 @@ async fn a_pi_session_is_recorded_only_as_the_owner_allows() {
     capture.tick(&me, &wire.list(&[]), &net).await;
     assert_eq!(wire.text(), "{\"open\":1}\n");
     assert!(wire.seen.lock().unwrap().iter().all(|(id, _, _)| id == X), "only the registered session");
+
+    // `/tree` back to the first entry, with no new line: the archive learns
+    // where Pi is. A new line: at the last line's again.
+    let entry = |id: &str, parent: &str| format!("{{\"type\":\"message\",\"id\":\"{id}\",\"parentId\":\"{parent}\"}}\n");
+    append(&file, &(entry("e1", "") + &entry("e2", "e1")));
+    std::thread::sleep(Duration::from_millis(50));
+    let registration = home.path().join(format!(".pi/agent/etd/live/{}.json", pi.id()));
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&registration).unwrap()).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    (json["leaf"], json["updated"]) = ("e1".into(), now.into());
+    std::fs::write(&registration, json.to_string()).unwrap();
+    capture.tick(&me, &wire.list(&[]), &net).await;
+    std::thread::sleep(Duration::from_millis(50));
+    append(&file, &entry("e3", "e1"));
+    capture.tick(&me, &wire.list(&[]), &net).await;
+    let leaves = wire.leaves.lock().unwrap().clone();
+    assert_eq!(leaves, [(X.to_string(), None), (X.into(), Some("e1".into())), (X.into(), None)]);
     pi.kill().unwrap();
     pi.wait().unwrap();
 }

@@ -66,7 +66,7 @@ impl Grok {
             .filter_map(|row| {
                 let transcript = self.transcript(&row.session_id)?;
                 let status = state(&transcript.with_file_name("events.jsonl"));
-                Some(Live { agent: "grok", pid: row.pid, session_id: row.session_id, cwd: row.cwd, status, transcript })
+                Some(Live { agent: "grok", pid: row.pid, session_id: row.session_id, cwd: row.cwd, status, transcript, leaf: None })
             })
             .collect();
         live.sort_by_key(|l| l.pid);

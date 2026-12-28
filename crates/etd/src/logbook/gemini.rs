@@ -70,6 +70,7 @@ impl Gemini {
                 cwd: process.cwd.to_string_lossy().into(),
                 status: self.states.of("gemini", &path),
                 transcript: path,
+                leaf: None,
             })
         });
         live.collect()
