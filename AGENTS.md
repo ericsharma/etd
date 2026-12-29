@@ -1,6 +1,6 @@
 # Working on etd
 
-For everyone who changes this repository, people and agents. Building, tests, CI and releases: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). How etd works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Its app is [et-ios](https://github.com/ericsharma/et-ios), which builds etd from its submodule `Vendor/etd`; it gets a guide of its own with Board #404.
+For everyone who changes this repository, people and agents. Building, tests, CI and releases: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). How etd works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Its app is [et-ios](https://github.com/ericsharma/et-ios), which builds etd from its submodule `Vendor/etd`; its guide is [et-ios's AGENTS.md](https://github.com/ericsharma/et-ios/blob/main/AGENTS.md).
 
 The plan and the state of the work are on the Board (`etd board`, [README](README.md#the-board)). Without a Board, an issue or a pull request does the same.
 
