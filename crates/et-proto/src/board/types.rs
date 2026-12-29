@@ -604,6 +604,11 @@ pub enum Op {
         #[serde(default)]
         messages: bool,
     },
+    /// The app only: when the owner last had these sessions
+    /// (`<machine>/<session>`) on the screen, in Unix seconds (Board #416).
+    Opened {
+        sessions: BTreeMap<String, u64>,
+    },
     /// Autopilot (PLAN-autopilot §4.1): its state, each machine, the
     /// standing approvals, the next task.
     Autopilot,
@@ -761,6 +766,9 @@ pub enum Reply {
         /// Locks held or waited for (Board #143).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         locks: Vec<crate::locks::LockView>,
+        /// For the owner: `Board::opened`. None: for an agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened: Option<BTreeMap<String, u64>>,
     },
     Autopilot {
         on: bool,

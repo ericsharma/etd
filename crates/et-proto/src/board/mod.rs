@@ -28,6 +28,11 @@ pub use types::*;
 const MAX_MESSAGES: usize = 2000;
 /// Agents in the record; the ones that ended leave first.
 const MAX_AGENTS: usize = 1000;
+/// Sessions with an opened time; the oldest go first.
+const MAX_OPENED: usize = 1000;
+/// Opened times are kept this long: in the app a session is quiet after a
+/// day anyway.
+const OPENED_KEEP: u64 = 2 * 24 * 3600;
 
 /// An agent not seen for this long leaves `board.json`; a gone one leaves
 /// it `AGENT_FRESH` after it was last seen.
@@ -65,6 +70,10 @@ pub struct Board {
     /// Locks on shared machine resources, by name (`locks.rs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub locks: BTreeMap<String, crate::locks::Lock>,
+    /// When the owner last had a session on the screen, on any device, by
+    /// `<machine>/<session>` (Board #416).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub opened: BTreeMap<String, u64>,
     /// The devices' signed requests of the last minutes, `(nonce, at)`: each
     /// counts once (`signed.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -280,9 +289,15 @@ impl Board {
     }
 
     /// Drops old agents from the record, the Live Activity records of agents
-    /// it no longer has (iOS ends those within 8 h), and the standing
-    /// approvals that ended. True if any went.
+    /// it no longer has (iOS ends those within 8 h), old opened times, and the
+    /// standing approvals that ended. True if any went.
     fn prune(&mut self, now: u64) -> bool {
+        let opened = self.opened.len();
+        self.opened.retain(|_, at| now.saturating_sub(*at) < OPENED_KEEP);
+        while self.opened.len() > MAX_OPENED {
+            let oldest = self.opened.iter().min_by_key(|(_, at)| **at).map(|(name, _)| name.clone());
+            oldest.and_then(|name| self.opened.remove(&name));
+        }
         let (agents, live, approvals) = (self.agents.len(), self.live.len(), self.autopilot.approvals.len());
         self.autopilot.approvals.retain(|a| a.valid(now));
         self.agents.retain(|_, a| {
@@ -295,7 +310,7 @@ impl Board {
         }
         let kept = &self.agents;
         self.live.retain(|name, _| kept.contains_key(name));
-        agents != self.agents.len() || live != self.live.len() || approvals != self.autopilot.approvals.len()
+        opened != self.opened.len() || agents != self.agents.len() || live != self.live.len() || approvals != self.autopilot.approvals.len()
     }
 
     /// Whether to type the wake line for `to`, and what to tell the owner.

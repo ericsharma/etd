@@ -896,3 +896,47 @@ fn a_standing_approval_that_ended_leaves_the_record() {
     assert!(board.apply(Ask { by: you(), op: Op::Overview }, "trigkey", 200).changed);
     assert!(board.autopilot.approvals.is_empty());
 }
+
+/// What one device had on the screen is seen on all (Board #416).
+#[test]
+fn the_newest_opened_time_of_any_device_counts() {
+    let mut board = Board::default();
+    let you = || Caller::You { project: String::new() };
+    let now = 1_000_000;
+    let mut open = |json: &str, app: bool, by: Caller, now: u64| {
+        // As the app writes it.
+        let op: Op = serde_json::from_str(&format!(r#"{{"op":"opened","sessions":{json}}}"#)).unwrap();
+        let out = board.request(Ask { by, op }, "hub", app, now);
+        (out.reply, out.changed, board.opened.clone())
+    };
+    let times = |all: &[(&str, u64)]| all.iter().map(|(name, at)| (name.to_string(), *at)).collect::<BTreeMap<_, _>>();
+
+    assert_eq!(
+        open(r#"{"hub/a":999990,"mac/b":999980}"#, true, you(), now),
+        (Reply::Ok, true, times(&[("hub/a", 999_990), ("mac/b", 999_980)]))
+    );
+    // Older or the same: nothing to save. A clock that is ahead: now.
+    let (reply, changed, _) = open(r#"{"hub/a":999980,"mac/b":999980}"#, true, you(), now);
+    assert_eq!((reply, changed), (Reply::Ok, false));
+    let (_, changed, all) = open(r#"{"hub/a":2000000,"no name":999999,"hub/c d":999999,"hub/old":5}"#, true, you(), now + 1);
+    assert_eq!((changed, all), (true, times(&[("hub/a", now + 1), ("mac/b", 999_980)])));
+
+    // An agent does not hide its question, as itself or as a shell.
+    for by in [agent("a", "etd"), you()] {
+        let (reply, _, all) = open(r#"{"mac/b":1000001}"#, false, by, now + 1);
+        assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+        assert_eq!(all["mac/b"], 999_980);
+    }
+    let many = (0..=MAX_LIST).map(|i| format!(r#""hub/s{i}":1000000"#)).collect::<Vec<_>>().join(",");
+    assert!(matches!(open(&format!("{{{many}}}"), true, you(), now + 1).0, Reply::Error { .. }));
+
+    let mut overview = |by, now| match board.request(Ask { by, op: Op::Overview }, "hub", true, now).reply {
+        Reply::Overview { opened, .. } => opened,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(overview(you(), now + 2), Some(times(&[("hub/a", now + 1), ("mac/b", 999_980)])));
+    assert_eq!(overview(agent("a", "etd"), now + 2), None);
+    // Old ones go, with the request after which they are old.
+    overview(you(), now + 1 + OPENED_KEEP);
+    assert_eq!(overview(you(), now + 1 + OPENED_KEEP), Some(times(&[])));
+}

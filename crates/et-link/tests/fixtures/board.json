@@ -152,7 +152,10 @@
           }
         ]
       }
-    ]
+    ],
+    "opened": {
+      "hub/task-7": 1766650003
+    }
   },
   {
     "reply": "autopilot",

@@ -1,4 +1,6 @@
 //! What each request does (`Op`).
+use std::collections::BTreeMap;
+
 use super::types::*;
 use super::{first_chars, list_ok, text_ok, Board};
 use crate::abilities;
@@ -35,6 +37,10 @@ impl Board {
             Op::AgentWait { id } => self.wait_child(me, id, now),
             Op::Inbox { peek } => Ok(self.inbox(me, peek, now)),
             Op::Seen { state, about, messages } => self.seen(me, state, about, messages, now),
+            Op::Opened { sessions } => {
+                owner_only(me, "says what they have opened")?;
+                self.opened(sessions, now)
+            }
             Op::Lock { name, token, label, keep } => self.lock(me, machine, name, token, label, keep, now),
             Op::Unlock { name, token } => Ok(self.unlock(machine, &name, &token, now)),
             Op::Repos => read(Reply::Repos { repos: self.repo_views(now) }),
@@ -146,7 +152,27 @@ impl Board {
         let autopilot = self.summary(now);
         let confirms = if *me == Who::You { self.confirm_views() } else { vec![] };
         let locks = self.lock_views(now);
-        Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot, confirms, locks }
+        let opened = (*me == Who::You).then(|| self.opened.clone());
+        Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot, confirms, locks, opened }
+    }
+
+    /// The newest time of any device counts. One ahead of this clock is now:
+    /// words that come later are new. A name that is none is left out, and
+    /// does not stop the others.
+    fn opened(&mut self, sessions: BTreeMap<String, u64>, now: u64) -> Result<Outcome, String> {
+        if sessions.len() > MAX_LIST {
+            return Err(format!("sessions has {} entries; {MAX_LIST} is the most", sessions.len()));
+        }
+        let mut changed = false;
+        for (name, at) in sessions {
+            let at = at.min(now);
+            let known = name.split_once('/').is_some_and(|(machine, session)| session_ok(machine) && session_ok(session));
+            if known && now - at < super::OPENED_KEEP && self.opened.get(&name).is_none_or(|before| *before < at) {
+                self.opened.insert(name, at);
+                changed = true;
+            }
+        }
+        Ok(plain(Reply::Ok, changed))
     }
 
     /// The tasks for `for_` or of `project`; neither: those that matter to `me`.

@@ -607,7 +607,7 @@ fn print_changes(c: &et_proto::review::Changes) {
 fn print(reply: &Reply, caller: &Caller) {
     let agent = matches!(caller, Caller::Agent { .. });
     match reply {
-        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot, confirms, locks } => {
+        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot, confirms, locks, .. } => {
             if !confirms.is_empty() {
                 println!("Waiting for your phone ({}): Confirm or Deny there", confirms.len());
                 for c in confirms {
