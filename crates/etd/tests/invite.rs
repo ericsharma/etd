@@ -15,6 +15,7 @@ fn write_status(paths: &Paths, addr: EndpointAddr) {
     let status = Status {
         pid: std::process::id(),
         version: "test".into(),
+        revision: None,
         host_name: "a1".into(),
         addr,
         tmux: String::new(),
@@ -135,4 +136,111 @@ fn version_needs_no_daemon() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("etd {}\n", env!("CARGO_PKG_VERSION")));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "it wrote files");
+}
+
+/// `etd <args>` as a program, with files in `dir` only: its stdout.
+fn etd(dir: &tempfile::TempDir, args: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etd")).args(args).env("ETD_HOME", dir.path()).output().unwrap();
+    assert!(out.status.success(), "etd {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The bundled CLI says which build it is (Board #394); `--version` stays.
+#[test]
+fn version_json_names_the_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let out: serde_json::Value = serde_json::from_str(&etd(&dir, &["version", "--json"])).unwrap();
+    assert_eq!(out["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(out["revision"], serde_json::json!(etd::revision::this()), "null when unknown, not left out");
+    assert!(out.as_object().unwrap().contains_key("revision"));
+    let human = etd(&dir, &["version"]);
+    assert!(human.starts_with(&format!("etd {}\nrevision ", env!("CARGO_PKG_VERSION"))), "{human}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "it wrote files");
+
+    // Built here from git (cargo test in a checkout, as CI): HEAD's commit.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if option_env!("ETD_REVISION").is_none() {
+        if let Some(now) = etd::revision::find(&root, None) {
+            let commit = |r: &str| r.trim_end_matches(etd::revision::DIRTY).to_string();
+            assert_eq!(etd::revision::this().map(commit), Some(commit(&now)), "the commit of this checkout");
+        }
+    }
+}
+
+/// `status.json` as `etd 0.0.51` wrote it (`revision` None), or as this one
+/// writes it.
+fn write_status_of(dir: &tempfile::TempDir, version: &str, revision: Option<Option<&str>>) {
+    let paths = Paths::at(dir.path().into());
+    write_status(&paths, id());
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.status()).unwrap()).unwrap();
+    file["version"] = version.into();
+    match revision {
+        None => drop(file.as_object_mut().unwrap().remove("revision")),
+        Some(r) => file["revision"] = serde_json::json!(r),
+    }
+    config::write_json(&paths.status(), &file).unwrap();
+}
+
+fn status_json(dir: &tempfile::TempDir) -> serde_json::Value {
+    serde_json::from_str(&etd(dir, &["status", "--json"])).unwrap()
+}
+
+/// What E.T. for macOS reads: an older daemon has `"revision": null`, and
+/// two builds of one version differ by it. Every key of 0.0.51 stays.
+#[test]
+fn status_json_says_the_daemons_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    write_status_of(&dir, "0.0.51", None);
+    let old = status_json(&dir);
+    assert_eq!(old["running"], true);
+    assert_eq!(old["version"], "0.0.51");
+    assert!(old.as_object().unwrap().contains_key("revision"), "{old}");
+    assert_eq!(old["revision"], serde_json::Value::Null);
+    let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    for key in ["running", "pid", "version", "id", "host", "exe", "manager", "connected"] {
+        assert!(keys(&old).contains(key), "{key} in {old}");
+    }
+    assert!(etd(&dir, &["status"]).contains("\nrevision    unknown"), "etd status says it too");
+
+    write_status_of(&dir, "0.0.51", Some(Some("880204c0a1b2c3d4e5f60718293a4b5c6d7e8f90")));
+    let first = status_json(&dir);
+    write_status_of(&dir, "0.0.51", Some(Some("4e5f61d0a1b2c3d4e5f60718293a4b5c6d7e8f90")));
+    let second = status_json(&dir);
+    assert_eq!(first["version"], second["version"]);
+    assert_ne!(first["revision"], second["revision"]);
+    assert_eq!(second["revision"], "4e5f61d0a1b2c3d4e5f60718293a4b5c6d7e8f90");
+    assert!(etd(&dir, &["status"]).contains("\nrevision    4e5f61d0a1b2c3d4e5f60718293a4b5c6d7e8f90\n"));
+    assert_eq!(keys(&first), keys(&old), "the same keys as with an older daemon");
+
+    // Built without one: written as null, read as null.
+    write_status_of(&dir, "0.0.51", Some(None));
+    assert_eq!(status_json(&dir)["revision"], serde_json::Value::Null);
+}
+
+/// A daemon writes its revision, and a reader without the field skips it.
+#[test]
+fn status_file_keeps_what_older_readers_read() {
+    let file = serde_json::to_value(Status {
+        pid: 1,
+        version: "0.0.51".into(),
+        revision: Some("4e5f61d".into()),
+        host_name: "a1".into(),
+        addr: id(),
+        tmux: String::new(),
+        connected: vec![],
+        updated: 0,
+        exe: None,
+        relays: vec![],
+        forward: vec![],
+        exposed: vec![],
+        proxy: None,
+    })
+    .unwrap();
+    assert_eq!(file["revision"], "4e5f61d");
+    // 0.0.51's Status had no `deny_unknown_fields`, and neither has this one:
+    // each side reads the other's file.
+    let mut old = file.clone();
+    old.as_object_mut().unwrap().remove("revision");
+    let read: Status = serde_json::from_value(old).unwrap();
+    assert_eq!((read.version.as_str(), read.revision), ("0.0.51", None));
 }

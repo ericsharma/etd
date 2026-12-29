@@ -103,6 +103,7 @@ usage:
   etd status [--json]         show the daemon's id, addresses, and connected members
   etd id                       print this machine's endpoint id
   etd --version                print the version of this program
+  etd version [--json]         its version and the commit it was built from
   etd pair [--url]             the same as `etd invite` (a device)
   etd allow <id> [name]        add a device without a QR code (for tests)
 
@@ -146,6 +147,8 @@ fn status_json(paths: &Paths) -> anyhow::Result<String> {
             "running": true,
             "pid": s.pid,
             "version": s.version,
+            // null: built without one, or an etd before Board #394.
+            "revision": s.revision,
             "id": s.addr.id.to_string(),
             "host": s.host_name,
             "exe": s.exe,
@@ -165,6 +168,17 @@ fn status_json(paths: &Paths) -> anyhow::Result<String> {
     }
     Ok(serde_json::to_string_pretty(&out)?)
 }
+
+/// `etd version --json`: this program's version and the commit it was built
+/// from (null: unknown). E.T. for macOS compares it with `etd status --json`.
+fn version_json() -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "revision": etd::revision::this(),
+    }))?)
+}
+
+const NO_REVISION: &str = "unknown (built without git or ETD_REVISION, or by an etd that does not say it)";
 
 fn kind_word(kind: Kind) -> &'static str {
     match kind {
@@ -524,6 +538,15 @@ async fn main() -> anyhow::Result<()> {
             println!("etd {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        ["version"] => {
+            println!("etd {}", env!("CARGO_PKG_VERSION"));
+            println!("revision {}", etd::revision::this().unwrap_or(NO_REVISION));
+            Ok(())
+        }
+        ["version", "--json"] => {
+            println!("{}", version_json()?);
+            Ok(())
+        }
         [] | ["run"] => {
             let key = config::load_or_create_key(&paths.key())?;
             // The out-of-the-box path: run `etd` by hand, scan, done.
@@ -646,6 +669,7 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             };
             println!("running     pid {}, etd {}", s.pid, s.version);
+            println!("revision    {}", s.revision.as_deref().unwrap_or(NO_REVISION));
             println!("host        {}", s.host_name);
             println!("id          {}", s.addr.id);
             for url in s.addr.relay_urls() {

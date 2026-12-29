@@ -34,6 +34,7 @@ Keep `etd` and `etd-ssh` in the same directory.
 | Received files | `~/etd-downloads/`, or `$ETD_DOWNLOADS` |
 | The log | the journal (`journalctl --user -u etd`), `~/Library/Logs/etd.log` on macOS, or `$ETD_LOG_FILE` |
 | Who manages etd | `etd status --json` → `manager`: `nix`, `cli`, `app` or `manual` |
+| Which build runs | `etd status --json` → `version` and `revision`; this program: `etd version --json` ([Build identity](#build-identity)) |
 
 **What goes by itself** (`retention.rs`; 5 minutes after the start, then every 6 hours; the log says what went):
 
@@ -51,3 +52,31 @@ Keep `etd` and `etd-ssh` in the same directory.
 - Look again when `signals.json` is over 5 MB (about 10 times as many transcripts), or when an app needs search in the full text. For search, only a new file next to the others: an FTS5 index of what people and agents said (28 MB of text) took 3.4 s to make, is 46 MB, and answers in under 1 ms. The transcripts stay the source, so it can be deleted and made again.
 
 One etd runs per state directory: it holds a lock on `etd.lock` there, and a second etd with the same files stops at start. All variables: [PROTOCOL.md](PROTOCOL.md#environment).
+
+## Build identity
+
+The version names a release, and every build of main until the next release has it too: 880204c and 4e5f61d both say 0.0.51, and only the second has managed Pi. The **revision** names the build: the commit it was built from (Board #394, `crates/etd/src/revision.rs`).
+
+| Who asks | What answers |
+|---|---|
+| E.T. for macOS, of the etd in its bundle | `etd version --json` → `{"revision": "4e5f61d…", "version": "0.0.51"}` |
+| E.T. for macOS, of the running daemon | `etd status --json` → `version` and `revision`, next to `pid`, `manager` and the rest |
+| A person | `etd version`, and the line `revision` of `etd status` |
+
+`etd --version` still prints only `etd 0.0.51`: `build.yml` compares it with the tag.
+
+**Where it comes from**, at build time, the first that has one:
+
+1. `ETD_REVISION`, as it is. The flake sets it to `self.rev`, or `self.dirtyRev` for a checkout with changes: its source has no .git.
+2. git, when the crate is in a checkout of etd, also a submodule (E.T.'s `Vendor/etd`, built by `scripts/build-etd-mac.sh` there): the full commit of `HEAD`, with `-dirty` when `Cargo.toml`, `Cargo.lock` or `crates/` differ from it (a file nobody added does not count). A release is built in the tag's checkout, so it says the tag's commit.
+3. None: a source archive, or a folder inside another repository.
+
+No time and no machine goes into it. One tree built twice says the same, and cargo builds nothing again when nothing changed.
+
+**Reading it:**
+
+- With `"running": true`, `etd status --json` always has `"revision"`: a string, or `null`. `null`: the daemon does not say. It is older (every release up to 0.0.51, and main before Board #394), or was built without one. An older CLI's `etd status --json` has no `revision` key: read that as `null`. An older CLI answers `etd version --json` with its usage text and exit code 1.
+- The same build: both are strings and equal. Different strings, or `null` for the daemon only: another build. E.T. restarts only its own login item, as `restartIfOld` does today, and leaves an etd of Nix, `etd install` or a person alone. After the restart, wait for the bundled revision. If it does not come, log it and do not restart again.
+- No revision in the bundle (E.T. built from a source archive): compare the versions, as before.
+- `-dirty` is for development: two builds of one commit with other changes say the same.
+- The revision says which build runs, not what it can do. Ask the daemon for each feature, as before: managed Pi is `Agents`' `live.managed` ([PROTOCOL.md](PROTOCOL.md#managed-sessions-livestart)), and an etd that does not know a request answers that it "does not know this request". Never derive a feature from the revision or the version.

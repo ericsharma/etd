@@ -34,7 +34,12 @@
         etd = pkgs.rustPlatform.buildRustPackage {
           pname = "etd";
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-          # Only what cargo reads: a change to the docs or the app builds nothing.
+          # The commit, for `etd version --json` and `etd status --json`
+          # (crates/etd/src/revision.rs): `src` has no .git. With changes not
+          # committed, `dirtyRev` ("<commit>-dirty"). So each commit builds a
+          # new etd, also one that changes only the docs.
+          env.ETD_REVISION = self.rev or self.dirtyRev or "";
+          # Only what cargo reads.
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [

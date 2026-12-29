@@ -347,6 +347,10 @@ pub fn remove_clients(paths: &Paths, who: &str) -> anyhow::Result<Vec<Client>> {
 pub struct Status {
     pub pid: u32,
     pub version: String,
+    /// The commit it was built from (`revision.rs`). None: built without
+    /// one, or an etd from before Board #394 wrote this file.
+    #[serde(default)]
+    pub revision: Option<String>,
     pub host_name: String,
     pub addr: EndpointAddr,
     pub tmux: String,

@@ -33,6 +33,7 @@ pub mod portmap;
 pub mod proxy;
 pub mod repos;
 pub mod retention;
+pub mod revision;
 pub mod secrets;
 pub mod server;
 pub mod service;

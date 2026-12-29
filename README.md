@@ -55,6 +55,7 @@ Run `etd help` for the commands in your installed version. Some commands have th
 | Command | What it does |
 | --- | --- |
 | `etd status` | Show this machine's ID, addresses, connections and forwarding rules. |
+| `etd version` | Show this program's version and the commit it was built from. `etd status` shows the running daemon's ([build identity](docs/ARCHITECTURE.md#build-identity)). |
 | `etd members` | List the machines and devices in your network. |
 | `etd invite` | Show a device QR code. Add `--machine` to invite a computer or `--url` to print just the link. |
 | `etd join <link>` | Join an existing network. |

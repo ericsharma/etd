@@ -65,6 +65,7 @@ pub async fn watch(endpoint: Endpoint, state: Arc<State>, tmux: String) {
         let status = Status {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
+            revision: crate::revision::this().map(Into::into),
             host_name: tmux::host_name(),
             addr: state.public_addr(&endpoint),
             relays: state.relays().to_vec(),
