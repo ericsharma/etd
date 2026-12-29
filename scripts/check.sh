@@ -112,7 +112,8 @@ tree() {
   local dir index rc=0
   index=$(git rev-parse --git-path index 2>/dev/null) || return 0
   dir=$(mktemp -d)
-  [ ! -f "$index" ] || cp "$index" "$dir/index"
+  # With its time, by which git knows which files to read again.
+  [ ! -f "$index" ] || cp -p "$index" "$dir/index"
   GIT_INDEX_FILE="$dir/index" git add -A && GIT_INDEX_FILE="$dir/index" git write-tree || rc=$?
   rm -f "$dir/index"
   rmdir "$dir"

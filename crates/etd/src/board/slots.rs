@@ -272,7 +272,7 @@ impl Slot {
     /// a signature.
     fn commit_all(&self) -> anyhow::Result<String> {
         let index = self.git.join("etd-wip-index");
-        std::fs::copy(self.git.join("index"), &index).context("copy the index")?;
+        crate::check::copy_index(&self.git.join("index"), &index).context("copy the index")?;
         let env = [
             ("GIT_INDEX_FILE", index.to_str().context("a path that is not text")?),
             ("GIT_AUTHOR_NAME", "etd"),

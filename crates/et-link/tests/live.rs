@@ -714,7 +714,7 @@ async fn the_extension_drives_pi_and_never_holds_it_up() {
     // A prompt. It is said as text, and nothing says it is done before Pi is.
     let sent = on_phone.send("p1", prompt("/model x")).await;
     assert_eq!(stands(&sent), ("queued", None));
-    assert_eq!(pi.all("sent"), [json!({"t": "sent", "text": "/model x", "options": null})]);
+    assert_eq!(pi.hears("sent").await, json!({"t": "sent", "text": "/model x", "options": null}));
     pi.says(on("agent_start", json!({})));
     pi.says(json!({"set": {"idle": false}}));
     pi.says(on("message_start", json!({"message": {"role": "user", "content": [{"type": "text", "text": "/model x"}]}})));
@@ -736,6 +736,8 @@ async fn the_extension_drives_pi_and_never_holds_it_up() {
     assert_eq!(stands(&on_phone.send("p2", prompt("more")).await), ("refused", Some("busy")));
     pi.says(json!({"set": {"pending": true}}));
     assert_eq!(stands(&on_phone.send("f1", LiveCommand::FollowUp { text: "more".into() }).await), ("queued", None));
+    // `queued` can be here before Pi has written that it got it.
+    until("the follow-up", async || pi.all("sent").len() == 2).await;
     assert_eq!(pi.all("sent")[1], json!({"t": "sent", "text": "more", "options": {"deliverAs": "followUp"}}));
     let output = json!({"content": [{"type": "text", "text": "a line of output\nand one\n"}]});
     pi.says(on("tool_execution_end", json!({"toolCallId": "t", "toolName": "read", "result": output, "isError": false})));

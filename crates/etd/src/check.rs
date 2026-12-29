@@ -168,6 +168,17 @@ impl Drop for TempIndex {
     }
 }
 
+/// Copies a git index with its time. By that time git knows which files it must
+/// read again: with a later one it takes an edit of the same size, made in the
+/// second of the last `git add`, for no change.
+pub(crate) fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    // Before the copy: an index written meanwhile is newer than this says, and
+    // git only reads more.
+    let time = std::fs::metadata(from)?.modified()?;
+    std::fs::copy(from, to)?;
+    std::fs::File::options().write(true).open(to)?.set_modified(time)
+}
+
 /// The checkout that holds `dir`, and the tree of its working state.
 pub(crate) fn tree(dir: &Path) -> Result<(PathBuf, String), String> {
     let top = git(dir, &["rev-parse", "--show-toplevel"], None, None).map_err(|_| "not in a git checkout".to_string())?;
@@ -176,7 +187,7 @@ pub(crate) fn tree(dir: &Path) -> Result<(PathBuf, String), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let temp = TempIndex(std::env::temp_dir().join(format!("etd-check-{}-{nanos}.index", std::process::id())));
     if own.exists() {
-        std::fs::copy(&own, &temp.0).map_err(|e| format!("copy {}: {e}", own.display()))?;
+        copy_index(&own, &temp.0).map_err(|e| format!("copy {}: {e}", own.display()))?;
     }
     let index = Some(temp.0.as_path());
     git(&top, &["add", "-u"], index, None)?;
@@ -356,6 +367,28 @@ mod tests {
         assert!(text.starts_with("line 11\n") && text.ends_with("line 29\n100%"), "{text}");
         tail.push("ü".repeat(3000).as_bytes());
         assert_eq!(tail.text().chars().count(), TAIL_CHARS);
+    }
+
+    /// An edit of the same size, in the second of the last `git add`: the
+    /// index says nothing changed, and only its own time tells git to look.
+    #[test]
+    fn an_edit_in_the_second_of_the_last_add_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| text(super::git(repo, args, None, None).unwrap());
+        git(&["init", "-q"]);
+        // The test sets the times of the files, and cannot set this one.
+        git(&["config", "core.trustctime", "false"]);
+        let second = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let at = |file: &str| std::fs::File::options().write(true).open(repo.join(file)).unwrap().set_modified(second).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        at("a.txt");
+        git(&["add", "a.txt"]);
+        at(".git/index");
+        std::fs::write(repo.join("a.txt"), "b\n").unwrap();
+        at("a.txt");
+        let (_, checked) = tree(repo).unwrap();
+        assert_eq!(git(&["cat-file", "blob", &format!("{checked}:a.txt")]), "b");
     }
 
     /// A check counts for a commit of exactly the state it ran on: changed
