@@ -40,6 +40,10 @@ esac
 target=$arch-$os
 version=$("$build/etd" --version)
 tag=v${version#etd }
+# The build's own, whatever this checkout is at now.
+SMOKE_REVISION=$("$build/etd" version --json | sed -n 's/.*"revision": "\(.*\)".*/\1/p')
+[ -n "$SMOKE_REVISION" ] || fail "selftest: $build/etd does not name its revision"
+export SMOKE_REVISION
 
 pass() { echo "pass: $*"; }
 
@@ -122,6 +126,11 @@ gate "$tag" "$(stub "$tag")" package
 pass "a package with a script for etd is not published"
 gate v0.0.0 "$(pack v0.0.0 "$work/real")" version
 pass "a package whose etd has another version than the tag is not published"
+own=$SMOKE_REVISION
+SMOKE_REVISION=$(printf '%040d' 0)
+gate "$tag" "$good" version
+SMOKE_REVISION=$own
+pass "a package whose etd was built from another commit than the tag's is not published"
 
 # The good one passes the whole smoke test.
 gate "$tag" "$good" ok

@@ -134,11 +134,11 @@ git push --atomic origin HEAD:main v0.0.45
 
 The tests of the tag run at the same time and only report. When they are red, the release stays: put the fix on the Board (`etd task add`), and it goes into the next version.
 
-It makes no release when the tag is not the version in `Cargo.toml`, and adds no file that does not build or whose `etd --version` prints another version.
+It makes no release when the tag is not the version in `Cargo.toml`, and adds no file that does not build, whose `etd --version` prints another version, or whose `etd version --json` names another commit than the tag's ([build identity](ARCHITECTURE.md#build-identity)).
 
 ### Release smoke test
 
-`scripts/release-smoke/` holds a small gate for each platform's package, with its fixtures. `smoke.sh` checks, in a minute and offline: the checksum, that the package has etd and etd-ssh for its target, their version, install.sh's install over an older etd (`ETD_FILES_ONLY=1`, files from `fixtures/curl`), the upgrade from the last release (its key and its paired device stay), etd's start in its own folders, pairing and hello with `etd-probe --local` (an et/1 client of the same commit, on 127.0.0.1), a ping and a command, and the stop. `gate.sh` runs it in build.yml with the last release as the older package: a package that fails is not uploaded, install.sh keeps that platform at the older release, and the other platforms go on. `report.sh` says afterwards which platforms the release is installable for, and the long tests' result, apart from the packages.
+`scripts/release-smoke/` holds a small gate for each platform's package, with its fixtures. `smoke.sh` checks, in a minute and offline: the checksum, that the package has etd and etd-ssh for its target, their version and the commit etd was built from, install.sh's install over an older etd (`ETD_FILES_ONLY=1`, files from `fixtures/curl`), the upgrade from the last release (its key and its paired device stay), etd's start in its own folders, pairing and hello with `etd-probe --local` (an et/1 client of the same commit, on 127.0.0.1), a ping and a command, and the stop. `gate.sh` runs it in build.yml with the last release as the older package: a package that fails is not uploaded, install.sh keeps that platform at the older release, and the other platforms go on. `report.sh` says afterwards which platforms the release is installable for, and the long tests' result, apart from the packages.
 
 The workflows do not call them yet: the workflow change is `scripts/release-smoke/workflows.patch`, applied with Board #412 once agents may push workflow files (#409).
 

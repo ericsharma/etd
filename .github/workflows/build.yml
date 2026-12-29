@@ -49,6 +49,10 @@ jobs:
           version="$(smoke/etd --version)"
           echo "$version"
           [ "$version" = "etd ${TAG#v}" ]
+          # The commit it was built from (crates/etd/src/revision.rs): the tag's.
+          build="$(smoke/etd version --json)"
+          echo "$build"
+          echo "$build" | grep -qF "\"revision\": \"$(git rev-parse HEAD)\""
           # Without arguments etd-ssh prints its usage and fails.
           usage="$(smoke/etd-ssh 2>&1 || true)"
           echo "$usage"

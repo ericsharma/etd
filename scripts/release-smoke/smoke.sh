@@ -8,7 +8,9 @@
 #
 #   smoke.sh <etd-TAG-TARGET.tar.gz> <tag> <target> <etd-probe> [<older package>]
 #
-# The .sha256 lies beside the package. etd-probe is built from the same commit.
+# The .sha256 lies beside the package. etd-probe is built from the same commit:
+# this checkout's HEAD, the tag's, which etd must name too (SMOKE_REVISION: what
+# it must name instead, for a build of a checkout with changes).
 # With an older package (the last release for this target), its etd runs
 # first, and the new one must keep its key and its paired device.
 #
@@ -28,6 +30,7 @@ SMOKE_HERE=$(cd "$(dirname "$0")" && pwd)
 package=$1 tag=$2 target=$3 probe=$4 older=${5:-}
 name=etd-$tag-$target.tar.gz
 version=${tag#v}
+revision=${SMOKE_REVISION:-$(git -C "$SMOKE_HERE" rev-parse HEAD)}
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/etd-smoke.XXXXXX")
 daemon=
@@ -121,11 +124,13 @@ for f in etd etd-ssh; do
 done
 ok package
 
-# version: the tag's, in both forms.
+# version: the tag's, in both forms, and the commit it was built from
+# (crates/etd/src/revision.rs).
 got=$("$work/pkg/etd" --version 2>&1) || fail "version: etd --version fails: $got"
 [ "$got" = "etd $version" ] || fail "version: etd --version prints \"$got\"; expected \"etd $version\""
 got=$("$work/pkg/etd" version --json 2>&1) || fail "version: etd version --json fails: $got"
 echo "$got" | grep -q "\"version\": \"$version\"" || fail "version: etd version --json says $got"
+echo "$got" | grep -q "\"revision\": \"$revision\"" || fail "version: etd version --json says $got; expected the revision $revision"
 # Without arguments etd-ssh prints its usage and fails.
 got=$("$work/pkg/etd-ssh" 2>&1 || true)
 case $got in *"usage: etd-ssh"*) ;; *) fail "version: etd-ssh prints \"$got\"; expected its usage" ;; esac
