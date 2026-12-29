@@ -94,7 +94,7 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
         Some(Action::Merge { id, machine, project, branch, at, tip }) => {
             merge(here, &store, id, (&machine, &project, &branch), at, &tip).await
         }
-        Some(Action::Changes { known, since }) => changes(here, &store, *known, &since).await,
+        Some(Action::Changes { known, commit, since }) => changes(here, &store, *known, &commit, &since).await,
         // Not now: the machine that reported a push does not wait for it.
         Some(Action::Sync { asks }) => {
             if let Some(tx) = store.syncs.get() {
@@ -120,13 +120,24 @@ pub(super) async fn as_owner_if(
     change: Change,
     ok: impl Fn(&Board) -> bool,
 ) -> Option<et_proto::board::Outcome> {
+    make_if(store, id, |board| by_owner(board, here.own, id, change), ok).await
+}
+
+/// What etd itself does to task `id` (`make`), saved, if the Board is still
+/// as `ok` wants it; else None.
+pub(super) async fn make_if(
+    store: &Store,
+    id: u32,
+    make: impl FnOnce(&mut Board) -> et_proto::board::Outcome,
+    ok: impl Fn(&Board) -> bool,
+) -> Option<et_proto::board::Outcome> {
     let saved = {
         let mut board = store.board.lock().await;
         if !ok(&board) {
             return None;
         }
         store.mutate(&mut board, |board| {
-            let out = by_owner(board, here.own, id, change);
+            let out = make(board);
             let changed = out.changed;
             (out, changed)
         })
@@ -227,14 +238,14 @@ mod tests {
                 anyway: false,
             };
             board.apply(Ask { by: you(), op: Op::Add { task } }, "hub", 1);
-            let shell = gate(&here, change(you(), Change::Done { note: String::new() }), "hub", false);
+            let shell = gate(&here, change(you(), Change::Done { note: String::new(), delivery: None }), "hub", false);
             let deliver = async {
                 for _ in 0..turn {
                     drop(store.board.lock().await);
                 }
                 let mut board = store.board.lock().await;
                 board.apply(change(worker(), Change::Claim), "hub", 2);
-                board.apply(change(worker(), Change::Deliver { note: "abc1234".into(), tip: String::new() }), "hub", 2);
+                board.apply(change(worker(), Change::Deliver { note: "abc1234".into(), tip: String::new(), delivery: None }), "hub", 2);
                 board.tasks[0].status.word()
             };
             let (reply, delivered, ()) = tokio::join!(shell, deliver, async { drop(board) });
@@ -312,7 +323,7 @@ mod tests {
         assert_eq!(*store.board.lock().await, before);
         assert_eq!(store.back.lock().unwrap().iter().collect::<Vec<_>>(), ["laptop"]);
         // etd's own changes.
-        let out = as_owner(&here, &store, 2, Change::Done { note: String::new() }).await;
+        let out = as_owner(&here, &store, 2, Change::Done { note: String::new(), delivery: None }).await;
         assert!(matches!(out.reply, Reply::Error { .. }), "{:?}", out.reply);
         live_tick(&paths).await;
         assert_eq!(*store.board.lock().await, before);
@@ -417,7 +428,7 @@ mod tests {
         // `etd task done` writes the plan row from the task in the answer.
         store.board.lock().await.tasks[0].status =
             Status::Review { by: Who::Agent("hub/a".into()), at: 1, delivery: "abc".into(), tip: String::new() };
-        let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
+        let done = Op::Change { id: 1, change: Change::Done { note: String::new(), delivery: None } };
         assert!(matches!(ask(done, false).await, Reply::Pending { id: 2, running: false, .. }));
         ask(Op::Confirm { id: 2, yes: true, what: None, text: None }, true).await;
         assert!(matches!(ask(Op::Pending { id: 2 }, false).await, Reply::Changed { task } if task.status.word() == "done"));

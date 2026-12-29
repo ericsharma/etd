@@ -9,6 +9,7 @@ pub mod capacity;
 pub mod check;
 pub mod config;
 pub mod events;
+pub mod evidence;
 pub mod expose;
 pub mod files;
 pub mod forward;

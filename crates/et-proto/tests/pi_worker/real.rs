@@ -61,7 +61,7 @@ impl World {
         for _ in 0..4 {
             crashes += u32::from(self.pi(kind, steps));
             if self.questions() == 1 && !self.task(2).status.closed() {
-                self.change(2, Change::Done { note: "two".into() });
+                self.change(2, Change::Done { note: "two".into(), delivery: None });
             }
         }
         crashes
@@ -148,7 +148,7 @@ fn real_long_wait_and_a_crash_at_the_answer() {
                 assert!(!world.pi(kind, &steps()));
             }
             assert_eq!(world.run().requests, requests, "a wait costs nothing");
-            world.change(2, Change::Done { note: "two".into() });
+            world.change(2, Change::Done { note: "two".into(), delivery: None });
             if !at.is_empty() {
                 world.crash_at("signal", at);
                 assert!(world.pi(kind, &steps()));

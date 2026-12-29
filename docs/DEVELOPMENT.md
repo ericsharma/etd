@@ -11,7 +11,7 @@ Some tests need programs besides cargo, which `nix develop` has: `mm` (the manym
 
 ## Named checks
 
-`scripts/check.sh <name>` runs a check and records it under that name with `etd check --name`: the exit code and the end of the output, on the tree of the checkout as it is at the start. Commit exactly that, and the owner's review on the Board has the check. Use it, not `etd check -- cargo test …`: the Board compares checks by name, and lists each name that main's last 100 commits have as one that a delivery should have.
+`scripts/check.sh <name>` runs a check and records it under that name with `etd check --name`: the exit code and the end of the output, on the tree of the checkout as it is at the start. Commit exactly that, and the owner's review on the Board has the check. Use it, not `etd check -- cargo test …`: the Board compares checks by name and command, and shows any other run as an extra one.
 
 ```sh
 nix develop -c scripts/check.sh rust-tests
@@ -36,6 +36,22 @@ Rust is the version of `ci.yml`, node, `mm` and tmux those of `scripts/check-tes
 - **Other checks keep one name each**: `etd check --name pins -- scripts/check-pins.sh`, `--name shellcheck`, `--name stress -- scripts/stress.sh`, `--name nix-module` for the Home Manager test. A diagnostic that nobody will repeat runs without `etd check`.
 
 `crates/etd/tests/checks.rs` checks all this with stand-ins for cargo and the programs. Do not rename a suite: earlier commits have the old name. A change of a scope goes into this table and that test.
+
+### Which checks a change needs
+
+`.etd/checks.json` says it, by the files that change. etd reads it from origin's main: the owner's review shows those checks as required, with how each stands on the delivered commit, and every other run apart ([PROTOCOL.md](PROTOCOL.md), "What a delivery says and what etd finds"). `scripts/affected.sh` reads the same file. Before a commit, with an etd after 0.0.52:
+
+```sh
+etd check --expected
+```
+
+It lists the checks that your change since origin's main needs, committed or not, and how each stands on this exact state.
+
+- `checks`: `name`; `run`, how to run it; `cmd`, the command that `etd check` records for the whole check (a run of another command under that name does not count; absent: any does); `paths`; and `code` (`paths` and `words`): a file of those paths whose text has one of the words before or after the change. In a path, `*` is any characters, `/` too.
+- `releases`: the tags that are releases (absent: `v*`).
+- A change of the file counts once it is on main: a branch cannot take out a check of its own.
+- `protocol-contract` and `live-integration` are not in it: `rust-tests` has them. `ios-check` is not: CI runs it at each push.
+- A check that ran on another machine has its record there, so the review shows it as missing here. Say it in the delivery: `--ran "macos-check=passed on mac-mini, tree 4c9b6d4"`. The review shows that as your word.
 
 ## More on the tests
 
@@ -71,7 +87,7 @@ A test waits for a thing to happen, not for a time to pass: `until` in `crates/e
 
 ## Changes that can break the Mac, or a lifecycle
 
-CI tests each push on Linux only. `scripts/affected.sh origin/main HEAD` says which targeted checks a change needs, one line for each file and why:
+CI tests each push on Linux only. `scripts/affected.sh origin/main HEAD` says which targeted checks a change needs, one line for each file and why (the rules are those of `macos-check` and `stress` in [`.etd/checks.json`](#which-checks-a-change-needs)):
 
 - `macos`: platform code (a `.rs` file with `cfg(target_os)` or `cfg(unix)`, before or after), processes, the Swift bridge, dependencies. On a Mac, `scripts/check.sh macos-check` (`check-apple.sh --etlink`): clippy for the workspace and its tests on macOS, then `build-ios.sh` (the Swift package EtLink, linked for iOS, and its tests). `scripts/check.sh ios-check` only compiles, also on Linux (CI runs that at each push), with `true` for the C compiler: a4e7492 broke `capture::args` on macOS, and that check finds such a break.
 - `lifecycle`: what starts, ends or retries a daemon, a live session or a managed Pi. `scripts/stress.sh` runs those tests 10 rounds with a busy loop for each CPU beside them (`-n`, `-l`; a failed round's output stays in `target/stress/`). A round takes about 40 seconds on mac-mini.

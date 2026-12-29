@@ -2,10 +2,14 @@
 //! changes, and the checks that `etd check` recorded on its commits (et-proto
 //! `review`). A read-only script in `~/<project>` on the machine of the agent
 //! that has the branch (its slots share that checkout's refs and notes), with
-//! no fetch: what that checkout has now.
+//! no fetch: what that checkout has now. With the branch gone, or for work on
+//! main, the commits of the delivery instead. It also says how each check
+//! stands on the tip and what else there is evidence for (Board #405,
+//! et-proto `evidence`): that part is `etd check --evidence` there.
 use std::time::Duration;
 
 use et_proto::board::{session_ok, tip_ok, Reply};
+use et_proto::evidence::{results, Found, Need, Stages, Verified};
 use et_proto::review::{ChangedFile, Changes, Check, CheckRun, Commit, MAX_COMMITS, MAX_DIFF, NOTES_REF};
 
 use super::exec::{exec_on, is_off};
@@ -26,29 +30,55 @@ const WHY: &str = "etd-why:";
 const COMMIT: &str = "commit ";
 const CHECK: &str = "check ";
 const USUAL: &str = "usual ";
+/// Origin's main there, then `merged` when it has the tip.
+const MAIN: &str = "etd-main:";
+/// `Found`, as JSON; an etd there that is older prints none.
+const FOUND: &str = "etd-found: ";
+/// The tip is in main, and nothing says where its work started.
+const NO_BASE: &str = "etd-no-base";
 const FILES: &str = "\netd-files\n";
 const DIFF: &str = "\netd-diff\n";
 
 /// The changes of `branch` in `~/<project>` from `since` (empty: from where it
-/// left origin's main), and the notes of its trees. Changes nothing.
-fn script(project: &str, branch: &str, since: &str) -> String {
+/// left origin's main), and the notes of its trees. Changes nothing. `commit`:
+/// of that commit, not of the branch. `base`: where the delivery says that the
+/// work started; it counts only when main has the tip, and git finds no fork.
+/// A branch with no commit of its own is in main too, and nothing is merged.
+///
+/// The rules are main's as they are now, or for work that main has, as they
+/// were when it started: a check that came later was not missed.
+fn script(project: &str, branch: &str, commit: &str, base: &str, since: &str) -> String {
+    let (rev, none) = match commit {
+        "" => (format!("refs/heads/{branch}"), format!("there is no branch {branch} in ~/{project}")),
+        commit => (commit.to_string(), format!("the commit {commit} is not in ~/{project}")),
+    };
+    let name = if commit.is_empty() { branch } else { commit };
     format!(
         "cd -- ~/{project} || exit 1\n\
          {TRUNK}\n\
-         tip=$(git rev-parse -q --verify 'refs/heads/{branch}^{{commit}}') ||\n\
-         {{ echo 'there is no branch {branch} in ~/{project}'; exit 1; }}\n\
+         tip=$(git rev-parse -q --verify '{rev}^{{commit}}') ||\n\
+         {{ echo '{none}'; exit 1; }}\n\
          base=$(git rev-parse -q --verify \"refs/remotes/origin/$main^{{commit}}\") ||\n\
          {{ echo \"~/{project} has no origin/$main\"; exit 1; }}\n\
-         fork=$(git merge-base $base $tip) || {{ echo \"{branch} and origin's $main have no commit in common\"; exit 1; }}\n\
+         fork=$(git merge-base $base $tip) || {{ echo \"{name} and origin's $main have no commit in common\"; exit 1; }}\n\
+         merged= rules=$base\n\
+         if [ $fork = $tip ]; then\n\
+         start=$(git rev-parse -q --verify '{base}^{{commit}}')\n\
+         if [ -n \"$start\" ] && [ $start != $tip ] && git merge-base --is-ancestor $start $tip; then fork=$start merged=merged\n\
+         elif [ -n '{commit}' ]; then echo '{NO_BASE}'; merged=merged; fork=$(git rev-parse -q --verify \"$tip^\") || fork=$tip; fi\n\
+         rules=$fork\n\
+         fi\n\
          from=$fork why=\n\
          if [ -n '{since}' ]; then\n\
          since=$(git rev-parse -q --verify '{since}^{{commit}}')\n\
          if [ -z \"$since\" ]; then why='not in ~/{project} any more: it was rebased'\n\
          elif git merge-base --is-ancestor $since $tip; then from=$since\n\
-         else why='not on {branch} any more: it was rebased'; fi\n\
+         else why='not on {name} any more: it was rebased'; fi\n\
          fi\n\
          echo \"{HEAD} $main $fork $from $tip\"\n\
          echo \"{WHY} $why\"\n\
+         echo \"{MAIN} $base $merged\"\n\
+         found=$(\"$ETD_EXE\" check --evidence $rules $fork $tip 2>/dev/null) && printf '%s\\n' \"{FOUND}$found\"\n\
          git -c log.showSignature=false log --no-color --format='{COMMIT}%H %ct %s' -n {MAX_COMMITS} $from..$tip 2>/dev/null\n\
          list=$(git notes --ref={NOTES_REF} list 2>/dev/null)\n\
          notes() {{ while read -r commit tree; do case \"$list\" in *\" $tree\"*) \
@@ -64,14 +94,16 @@ fn script(project: &str, branch: &str, since: &str) -> String {
 }
 
 /// What `script` printed: the changes, without what the Board knows (`id`,
-/// `machine`, `project`, `branch`, `delivered`, `reviewed`).
-fn parse(output: &str) -> Result<Changes, String> {
+/// `machine`, `project`, `branch`, `delivered`, `reviewed`), and the project's
+/// checks (None: not known).
+fn parse(output: &str) -> Result<(Changes, Option<Vec<Need>>), String> {
     let unreadable = |what: &str| {
         let start: String = output.trim().chars().take(300).collect();
         format!("the changes script printed no {what}: {start}")
     };
     let (lines, rest) = output.split_once(FILES).ok_or_else(|| unreadable("files"))?;
     let mut changes = Changes::default();
+    let (mut stages, mut found, mut no_base) = (Stages::default(), None, false);
     for line in lines.lines() {
         if let Some(words) = line.strip_prefix(HEAD) {
             let mut words = words.split_whitespace().map(String::from);
@@ -80,6 +112,14 @@ fn parse(output: &str) -> Result<Changes, String> {
             }
         } else if let Some(why) = line.strip_prefix(WHY) {
             changes.since_why = why.trim().to_string();
+        } else if let Some(words) = line.strip_prefix(MAIN) {
+            let mut words = words.split_whitespace();
+            stages.main_tip = words.next().unwrap_or_default().to_string();
+            stages.merged = words.next().is_some();
+        } else if let Some(json) = line.strip_prefix(FOUND) {
+            found = serde_json::from_str::<Found>(json).ok();
+        } else if line == NO_BASE {
+            no_base = true;
         } else if let Some(commit) = line.strip_prefix(COMMIT) {
             let mut words = commit.splitn(3, ' ');
             if let (Some(id), Some(Ok(at))) = (words.next(), words.next().map(str::parse)) {
@@ -100,7 +140,32 @@ fn parse(output: &str) -> Result<Changes, String> {
     changes.files = files;
     let diff = rest.strip_prefix(DIFF).ok_or_else(|| unreadable("diff"))?;
     (changes.diff, changes.cut) = cut(diff);
-    Ok(changes)
+    let mut found =
+        found.unwrap_or_else(|| Found { why: "the etd on that machine is older and does not say".into(), ..Default::default() });
+    if no_base {
+        // One commit is shown; what its work was, and so what it needs, is not known.
+        if found.needs.take().is_some() {
+            changes.usual.clear();
+        }
+        found.why = "main has it, and the delivery does not say where the work started: only its last commit is shown".into();
+    }
+    (stages.release, stages.last_release, stages.why) = (found.release, found.last_release, found.why);
+    changes.stages = Some(stages);
+    if let Some(needs) = &found.needs {
+        changes.usual = needs.iter().filter(|n| !n.files.is_empty()).map(|n| n.name.clone()).collect();
+    }
+    Ok((changes, found.needs))
+}
+
+/// The rows of the checks, and what the Board knows, in what the script found.
+fn judged(known: Changes, (mut changes, needs): (Changes, Option<Vec<Need>>)) -> Changes {
+    let said = known.delivery.as_ref().map(|d| d.ran.as_slice()).unwrap_or_default();
+    changes.results = results(needs.as_deref(), &changes.usual, &changes.checks, said, &changes.tip);
+    let mut stages = changes.stages.take().unwrap_or_default();
+    stages.verified = Verified::of(&changes.results, needs.is_some());
+    stages.accepted = known.stages.and_then(|s| s.accepted);
+    let Changes { id, machine, project, branch, delivered, reviewed, delivery, .. } = known;
+    Changes { id, machine, project, branch, delivered, reviewed, delivery, stages: Some(stages), ..changes }
 }
 
 /// `<commit> <json>`: a check recorded on that commit's tree. A blank line,
@@ -154,20 +219,19 @@ fn cut(diff: &str) -> (String, bool) {
 }
 
 /// `changes` of the task that `known` says, from `since`: the script on the
-/// agent's machine, and its answer.
-pub(super) async fn changes(here: &Here<'_>, store: &Store, known: Changes, since: &str) -> Reply {
+/// agent's machine, and its answer. `commit`: of that one (`Action::Changes`).
+pub(super) async fn changes(here: &Here<'_>, store: &Store, known: Changes, commit: &str, since: &str) -> Reply {
     let Changes { id, machine, project, branch, .. } = &known;
-    if !session_ok(project) || !session_ok(branch) || tip_ok(since).is_err() {
+    let base = known.delivery.as_ref().map(|d| d.base.as_str()).unwrap_or_default();
+    let names = session_ok(project) && (session_ok(branch) || !commit.is_empty());
+    if !names || [commit, base, since].iter().any(|hash| tip_ok(hash).is_err()) {
         return Reply::Error { error: format!("#{id}: {project} / {branch}: not a safe repository or branch name") };
     }
-    let script = script(project, branch, since);
+    let script = script(project, branch, commit, base, since);
     let asked = exec_on(here, store, machine, &script, CHANGES_TIMEOUT);
     let error = match tokio::time::timeout(CHANGES_TIMEOUT, asked).await {
         Ok(Ok((Some(0), output))) => match parse(&output) {
-            Ok(Changes { main, fork, from, tip, since_why, commits, files, diff, cut, checks, usual, .. }) => {
-                let changes = Changes { main, fork, from, tip, since_why, commits, files, diff, cut, checks, usual, ..known };
-                return Reply::Changes { changes };
-            }
+            Ok(found) => return Reply::Changes { changes: judged(known, found) },
             Err(e) => e,
         },
         Ok(Ok((code, output))) => {
@@ -175,7 +239,10 @@ pub(super) async fn changes(here: &Here<'_>, store: &Store, known: Changes, sinc
             let output: String = output.trim().chars().take(1000).collect();
             format!("{code}: {}", if output.is_empty() { "no reason given" } else { &output })
         }
-        Ok(Err(e)) if is_off(&e) => format!("{machine}, which has {branch}, is off or asleep"),
+        Ok(Err(e)) if is_off(&e) => {
+            let what = if commit.is_empty() { branch.as_str() } else { "the commit" };
+            format!("{machine}, which has {what}, is off or asleep")
+        }
         Ok(Err(e)) => format!("{e:#}"),
         Err(_) => format!("{machine} did not answer in {} s", CHANGES_TIMEOUT.as_secs()),
     };
@@ -186,7 +253,7 @@ pub(super) async fn changes(here: &Here<'_>, store: &Store, known: Changes, sinc
 mod tests {
     use std::path::Path;
 
-    use et_proto::board::{Ask, Caller, Op};
+    use et_proto::board::{Ask, Caller, Change, Op};
 
     use super::super::gate::gate;
     use super::super::testing::{git, Hub};
@@ -203,7 +270,7 @@ mod tests {
              {DIFF}diff --git a/src/a b.rs b/src/a b.rs\n+x\n",
             check.replace("cargo test", "cargo clippy")
         );
-        let changes = parse(&output).unwrap();
+        let (changes, _) = parse(&output).unwrap();
         assert_eq!((changes.main.as_str(), changes.fork.as_str(), changes.from.as_str(), changes.tip.as_str()), ("main", "f0", "f1", "t9"));
         assert_eq!(changes.since_why, "");
         let commits: Vec<(&str, u64, &str)> = changes.commits.iter().map(|c| (c.id.as_str(), c.at, c.subject.as_str())).collect();
@@ -211,6 +278,7 @@ mod tests {
         let run = CheckRun {
             commit: "t9".into(),
             name: "cargo test".into(),
+            cmd: "cargo test -p etd".into(),
             code: 0,
             at: 5,
             secs: 42,
@@ -232,7 +300,7 @@ mod tests {
 
         // No files, and since was not on the branch.
         let output = format!("{HEAD} main f0 f0 t9\n{WHY} not on task-7 any more: it was rebased{FILES}{DIFF}");
-        let changes = parse(&output).unwrap();
+        let (changes, _) = parse(&output).unwrap();
         assert_eq!(
             (changes.since_why.as_str(), changes.files.len(), changes.diff.as_str()),
             ("not on task-7 any more: it was rebased", 0, "")
@@ -344,6 +412,65 @@ mod tests {
         assert_eq!(error, "#1: exit 1: there is no branch task-1 in ~/etd");
         hub.store.board.lock().await.tasks[0].branch.clear();
         let Reply::Error { error } = ask("").await else { panic!() };
-        assert_eq!(error, "#1 has no branch: its work goes to main");
+        assert_eq!(error, "#1 has no branch: its work goes to main, and no delivery names its commit");
+    }
+
+    /// After the Accept the branch goes, and `changes` still answers, from the
+    /// commit that was merged; the rows of an agent's machine whose etd is
+    /// older (here: it does not know `etd check --evidence`) say that what is
+    /// required is not known, not that all is well.
+    #[tokio::test]
+    async fn changes_of_an_accepted_task_whose_branch_is_gone() {
+        let hub = Hub::new().await;
+        hub.repository();
+        let (repo, tree) = (hub.at("etd"), hub.at("etd-task-1"));
+        let head = |dir: &Path, name: &str| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", name]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        std::fs::write(tree.join("a.txt"), "a\n").unwrap();
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "-q", "-m", "three"]);
+        let line = r#"{"name":"cargo test","cmd":"cargo test","code":0,"at":5,"secs":1,"by":"hub/task-1","tail":"ok"}"#;
+        git(&tree, &["notes", "--ref", NOTES_REF, "append", "-m", line, "HEAD^{tree}"]);
+        let (base, tip) = (head(&repo, "HEAD"), head(&tree, "HEAD"));
+        hub.delivered("hub").await;
+        let said = et_proto::evidence::Delivery { source: tip.clone(), base: base.clone(), machine: "hub".into(), ..Default::default() };
+        hub.store.board.lock().await.tasks[0].delivery = Some(said);
+
+        let Reply::Changed { task } = hub.change(1, Change::Accept { tip: tip.clone() }).await else { panic!() };
+        assert_eq!(task.accepted.as_ref().map(|a| a.tip.as_str()), Some(tip.as_str()), "the whole hash");
+        assert_eq!(task.accepted, hub.task().await.accepted);
+        git(&tree, &["switch", "-q", "--detach"]);
+        git(&repo, &["branch", "-q", "-D", "task-1"]);
+
+        let look = || hub.ask(Op::Changes { id: 1, since: String::new() });
+        let Reply::Changes { changes } = look().await else { panic!() };
+        assert_eq!((changes.fork.as_str(), changes.tip.as_str(), changes.commits.len()), (base.as_str(), tip.as_str(), 2));
+        assert!(changes.diff.contains("+a"), "{}", changes.diff);
+        let stages = changes.stages.unwrap();
+        assert!(stages.merged && stages.accepted.is_some() && stages.release.is_empty());
+        assert_eq!((stages.verified, stages.why.as_str()), (Verified::Unknown, "the etd on that machine is older and does not say"));
+        use et_proto::evidence::{Class, State};
+        let rows: Vec<_> = changes.results.iter().map(|r| (r.name.as_str(), r.class, r.state)).collect();
+        assert_eq!(rows, [("cargo test", Class::Usual, State::Passed)], "as it was before the rules");
+
+        // The delivery does not say where the work started: one commit, and it says so.
+        hub.store.board.lock().await.tasks[0].delivery.as_mut().unwrap().base.clear();
+        let Reply::Changes { changes } = look().await else { panic!() };
+        let stages = changes.stages.unwrap();
+        assert_eq!((changes.commits.len(), stages.verified), (1, Verified::Unknown));
+        assert!(stages.why.contains("does not say where the work started"), "{}", stages.why);
+    }
+
+    /// A branch that has no commit yet is in main as it is: nothing is merged.
+    #[tokio::test]
+    async fn a_branch_without_a_commit_of_its_own_has_no_changes() {
+        let hub = Hub::new().await;
+        hub.repository();
+        git(&hub.at("etd-task-1"), &["reset", "-q", "--hard", "origin/main"]);
+        hub.delivered("hub").await;
+        let Reply::Changes { changes } = hub.ask(Op::Changes { id: 1, since: String::new() }).await else { panic!() };
+        assert_eq!((changes.commits.len(), changes.files.len(), changes.stages.unwrap().merged), (0, 0, false));
     }
 }

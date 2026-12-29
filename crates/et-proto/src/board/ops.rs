@@ -5,6 +5,7 @@ use super::types::*;
 use super::{first_chars, list_ok, text_ok, Board};
 use crate::abilities;
 use crate::autopilot::{Approval, Capacity, Window};
+use crate::evidence::Stages;
 
 /// `reply`, with nothing for the owner's phones or for etd to do.
 fn plain(reply: Reply, changed: bool) -> Outcome {
@@ -30,7 +31,13 @@ impl Board {
                 read(Reply::Task { task, messages, children: self.child_views(id) })
             }
             Op::Add { task } => self.add(me, caller, task, now),
-            Op::Change { id, change } => self.change(me, id, change, now),
+            Op::Change { id, mut change } => {
+                // Where the commit is: the machine that sent it, whatever it says.
+                if let Change::Deliver { delivery: Some(d), .. } | Change::Done { delivery: Some(d), .. } = &mut change {
+                    d.machine = machine.to_string();
+                }
+                self.change(me, id, change, now)
+            }
             Op::Tell { to, task, text, wake } => self.tell(me, (to, task, text, wake), now),
             Op::Start { id, on, with } => self.start(me, machine, (id, on, with), now),
             Op::AgentStart { prompt, project, on } => self.start_child(me, caller, machine, (prompt, project, on), now),
@@ -101,19 +108,26 @@ impl Board {
     }
 
     /// `changes` (et-ios PLAN-review §3.3): where task `id`'s branch is, for
-    /// etd to look there.
+    /// etd to look there. An agent has it only until the task closes: then,
+    /// and for work that went to main, the commit accepted or delivered.
     fn changes(&self, id: u32, since: String) -> Result<Outcome, String> {
         let task = self.task(id)?;
         tip_ok(&since)?;
-        if task.branch.is_empty() {
-            return Err(format!("#{id} has no branch: its work goes to main"));
-        }
         let (by, delivered) = match &task.status {
             Status::Review { by, tip, .. } => (Some(by), tip.clone()),
             status => (status.holder(), String::new()),
         };
-        let Some((machine, _)) = by.and_then(Who::agent_parts) else {
-            return Err(format!("#{id} is {}: no agent has its branch now", task.status.word()));
+        let with_branch = by.and_then(Who::agent_parts).filter(|_| !task.branch.is_empty());
+        let said = task.delivery.as_ref();
+        let accepted = task.accepted.as_ref().map(|a| a.tip.clone()).filter(|t| !t.is_empty());
+        let commit = accepted.or(said.map(|d| d.source.clone())).unwrap_or_default();
+        let (machine, commit, delivered) = match (with_branch, said) {
+            (Some((machine, _)), _) => (machine, String::new(), delivered),
+            (None, Some(said)) if !commit.is_empty() && !said.machine.is_empty() => (said.machine.as_str(), commit, said.source.clone()),
+            _ if task.branch.is_empty() => {
+                return Err(format!("#{id} has no branch: its work goes to main, and no delivery names its commit"));
+            }
+            _ => return Err(format!("#{id} is {}: no agent has its branch now", task.status.word())),
         };
         let known = crate::review::Changes {
             id,
@@ -122,9 +136,11 @@ impl Board {
             branch: task.branch.clone(),
             delivered,
             reviewed: task.reviewed.clone(),
+            delivery: task.delivery.clone(),
+            stages: Some(Stages { accepted: task.accepted.clone(), ..Default::default() }),
             ..Default::default()
         };
-        let action = Action::Changes { known: Box::new(known), since };
+        let action = Action::Changes { known: Box::new(known), commit, since };
         Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: false, action: Some(action) })
     }
 
@@ -259,6 +275,8 @@ impl Board {
             shell: self.shell.clone(),
             resume: None,
             reviewed: String::new(),
+            delivery: None,
+            accepted: None,
         });
         Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
     }

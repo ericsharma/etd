@@ -18,6 +18,7 @@
 //! machine), `work` (the agent of a task) and `cli` (the commands).
 mod changes;
 mod cli;
+mod delivery;
 mod dispatch;
 mod exec;
 mod gate;
@@ -46,7 +47,7 @@ pub(crate) use cli::{ago, caller_from, wait_for_app};
 pub use cli::{ask_as, caller, cli, USAGE};
 pub(crate) use dispatch::end_script;
 pub use dispatch::{autopilot, syncs, BURST};
-pub(crate) use git::{checkout_of, lands_on, project_of, TRUNKS};
+pub(crate) use git::{checkout_of, lands_on, project_of, trunks, TRUNKS};
 pub use slots::cli as slot_cli;
 pub use store::{live_tick, set_activities, set_env, set_pushes, BoardPush};
 pub(crate) use work::{claude_config, trust};

@@ -115,7 +115,40 @@
         },
         "by": "you",
         "created": 1766650000,
-        "updated": 1766650060
+        "updated": 1766650060,
+        "delivery": {
+          "by": "hub/task-7",
+          "at": 1766650000,
+          "machine": "hub",
+          "source": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19",
+          "base": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+          "depends": [
+            {
+              "name": "Vendor/etd",
+              "revision": "afacc6a1b2c3d4e5f60718293a4b5c6d7e8f9010"
+            }
+          ],
+          "summary": "The build is faster.",
+          "ran": [
+            {
+              "name": "macos-check",
+              "text": "passed on mac-mini"
+            }
+          ],
+          "skipped": [
+            {
+              "name": "The iPad layout",
+              "text": "no simulator there"
+            }
+          ],
+          "compatibility": "An older app shows the text.",
+          "risks": [
+            "The timeout is short."
+          ],
+          "focus": [
+            "src/a.rs: the retry"
+          ]
+        }
       }
     ],
     "autopilot": {
@@ -310,7 +343,44 @@
         },
         "by": "you",
         "created": 1766650000,
-        "updated": 1766650060
+        "updated": 1766650060,
+        "delivery": {
+          "by": "hub/task-7",
+          "at": 1766650000,
+          "machine": "hub",
+          "source": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19",
+          "base": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+          "depends": [
+            {
+              "name": "Vendor/etd",
+              "revision": "afacc6a1b2c3d4e5f60718293a4b5c6d7e8f9010"
+            }
+          ],
+          "summary": "The build is faster.",
+          "ran": [
+            {
+              "name": "macos-check",
+              "text": "passed on mac-mini"
+            }
+          ],
+          "skipped": [
+            {
+              "name": "The iPad layout",
+              "text": "no simulator there"
+            }
+          ],
+          "compatibility": "An older app shows the text.",
+          "risks": [
+            "The timeout is short."
+          ],
+          "focus": [
+            "src/a.rs: the retry"
+          ]
+        },
+        "accepted": {
+          "at": 1766650050,
+          "tip": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19"
+        }
       },
       {
         "id": 17,
@@ -728,13 +798,206 @@
           "at": 1766650000,
           "secs": 42,
           "by": "hub/task-7",
-          "tail": "test result: ok. 12 passed"
+          "tail": "test result: ok. 12 passed",
+          "cmd": "cargo test"
         }
       ],
       "usual": [
         "cargo test",
         "cargo clippy"
-      ]
+      ],
+      "results": [
+        {
+          "name": "rust-tests",
+          "class": "required",
+          "state": "passed",
+          "run": {
+            "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+            "name": "rust-tests",
+            "cmd": "scripts/check.sh --run rust-tests",
+            "code": 0,
+            "at": 1766650000,
+            "secs": 42,
+            "by": "hub/task-7",
+            "tail": "test result: ok. 12 passed"
+          },
+          "how": "scripts/check.sh rust-tests",
+          "files": [
+            "src/a.rs"
+          ],
+          "more": 2
+        },
+        {
+          "name": "rust-clippy",
+          "class": "required",
+          "state": "failed",
+          "run": {
+            "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+            "name": "rust-clippy",
+            "cmd": "scripts/check.sh --run rust-clippy",
+            "code": 101,
+            "at": 1766650000,
+            "secs": 42,
+            "by": "hub/task-7",
+            "tail": "error: unused"
+          },
+          "how": "scripts/check.sh rust-clippy",
+          "files": [
+            "src/a.rs"
+          ]
+        },
+        {
+          "name": "live-integration",
+          "class": "required",
+          "state": "not_run",
+          "run": {
+            "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+            "name": "live-integration",
+            "cmd": "scripts/check.sh --run live-integration",
+            "code": 3,
+            "at": 1766650000,
+            "secs": 42,
+            "by": "hub/task-7",
+            "tail": "missing: tmux"
+          },
+          "how": "scripts/check.sh live-integration",
+          "files": [
+            "src/a.rs"
+          ]
+        },
+        {
+          "name": "protocol-contract",
+          "class": "required",
+          "state": "changed",
+          "run": {
+            "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+            "name": "protocol-contract",
+            "cmd": "scripts/check.sh --run protocol-contract",
+            "code": 4,
+            "at": 1766650000,
+            "secs": 42,
+            "by": "hub/task-7",
+            "tail": "test result: ok. 12 passed"
+          },
+          "how": "scripts/check.sh protocol-contract",
+          "files": [
+            "src/a.rs"
+          ]
+        },
+        {
+          "name": "rust-format",
+          "class": "required",
+          "state": "other_command",
+          "run": {
+            "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+            "name": "rust-format",
+            "cmd": "true",
+            "code": 0,
+            "at": 1766650000,
+            "secs": 42,
+            "by": "hub/task-7",
+            "tail": ""
+          },
+          "how": "scripts/check.sh rust-format",
+          "files": [
+            "src/a.rs"
+          ]
+        },
+        {
+          "name": "ios-check",
+          "class": "required",
+          "state": "older",
+          "run": {
+            "commit": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+            "name": "ios-check",
+            "cmd": "scripts/check.sh --run ios-check",
+            "code": 0,
+            "at": 1766650000,
+            "secs": 42,
+            "by": "hub/task-7",
+            "tail": "test result: ok. 12 passed"
+          },
+          "how": "scripts/check.sh ios-check",
+          "files": [
+            "src/a.rs"
+          ]
+        },
+        {
+          "name": "macos-check",
+          "class": "required",
+          "state": "missing",
+          "how": "scripts/check.sh macos-check",
+          "files": [
+            "src/a.rs"
+          ],
+          "said": "passed on mac-mini"
+        },
+        {
+          "name": "cargo clippy",
+          "class": "usual",
+          "state": "missing"
+        },
+        {
+          "name": "rust-tests (focused)",
+          "class": "extra",
+          "state": "passed",
+          "run": {
+            "commit": "5e6f708192a3b4c5d6e7f8091a2b3c4d1a2b3c4d",
+            "name": "rust-tests (focused)",
+            "cmd": "scripts/check.sh --run rust-tests -p etd",
+            "code": 0,
+            "at": 1766650000,
+            "secs": 42,
+            "by": "hub/task-7",
+            "tail": "test result: ok. 12 passed"
+          }
+        }
+      ],
+      "delivery": {
+        "by": "hub/task-7",
+        "at": 1766650000,
+        "machine": "hub",
+        "source": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19",
+        "base": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+        "depends": [
+          {
+            "name": "Vendor/etd",
+            "revision": "afacc6a1b2c3d4e5f60718293a4b5c6d7e8f9010"
+          }
+        ],
+        "summary": "The build is faster.",
+        "ran": [
+          {
+            "name": "macos-check",
+            "text": "passed on mac-mini"
+          }
+        ],
+        "skipped": [
+          {
+            "name": "The iPad layout",
+            "text": "no simulator there"
+          }
+        ],
+        "compatibility": "An older app shows the text.",
+        "risks": [
+          "The timeout is short."
+        ],
+        "focus": [
+          "src/a.rs: the retry"
+        ]
+      },
+      "stages": {
+        "verified": "failed",
+        "why": "",
+        "accepted": {
+          "at": 1766650050,
+          "tip": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19"
+        },
+        "merged": true,
+        "main_tip": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+        "release": "v0.0.53",
+        "last_release": "v0.0.54"
+      }
     }
   }
 ]

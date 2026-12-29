@@ -412,7 +412,14 @@ fn deliver_review_accept_and_revise() {
     let me = agent(&format!("task-{id}"), "etd");
     seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", "working", NOW + 5);
     // Another agent cannot deliver it; the one doing it can.
-    let out = change(&mut board, agent("other", "etd"), "trigkey", id, Change::Deliver { note: "x".into(), tip: String::new() }, NOW + 10);
+    let out = change(
+        &mut board,
+        agent("other", "etd"),
+        "trigkey",
+        id,
+        Change::Deliver { note: "x".into(), tip: String::new(), delivery: None },
+        NOW + 10,
+    );
     assert!(matches!(out.reply, Reply::Error { .. }));
     assert_eq!(ask(&mut board, me.clone(), "trigkey", Op::Budget { calls: 40 }, NOW + 20).reply, Reply::Ok);
     let out = change(
@@ -420,7 +427,7 @@ fn deliver_review_accept_and_revise() {
         me.clone(),
         "trigkey",
         id,
-        Change::Deliver { note: "Fixed in abc123\nTests pass".into(), tip: String::new() },
+        Change::Deliver { note: "Fixed in abc123\nTests pass".into(), tip: String::new(), delivery: None },
         NOW + 30,
     );
     let push = &out.pushes[0];
@@ -444,14 +451,21 @@ fn deliver_review_accept_and_revise() {
     let last = board.messages.last().unwrap();
     assert_eq!((last.text.as_str(), last.task, last.from.clone()), ("Also the Stop hook", Some(id), Who::You));
     // Delivered again; its session ended: Revise starts it again with its Claude session.
-    change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Both fixed".into(), tip: String::new() }, NOW + 70);
+    change(
+        &mut board,
+        me.clone(),
+        "trigkey",
+        id,
+        Change::Deliver { note: "Both fixed".into(), tip: String::new(), delivery: None },
+        NOW + 70,
+    );
     seen_in(&mut board, "trigkey", &format!("task-{id}"), "etd", GONE, NOW + 75);
     let out = change(&mut board, you(), "trigkey", id, Change::Revise { text: "One more".into(), tip: String::new() }, NOW + 80);
     assert_eq!(
         out.action,
         Some(Action::Start { id, machine: "trigkey".into(), session: format!("task-{id}"), resume: format!("task-{id}-uuid") })
     );
-    change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Done".into(), tip: String::new() }, NOW + 90);
+    change(&mut board, me.clone(), "trigkey", id, Change::Deliver { note: "Done".into(), tip: String::new(), delivery: None }, NOW + 90);
     let out = change(&mut board, you(), "trigkey", id, Change::Accept { tip: String::new() }, NOW + 100);
     let Reply::Changed { task } = out.reply else { panic!() };
     assert_eq!(task.status, Status::Done { at: NOW + 100 }, "on main: done at once");
@@ -465,7 +479,7 @@ fn accept_of_a_branch_merges_first() {
     let me = agent("task-1", "etd");
     change(&mut board, me.clone(), "trigkey", id, Change::Claim, NOW);
     board.tasks[0].branch = "task-1".into();
-    change(&mut board, me, "trigkey", id, Change::Deliver { note: "on task-1".into(), tip: String::new() }, NOW + 1);
+    change(&mut board, me, "trigkey", id, Change::Deliver { note: "on task-1".into(), tip: String::new(), delivery: None }, NOW + 1);
     let out = change(&mut board, you(), "trigkey", id, Change::Accept { tip: String::new() }, NOW + 2);
     assert_eq!(
         out.action,
@@ -492,7 +506,7 @@ fn tips_of_a_delivery_a_revision_and_an_accept() {
     let me = agent("task-1", "etd");
     change(&mut board, me.clone(), "trigkey", id, Change::Claim, NOW);
     board.tasks[0].branch = "task-1".into();
-    let deliver = |tip: &str| Change::Deliver { note: "on task-1".into(), tip: tip.into() };
+    let deliver = |tip: &str| Change::Deliver { note: "on task-1".into(), tip: tip.into(), delivery: None };
     let bad = change(&mut board, me.clone(), "trigkey", id, deliver("abc; rm -rf ~"), NOW + 1).reply;
     assert!(matches!(&bad, Reply::Error { error } if error.contains("not a commit hash")), "{bad:?}");
     change(&mut board, me.clone(), "trigkey", id, deliver(&old), NOW + 1);
@@ -548,7 +562,7 @@ fn a_closed_task_has_its_worktree_removed() {
     change(&mut board, you(), "trigkey", id, Change::Reopen, NOW + 30);
     board.cleaned(&cleanup);
     assert_eq!((board.cleanups(NOW + 31), board.tasks[0].trees.len()), (vec![], 1));
-    change(&mut board, you(), "trigkey", id, Change::Done { note: note() }, NOW + 40);
+    change(&mut board, you(), "trigkey", id, Change::Done { note: note(), delivery: None }, NOW + 40);
     assert_eq!(board.cleanups(NOW + 41), vec![cleanup.clone()]);
     // Its machine is off (Board #267): again when that is back, and not at
     // each of its requests if it still does not answer.
@@ -602,9 +616,16 @@ fn an_agent_cannot_move_a_delivered_task() {
     change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
     change(&mut board, agent("task-1", ""), "trigkey", id, Change::Claim, NOW);
     board.tasks[0].branch = "task-1".into();
-    change(&mut board, agent("task-1", ""), "trigkey", id, Change::Deliver { note: "on task-1".into(), tip: String::new() }, NOW);
+    change(
+        &mut board,
+        agent("task-1", ""),
+        "trigkey",
+        id,
+        Change::Deliver { note: "on task-1".into(), tip: String::new(), delivery: None },
+        NOW,
+    );
     let moves = [
-        Change::Done { note: String::new() },
+        Change::Done { note: String::new(), delivery: None },
         Change::Drop { note: String::new() },
         Change::Block { why: "x".into() },
         Change::Reopen,
@@ -621,7 +642,7 @@ fn an_agent_cannot_move_a_delivered_task() {
     }
     assert!(!board.eligible(NOW).iter().any(|t| t.id == later), "not before the review");
     // The owner (and etd after the merge) still finishes it.
-    change(&mut board, you(), "trigkey", id, Change::Done { note: String::new() }, NOW);
+    change(&mut board, you(), "trigkey", id, Change::Done { note: String::new(), delivery: None }, NOW);
     assert_eq!(board.tasks[0].status.word(), "done");
     assert!(board.eligible(NOW).iter().any(|t| t.id == later));
 }
@@ -693,7 +714,14 @@ fn revise_on_working_or_queued_wake_agent_not_blocked_after_start_grace() {
         change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
         assert_eq!(board.dispatch(NOW).0.len(), 1);
         seen_in(&mut board, "laptop", "task-1", "", "working", NOW + 10);
-        change(&mut board, agent("task-1", ""), "laptop", id, Change::Deliver { note: "abc1234".into(), tip: String::new() }, NOW + 20);
+        change(
+            &mut board,
+            agent("task-1", ""),
+            "laptop",
+            id,
+            Change::Deliver { note: "abc1234".into(), tip: String::new(), delivery: None },
+            NOW + 20,
+        );
         seen_in(&mut board, "laptop", "task-1", "", state, NOW + 30);
         let action =
             change(&mut board, you(), "trigkey", id, Change::Revise { text: "and the test".into(), tip: String::new() }, NOW + 100).action;

@@ -8,9 +8,12 @@
 //! nothing happens. The messages and notes a shell leaves at once say that
 //! they are from a shell (`said_by`), so no agent reads them as the owner's
 //! approval (Board #236).
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::board::{err, Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Who, MAX_TEXT};
+use crate::evidence::Delivery;
 use crate::signed::SignedAsk;
 
 /// How long a pending change waits for the app's answer.
@@ -59,7 +62,7 @@ pub enum Answer {
 
 impl Confirm {
     fn view(&self) -> ConfirmView {
-        let text = self.ask.op.text().map(plain).filter(|t| cut(t, SHOWN) != *t).unwrap_or_default();
+        let text = self.ask.op.text().map(|t| plain(&t)).filter(|t| cut(t, SHOWN) != *t).unwrap_or_default();
         ConfirmView { id: self.id, what: self.what.clone(), text, asked: self.asked }
     }
 }
@@ -106,14 +109,20 @@ impl Op {
         }
     }
 
-    /// The free text that becomes the owner's word with Confirm.
-    fn text(&self) -> Option<&str> {
+    /// The free text that becomes the owner's word with Confirm: with the
+    /// fields of a delivery, when the note does not say them all.
+    fn text(&self) -> Option<Cow<'_, str>> {
+        let said = |note: &'_ str, delivery: &Option<Box<Delivery>>| match delivery.as_ref().map(|d| d.text()) {
+            Some(said) if said != note.trim() => Cow::Owned(format!("{}\n{said}", note.trim())),
+            _ => Cow::Owned(note.to_string()),
+        };
         match self {
-            Op::Tell { text, .. } => Some(text),
+            Op::Tell { text, .. } => Some(text.into()),
             Op::Change { change, .. } => match change {
-                Change::Revise { text, .. } | Change::Note { text } => Some(text),
-                Change::Block { why } => Some(why),
-                Change::Done { note } | Change::Drop { note } | Change::Deliver { note, .. } => Some(note),
+                Change::Revise { text, .. } | Change::Note { text } => Some(text.into()),
+                Change::Block { why } => Some(why.into()),
+                Change::Drop { note } => Some(note.into()),
+                Change::Done { note, delivery } | Change::Deliver { note, delivery, .. } => Some(said(note, delivery)),
                 _ => None,
             },
             _ => None,
@@ -288,7 +297,9 @@ impl Board {
                 Change::Revise { text, .. } => format!("revise {}: {}", self.named(*id), cut(text, SHOWN)),
                 Change::Auto { on } => format!("Auto {} for {}", on_off(*on), self.named(*id)),
                 Change::Priority { on } => format!("priority {} for {}", on_off(*on), self.named(*id)),
-                Change::Done { note } => format!("mark {} done{}{}", self.named(*id), self.past(*id), noted(note)),
+                Change::Done { .. } => {
+                    format!("mark {} done{}{}", self.named(*id), self.past(*id), noted(&op.text().unwrap_or_default()))
+                }
                 Change::Drop { note } => format!("drop {}{}{}", self.named(*id), self.past(*id), noted(note)),
                 Change::Block { why } => format!("block {}: {}", self.named(*id), cut(why, SHOWN)),
                 Change::Reopen => format!("reopen {}{}", self.named(*id), self.past(*id)),
@@ -459,10 +470,10 @@ mod tests {
     #[test]
     fn moving_a_delivered_task_needs_confirm() {
         let mut board = board_with_task();
-        let done = Op::Change { id: 1, change: Change::Done { note: String::new() } };
+        let done = Op::Change { id: 1, change: Change::Done { note: String::new(), delivery: None } };
         assert!(!board.needs_confirm(&done), "an open task");
         assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Claim }), "an open task");
-        for change in [Change::Claim, Change::Deliver { note: "abc1234".into(), tip: String::new() }] {
+        for change in [Change::Claim, Change::Deliver { note: "abc1234".into(), tip: String::new(), delivery: None }] {
             board.apply(Ask { by: owner(), op: Op::Change { id: 1, change } }, "trigkey", 200);
         }
         assert_eq!(board.tasks[0].status.word(), "review");
@@ -475,6 +486,26 @@ mod tests {
         assert_eq!(board.what(&done, "gmktec"), "mark #1 Fix it done without your review");
     }
 
+    /// Board #405: what a shell says in the fields of a delivery is in the
+    /// text that the owner reads before Confirm, also when its note is short.
+    #[test]
+    fn confirm_shows_what_the_fields_of_a_delivery_say() {
+        let mut board = board_with_task();
+        board.apply(Ask { by: owner(), op: Op::Change { id: 1, change: Change::Claim } }, "trigkey", 200);
+        let delivery = |risk: &str| Some(Box::new(Delivery { summary: "ok".into(), risks: vec![risk.into()], ..Default::default() }));
+        let long = "it drops the table. ".repeat(10);
+        let done = Op::Change { id: 1, change: Change::Done { note: "ok".into(), delivery: delivery(&long) } };
+        let out = board.request(Ask { by: owner(), op: done }, "gmktec", false, 300);
+        assert!(matches!(out.reply, Reply::Pending { .. }), "{:?}", out.reply);
+        let views = board.confirm_views();
+        assert!(views[0].what.contains("ok ok Risk: it drops the table"), "{}", views[0].what);
+        assert_eq!(views[0].text, format!("ok\nok\nRisk: {}", long.trim()));
+        // The note that the command makes of the fields has them already: once.
+        let same = delivery("slow").unwrap();
+        let done = Op::Change { id: 1, change: Change::Done { note: same.text(), delivery: Some(same) } };
+        assert!(board.what(&done, "gmktec").ends_with("with the note: ok Risk: slow"), "{}", board.what(&done, "gmktec"));
+    }
+
     /// Board #236: a shell takes no task from the agent at work on it, nor
     /// one that is starting or waits for its machine, past Confirm.
     #[test]
@@ -484,7 +515,7 @@ mod tests {
         let changes = || {
             let note = String::new;
             [
-                Change::Done { note: note() },
+                Change::Done { note: note(), delivery: None },
                 Change::Drop { note: note() },
                 Change::Block { why: "x".into() },
                 Change::Reopen,
@@ -538,7 +569,10 @@ mod tests {
         assert_eq!(change(Change::Revise { text: long.clone(), tip: String::new() }), format!("revise #1 Fix it: {cut}"));
         assert_eq!(change(Change::Block { why: long.clone() }), format!("block #1 Fix it: {cut}"));
         // The note of a done or a drop is the owner's word too, once confirmed.
-        assert_eq!(change(Change::Done { note: long.clone() }), format!("mark #1 Fix it done without your review, with the note: {cut}"));
+        assert_eq!(
+            change(Change::Done { note: long.clone(), delivery: None }),
+            format!("mark #1 Fix it done without your review, with the note: {cut}")
+        );
         assert_eq!(change(Change::Drop { note: "old".into() }), "drop #1 Fix it without your review, with the note: old");
 
         // One line, with nothing that hides or turns around a part of it.

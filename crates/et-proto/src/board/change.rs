@@ -3,6 +3,7 @@ use super::types::*;
 use super::{short_ok, text_ok, Board};
 use crate::autopilot::Budget;
 use crate::children::review_push;
+use crate::evidence::{Accepted, Delivery};
 
 impl Board {
     pub(crate) fn change(&mut self, me: &Who, id: u32, change: Change, now: u64) -> Result<Outcome, String> {
@@ -39,6 +40,10 @@ impl Board {
                 }
             }
         }
+        // Accepted is what the owner did with this end of the task, no other.
+        if !matches!(task.status, Status::Done { .. }) {
+            task.accepted = None;
+        }
         // An Accept of a branch changes the task only once the merge ends: a
         // branch that moved after the owner looked leaves it as it was.
         if !matches!(action, Some(Action::Merge { .. })) {
@@ -49,6 +54,17 @@ impl Board {
             self.message(Message { id: 0, from: me.clone(), to, task: Some(task.id), text, at: now, read: None, shell });
         }
         Ok(Outcome { reply: Reply::Changed { task }, pushes, changed: true, action })
+    }
+
+    /// The owner's Accept of a branch, once origin's main has it at `tip`:
+    /// done, and on record as accepted (a `done` alone is not).
+    pub fn accept_merged(&mut self, by: crate::board::Caller, machine: &str, id: u32, (note, tip): (String, String), now: u64) -> Outcome {
+        let mut out = self.apply(Ask { by, op: Op::Change { id, change: Change::Done { note, delivery: None } } }, machine, now);
+        if let (Reply::Changed { task: answer }, Ok(task)) = (&mut out.reply, self.task_mut(id)) {
+            task.accepted = Some(Accepted { at: now, tip });
+            *answer = task.clone();
+        }
+        out
     }
 
     fn around(&self, task: &Task, me: &Who, to: Option<Who>, before: &[u32], now: u64) -> Around {
@@ -133,7 +149,7 @@ fn as_a_child(task: &Task, me: &Who, change: Change) -> Result<Change, String> {
     }
     let id = task.id;
     match change {
-        Change::Done { note } => Ok(Change::Deliver { note, tip: String::new() }),
+        Change::Done { note, delivery } => Ok(Change::Deliver { note, tip: String::new(), delivery }),
         Change::Drop { note } => Ok(Change::Block { why: note }),
         Change::Give { .. } | Change::Reopen => Err(format!("you are the child agent of #{id}: end it with `etd task deliver {id} -m \"<your answer>\"` or `etd task block {id} -m \"<why>\"`")),
         change => Ok(change),
@@ -196,13 +212,18 @@ impl Making<'_> {
         let id = self.task.id;
         match change {
             Change::Claim => self.claim()?,
-            Change::Done { note } => {
+            Change::Done { note, delivery } => {
                 short_ok("the note", &note)?;
+                delivery.as_ref().map_or(Ok(()), |d| d.check())?;
                 if matches!(self.task.status, Status::Done { .. }) {
                     return Err(format!("#{id} is already done"));
                 }
                 self.not_held("finish")?;
                 self.note(&note);
+                // The owner who closes a delivery keeps what its agent said of it.
+                if delivery.is_some() || *self.me != Who::You {
+                    self.says(delivery);
+                }
                 self.task.status = Status::Done { at: self.now };
                 if self.task.by == Who::You || self.task.for_ == Who::You {
                     let tail = if note.trim().is_empty() { String::new() } else { format!(" ({})", note.trim()) };
@@ -251,7 +272,7 @@ impl Making<'_> {
                     self.push(format!("#{id}: {}", text.trim()));
                 }
             }
-            Change::Deliver { note, tip } => self.deliver(&note, tip)?,
+            Change::Deliver { note, tip, delivery } => self.deliver(&note, tip, delivery)?,
             Change::Accept { tip } => self.accept(tip)?,
             Change::Revise { text, tip } => self.revise(&text, tip)?,
             Change::Auto { on } => self.task.auto = on,
@@ -265,6 +286,12 @@ impl Making<'_> {
             let (by, text) = (self.me.clone(), text.trim().to_string());
             self.task.notes.push(Note { by, at: self.now, text, shell: self.shell.to_string() });
         }
+    }
+
+    /// What the asker says of the work, in place of what was said before: an
+    /// earlier round's commit and checks are not this one's.
+    fn says(&mut self, delivery: Option<Box<Delivery>>) {
+        self.task.delivery = delivery.map(|d| Delivery { by: self.me.to_string(), at: self.now, ..*d });
     }
 
     /// A push for the owner, unless it is the owner who asks.
@@ -318,10 +345,11 @@ impl Making<'_> {
         Ok(())
     }
 
-    fn deliver(&mut self, text: &str, tip: String) -> Result<(), String> {
+    fn deliver(&mut self, text: &str, tip: String, delivery: Option<Box<Delivery>>) -> Result<(), String> {
         let (id, me) = (self.task.id, self.me);
         text_ok("the delivery (what changed, the commit, how it was checked)", text, MAX_TEXT)?;
         tip_ok(&tip)?;
+        delivery.as_ref().map_or(Ok(()), |d| d.check())?;
         match &self.task.status {
             Status::Doing { by, .. } if by == me || *me == Who::You => {}
             Status::Doing { by, .. } => return Err(format!("#{id} is being done by {by}, not you")),
@@ -329,6 +357,7 @@ impl Making<'_> {
         }
         let text = text.trim().to_string();
         self.note(&format!("delivered: {text}"));
+        self.says(delivery);
         // A child's goes to its parent (`Board::children`), else to the owner.
         if !self.task.parent_waits() {
             self.pushes.push(review_push(id, me, &text));
@@ -347,13 +376,16 @@ impl Making<'_> {
     fn accept(&mut self, tip: String) -> Result<(), String> {
         let task = &*self.task;
         let id = task.id;
-        let Status::Review { by, at, .. } = &task.status else {
+        let Status::Review { by, at, tip: delivered, .. } = &task.status else {
             return Err(format!("#{id} is {}, not waiting for review", task.status.word()));
         };
         tip_ok(&tip)?;
         if task.branch.is_empty() {
+            let source = task.delivery.as_ref().map(|d| d.source.clone()).unwrap_or_default();
+            let tip = [tip, delivered.clone(), source].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
             self.note("accepted");
             self.task.status = Status::Done { at: self.now };
+            self.task.accepted = Some(Accepted { at: self.now, tip });
         } else {
             // Done once the branch is merged (etd, Action::Merge).
             let machine = by.agent_parts().map(|(m, _)| m.to_string()).ok_or("the delivery has no agent to merge from")?;

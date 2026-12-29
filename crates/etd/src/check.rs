@@ -28,7 +28,10 @@ pub const USAGE: &str = "\
                                end of its output on this exact state of the checkout (a git note
                                of its tree, on this machine only): a commit of exactly that state
                                has the check in the owner's review. Exits with the command's
-                               status. Outside a git checkout it records nothing";
+                               status. Outside a git checkout it records nothing
+  etd check --expected         the checks that your change since origin's main needs, by the
+                               project's .etd/checks.json there, and how each stands on this
+                               exact state";
 
 /// An untracked folder with more files than this, or more bytes, is a build:
 /// not in the tree.
@@ -46,6 +49,12 @@ pub async fn cli(paths: &Paths, rest: &[&str]) -> anyhow::Result<()> {
     if matches!(rest, ["help" | "--help" | "-h"]) {
         println!("{USAGE}");
         return Ok(());
+    }
+    match rest {
+        ["--expected"] => return crate::evidence::expected(&std::env::current_dir()?),
+        // For the script of op `changes`.
+        ["--evidence", words @ ..] => return crate::evidence::cli(words),
+        _ => {}
     }
     let (name, command) = parse(rest).map_err(|e| anyhow::anyhow!("{e}\nusage:\n{USAGE}"))?;
     let cwd = std::env::current_dir()?;
@@ -160,7 +169,7 @@ impl Drop for TempIndex {
 }
 
 /// The checkout that holds `dir`, and the tree of its working state.
-fn tree(dir: &Path) -> Result<(PathBuf, String), String> {
+pub(crate) fn tree(dir: &Path) -> Result<(PathBuf, String), String> {
     let top = git(dir, &["rev-parse", "--show-toplevel"], None, None).map_err(|_| "not in a git checkout".to_string())?;
     let top = PathBuf::from(text(top));
     let own = top.join(text(git(&top, &["rev-parse", "--git-path", "index"], None, None)?));

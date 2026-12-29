@@ -67,7 +67,7 @@ nix develop -c scripts/check.sh rust-clippy
 nix develop -c scripts/check.sh rust-tests
 ```
 
-While you work, a part is enough (`scripts/check.sh rust-tests -p et-proto`). It is recorded as `rust-tests (focused)` and does not stand for the suite. Is the commit what was checked?
+Which ones your change needs, and how each stands on this state: `etd check --expected` ([the rules](docs/DEVELOPMENT.md#which-checks-a-change-needs)). While you work, a part is enough (`scripts/check.sh rust-tests -p et-proto`). It is recorded as `rust-tests (focused)` and does not stand for the suite. Is the commit what was checked?
 
 ```sh
 git notes --ref etd-checks show 'HEAD^{tree}'
@@ -75,9 +75,20 @@ git notes --ref etd-checks show 'HEAD^{tree}'
 
 ## The delivery
 
-On main: push, then `etd task done N -m "…"`. On a branch `task-N`: `etd task deliver N -m "…"`, and the owner reviews it. Implemented, checked, accepted, merged and released are five things: say only the ones that are true. A release or a deploy is the owner's decision.
+On main: push, then `etd task done N -m "…" --commit HEAD` (more than one commit: `--base <the commit before the first>`). On a branch `task-N`: `etd task deliver N -m "…"`, and the owner reviews it. Implemented, checked, accepted, merged and released are five things: say only the ones that are true. A release or a deploy is the owner's decision.
 
-The text, by example (#397):
+Say the parts that the owner must not miss in options, not only in the text: `--skipped`, `--ran` (a check on another machine), `--compat`, `--risk`, `--focus`, `--depends` (`etd task help`). The review shows them beside what etd finds itself: the checks of that tree, the Accept, the merge, the release tag. An etd up to 0.0.52 has no such options: write them in the text.
+
+```sh
+etd task done 397 --commit f080001 \
+  -m "scripts/check.sh gives seven checks one name each and records them with etd check. ci.yml runs the same script." \
+  --ran "macos-check=passed on mac-mini, tree 4c9b6d4 (#420)" \
+  --skipped "11 ignored tests=10 need a real Pi, 1 is a helper" --skipped "rust-tests on macOS" \
+  --compat "No change of the protocol, a fixture or the daemon." \
+  --focus "The exit codes 3 and 4 in scripts/check.sh"
+```
+
+The same as text, by example (#397):
 
 ```text
 f080001 on main (tree 4c9b6d4). etd only; et-ios still pins afacc6a and needs no change.
@@ -90,7 +101,7 @@ ios-check on mac-mini (#420); CI green.
 Skipped: 11 ignored tests (10 need a real Pi, 1 is a helper); EtLink's
 testEndToEnd (needs ET_PAIR_URL). rust-tests did not run on macOS.
 Compatibility: no change of the protocol, a fixture or the daemon.
-Risk: whoever types `etd check --name rust-tests` by hand still gets that name (#405).
+Risk: whoever types `etd check --name rust-tests` by hand still gets that name.
 Look at: the exit codes 3 and 4 in scripts/check.sh, and the scopes in
 docs/DEVELOPMENT.md, Named checks.
 ```

@@ -138,7 +138,7 @@ fn a_task_from_its_claim_to_the_owners_accept() {
     assert!(is_parked(world.answers().last().unwrap()));
     assert_eq!(world.blocked().as_deref(), Some("waits on the owner"));
     world.later(60);
-    world.change(2, Change::Done { note: "two".into() });
+    world.change(2, Change::Done { note: "two".into(), delivery: None });
     world.work(&steps, true);
     let answers = world.answers();
     assert!(answers.contains(&Answer::Ok { text: "the owner: two".into() }), "{answers:?}");
@@ -289,7 +289,7 @@ fn a_delivery_is_made_once() {
     world.work(&[deliver("done again")], false);
     assert_eq!((world.deliveries(), world.pushes()), (1, 1));
     // Without the desk, the Board refuses the second one too.
-    let again = Op::Change { id: 1, change: Change::Deliver { note: "done".into(), tip: String::new() } };
+    let again = Op::Change { id: 1, change: Change::Deliver { note: "done".into(), tip: String::new(), delivery: None } };
     let Reply::Error { error } = world.agent(again) else { panic!() };
     assert!(error.contains("claim it first") || error.contains("review"), "{error}");
 }
@@ -384,7 +384,7 @@ fn only_the_owners_yes_is_a_yes() {
 
     let (_dir, world) = asked();
     let mut board = world.board();
-    let done = Op::Change { id: 2, change: Change::Done { note: "yes".into() } };
+    let done = Op::Change { id: 2, change: Change::Done { note: "yes".into(), delivery: None } };
     board.request(Ask { by: Caller::You { project: String::new() }, op: done }, MACHINE, false, world.now());
     world.write("board.json", &board);
     assert_eq!(world.task(2).status.word(), "done");
@@ -429,7 +429,7 @@ fn a_crash_around_an_effect_that_can_be_looked_up() {
                 for _ in 0..4 {
                     crashes += u32::from(world.work(steps, memory));
                     if world.questions() == 1 && !world.task(2).status.closed() {
-                        world.change(2, Change::Done { note: "two".into() });
+                        world.change(2, Change::Done { note: "two".into(), delivery: None });
                     }
                 }
                 let seen = (crashes, world.pushes(), world.questions(), world.deliveries(), world.task(1).status.word());
@@ -514,7 +514,7 @@ fn a_long_wait_holds_no_process_and_no_time() {
     assert_eq!(world.run().requests, requests, "no request to a model");
     let (starts, _) = world.board().dispatch(world.now());
     assert!(starts.is_empty(), "the Board starts no second agent for it");
-    world.change(2, Change::Done { note: "two".into() });
+    world.change(2, Change::Done { note: "two".into(), delivery: None });
     world.work(&steps, true);
     assert_eq!((world.deliveries(), world.questions(), world.run().active), (1, 1, active));
 
@@ -524,7 +524,7 @@ fn a_long_wait_holds_no_process_and_no_time() {
     world.work(&steps, true);
     world.later(3 * 86_400);
     assert!(!matches!(world.agent_as("other", Op::Change { id: 1, change: Change::Claim }), Reply::Error { .. }));
-    world.change(2, Change::Done { note: "two".into() });
+    world.change(2, Change::Done { note: "two".into(), delivery: None });
     world.work(&steps, true);
     assert!(is_stop(world.answers().last().unwrap()), "{:?}", world.answers());
     assert_eq!((world.task(1).status.holder(), world.deliveries()), (Some(&Who::Agent("lab/other".into())), 0));

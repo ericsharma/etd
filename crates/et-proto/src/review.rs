@@ -5,6 +5,8 @@
 //! commit when it has exactly what was checked.
 use serde::{Deserialize, Serialize};
 
+use crate::evidence::{CheckResult, Delivery, Stages};
+
 /// Where `etd check` keeps its notes, one per tree. They stay on the machine.
 pub const NOTES_REF: &str = "refs/notes/etd-checks";
 
@@ -38,8 +40,9 @@ pub struct Check {
     pub tail: String,
 }
 
-/// `changes` (§3.3): a task's branch as it is now, from `from` to `tip`.
-/// Every field is always there.
+/// `changes` (§3.3): a task's branch as it is now, from `from` to `tip`; with
+/// no branch any more (closed), or a task on main, the commits of its
+/// delivery. Every field is always there, but `delivery` and `stages`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Changes {
@@ -70,8 +73,20 @@ pub struct Changes {
     pub cut: bool,
     /// The checks recorded on each commit of `fork..tip`.
     pub checks: Vec<CheckRun>,
-    /// The names of the checks recorded on origin's main's last 100 commits.
+    /// The names of the checks that this project runs. With rules
+    /// (`evidence::RULES_FILE`): the required ones, so that an app that reads
+    /// only this shows no old names. Else those recorded on origin's main's
+    /// last 100 commits.
     pub usual: Vec<String>,
+    /// Each check of `tip` once: required, usual or extra, and how it stands
+    /// on that exact tree (Board #405).
+    pub results: Vec<CheckResult>,
+    /// What the agent says of the work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
+    /// What there is evidence for. None: an etd before #405.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<Stages>,
 }
 
 /// `Changes::commits`: the most.
@@ -106,6 +121,8 @@ pub struct ChangedFile {
 pub struct CheckRun {
     pub commit: String,
     pub name: String,
+    /// `Check::cmd`; empty from an etd before #405.
+    pub cmd: String,
     pub code: i32,
     pub at: u64,
     pub secs: u64,
@@ -115,8 +132,8 @@ pub struct CheckRun {
 
 impl CheckRun {
     pub fn new(commit: &str, check: Check) -> CheckRun {
-        let Check { name, code, at, secs, by, tail, .. } = check;
-        CheckRun { commit: commit.to_string(), name, code, at, secs, by, tail }
+        let Check { name, cmd, code, at, secs, by, tail } = check;
+        CheckRun { commit: commit.to_string(), name, cmd, code, at, secs, by, tail }
     }
 }
 

@@ -342,9 +342,11 @@ The agent has a budget of 150 tool calls and two hours. Hooks remind it at the h
 
 #### Review a delivery
 
-An agent records checks with commands such as `etd check --name rust-tests -- cargo test`. Results belong to the exact Git tree checked. The agent submits its work with `etd task deliver 14 -m "…"`.
+An agent records checks with commands such as `etd check --name rust-tests -- cargo test`. Results belong to the exact Git tree checked. The agent submits its work with `etd task deliver 14 -m "…"`. It can name what it skipped, the risks and what to look at first (`etd task help`); etd shows that as the agent's word, apart from what it finds itself.
 
-For a task with a branch, inspect the commits, diff and checks in E.T. or run `etd task changes 14`. Choose **Accept** or **Revise** in the app, or use the CLI.
+A project can say in `.etd/checks.json` [which checks a change needs](docs/DEVELOPMENT.md#which-checks-a-change-needs). The review then lists those as required and says for each whether it passed on exactly this commit, only on an earlier one, or not at all. `etd check --expected` shows an agent the same list before it commits.
+
+For a task with a branch, inspect the commits, diff and checks in E.T. or run `etd task changes 14`. That also says whether the work is accepted, merged and in a release tag, each on its own evidence, and still answers after the task is done. Whether a machine runs it, it does not say. Choose **Accept** or **Revise** in the app, or use the CLI.
 
 - `etd task accept 14` merges the task branch into the default branch on `origin`, creating a merge commit if needed. etd checks the remote again before marking the task done. A conflict sends the task back for a rebase. A failed push leaves it in review with Git's error.
 - `etd task revise 14 -m "Please test the widget too"` sends your feedback to the same agent, reopening its session if needed. A revision during a merge keeps the task with the agent.

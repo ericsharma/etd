@@ -1,6 +1,7 @@
 use super::*;
 use crate::autopilot::Budget;
 use crate::children::Parent;
+use crate::evidence::{Delivery, Said};
 
 fn agent(session: &str, project: &str) -> Caller {
     Caller::Agent { session: session.into(), claude_session: String::new(), project: project.into(), cwd: String::new() }
@@ -63,7 +64,7 @@ fn claims_do_not_collide() {
     let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
     assert!(error.contains("being done by trigkey/a"), "{error}");
     // Done, then a claim needs a reopen.
-    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Done { note: "b80b7a4".into() });
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Done { note: "b80b7a4".into(), delivery: None });
     let Reply::Error { error } = change(&mut board, agent("b", "etd"), "m1-mini", 1, Change::Claim) else { panic!() };
     assert!(error.contains("reopen"), "{error}");
     assert_eq!(board.tasks[0].notes[0].text, "b80b7a4");
@@ -71,7 +72,7 @@ fn claims_do_not_collide() {
 
 #[test]
 fn only_the_agent_doing_a_task_finishes_or_drops_it() {
-    let ends = || [Change::Done { note: String::new() }, Change::Drop { note: String::new() }];
+    let ends = || [Change::Done { note: String::new(), delivery: None }, Change::Drop { note: String::new() }];
     for end in ends() {
         let mut board = Board::default();
         add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
@@ -151,17 +152,20 @@ fn done_of_your_task_pushes_and_after_waits() {
     board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 100);
     let Reply::Error { error } = change(&mut board, agent("a", ""), "trigkey", 2, Change::Claim) else { panic!() };
     assert!(error.contains("after #1"), "{error}");
-    let out =
-        board.apply(Ask { by: agent("a", ""), op: Op::Change { id: 1, change: Change::Done { note: String::new() } } }, "trigkey", 300);
+    let out = board.apply(
+        Ask { by: agent("a", ""), op: Op::Change { id: 1, change: Change::Done { note: String::new(), delivery: None } } },
+        "trigkey",
+        300,
+    );
     assert_eq!(out.pushes[0].body, "Done #1: Release");
     // Board #267: an agent's task for the owner, done by an agent.
     add(&mut board, agent("a", ""), "trigkey", "Log in to gh", Some("you"));
-    let done = Op::Change { id: 3, change: Change::Done { note: "it was done".into() } };
+    let done = Op::Change { id: 3, change: Change::Done { note: "it was done".into(), delivery: None } };
     let out = board.apply(Ask { by: agent("a", ""), op: done }, "trigkey", 400);
     assert_eq!(out.pushes[0].body, "Done #3: Log in to gh (it was done)");
     // Between agents: no push.
     add(&mut board, agent("a", ""), "trigkey", "Tidy up", Some("anyone"));
-    let done = Op::Change { id: 4, change: Change::Done { note: String::new() } };
+    let done = Op::Change { id: 4, change: Change::Done { note: String::new(), delivery: None } };
     assert_eq!(board.apply(Ask { by: agent("b", ""), op: done }, "trigkey", 500).pushes, []);
 }
 
@@ -190,13 +194,13 @@ fn a_session_outside_manymux_is_not_woken() {
     let act =
         |board: &mut Board, by: Caller, change: Change| board.apply(Ask { by, op: Op::Change { id: 1, change } }, "trigkey", 200).action;
     act(&mut board, outside(), Change::Claim);
-    act(&mut board, outside(), Change::Deliver { note: "abc".into(), tip: String::new() });
+    act(&mut board, outside(), Change::Deliver { note: "abc".into(), tip: String::new(), delivery: None });
     let revise = || Change::Revise { text: "and the test".into(), tip: String::new() };
     // At its prompt: it reads the message at its next one.
     assert_eq!(act(&mut board, you(), revise()), None);
     assert_eq!(board.tasks[0].status, Status::Doing { by: to(), since: 200 });
     // Ended: its conversation goes on in the task's own session.
-    act(&mut board, outside(), Change::Deliver { note: "def".into(), tip: String::new() });
+    act(&mut board, outside(), Change::Deliver { note: "def".into(), tip: String::new(), delivery: None });
     seen(&mut board, GONE, 210);
     let start = Action::Start { id: 1, machine: "trigkey".into(), session: "task-1".into(), resume: "1234abcd-0000".into() };
     assert_eq!(act(&mut board, you(), revise()), Some(start));
@@ -209,7 +213,7 @@ fn a_revision_of_your_own_delivery_is_no_message() {
     let mut board = Board::default();
     add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
     change(&mut board, you(), "trigkey", 1, Change::Claim);
-    change(&mut board, you(), "trigkey", 1, Change::Deliver { note: "abc".into(), tip: String::new() });
+    change(&mut board, you(), "trigkey", 1, Change::Deliver { note: "abc".into(), tip: String::new(), delivery: None });
     let Reply::Changed { task } = change(&mut board, you(), "trigkey", 1, Change::Revise { text: "more".into(), tip: String::new() })
     else {
         panic!()
@@ -860,7 +864,7 @@ fn what_a_request_brings_has_its_limits() {
     ] {
         assert!(refused(&mut board, you(), Op::Add { task }));
     }
-    assert!(refused(&mut board, you(), Op::Change { id: 1, change: Change::Done { note: "x".repeat(MAX_TEXT + 1) } }));
+    assert!(refused(&mut board, you(), Op::Change { id: 1, change: Change::Done { note: "x".repeat(MAX_TEXT + 1), delivery: None } }));
     assert!(refused(&mut board, you(), Op::Change { id: 1, change: Change::Drop { note: "x".repeat(MAX_TEXT + 1) } }));
 
     // etd's own reports: cut, so the rest of them still comes.
@@ -939,4 +943,138 @@ fn the_newest_opened_time_of_any_device_counts() {
     // Old ones go, with the request after which they are old.
     overview(you(), now + 1 + OPENED_KEEP);
     assert_eq!(overview(you(), now + 1 + OPENED_KEEP), Some(times(&[])));
+}
+
+/// What an agent says of its work (Board #405).
+fn said(source: &str) -> Option<Box<Delivery>> {
+    let skipped = vec![Said { name: "iPad".into(), text: "no simulator".into() }];
+    Some(Box::new(Delivery { source: source.into(), summary: "Faster.".into(), skipped, ..Default::default() }))
+}
+
+/// A task of `trigkey/a`, done with nothing on record yet.
+fn doing() -> Board {
+    let mut board = Board::default();
+    add(&mut board, you(), "trigkey", "Make it faster", Some("anyone"));
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Claim);
+    board
+}
+
+/// The delivery is on record when the task closes, with who and where from
+/// the request and not from its text; an owner's Accept is on record too, and
+/// a `done` is none, whoever says it.
+#[test]
+fn a_delivery_stays_on_record_and_only_accept_is_accepted() {
+    let (one, two) = ("a".repeat(40), "b".repeat(40));
+    let deliver = |delivery| Change::Deliver { note: "Faster.".into(), tip: String::new(), delivery };
+    let mut board = doing();
+    let mut claims = said(&one);
+    if let Some(d) = claims.as_mut() {
+        (d.by, d.machine, d.at) = ("you".into(), "elsewhere".into(), 1);
+    }
+    change(&mut board, agent("a", "etd"), "trigkey", 1, deliver(claims));
+    let kept = board.tasks[0].delivery.clone().unwrap();
+    assert_eq!((kept.by.as_str(), kept.machine.as_str(), kept.source.as_str()), ("trigkey/a", "trigkey", one.as_str()));
+    assert!(kept.at > 1, "the Board's clock");
+    assert_eq!(kept.skipped[0].name, "iPad");
+    assert_eq!(board.tasks[0].accepted, None, "delivered is not accepted");
+
+    // The owner closes it without Accept: not accepted, and what the agent said stays.
+    let mut closed = board.clone();
+    change(&mut closed, you(), "trigkey", 1, Change::Done { note: String::new(), delivery: None });
+    assert_eq!((closed.tasks[0].status.word(), closed.tasks[0].accepted.is_none()), ("done", true));
+    assert_eq!(closed.tasks[0].delivery.as_ref(), Some(&kept));
+
+    // Accept: on record with the commit; opened again, it is no more.
+    change(&mut board, you(), "trigkey", 1, Change::Accept { tip: String::new() });
+    assert_eq!(board.tasks[0].accepted.as_ref().map(|a| a.tip.as_str()), Some(one.as_str()));
+    change(&mut board, you(), "trigkey", 1, Change::Reopen);
+    assert_eq!((board.tasks[0].accepted.is_none(), board.tasks[0].delivery.is_some()), (true, true));
+
+    // The next round by an etd that sends only text: the old commit is not this round's.
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Claim);
+    change(&mut board, agent("a", "etd"), "trigkey", 1, deliver(None));
+    assert_eq!(board.tasks[0].delivery, None);
+    assert!(matches!(&board.tasks[0].status, Status::Review { delivery, .. } if delivery == "Faster."));
+
+    // An agent's own `done`: on record, not accepted.
+    let mut board = doing();
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Done { note: "on main".into(), delivery: said(&two) });
+    let task = &board.tasks[0];
+    assert_eq!((task.status.word(), task.accepted.is_none()), ("done", true));
+    assert_eq!(task.delivery.as_ref().unwrap().source, two);
+
+    // What cannot be a commit goes nowhere, and changes nothing.
+    let mut board = doing();
+    let reply = change(&mut board, agent("a", "etd"), "trigkey", 1, deliver(said("HEAD; rm -rf ~")));
+    assert!(matches!(&reply, Reply::Error { error } if error.contains("not a commit hash")), "{reply:?}");
+    assert_eq!(board.tasks[0].status.word(), "doing");
+}
+
+/// Where `changes` looks: the branch while an agent has it, else the commit
+/// accepted, else the one delivered; a text alone names none.
+#[test]
+fn changes_looks_at_the_branch_and_then_at_the_commit() {
+    let (source, merged) = ("a".repeat(40), "b".repeat(40));
+    let look = |board: &mut Board| board.apply(Ask { by: you(), op: Op::Changes { id: 1, since: String::new() } }, "hub", 300);
+    let place = |out: Outcome| match out.action {
+        Some(Action::Changes { known, commit, .. }) => (known.machine.clone(), known.delivered.clone(), commit),
+        _ => panic!("{:?}", out.reply),
+    };
+    let error = |out: Outcome| match out.reply {
+        Reply::Error { error } => error,
+        other => panic!("{other:?}"),
+    };
+    let mut board = doing();
+    board.tasks[0].branch = "task-1".into();
+    let deliver = Change::Deliver { note: "x".into(), tip: source.clone(), delivery: said(&source) };
+    change(&mut board, agent("a", "etd"), "trigkey", 1, deliver);
+    assert_eq!(place(look(&mut board)), ("trigkey".into(), source.clone(), String::new()), "the branch, which can move");
+    board.accept_merged(you(), "hub", 1, ("accepted".into(), merged.clone()), 250);
+    let out = look(&mut board);
+    let Some(Action::Changes { known, .. }) = &out.action else { panic!() };
+    assert_eq!(known.stages.as_ref().unwrap().accepted.as_ref().map(|a| a.at), Some(250));
+    assert_eq!(place(out), ("trigkey".into(), source.clone(), merged), "the branch is gone: what was merged");
+
+    // On main.
+    let mut board = doing();
+    assert!(error(look(&mut board)).contains("no delivery names its commit"));
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Done { note: "x".into(), delivery: said(&source) });
+    assert_eq!(place(look(&mut board)), ("trigkey".into(), source.clone(), source));
+    let mut board = doing();
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Done { note: "x".into(), delivery: None });
+    assert_eq!(error(look(&mut board)), "#1 has no branch: its work goes to main, and no delivery names its commit");
+}
+
+/// Old peers (Board #405). An older Board or app reads what a new one sends,
+/// and the text it shows has every gap; a new one reads what an old one sends.
+#[test]
+fn an_older_peer_gets_the_delivery_as_text() {
+    /// `Change::Deliver` and `Task` as etd 0.0.52 has them.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "do", rename_all = "snake_case")]
+    enum OldChange {
+        Deliver { note: String },
+    }
+    #[derive(serde::Deserialize)]
+    struct OldTask {
+        id: u32,
+        status: Status,
+    }
+    let delivery = said(&"a".repeat(40)).unwrap();
+    let deliver = Change::Deliver { note: delivery.text(), tip: String::new(), delivery: Some(delivery) };
+    let OldChange::Deliver { note } = serde_json::from_str(&serde_json::to_string(&deliver).unwrap()).unwrap();
+    assert_eq!(note, "Faster.\nCommit: aaaaaaa\nSkipped: iPad: no simulator");
+    let mut board = doing();
+    change(&mut board, agent("a", "etd"), "trigkey", 1, deliver);
+    let old: OldTask = serde_json::from_str(&serde_json::to_string(&board.tasks[0]).unwrap()).unwrap();
+    assert!(matches!(old.status, Status::Review { delivery, .. } if old.id == 1 && delivery.contains("Skipped: iPad")));
+
+    let change: Change = serde_json::from_str(r#"{"do":"deliver","note":"Done in abc1234."}"#).unwrap();
+    assert_eq!(change, Change::Deliver { note: "Done in abc1234.".into(), tip: String::new(), delivery: None });
+    assert_eq!(serde_json::to_string(&change).unwrap(), r#"{"do":"deliver","note":"Done in abc1234."}"#, "and the same out");
+    let change: Change = serde_json::from_str(r#"{"do":"done"}"#).unwrap();
+    assert_eq!(change, Change::Done { note: String::new(), delivery: None });
+    // An answer of an older etd: no stages, so the app shows its checks as before.
+    let changes: crate::review::Changes = serde_json::from_str(r#"{"id":1,"usual":["cargo test"]}"#).unwrap();
+    assert!(changes.stages.is_none() && changes.results.is_empty() && changes.usual == ["cargo test"]);
 }

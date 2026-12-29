@@ -737,7 +737,10 @@ async fn autopilot_starts_delivers_and_merges() {
     board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "working".into(), about: String::new(), messages: false })
         .await
         .unwrap();
-    let deliver = |note: &str| Op::Change { id: 1, change: et_proto::board::Change::Deliver { note: note.into(), tip: String::new() } };
+    let deliver = |note: &str| Op::Change {
+        id: 1,
+        change: et_proto::board::Change::Deliver { note: note.into(), tip: String::new(), delivery: None },
+    };
     board::ask_as(&laptop_paths, worker.clone(), deliver("b.txt added in task-1")).await.unwrap();
     let push = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
     assert_eq!(push.note.body, "#1 delivered: b.txt added in task-1");
@@ -974,7 +977,7 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
 
     // A delivered task: `done` from the shell waits too, and it stays in review.
     let worker = || Caller::Agent { session: "worker".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
-    for change in [Change::Claim, Change::Deliver { note: "abc1234, tests pass".into(), tip: String::new() }] {
+    for change in [Change::Claim, Change::Deliver { note: "abc1234, tests pass".into(), tip: String::new(), delivery: None }] {
         board::ask_as(&hub_paths, worker(), Op::Change { id: 1, change }).await.unwrap();
     }
     let out = shell(&["task", "done", "1"], "1").await.unwrap();

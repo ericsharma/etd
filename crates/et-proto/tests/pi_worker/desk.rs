@@ -399,7 +399,7 @@ impl Desk<'_> {
                 if self.world.at_origin() != tip {
                     return Answer::Refused { why: "push first: origin does not have this commit".into() };
                 }
-                match self.world.agent(Op::Change { id, change: Change::Deliver { note: note.clone(), tip } }) {
+                match self.world.agent(Op::Change { id, change: Change::Deliver { note: note.clone(), tip, delivery: None } }) {
                     Reply::Error { error } => Answer::Refused { why: error },
                     _ => ok("delivered"),
                 }

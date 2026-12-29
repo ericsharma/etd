@@ -1,0 +1,77 @@
+{
+  "about": [
+    "Which named checks a change needs, by the files it changes: docs/DEVELOPMENT.md, 'Which checks a change needs'.",
+    "etd reads it from origin's main for the owner's review and for `etd check --expected`; scripts/affected.sh reads macos-check and stress.",
+    "paths: `*` is any characters, `/` too. code: one of these paths, whose text has one of the words before or after the change.",
+    "cmd: the command that etd check records for the whole check; a run of another command under the name does not count."
+  ],
+  "releases": ["v*"],
+  "checks": [
+    {
+      "name": "rust-format",
+      "run": "scripts/check.sh rust-format",
+      "cmd": "scripts/check.sh --run rust-format",
+      "paths": ["*.rs", "rustfmt.toml"]
+    },
+    {
+      "name": "rust-clippy",
+      "run": "scripts/check.sh rust-clippy",
+      "cmd": "scripts/check.sh --run rust-clippy",
+      "paths": ["*.rs", "Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]
+    },
+    {
+      "name": "rust-tests",
+      "run": "scripts/check.sh rust-tests",
+      "cmd": "scripts/check.sh --run rust-tests",
+      "paths": [
+        "crates/*", "Cargo.toml", "Cargo.lock", "scripts/*", "install.sh", ".etd/checks.json",
+        ".github/workflows/ci.yml", "docs/DEVELOPMENT.md", "AGENTS.md"
+      ]
+    },
+    {
+      "name": "macos-check",
+      "run": "scripts/check.sh macos-check, on a Mac",
+      "cmd": "scripts/check.sh --run macos-check",
+      "paths": [
+        "crates/et-link/*", "apple/*", "scripts/build-ios.sh", "scripts/check.sh", "scripts/check-apple.sh",
+        "Cargo.lock", "Cargo.toml", "crates/*/Cargo.toml", "crates/*/build.rs",
+        "crates/etd/src/live/*", "crates/etd/src/logbook/capture.rs", "crates/etd/src/logbook/processes.rs",
+        "crates/etd/src/service.rs", ".github/workflows/*"
+      ],
+      "code": {
+        "paths": ["*.rs"],
+        "words": ["target_os", "cfg(unix", "cfg(windows", "cfg(not(unix", "cfg(not(windows"]
+      }
+    },
+    {
+      "name": "stress",
+      "run": "etd check --name stress -- scripts/stress.sh",
+      "paths": [
+        "crates/etd/src/live/*", "crates/etd/src/server/mod.rs", "crates/etd/src/main.rs", "crates/etd/src/lock.rs",
+        "crates/etd/src/logbook/processes.rs", "crates/et-link/tests/live.rs", "crates/et-link/tests/live/*",
+        "crates/et-link/tests/support/rpc_pi.js", "crates/etd/tests/daemon.rs", "crates/etd/tests/stop.rs",
+        "crates/etd/tests/lock.rs", "scripts/stress.sh"
+      ]
+    },
+    {
+      "name": "pins",
+      "run": "etd check --name pins -- scripts/check-pins.sh",
+      "cmd": "scripts/check-pins.sh",
+      "paths": [
+        "scripts/check-pins.sh", "Cargo.lock", "crates/etd/Cargo.toml", "crates/et-link/Cargo.toml", "flake.nix",
+        "flake.lock", "crates/etd/src/service.rs", "scripts/build-ios.sh", ".github/workflows/ci.yml",
+        ".github/workflows/build.yml"
+      ]
+    },
+    {
+      "name": "shellcheck",
+      "run": "etd check --name shellcheck -- shellcheck install.sh scripts/*.sh",
+      "paths": ["*.sh"]
+    },
+    {
+      "name": "nix-module",
+      "run": "etd check --name nix-module -- nix build --no-link .#checks.x86_64-linux.module",
+      "paths": ["flake.nix", "nix/*"]
+    }
+  ]
+}

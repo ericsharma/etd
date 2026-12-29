@@ -9,6 +9,7 @@ use crate::abilities::Abilities;
 use crate::autopilot::{ApprovalView, Budget, MachineView, Summary, Window};
 use crate::children::{ChildView, Parent};
 use crate::confirm::{said_by, ConfirmView};
+use crate::evidence::{Accepted, Delivery};
 
 pub const MAX_TITLE: usize = 200;
 pub const MAX_TEXT: usize = 8000;
@@ -279,6 +280,13 @@ pub struct Task {
     /// the changes since. Empty: never revised.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reviewed: String,
+    /// What the agent said of its work with the last `deliver` or `done`
+    /// (Board #405); it stays when the task closes. None: only text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
+    /// The owner's Accept, while the task is done by it. A `done` is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<Accepted>,
 }
 
 /// A Claude session, on the machine that has its transcript.
@@ -471,9 +479,12 @@ pub struct NewTask {
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Change {
     Claim,
+    /// `delivery`: what was done, for the record (`etd task done --commit`).
     Done {
         #[serde(default)]
         note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<Box<Delivery>>,
     },
     Block {
         why: String,
@@ -490,12 +501,15 @@ pub enum Change {
         text: String,
     },
     /// The agent doing it hands in its work for review (PLAN-autopilot §3.6).
-    /// `tip`: its branch's tip (`etd task deliver` fills it).
+    /// `tip`: its branch's tip (`etd task deliver` fills it). `delivery`: the
+    /// same in fields; `note` has all of it as text, for who does not know them.
     Deliver {
         #[serde(default)]
         note: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         tip: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<Box<Delivery>>,
     },
     /// The owner: the delivery is good: done, and its branch merged. `tip`:
     /// the commit the owner looked at; the branch must still be there.
@@ -903,8 +917,10 @@ pub enum Action {
     /// `changes`: a read-only script in `~/<project>` on `machine`, the
     /// agent's, which has the branch, from `since`; its answer is
     /// `Reply::Changes`. `known`: what the Board knows of it (id, machine,
-    /// project, branch, delivered, reviewed).
-    Changes { known: Box<crate::review::Changes>, since: String },
+    /// project, branch, delivered, reviewed, delivery, and in `stages` the
+    /// owner's Accept). `commit`: look at this commit, not at the branch,
+    /// which is gone or never was. Empty: the branch.
+    Changes { known: Box<crate::review::Changes>, commit: String, since: String },
 }
 
 /// What a request did.

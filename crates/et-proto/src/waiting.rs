@@ -236,7 +236,7 @@ mod tests {
         for take in [
             Change::Claim,
             Change::Reopen,
-            Change::Done { note: String::new() },
+            Change::Done { note: String::new(), delivery: None },
             Change::Drop { note: String::new() },
             Change::Block { why: "x".into() },
             Change::Give { to: Who::You },

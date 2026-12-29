@@ -6,6 +6,7 @@ use anyhow::{bail, Context};
 use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Reply, Status, Task, Who};
 use et_proto::{Request, Response};
 
+use super::delivery;
 use super::git::{git, project_of};
 use super::starts;
 use super::work::work;
@@ -87,6 +88,7 @@ struct Args {
     until: Option<String>,
     resume: Option<String>,
     since: Option<String>,
+    delivery: delivery::Options,
 }
 
 fn task_id(s: &str) -> anyhow::Result<u32> {
@@ -116,6 +118,14 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--until" => out.until = Some(value(arg)?),
             "--resume" => out.resume = Some(value(arg)?),
             "--since" => out.since = Some(value(arg)?),
+            "--commit" => out.delivery.commit = Some(value(arg)?),
+            "--base" => out.delivery.base = Some(value(arg)?),
+            "--depends" => out.delivery.depends.push(value(arg)?),
+            "--ran" => out.delivery.ran.push(value(arg)?),
+            "--skipped" => out.delivery.skipped.push(value(arg)?),
+            "--compat" => out.delivery.compat = Some(value(arg)?),
+            "--risk" => out.delivery.risks.push(value(arg)?),
+            "--focus" => out.delivery.focus.push(value(arg)?),
             "--all" => out.all = true,
             "--new" => out.new = true,
             "--peek" => out.peek = true,
@@ -140,6 +150,7 @@ pub const USAGE: &str = "\
                                work: etd task note N; other work: the same command with --new
   etd task show|claim|reopen N
   etd task done|drop N [-m note]
+                               done with --commit (below): what the owner can review later
   etd task block N -m why
   etd task give N <you|anyone|agent>
   etd task note N -m text
@@ -163,13 +174,25 @@ pub const USAGE: &str = "\
   etd task deliver N -m \"<what changed, commit, how checked>\"
                                hand in N for the owner's review (PLAN-autopilot); it sends the
                                tip of the branch task-N here, which the review shows
+    also, for deliver and done:
+      --commit C [--base B]    the commit of the work (deliver: task-N), and the one before its
+                               first (default: where it left main; on main the commit before C)
+      --depends NAME=REVISION  what it needs besides (the commit's submodules are read from git)
+      --skipped WHAT[=WHY]     what you did not run or verify
+      --ran CHECK=RESULT       a check that ran elsewhere (its record is there): shown as your word
+      --compat T, --risk T, --focus T
+                               older peers and apps; a risk; what to look at first
+                               (--depends, --skipped, --ran, --risk, --focus: each as often as needed)
   etd check [--name N] -- <command> [args…]
                                run each check (build, tests, lint) so, and commit exactly what you
                                checked: the review shows the checks of the delivered commit
+  etd check --expected         which checks your change needs, and how each stands now
   etd task changes N [--since <commit>] [--json]
                                what the branch of N changes (from where it left main, or from
                                <commit> if the branch still has it): its commits, files, the checks
-                               recorded on each commit (etd check), then the diff
+                               it needs and those recorded on it (etd check), what the agent says,
+                               whether it is accepted, merged and released, then the diff. After
+                               the end too, of the commit that was delivered
   etd task accept N            (you) the delivery is good: done; its branch is merged
   etd task revise N -m text    (you) back to the agent that delivered it, with your text
   etd task auto|priority N [on|off]
@@ -265,14 +288,24 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         ("task" | "agent", ["work", _]) => return unless_ended(work(paths, id(1)?, args.resume.as_deref())).await,
         ("task", ["import", files @ ..]) => return import(paths, files).await,
         ("task", [verb, _, ..]) => {
+            if args.delivery.any() && !matches!(*verb, "done" | "deliver") {
+                bail!("{verb}: --commit, --skipped and the like go with deliver or done");
+            }
             let change = match *verb {
                 "claim" => Change::Claim,
                 "reopen" => Change::Reopen,
-                "done" => Change::Done { note: message() },
+                "done" => {
+                    let (note, delivery) = delivery::of(&std::env::current_dir()?, message(), "", &args.delivery)?;
+                    Change::Done { note, delivery }
+                }
                 "drop" => Change::Drop { note: message() },
                 "block" => Change::Block { why: message() },
                 "note" => Change::Note { text: message() },
-                "deliver" => Change::Deliver { note: message(), tip: branch_tip(id(1)?) },
+                "deliver" => {
+                    let tip = branch_tip(id(1)?);
+                    let (note, delivery) = delivery::of(&std::env::current_dir()?, message(), &tip, &args.delivery)?;
+                    Change::Deliver { note, tip, delivery }
+                }
                 "accept" => Change::Accept { tip: String::new() },
                 "revise" => Change::Revise { text: message(), tip: String::new() },
                 "auto" | "priority" => {
@@ -295,6 +328,8 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         _ => bail!("usage:\n{USAGE}"),
     };
     let done = matches!(&op, Op::Change { change: Change::Done { .. }, .. });
+    let fields =
+        matches!(&op, Op::Change { change: Change::Done { delivery: Some(_), .. } | Change::Deliver { delivery: Some(_), .. }, .. });
     let reply = wait_for_app(paths, ask_as(paths, caller(), op).await?).await?;
     if command == "machines" {
         if let Reply::Autopilot { machines, .. } = &reply {
@@ -313,6 +348,9 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
     }
     if let (true, Reply::Changed { task }) = (done, &reply) {
         write_back(task);
+    }
+    if matches!(&reply, Reply::Changed { task } if fields && task.delivery.is_none()) {
+        eprintln!("the etd that keeps the Board is older: it has the text, not the commit and the other fields");
     }
     Ok(())
 }
@@ -552,7 +590,8 @@ fn print_machines(machines: &[et_proto::autopilot::MachineView]) {
     }
 }
 
-/// `etd task changes`: the commits, the files, the checks, then the diff.
+/// `etd task changes`: the commits, the files, the checks, what the agent says
+/// and what there is evidence for, then the diff.
 fn print_changes(c: &et_proto::review::Changes) {
     let short = |hash: &str| hash.chars().take(7).collect::<String>();
     println!("#{} {} on {} (~/{}): {}..{}", c.id, c.branch, c.machine, c.project, short(&c.from), short(&c.tip));
@@ -576,7 +615,26 @@ fn print_changes(c: &et_proto::review::Changes) {
         let from = if f.from.is_empty() { String::new() } else { format!(" (from {})", f.from) };
         println!("  {:<10} {}{from}", counts, f.path);
     }
-    // Each check the project runs or that ran here: its result on the tip, else unknown.
+    match &c.stages {
+        Some(stages) => {
+            delivery::print_results(&c.results, &c.tip);
+            if let Some(said) = &c.delivery {
+                delivery::print_delivery(said);
+            }
+            delivery::print_stages(stages, &c.tip);
+        }
+        None => print_checks(c),
+    }
+    println!("\nDiff\n{}", c.diff);
+    if c.cut {
+        println!("(cut here: the files after this are too long to show)");
+    }
+}
+
+/// The checks as an etd before Board #405 answers them: each that the project
+/// runs or that ran here, its result on the tip, else unknown.
+fn print_checks(c: &et_proto::review::Changes) {
+    let short = |hash: &str| hash.chars().take(7).collect::<String>();
     let mut names = c.usual.clone();
     for run in &c.checks {
         if !names.contains(&run.name) {
@@ -597,10 +655,6 @@ fn print_changes(c: &et_proto::review::Changes) {
             },
         };
         println!("  {name:<24} {line}");
-    }
-    println!("\nDiff\n{}", c.diff);
-    if c.cut {
-        println!("(cut here: the files after this are too long to show)");
     }
 }
 
@@ -714,6 +768,13 @@ fn print(reply: &Reply, caller: &Caller) {
             }
             if !t.branch.is_empty() {
                 println!("  branch   {}", t.branch);
+            }
+            if let Some(d) = t.delivery.as_ref().filter(|d| !d.source.is_empty()) {
+                let on = if d.machine.is_empty() { String::new() } else { format!(" on {}", d.machine) };
+                println!("  commit   {}{on} (its checks, merge and release: etd task changes {})", d.source, t.id);
+            }
+            if let Some(accepted) = &t.accepted {
+                println!("  accepted {}", ago(accepted.at));
             }
             println!("  for      {}", t.for_);
             println!("  by       {} · {}", t.said_by(), ago(t.created));

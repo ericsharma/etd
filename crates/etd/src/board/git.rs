@@ -9,8 +9,9 @@ use et_proto::board::{Board, Change, Cleanup, Reply, Status, Task};
 
 use super::dispatch::runs_script;
 use super::exec::{exec_on, is_off};
-use super::gate::{act, as_owner, as_owner_if, Here};
+use super::gate::{act, as_owner, as_owner_if, make_if, Here};
 use super::store::Store;
+use crate::config;
 use crate::group::{run_with_group_timeout, GRACE};
 
 /// Accept's merge on another machine: a fetch, a push and a fetch again.
@@ -46,7 +47,7 @@ const NOT_PUSHED: i32 = 4;
 /// owner looked at (et-ios PLAN-review §3.2); it prints the branch's tip.
 const MOVED: i32 = 5;
 
-/// The merge script's words once origin's main has the branch: then the tip,
+/// The merge script's words once origin's main has the branch: then the tip (its full hash),
 /// and `already` when it was there before.
 const MERGED: &str = "etd: in origin's main:";
 
@@ -119,7 +120,7 @@ fn merge_script(id: u32, project: &str, branch: &str, refs: &[String], looked: &
          why=$(g fetch -q origin 2>&1) || {{ echo \"the push ended, but then git fetch origin said: $why\"; exit {NOT_PUSHED}; }}\n\
          git merge-base --is-ancestor $tip refs/remotes/origin/$main || {{ echo \"the push ended, but origin's $main does not have $tip\"; exit {NOT_PUSHED}; }}\n\
          fi\n\
-         echo \"{MERGED} $(git rev-parse --short $tip) $already\"\n\
+         echo \"{MERGED} $tip $already\"\n\
          [ -z \"$rows\" ] || echo \"{ROWS} $(git rev-parse --short $rows)\"\n\
          g push -q origin --delete {branch} >/dev/null 2>&1\n\
          if [ \"$(git symbolic-ref -q --short HEAD)\" = $main ]; then git merge --ff-only -q refs/remotes/origin/$main >/dev/null 2>&1 || echo '{STALE}'; fi\n\
@@ -127,11 +128,15 @@ fn merge_script(id: u32, project: &str, branch: &str, refs: &[String], looked: &
     )
 }
 
+/// What follows `MERGED`: the tip, and `already`.
+fn merged_words(output: &str) -> impl Iterator<Item = &str> {
+    output.split_once(MERGED).and_then(|(_, rest)| rest.lines().next()).unwrap_or_default().split_whitespace()
+}
+
 /// The note of an accepted task, from what the merge script printed.
 fn merged_note(machine: &str, project: &str, branch: &str, output: &str) -> String {
-    let words = output.split_once(MERGED).map(|(_, rest)| rest.lines().next().unwrap_or_default()).unwrap_or_default();
-    let mut words = words.split_whitespace();
-    let tip = words.next().unwrap_or("?");
+    let mut words = merged_words(output);
+    let tip: String = words.next().unwrap_or("?").chars().take(7).collect();
     let mut note = match words.next() {
         Some("already") => format!("accepted; origin's main had {branch} ({tip}) already"),
         _ => format!("accepted; {branch} ({tip}) is in origin's main: {machine} read it back from origin after the push"),
@@ -182,7 +187,10 @@ pub(super) async fn merge(
     let why = match exec_on(here, store, machine, &merge_script(id, project, branch, &refs, tip), MERGE_TIMEOUT).await {
         Ok((Some(0), output)) => {
             let note = merged_note(machine, project, branch, &output);
-            if let Some(out) = as_owner_if(here, store, id, Change::Done { note: note.clone() }, accepted).await {
+            let tip = merged_words(&output).next().unwrap_or_default().to_string();
+            let done =
+                |board: &mut Board| board.accept_merged(et_proto::confirm::owner(), here.own, id, (note.clone(), tip), config::now_secs());
+            if let Some(out) = make_if(store, id, done, accepted).await {
                 return out.reply;
             }
             // Its agent reads there that main has the first part.
@@ -392,7 +400,7 @@ pub(crate) fn lands_on(checkout: &Path) -> Option<String> {
 
 /// The names origin's main branch can have in `repo`, the likeliest first:
 /// its default branch (`origin/HEAD`), then `TRUNKS`.
-pub(super) fn trunks(repo: &Path) -> Vec<String> {
+pub(crate) fn trunks(repo: &Path) -> Vec<String> {
     let head = git(repo, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok().flatten();
     let head = head.as_deref().and_then(|h| h.strip_prefix("origin/")).map(String::from);
     let mut names: Vec<String> = head.into_iter().collect();
@@ -501,7 +509,7 @@ mod tests {
 
         // Delivered again: this Accept is for that.
         let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-1".into(), project: "etd".into(), cwd: String::new() };
-        let deliver = Op::Change { id: 1, change: Change::Deliver { note: "docs".into(), tip: String::new() } };
+        let deliver = Op::Change { id: 1, change: Change::Deliver { note: "docs".into(), tip: String::new(), delivery: None } };
         gate(&hub.here(), Ask { by: worker, op: deliver }, "hub", false).await;
         assert!(
             matches!(hub.change(1, Change::Accept { tip: String::new() }).await, Reply::Changed { task } if task.status.word() == "done")
@@ -554,7 +562,7 @@ mod tests {
         hub.repository();
         hub.delivered("hub").await;
         git(&hub.at("etd-task-1"), &["push", "-q", "origin", "HEAD:main"]);
-        hub.change(1, Change::Done { note: String::new() }).await;
+        hub.change(1, Change::Done { note: String::new(), delivery: None }).await;
         let round = round(&hub.store, config::now_secs()).await.unwrap();
         hub.hold_git("fetch");
         let new = || std::fs::read_to_string(hub.at("mm.log")).unwrap_or_default().contains("new ");
@@ -579,7 +587,7 @@ mod tests {
     async fn cleanup_retries_after_machine_was_off() {
         let hub = Hub::new().await;
         hub.delivered("laptop").await;
-        hub.change(1, Change::Done { note: String::new() }).await;
+        hub.change(1, Change::Done { note: String::new(), delivery: None }).await;
         let mut now = config::now_secs();
         let notes = hub.task().await.notes.len();
         for _ in 0..2 {

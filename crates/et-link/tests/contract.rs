@@ -143,3 +143,37 @@ fn the_ticket_reads_as_the_fixture_says() {
     assert_eq!(info.relay_url.as_deref(), ticket["relay_url"].as_str());
     assert_eq!(Some(info.expires), ticket["expires"].as_u64());
 }
+
+/// The review's rows and stages (Board #405): each word of them is in the
+/// fixture, so an app that reads the file has seen them all.
+#[test]
+fn every_word_of_the_review_is_in_the_fixture() {
+    use et_proto::evidence::{Class, State, Verified};
+    let replies: Vec<Reply> = same("board.json");
+    let changes = replies.iter().find_map(|r| if let Reply::Changes { changes } = r { Some(changes) } else { None }).unwrap();
+    // A new one does not compile here: add it to the file too.
+    let state = |state: State| match state {
+        State::Passed => 0,
+        State::Failed => 1,
+        State::NotRun => 2,
+        State::Changed => 3,
+        State::OtherCommand => 4,
+        State::Older => 5,
+        State::Missing => 6,
+        State::Unknown => panic!("not in etd's own"),
+    };
+    let class = |class: Class| match class {
+        Class::Required => 0,
+        Class::Usual => 1,
+        Class::Extra => 2,
+        Class::Unknown => panic!("not in etd's own"),
+    };
+    let seen: std::collections::BTreeSet<_> = changes.results.iter().map(|r| state(r.state)).collect();
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), (0..7).collect::<Vec<_>>());
+    let seen: std::collections::BTreeSet<_> = changes.results.iter().map(|r| class(r.class)).collect();
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), (0..3).collect::<Vec<_>>());
+    // The stage is what the rows say, whatever the agent says of one.
+    let stages = changes.stages.as_ref().unwrap();
+    assert_eq!(stages.verified, Verified::of(&changes.results, true));
+    assert!(changes.results.iter().any(|r| r.state == State::Missing && !r.said.is_empty()));
+}

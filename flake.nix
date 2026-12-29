@@ -421,6 +421,8 @@
             pkgs.clippy
             pkgs.rustfmt
             pkgs.tmux
+            # scripts/affected.sh and check-pins.sh read JSON.
+            pkgs.jq
             # The fake Pi of et-link's tests/live.rs; without node they skip.
             pkgs.nodejs-slim
             # The manymux tests need `mm` (they run their own node).

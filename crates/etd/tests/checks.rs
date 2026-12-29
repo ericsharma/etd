@@ -6,6 +6,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use et_proto::evidence::{Rules, RULES_FILE};
 use et_proto::review::{Check, NOTES_REF};
 
 const SUITES: [&str; 7] = ["rust-format", "rust-clippy", "rust-tests", "protocol-contract", "live-integration", "macos-check", "ios-check"];
@@ -319,6 +320,62 @@ fn the_guide_and_ci_have_the_names() {
     for suite in ["rust-format", "rust-clippy", "rust-tests", "ios-check"] {
         assert!(ci.contains(&format!("run: scripts/check.sh {suite}\n")), "ci.yml: {suite}");
     }
+}
+
+/// The rules of the review, `.etd/checks.json` (Board #405): each check has a
+/// name that the guide has, the suites are recorded with the command that the
+/// rule wants, and `scripts/affected.sh` finds the same files as etd.
+#[test]
+fn the_rules_are_the_named_checks_and_affected_sh_reads_them() {
+    let rules = Rules::read(&std::fs::read_to_string(root().join(RULES_FILE)).unwrap()).unwrap();
+    let guide = std::fs::read_to_string(root().join("docs/DEVELOPMENT.md")).unwrap();
+    let repo = Repo::new();
+    for rule in &rules.checks {
+        assert!(
+            guide.contains(&format!("`{}`", rule.name)) || guide.contains(&format!("--name {}", rule.name)),
+            "{} is in no guide",
+            rule.name
+        );
+        if SUITES.contains(&rule.name.as_str()) && !rule.name.starts_with("macos") {
+            repo.check(&[&rule.name]);
+            assert_eq!(repo.notes().last().unwrap().cmd, rule.cmd, "what a run of the whole check records");
+        }
+    }
+    let rule = |name: &str| rules.checks.iter().find(|r| r.name == name).unwrap();
+    assert!(!rule("macos-check").code.words.is_empty() && !rule("stress").paths.is_empty());
+
+    // One change with a file for each kind of rule, and some for none.
+    std::fs::create_dir_all(repo.path().join(".etd")).unwrap();
+    for file in ["scripts/affected.sh", RULES_FILE] {
+        std::fs::copy(root().join(file), repo.path().join(file)).unwrap();
+    }
+    for folder in ["crates/etd/src/live", "crates/et-link/src", "docs"] {
+        std::fs::create_dir_all(repo.path().join(folder)).unwrap();
+    }
+    repo.write("crates/etd/src/gone.rs", "#[cfg(unix)]\n");
+    repo.write("docs/a.md", "target_os\n");
+    repo.commit("rules");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    for file in ["crates/etd/src/live/a.rs", "crates/et-link/src/b.rs", "crates/etd/src/lock.rs", "crates/etd/src/plain.rs", "docs/b c.md"]
+    {
+        repo.write(file, "// x\n");
+    }
+    repo.write("crates/etd/src/mac.rs", "#[cfg(target_os = \"macos\")]\n");
+    repo.write("crates/etd/src/gone.rs", "// no more\n");
+    repo.write("docs/a.md", "target_os!\n");
+    repo.commit("change");
+    let after = repo.git(&["rev-parse", "HEAD"]);
+    let out = Command::new("scripts/affected.sh").args([&before, &after]).current_dir(repo.path()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    let found = etd::evidence::found(&repo.path(), &before, &before, &after);
+    for (word, name) in [("macos", "macos-check"), ("lifecycle", "stress")] {
+        let affected: Vec<&str> = said.lines().filter_map(|l| l.strip_prefix(word)?.strip_prefix(' ')).collect();
+        let need = found.needs.as_ref().unwrap().iter().find(|n| n.name == name).unwrap();
+        assert!(!affected.is_empty() && need.more == 0, "{word}: {said}");
+        assert_eq!(affected, need.files, "{word}");
+    }
+    assert!(said.contains("macos crates/etd/src/gone.rs") && !said.contains("docs/"), "{said}");
 }
 
 /// AGENTS.md and the guide name only scripts and checks that are there.
