@@ -32,6 +32,7 @@ Keep `etd` and `etd-ssh` in the same directory.
 | What it keeps for you: `board.json` (the Board, on the machine that keeps it), `config-backups/`, `logbook/` | the data directory: `~/.local/share/etd` |
 | All three | on macOS `~/Library/Application Support/etd`; with `ETD_HOME` that folder; on Linux also as `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_DATA_HOME` say |
 | Received files | `~/etd-downloads/`, or `$ETD_DOWNLOADS` |
+| Files that wait for a device | `blobs/` in etd's state directory, for 7 days |
 | The log | the journal (`journalctl --user -u etd`), `~/Library/Logs/etd.log` on macOS, or `$ETD_LOG_FILE` |
 | Who manages etd | `etd status --json` → `manager`: `nix`, `cli`, `app` or `manual` |
 | Which build runs | `etd status --json` → `version` and `revision`; this program: `etd version --json` ([Build identity](#build-identity)) |
@@ -39,6 +40,7 @@ Keep `etd` and `etd-ssh` in the same directory.
 **What goes by itself** (`retention.rs`; 5 minutes after the start, then every 6 hours; the log says what went):
 
 - What is left of a move after 24 hours: `moves/out-<id>/`, `move-<id>/`, `in-<id>.json`. How far a move was: after 30 days. The worktree, branch and transcript of a move stay.
+- Files that waited 7 days for a device, and those for a device that was revoked ([PROTOCOL.md](PROTOCOL.md#files-for-a-device-inbox-done-notifyfile)).
 - Lines of `deliveries.jsonl` whose file is gone, and the files that a stopped etd was about to send (`logbook-send/`).
 - After 90 days: `config-backups/` (the newest 20 stay), the backups that `etd hook install` and `etd agents setup` made of an agent's settings (the newest 5 of each stay), and the hooks' marks (`told-shared/`, `autopilot-stale/`, `autopilot/`).
 - Checkout slots (`~/<repo>-slot-<n>`, `board/slots.rs`) that no agent used for 3 days, with what git ignores in them. Work in one goes to a `wip/` branch first. Who has a slot: `.git/worktrees/<name>/etd-slot.json` in the repository.

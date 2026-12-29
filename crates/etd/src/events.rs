@@ -14,6 +14,10 @@
 //! A session whose agent asks something (logbook/ask.rs): the body is the
 //! question, `ETD_ASK` its id and `ETD_CATEGORY` `ask-yes` (Yes and Reply on
 //! the notification) or `ask` (Reply), et-ios docs/PLAN-focus.md §3.4.
+//!
+//! A file that waits for a device (inbox.rs): `ETD_KIND` is `file`, and the
+//! push is for the device `ETD_TARGET` (its endpoint id) alone. `ETD_MACHINE`
+//! has the file, `ETD_FILE` is its hash, `ETD_TITLE` its name.
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -21,8 +25,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use et_proto::logbook::Ask;
-use et_proto::network::Network;
-use et_proto::{read_frame, write_frame, Note, Request, Response};
+use et_proto::network::{Kind, Network};
+use et_proto::{read_frame, write_frame, InboxItem, Note, Request, Response};
 use iroh::EndpointId;
 use manymux::proto::{self as mp, tag};
 use tokio::process::Command;
@@ -112,6 +116,32 @@ pub async fn deliver_with(state: &State, note: &Note, extra: &[(&str, String)]) 
 pub async fn deliver_ask(state: &State, note: &Note, ask: &Ask) {
     let category = if ask.yes { "ask-yes" } else { "ask" };
     deliver_with(state, note, &[("ETD_ASK", ask.id.clone()), ("ETD_CATEGORY", category.into())]).await
+}
+
+/// A file waits for the device `to`: pushes here and tells the others.
+pub(crate) async fn file(state: &Arc<State>, to: EndpointId, item: InboxItem) {
+    let request = Request::NotifyFile { to, item: item.clone() };
+    tokio::join!(deliver_file(state, to, &item), forward(state, request));
+}
+
+/// `deliver` for a file that waits for the device `to`. Only its own app
+/// holds the push back: another device that is open shows nothing of it.
+pub async fn deliver_file(state: &State, to: EndpointId, item: &InboxItem) {
+    let Some(command) = state.notify_command() else {
+        return;
+    };
+    if !state.peer(&to).is_some_and(|p| p.kind == Kind::Device) {
+        warn!("no push for a file on {}: {} is not a device of the network", item.machine, to.fmt_short());
+        return;
+    }
+    if state.app_open_on(&to) {
+        info!("no push for a file on {}: E.T. is open on {}", item.machine, to.fmt_short());
+        return;
+    }
+    let body = format!("{} ({})", item.name, crate::text::size(item.size));
+    let note = Note { kind: "file".into(), machine: item.machine.clone(), session: String::new(), title: item.name.clone(), body };
+    let hash = iroh_blobs::Hash::from_bytes(item.hash).to_hex().to_string();
+    run(state.env(), command, &note, &[("ETD_TARGET", to.to_string()), ("ETD_FILE", hash)]).await;
 }
 
 /// `cmd`'s output. After `limit` it is stopped with all it started: the
@@ -352,7 +382,7 @@ pub async fn follow(state: Arc<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use et_proto::network::{Kind, State as Member};
+    use et_proto::network::State as Member;
 
     fn event(host: &str, kind: mp::EventKind, attached: usize) -> mp::HostedEvent {
         mp::HostedEvent {

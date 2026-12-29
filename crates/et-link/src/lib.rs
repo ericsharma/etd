@@ -8,7 +8,8 @@
 //! - [`ControlStream`]: `tmux -C` bytes; it backs the app's `ControlChannel`.
 //! - [`LogReader`]: a transcript of the Logbook as turns.
 //! - [`LiveFeed`]: what an agent does now, and [`LiveCommand`]s to it.
-//! - [`RemoteHost::send_files`]: files to a machine's `~/etd-downloads/`.
+//! - [`RemoteHost::send_files`]: files to a machine's `~/etd-downloads/`;
+//!   [`RemoteHost::inbox`]: the files that wait on a machine for this device.
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -585,6 +586,20 @@ pub struct SharedFile {
     pub session: Option<String>,
 }
 
+/// A file or folder that waits on a machine for this device (`inbox`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InboxItem {
+    /// Names it (hex): for `done`, and what a push has as `file`.
+    pub hash: String,
+    /// The network's name for the machine it waits on.
+    pub machine: String,
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    /// Unix seconds. It waits 7 days.
+    pub sent: u64,
+}
+
 /// One connection to one machine's etd.
 #[derive(uniffi::Object)]
 pub struct RemoteHost {
@@ -837,9 +852,7 @@ impl RemoteHost {
             other => return Err(unexpected(other)),
         };
         progress.on_progress(0, total);
-        let dir = std::path::PathBuf::from(into).join(&hash.to_hex()[..16]);
-        let fetched =
-            fetch::fetch_into(self.shared.stores.fetched().await?.as_ref(), &self.conn, hash, &dir, total, progress.as_ref()).await;
+        let fetched = self.fetch(hash, total, into, progress.as_ref()).await;
         let _ = offer_up.finish();
         fetched
     }
@@ -872,6 +885,44 @@ impl RemoteHost {
         }
     }
 
+    /// The files that wait on this machine for this device, newest first
+    /// (`etd send <path> <device>` there; et-ios docs/PLAN-files.md §4.6). An
+    /// etd before 0.0.53 answers `Remote`.
+    pub async fn inbox(&self) -> Result<Vec<InboxItem>, LinkError> {
+        match self.call(Request::Inbox).await? {
+            Response::InboxList(list) => Ok(list
+                .into_iter()
+                .map(|i| InboxItem {
+                    hash: iroh_blobs::Hash::from_bytes(i.hash).to_hex().to_string(),
+                    machine: i.machine,
+                    name: i.name,
+                    size: i.size,
+                    is_dir: i.is_dir,
+                    sent: i.sent,
+                })
+                .collect()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Copies an item of `inbox` into the local directory `into`, and returns
+    /// its local path, as `fetch_file`. It waits on the machine until `done`.
+    pub async fn fetch_inbox(&self, item: InboxItem, into: String, progress: Arc<dyn SendProgress>) -> Result<String, LinkError> {
+        let hash = item.hash.parse::<iroh_blobs::Hash>().map_err(invalid)?;
+        progress.on_progress(0, item.size);
+        self.fetch(hash, item.size, into, progress.as_ref()).await
+    }
+
+    /// This device has the file `hash` (`InboxItem.hash`), or does not want
+    /// it: the machine forgets it. Also when it is gone there already.
+    pub async fn done(&self, hash: String) -> Result<(), LinkError> {
+        let hash = hash.parse::<iroh_blobs::Hash>().map_err(invalid)?;
+        match self.call(Request::Done { hash: *hash.as_bytes() }).await? {
+            Response::Pong => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Waits until the connection closes, and says why.
     pub async fn closed(&self) -> LinkError {
         closed(&self.conn.closed().await)
@@ -883,6 +934,12 @@ impl RemoteHost {
 }
 
 impl RemoteHost {
+    /// A collection of this machine, copied into a folder of its own in `into`.
+    async fn fetch(&self, hash: iroh_blobs::Hash, total: u64, into: String, progress: &dyn SendProgress) -> Result<String, LinkError> {
+        let dir = std::path::PathBuf::from(into).join(&hash.to_hex()[..16]);
+        fetch::fetch_into(self.shared.stores.fetched().await?.as_ref(), &self.conn, hash, &dir, total, progress).await
+    }
+
     /// `Upload` of the first `len` bytes of `data` to `path`.
     async fn upload_from(
         &self,

@@ -9,7 +9,7 @@ use super::admission::kind_word;
 use super::pipe::{control, pipe};
 use super::transfer::{deliver, log_send, offer, share};
 use super::{member_name, State};
-use crate::{config, events, files, local, logbook, mm, network, ops, pair, tmux};
+use crate::{config, events, files, inbox, local, logbook, mm, network, ops, pair, tmux};
 
 /// The longest a single `Foreground` holds pushes back.
 const FOREGROUND_MAX: u64 = 120;
@@ -167,6 +167,12 @@ pub(super) async fn serve_stream(
             events::deliver_ask(state, &note, &ask).await;
             Response::Pong
         }
+        Request::NotifyFile { .. } if kind != Kind::Machine => Response::Error("only machines send notes".into()),
+        Request::NotifyFile { to, item } => {
+            debug!("a file for {} on {}", to.fmt_short(), item.machine);
+            events::deliver_file(state, to, &item).await;
+            Response::Pong
+        }
         // The words of the owner: an agent's machine must not send them.
         Request::Answer { .. } if kind != Kind::Device => Response::Error("only the owner's devices answer an agent".into()),
         Request::Answer { session, ask_id, text } => {
@@ -199,8 +205,18 @@ pub(super) async fn serve_stream(
         Request::Offer { path } => return offer(state, &path, send, recv).await,
         Request::Blobs => {
             let files = state.connections.files.get(&state.paths).await?;
-            return files.serve_stream(conn.stable_id() as u64, recv, send).await;
+            let own = inbox::hashes(&files, peer, config::now_secs()).await?;
+            return files.serve_stream(conn.stable_id() as u64, recv, send, own).await;
         }
+        // By the connection's id: nobody asks for what waits for another.
+        Request::Inbox => match inbox::list(state, peer, config::now_secs()).await {
+            Ok(list) => Response::InboxList(list),
+            Err(e) => Response::Error(format!("{e:#}")),
+        },
+        Request::Done { hash } => match inbox::done(state, peer, hash.into()).await {
+            Ok(()) => Response::Pong,
+            Err(e) => Response::Error(format!("{e:#}")),
+        },
         Request::Share { path, to, session } => return share(state, &path, &to, session, send).await,
         Request::Unshare { path } => match files::downloads(&state.env).and_then(|d| files::unshare(&state.paths, &d, &path)) {
             Ok(()) => {
@@ -295,6 +311,8 @@ fn request_summary(request: &Request) -> String {
         Request::MetaDecision { json } => format!("MetaDecision ({} bytes)", json.len()),
         // The hash is all it takes to ask for the files.
         Request::Deliver { session, .. } => format!("Deliver (session {session:?})"),
+        Request::Done { .. } => "Done".into(),
+        Request::NotifyFile { to, item } => format!("NotifyFile for {} from {} ({} bytes)", to.fmt_short(), item.machine, item.size),
         Request::Hello { .. }
         | Request::ListSessions
         | Request::Control { .. }
@@ -310,6 +328,7 @@ fn request_summary(request: &Request) -> String {
         | Request::Blobs
         | Request::Share { .. }
         | Request::Unshare { .. }
+        | Request::Inbox
         | Request::LogInfo
         | Request::LogArchives
         | Request::LogSessions { .. }
@@ -345,6 +364,7 @@ mod tests {
         let note = Note { kind: "notify".into(), machine: "m".into(), session: "s".into(), title: S.into(), body: S.into() };
         let ask: logbook::Ask = logbook::Ask { id: "a".into(), text: S.into(), yes: false };
         let key = [0xAB; 32];
+        let item = et_proto::InboxItem { hash: key, machine: "m".into(), name: S.into(), size: 1, is_dir: false, sent: 0 };
         let requests = [
             Request::Answer { session: "s".into(), ask_id: "a".into(), text: S.into() },
             Request::Board { json: S.into() },
@@ -363,6 +383,8 @@ mod tests {
             Request::Pair { secret: key, device_name: "d".into() },
             Request::Join { secret: key, name: "n".into(), kind: Kind::Device },
             Request::Deliver { hash: key, session: None },
+            Request::Done { hash: key },
+            Request::NotifyFile { to: iroh::SecretKey::from_bytes(&key).public(), item },
         ];
         for request in requests {
             let text = request_summary(&request);

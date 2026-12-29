@@ -43,6 +43,15 @@ impl Lazy {
         let dir = paths.state.join("blobs");
         self.0.get_or_try_init(|| async move { Files::open(&dir, GC_EVERY).await }).await.cloned()
     }
+
+    /// The store, if this machine has one: to look into it is no reason to
+    /// make it.
+    pub async fn there(&self, paths: &Paths) -> anyhow::Result<Option<Arc<Files>>> {
+        if self.0.initialized() || paths.state.join("blobs").is_dir() {
+            return Ok(Some(self.get(paths).await?));
+        }
+        Ok(None)
+    }
 }
 
 /// `Deliver`: fetches collection `hash` over `conn` (from the member at its

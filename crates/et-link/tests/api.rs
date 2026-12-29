@@ -312,6 +312,8 @@ async fn what_a_machine_refuses_is_remote() {
         host.foreground(20),
         host.shared_files(),
         host.unshare_file("x".into()),
+        host.inbox(),
+        host.done("00".repeat(32)),
         host.logbook_sessions(0),
         host.logbook_pause("hub".into(), "s".into(), true),
         host.logbook_overview(0),

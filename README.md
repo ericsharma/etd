@@ -62,6 +62,7 @@ Run `etd help` for the commands in your installed version. Some commands have th
 | `etd revoke <name>` | Remove a lost or unwanted member from the network. |
 | `etd manage <name>…` | Restrict which machines a member can reach. Read [Security](#security) first. |
 | `etd send report.pdf laptop` | Send a file to `~/etd-downloads/` on `laptop`. You can specify multiple files and folders. |
+| `etd send shot.png iPhone` | Keep a copy for your phone or tablet, for 7 days. Only that device can fetch it, from this machine. |
 | `etd files` | List files received across the network. Use `etd files rm <path>` to delete a local download. |
 | `etd move` | [Continue a Claude Code session on another machine](#move-a-claude-code-session). |
 | `etd expose`, `etd forward` | [Share a service](#share-a-service-with-etd-expose) or [use it locally](#use-a-remote-service-with-etd-forward). |

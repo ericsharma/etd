@@ -4,7 +4,7 @@
 //!   `name`. After `AgentStarted`, `ControlFrame`s come back and raw bytes go.
 //! - `ExecOn { host: name, script }`: `Exec` on that machine.
 //! - `Send { paths, to, session }` (`etd send`, socket only): files to that
-//!   machine (files.rs).
+//!   machine (files.rs), or kept here for a device (inbox.rs).
 //!
 //! They come from the local socket (`etd-ssh`, manymux's `MM_SSH`), with the
 //! same et/1 frames as over iroh, or from a member over iroh. The socket is
@@ -69,6 +69,8 @@ pub struct Connections {
     /// result, and does not dial again (Board #278).
     dials: Arc<std::sync::Mutex<HashMap<EndpointId, watch::Receiver<Option<Dialed>>>>>,
     pub files: files::Lazy,
+    /// The daemon tells a device what waits for it (`inbox::tell`).
+    pub(crate) waiting: std::sync::OnceLock<crate::inbox::Tell>,
     paths: std::sync::OnceLock<Paths>,
     /// Set by the daemon: each connection's working paths are saved here.
     hints: std::sync::OnceLock<std::sync::Arc<crate::hints::Hints>>,
@@ -391,7 +393,7 @@ async fn shared_everywhere(endpoint: &Endpoint, paths: &Paths, connections: &Con
 }
 
 /// `etd send` (and `Share` to another machine): `Progress` frames to `out`;
-/// returns the machine's answer.
+/// returns the machine's answer. To a device: kept here for it (inbox.rs).
 pub async fn send_files<W: AsyncWrite + Unpin>(
     endpoint: &Endpoint,
     paths: &Paths,
@@ -401,6 +403,12 @@ pub async fn send_files<W: AsyncWrite + Unpin>(
     session: Option<String>,
     out: &mut W,
 ) -> anyhow::Result<Response> {
+    if let Some(device) = crate::inbox::device(paths, endpoint.id(), to)? {
+        if session.is_some() {
+            bail!("{} is a device: it has no session to type into", device.name);
+        }
+        return crate::inbox::put(connections, paths, &device, sent).await;
+    }
     let id = machine(paths, endpoint.id(), to)?;
     let files = connections.files.get(paths).await?;
     let conn = connections.to(endpoint, id).await.with_context(|| to.to_string())?;

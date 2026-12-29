@@ -12,7 +12,7 @@
 //! - A device that is not paired may send only `Pair`.
 use anyhow::{bail, Context};
 use iroh::endpoint::{RecvStream, SendStream};
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, EndpointId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -136,7 +136,8 @@ pub enum Request {
     },
     /// Local socket only (`etd send`): send `paths` (files or folders) to the
     /// machine of the network called `to`, with `Deliver`. `Progress` frames,
-    /// then the machine's `Delivered`.
+    /// then the machine's `Delivered`. Since 0.0.53 `to` can be a device: the
+    /// files wait here for it (`Inbox`).
     Send {
         paths: Vec<String>,
         to: String,
@@ -353,6 +354,23 @@ pub enum Request {
         session_id: String,
         leaf: Option<String>,
     },
+    /// Any member (since 0.0.53, as the next two): the files that wait on
+    /// this machine for the asker (`etd send <path> <device>`), newest first.
+    /// Only its own: the id is the connection's. `InboxList`. It fetches one
+    /// with `Blobs`.
+    Inbox,
+    /// Any member: the asker has the file `hash` (`InboxItem::hash`), or does
+    /// not want it: this machine keeps it no longer. `Pong`, also when it is
+    /// gone already.
+    Done {
+        hash: [u8; 32],
+    },
+    /// `Notify` for a file that waits on the sending machine (machines only):
+    /// a push to the device `to` alone. `Pong`.
+    NotifyFile {
+        to: EndpointId,
+        item: InboxItem,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -379,6 +397,20 @@ pub struct SharedItem {
     /// Unix seconds.
     pub received: u64,
     pub session: Option<String>,
+}
+
+/// A file or folder that waits on a machine for one device (`Inbox`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxItem {
+    /// The root hash of its collection, for `Blobs` and `Done`.
+    pub hash: [u8; 32],
+    /// The network's name for the machine it waits on, which sent it.
+    pub machine: String,
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    /// Unix seconds.
+    pub sent: u64,
 }
 
 /// What a push says. `machine` is the network's name for the machine.
@@ -441,8 +473,9 @@ pub enum Response {
         done: u64,
         total: u64,
     },
-    /// The top-level paths written (one per file or folder sent).
-    /// `typed`: they were typed into the session.
+    /// The top-level paths written (one per file or folder sent); none when
+    /// they wait for a device (`Inbox`). `typed`: they were typed into the
+    /// session.
     Delivered {
         paths: Vec<String>,
         typed: bool,
@@ -550,6 +583,7 @@ pub enum Response {
     LiveStart {
         json: String,
     },
+    InboxList(Vec<InboxItem>),
 }
 
 /// A LAN web page a machine offers to the app (`ETD_LAN_BOOKMARKS`).
@@ -795,6 +829,11 @@ mod tests {
         assert_eq!(index(&Request::LiveCommand { json: String::new() }), 51);
         assert_eq!(index(&Request::LiveStart { json: String::new() }), 52);
         assert_eq!(index(&Request::LogLeaf { session_id: String::new(), leaf: None }), 53);
+        assert_eq!(index(&Request::Inbox), 54);
+        assert_eq!(index(&Request::Done { hash: [0; 32] }), 55);
+        let item = InboxItem { hash: [0; 32], machine: String::new(), name: String::new(), size: 0, is_dir: false, sent: 0 };
+        let to = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        assert_eq!(index(&Request::NotifyFile { to, item }), 56);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }
@@ -812,5 +851,6 @@ mod tests {
         assert_eq!(index(&Response::LiveEvents { json: json() }), 39);
         assert_eq!(index(&Response::LiveCommand { json: json() }), 40);
         assert_eq!(index(&Response::LiveStart { json: json() }), 41);
+        assert_eq!(index(&Response::InboxList(Vec::new())), 42);
     }
 }

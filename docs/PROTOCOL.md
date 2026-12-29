@@ -116,7 +116,7 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 18 | `Send { paths, to, session }` | local socket only (`etd send`) | `Progress` frames, then the target's `Delivered` | — |
 | 19 | `Shared` | member (local socket: every machine's) | `SharedList([SharedItem])` | — |
 | 20 | `Offer { path }` | member | `Offered { hash, total }` | held open by the asker; the offer ends when it closes |
-| 21 | `Blobs` | member | — | the rest of the stream is an iroh-blobs request (offered hashes only) |
+| 21 | `Blobs` | member | — | the rest of the stream is an iroh-blobs request (offered hashes, and what waits for the asker) |
 | 22 | `Share { path, to, session }` | member | `Progress` frames, then `Delivered` | — |
 | 23 | `Unshare { path }` | member | `Pong` | — |
 | 24 | `LogInfo` | member | `LogInfo { archive, paused }` | — |
@@ -149,6 +149,9 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 51 | `LiveCommand { json }` | device | `LiveCommand { json }` | — |
 | 52 | `LiveStart { json }` | device | `LiveStart { json }` | — |
 | 53 | `LogLeaf { session_id, leaf }` | machine | `Pong` | — |
+| 54 | `Inbox` | member (its own files only) | `InboxList([InboxItem])` | — |
+| 55 | `Done { hash }` | member (its own files only) | `Pong` | — |
+| 56 | `NotifyFile { to, item }` | machine | `Pong` | — |
 
 Any request can get `Error(message)` instead.
 
@@ -192,6 +195,19 @@ Each etd writes a line to `deliveries.jsonl` in its state directory for each del
 - **`Share`**: `to` is this machine: type `path` into `session` here. Otherwise this etd sends `path` to the machine `to` as `etd send` does (typed into `session` there).
 - **`Unshare`**: deletes the file or folder and its log lines. Only an item directly in the downloads folder, not a path inside a delivered folder; of a symlink, only the link.
 
+### Files for a device (`Inbox`, `Done`, `NotifyFile`)
+
+Since 0.0.53. A phone accepts no connections, so a file for it waits on the machine that sends it (et-ios docs/PLAN-files.md §4.6).
+
+- **`etd send <path>… <device>`** (`Send`, and `Share` with a device as `to`): the local etd copies each path into its blob store as a collection of its own, with a tag `inbox/<device id>/<sent>/<size>/<hash>`. The tag is the whole record: the name is in the collection. A copy, not a reference: the agent can change or delete its file. All paths wait, or none. The answer is `Delivered` with no paths. The same content again is one item with the new time. A device is named exactly, by the start of its id, or in other capitals if only one is called so; `<device>:<session>` is an error. A managed machine keeps no files for the owner's devices, nor the other way round.
+- **`Inbox`** lists what waits here for the asker, newest first: `InboxItem { hash, machine, name, size, is_dir, sent }`. The device is the id of the connection, never a field. The app asks each machine.
+- **Fetch:** `Blobs`, then an iroh-blobs get for `hash`, as for an offered file and with the same checks on the device. etd serves an item to its own device only.
+- **`Done { hash }`:** the device has the file, or does not want it. The tag goes, and the bytes with the next garbage collection. `Pong` also when nothing was there, so a lost answer can be asked for again.
+- **7 days** after it was sent an item is not listed or served any more, and `retention.rs` removes it (every 6 hours), as it does for a device that was revoked or made managed.
+- **`NotifyFile { to, item }`** goes to the machines on the sender's side, as `Notify`. The one with a push command runs it for the device `to` alone: `ETD_KIND=file`, `ETD_TARGET` (the device's endpoint id), `ETD_MACHINE` (where the file is), `ETD_FILE` (its hash, hex), `ETD_TITLE` (its name) and `ETD_BODY`. It does not run while `to` says its app is open; another device that is open does not matter. A push command that does not know `ETD_TARGET` would tell every device: update it first.
+
+An etd before 0.0.53 answers each of the three with `Error`; it says that a device "is not a machine of the network".
+
 ### manymux (`Agent`, `Machines`)
 
 `Agent { host: None }` runs `mm agent` on etd's machine. The app then speaks [manymux](https://github.com/rayfish/manymux)'s own protocol through the pipe; etd does not read it. A manymux node answers one request per stream, except `Attach` and `Events`, so the app opens many short `Agent` streams.
@@ -202,7 +218,7 @@ In a network, the app connects to each machine's etd and uses `Agent { host: Non
 
 Each etd follows its own manymux node. For a session that nobody is attached to, a bell, a notification request (OSC 9/777) or a non-zero exit becomes a `Note { kind, machine, session, title, body }` (`machine`: the network's name for the machine). etd runs its push command (`ETD_NOTIFY_COMMAND`) if it has one, and sends `Notify` to every other machine; a machine with a push command runs it. Both happen at the same time: a command that hangs here holds up nobody. The pushes of one session and `kind` come at least 5 s apart; of the notes between, only the last is pushed. A machine that etd's node reaches by ssh but that is not in the network is pushed for locally.
 
-The push command runs through `/bin/sh -c` with `ETD_KIND` (`bell`, `notify`, `exit`), `ETD_MACHINE`, `ETD_SESSION`, `ETD_TITLE` and `ETD_BODY`.
+The push command runs through `/bin/sh -c` with `ETD_KIND` (`bell`, `notify`, `exit`; `file`: [Files for a device](#files-for-a-device-inbox-done-notifyfile)), `ETD_MACHINE`, `ETD_SESSION`, `ETD_TITLE` and `ETD_BODY`.
 
 When the session's agent waits with a question, the note goes as `NotifyAsk` instead: `body` is the question (at most 160 characters), and the push command also gets `ETD_ASK` (`ask.id`) and `ETD_CATEGORY` (`ask-yes`: "Yes" answers it; `ask`: only a text does).
 
@@ -406,4 +422,4 @@ What etd reads. The service has its own environment, not your shell's. With Home
 | `ETD_WATCHER_COMMAND` * | — | a program in place of `claude` for the reports and the meta agent (not when `etd logbook writer` names another agent) |
 | `ETD_SOCKET`, `ETD_MM_SOCKET`, `ETD_HOOK_PATIENCE`, `ETD_CONFIRM_POLL_SECS` | — | for tests: another local socket, another manymux socket, slower hooks, faster Confirm |
 
-What etd sets: `ETD_VERSION` and `ETD_EXE` for a script (`Exec`, `ExecOn`); `ETD_KIND`, `ETD_MACHINE`, `ETD_SESSION`, `ETD_TITLE`, `ETD_BODY`, `ETD_ASK`, `ETD_CATEGORY`, `ETD_TASK` and `ETD_CONFIRM` for the notify command, and `ETD_EVENT`, `ETD_AGENT`, `ETD_PROJECT`, `ETD_STATE` and `ETD_SINCE` for the activity command ([Pushes](#pushes-notify-foreground)); `ETD_LOCKS` for a command under `etd lock run`; `ETD_AUTOPILOT`, `ETD_BUDGET_CALLS` and `ETD_BUDGET_SECS` for the agent of a task.
+What etd sets: `ETD_VERSION` and `ETD_EXE` for a script (`Exec`, `ExecOn`); `ETD_KIND`, `ETD_MACHINE`, `ETD_SESSION`, `ETD_TITLE`, `ETD_BODY`, `ETD_ASK`, `ETD_CATEGORY`, `ETD_TASK`, `ETD_CONFIRM`, `ETD_TARGET` and `ETD_FILE` for the notify command, and `ETD_EVENT`, `ETD_AGENT`, `ETD_PROJECT`, `ETD_STATE` and `ETD_SINCE` for the activity command ([Pushes](#pushes-notify-foreground)); `ETD_LOCKS` for a command under `etd lock run`; `ETD_AUTOPILOT`, `ETD_BUDGET_CALLS` and `ETD_BUDGET_SECS` for the agent of a task.

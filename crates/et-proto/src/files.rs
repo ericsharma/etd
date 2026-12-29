@@ -127,7 +127,7 @@ impl Files {
             return;
         }
         let (store, conn, events, serving) =
-            ((*self.store).clone(), conn.clone(), only_offered(self.offered.clone()), self.serving.clone());
+            ((*self.store).clone(), conn.clone(), only_offered(self.offered.clone(), HashSet::new()), self.serving.clone());
         tokio::spawn(async move {
             iroh_blobs::provider::handle_connection(conn, store, events).await;
             lock(&serving).remove(&id);
@@ -137,37 +137,45 @@ impl Files {
     /// Imports `paths` (files or folders) as one collection, by reference.
     /// Names are relative to each path's parent: `a.txt`, `out/x/y.bin`.
     pub async fn import(self: &Arc<Self>, paths: &[PathBuf]) -> anyhow::Result<Outgoing> {
-        let mut sources = BTreeMap::new();
-        for path in paths {
-            let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
-            let parent = path.parent().context("cannot send /")?.to_path_buf();
-            for file in walk(&path)? {
-                let name = name_of(file.strip_prefix(&parent)?)?;
-                if sources.insert(name.clone(), file).is_some() {
-                    bail!("two files would be called {name}");
-                }
-            }
+        let (root, total) = self.collect(sources(paths)?, ImportMode::TryReference).await?;
+        *lock(&self.offered).entry(root.hash()).or_insert(0) += 1;
+        Ok(Outgoing { files: self.clone(), root, total })
+    }
+
+    /// Copies `path` (a file or folder) into the store as a collection: what
+    /// becomes of the original does not matter from then on. `margin` stays
+    /// free on the disk. The tag keeps it until a named one does; and its
+    /// size.
+    pub async fn copy_in(&self, path: &Path, margin: u64) -> anyhow::Result<(TempTag, u64)> {
+        let sources = sources(&[path.to_path_buf()])?;
+        // What the receiver would refuse, while someone is there to read why.
+        check_names(&sources.keys().cloned().collect::<Vec<_>>())?;
+        let mut total = 0u64;
+        for file in sources.values() {
+            total = total.saturating_add(std::fs::metadata(file)?.len());
         }
-        if sources.is_empty() {
-            bail!("nothing to send (empty folders only)");
-        }
+        // Held until the copy is on the disk.
+        let _room = self.reserved.take((&self.dir, total), (&self.dir, 0), margin)?;
+        self.collect(sources, ImportMode::Copy).await
+    }
+
+    /// The files `sources` (by their names) as a collection in the store, and
+    /// their size. The tag keeps the items too.
+    async fn collect(&self, sources: BTreeMap<String, PathBuf>, mode: ImportMode) -> anyhow::Result<(TempTag, u64)> {
         let mut items = Vec::new();
         let mut total = 0;
         for (name, path) in sources {
             total += std::fs::metadata(&path)?.len();
             let tag = self
                 .store
-                .add_path_with_opts(AddPathOptions { path: path.clone(), mode: ImportMode::TryReference, format: BlobFormat::Raw })
+                .add_path_with_opts(AddPathOptions { path: path.clone(), mode, format: BlobFormat::Raw })
                 .temp_tag()
                 .await
                 .with_context(|| format!("read {}", path.display()))?;
             items.push((name, tag));
         }
         let collection: Collection = items.iter().map(|(name, tag)| (name.clone(), tag.hash())).collect();
-        // The collection's tag keeps the items.
-        let root = collection.store(&self.store).await?;
-        *lock(&self.offered).entry(root.hash()).or_insert(0) += 1;
-        Ok(Outgoing { files: self.clone(), root, total })
+        Ok((collection.store(&self.store).await?, total))
     }
 
     /// Sends an imported collection to the machine at the other end of
@@ -196,20 +204,23 @@ impl Files {
 
 impl Files {
     /// Serves one iroh-blobs request that arrives inside an et/1 stream
-    /// (after `Blobs`), from the offered collections only.
+    /// (after `Blobs`), from the offered collections and those in `own` (what
+    /// waits for the asker) only.
     pub async fn serve_stream(
         &self,
         connection_id: u64,
         recv: iroh::endpoint::RecvStream,
         send: iroh::endpoint::SendStream,
+        own: HashSet<Hash>,
     ) -> anyhow::Result<()> {
-        let pair = iroh_blobs::provider::StreamPair::new(connection_id, recv, send, only_offered(self.offered.clone()));
+        let pair = iroh_blobs::provider::StreamPair::new(connection_id, recv, send, only_offered(self.offered.clone(), own));
         iroh_blobs::provider::handle_stream(pair, (*self.store).clone()).await.map_err(|e| anyhow::anyhow!("{e:#}"))
     }
 }
 
-/// Serves only offered roots (whole collections, with their children).
-fn only_offered(offered: Arc<Mutex<HashMap<Hash, usize>>>) -> EventSender {
+/// Serves only offered roots, and those in `own` (whole collections, with
+/// their children).
+fn only_offered(offered: Arc<Mutex<HashMap<Hash, usize>>>, own: HashSet<Hash>) -> EventSender {
     let mask = EventMask {
         connected: ConnectMode::None,
         get: RequestMode::Intercept,
@@ -221,7 +232,7 @@ fn only_offered(offered: Arc<Mutex<HashMap<Hash, usize>>>) -> EventSender {
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if let ProviderMessage::GetRequestReceived(msg) = msg {
-                let ok = lock(&offered).contains_key(&msg.request.hash);
+                let ok = own.contains(&msg.request.hash) || lock(&offered).contains_key(&msg.request.hash);
                 msg.tx.send(if ok { Ok(()) } else { Err(AbortReason::Permission) }).await.ok();
             } else if let ProviderMessage::ObserveRequestReceived(msg) = msg {
                 msg.tx.send(Err(AbortReason::Permission)).await.ok();
@@ -229,6 +240,26 @@ fn only_offered(offered: Arc<Mutex<HashMap<Hash, usize>>>) -> EventSender {
         }
     });
     tx
+}
+
+/// The files of `paths` (files or folders) by their names in a collection,
+/// which are relative to each path's parent.
+fn sources(paths: &[PathBuf]) -> anyhow::Result<BTreeMap<String, PathBuf>> {
+    let mut sources = BTreeMap::new();
+    for path in paths {
+        let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
+        let parent = path.parent().context("cannot send /")?.to_path_buf();
+        for file in walk(&path)? {
+            let name = name_of(file.strip_prefix(&parent)?)?;
+            if sources.insert(name.clone(), file).is_some() {
+                bail!("two files would be called {name}");
+            }
+        }
+    }
+    if sources.is_empty() {
+        bail!("nothing to send (empty folders only)");
+    }
+    Ok(sources)
 }
 
 /// Every file under `path` (or `path` itself), skipping symlinks and macOS

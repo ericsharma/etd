@@ -235,6 +235,11 @@ impl State {
         self.foreground.lock().unwrap().values().any(|until| *until > now)
     }
 
+    /// The device `id` said its app is open, and that time has not passed.
+    pub(crate) fn app_open_on(&self, id: &EndpointId) -> bool {
+        self.foreground.lock().unwrap().get(id).is_some_and(|until| *until > config::now_secs())
+    }
+
     pub(crate) fn paths(&self) -> &Paths {
         &self.paths
     }
@@ -405,6 +410,8 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
             }
         });
     }
+    // Files that wait here for a device: a push to it (inbox.rs).
+    crate::inbox::tell(&state);
     // Autopilot (et-ios PLAN-autopilot): this machine's Claude usage to the
     // Board; the dispatcher, which acts only on the Board's machine.
     tokio::spawn(crate::capacity::run(state.clone()));

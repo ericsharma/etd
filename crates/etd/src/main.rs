@@ -5,6 +5,7 @@ use anyhow::{bail, Context};
 use et_proto::network::Kind;
 use etd::config::{self, Paths};
 use etd::files::printable;
+use etd::text::size;
 use etd::{network, pair, server, service, tmux};
 use iroh::EndpointId;
 use tracing_subscriber::EnvFilter;
@@ -27,6 +28,8 @@ usage:
   etd send <path>… <machine>[:<session>]
                                send files or folders to ~/etd-downloads/ on another machine
                                of the network; prints the paths there
+  etd send <path>… <device>    keep a copy here for a phone or tablet of the network, for 7 days,
+                               and tell it: it fetches the files from this machine
   etd files                    list the files sent to every machine of the network
   etd files rm <path>…         delete files or folders sent to this machine
   etd expose [<preset|rule>…|off]
@@ -315,7 +318,7 @@ fn percent(done: u64, total: u64) -> u64 {
     (u128::from(done) * 100 / u128::from(total)).min(100) as u64
 }
 
-/// `etd send <path>… <machine>[:<session>]`, through the running etd.
+/// `etd send <path>… <machine>[:<session>]` (or a device), through the running etd.
 async fn send(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
     let (target, files) = args.split_last().context(USAGE)?;
     let (to, session) = send_target(target)?;
@@ -339,6 +342,10 @@ async fn send(paths: &Paths, args: &[&str]) -> anyhow::Result<()> {
             et_proto::Response::Delivered { paths, typed } => {
                 if show {
                     eprintln!();
+                }
+                if paths.is_empty() {
+                    let days = etd::inbox::KEEP / etd::retention::DAY;
+                    println!("ready for {to}: it can fetch this from here for {days} days");
                 }
                 for path in paths {
                     println!("{}", printable(&path));
@@ -400,15 +407,6 @@ async fn remove_files(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn size(bytes: u64) -> String {
-    match bytes {
-        0..1_000 => format!("{bytes} B"),
-        1_000..1_000_000 => format!("{:.1} kB", bytes as f64 / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
-        _ => format!("{:.2} GB", bytes as f64 / 1e9),
-    }
 }
 
 fn ago(at: u64) -> String {

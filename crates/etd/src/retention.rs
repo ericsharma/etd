@@ -5,6 +5,7 @@
 //! - an archive's transcripts, only with `etd logbook keep`; what was found
 //!   in them, and old reports and meta runs (logbook/mod.rs);
 //! - folders and records of moves that never came to their end (moves.rs);
+//! - files that wait for a device, after 7 days (inbox.rs);
 //! - log lines of delivered files that are gone, and files that a stopped
 //!   etd was about to send (files.rs);
 //! - old backups of the agents' instruction files (agentcfg.rs) and of
@@ -20,7 +21,7 @@ use crate::config::{self, Paths};
 use crate::server::State;
 
 /// In seconds.
-pub(crate) const DAY: u64 = 24 * 3600;
+pub const DAY: u64 = 24 * 3600;
 /// Backups and marks older than this go.
 pub(crate) const OLD: u64 = 90 * DAY;
 
@@ -35,6 +36,11 @@ pub async fn run(state: Arc<State>) {
         let now = config::now_secs();
         if let Err(e) = crate::logbook::clean(state.paths(), state.logbook(), now).await {
             warn!("clean-up: the Logbook: {e:#}");
+        }
+        match crate::inbox::clean(&state, now).await {
+            Ok(0) => {}
+            Ok(n) => info!("clean-up: files for devices: removed {n}"),
+            Err(e) => warn!("clean-up: files for devices: {e:#}"),
         }
         let paths = state.paths().clone();
         if let Err(e) = tokio::task::spawn_blocking(move || clean(&paths, now)).await {

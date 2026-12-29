@@ -47,6 +47,16 @@ pub fn span(secs: u64) -> String {
     }
 }
 
+/// A size as "12 B", "3.4 kB", "5.6 MB" or "7.89 GB".
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.1} kB", bytes as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.2} GB", bytes as f64 / 1e9),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +85,6 @@ mod tests {
         assert_eq!(slug("Ä ?", "project"), "project");
         assert_eq!(slug(&"a".repeat(60), "x").len(), 40);
         assert_eq!([59, 60, 7200, 200_000].map(span), ["59s", "1m", "2h", "2d"]);
+        assert_eq!([999, 1_500, 2_340_000, 5_000_000_000].map(size), ["999 B", "1.5 kB", "2.3 MB", "5.00 GB"]);
     }
 }
