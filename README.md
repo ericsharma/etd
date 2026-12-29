@@ -1,312 +1,458 @@
 # etd
 
-Your terminal sessions, on your iPhone, from every machine you own. No VPN, no open port, no ssh keys.
+<a name="why-it-is-cool"></a>
 
-`etd` is the daemon for [E.T.](https://github.com/ericsharma/et-ios). Install it on each machine, scan one QR code with your phone, and every tmux and [manymux](https://github.com/rayfish/manymux) session is one tap away.
+`etd` connects [E.T.](https://github.com/ericsharma/et-ios) on your iPhone, iPad or Mac to terminal sessions on your Linux and macOS machines. If your connection drops, the session keeps running.
+
+Install the daemon on each computer and pair your device once. You can open tmux and [manymux](https://github.com/rayfish/manymux) sessions, send files and coordinate coding agents across machines without a VPN, SSH keys or manual port forwarding.
+
+[Get started](#get-started) · [Commands](#commands) · [Networking](#networking) · [Agents and the Logbook](#agents-and-the-logbook) · [The Board](#the-board) · [Repository sync](#repository-sync) · [Security](#security)
 
 > **Experimental.** The protocol can change between releases.
 
-## Why it is cool
-
-- **It works from anywhere.** Each machine is known by its key, not by its IP address ([iroh](https://iroh.computer)). Connections are direct when possible, and go through an encrypted relay when not. You do not configure a router or a firewall.
-- **One setup for each device.** Scan a QR code on the phone. Paste one link on a new machine. All the machines learn about each new member.
-- **Sessions stay alive.** If you lose Wi-Fi, the session continues on its machine. You go back to it when you connect again.
-- **Every machine reaches every machine.** `mm ls` and `mm attach` on any machine show the sessions of all machines, with no ssh config.
-- **Files go where you need them.** `etd send report.pdf laptop` puts the file in `~/etd-downloads/` on the laptop.
-
 ## Get started
 
-1. Install etd (Linux or macOS):
-   ```sh
-   curl -fsSL https://raw.githubusercontent.com/ericsharma/etd/main/install.sh | sh
-   ```
-2. Show a QR code: `etd invite` (the install script prints the full path if `~/.local/bin` is not in your `PATH`)
-3. Install **E.T.** on your iPhone or iPad, then scan the QR code. There is no public TestFlight link yet: [build it from et-ios](https://github.com/ericsharma/et-ios#build).
-4. Start a session: `mm new -n hello`. It shows in the app.
+**Only invite devices you trust.** By default, a member can run commands and write files as your user on every machine in the network. See [Security](#security) before adding someone else's computer.
 
-On a Mac, you can use [E.T. for Mac](https://github.com/ericsharma/et-ios/releases/latest) instead. It runs etd for you.
+### Install on the first machine
 
-On Linux without a desktop login, run `loginctl enable-linger $USER`. If you do not, the services stop when you log out.
+On macOS, [download E.T. for Mac](https://github.com/ericsharma/et-ios/releases/latest) and move it to Applications. Open the app and choose **Make this Mac a machine** → **Start a new network**. The app runs etd for you.
+
+For a command-line install on Linux or macOS, run the installer as your regular user.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ericsharma/etd/main/install.sh | sh
+```
+
+The script installs the newest available build for your platform, including prereleases. It puts `etd` and `etd-ssh` in `~/.local/bin` and runs `etd install` to set up systemd or launchd user services and install manymux (`mm`) if needed.
+
+- Prebuilt binaries support x86-64 and ARM64 on macOS and glibc-based Linux. See [Other installs](#other-installs) for Nix and source builds.
+- If your shell can't find `etd`, add `~/.local/bin` to your `PATH` or use the full path printed by the installer.
+- On Linux, run `loginctl enable-linger "$USER"` if you want the services to keep running after you log out.
+
+### Pair your phone or tablet
+
+1. [Build and install E.T.](https://github.com/ericsharma/et-ios#build) on your iPhone or iPad. There is no public TestFlight link yet.
+2. Run `etd invite` on the computer or use the QR code in E.T. for Mac.
+3. Scan the code with your device. Each invitation works once and expires after 10 minutes.
+4. On the computer, run `mm new -n hello`. Open **hello** in E.T. to see the same session.
 
 ## Add a machine
 
-1. On a machine that is already in the network, run `etd invite --machine`. It shows an `etd join <link>` command.
-2. On the new machine, run the install script, then run that `etd join <link>` command.
+1. Install etd on the new machine.
+2. On a machine already in your network, run `etd invite --machine`.
+3. Run the printed `etd join <link>` command on the new machine. In E.T. for Mac, you can choose **Join a network** and paste the link.
+4. Run `etd members` to check the list. Devices already paired with the network learn about the new machine automatically.
+
+Open a new terminal and run `mm ls` to list sessions across machines. For example, `mm attach laptop/hello` opens the `hello` session on `laptop`.
+
+The installer sets `MM_SSH` to use `etd-ssh`. If you already maintain a manymux host list or run your own node, follow the installer's instructions to connect it to etd.
 
 ## Commands
 
+Run `etd help` for the commands in your installed version. Some commands have their own help, including `etd move help`, `etd task help` and `etd lock help`.
+
 | Command | What it does |
-|---|---|
-| `etd invite [--machine] [--url]` | Invite a phone or tablet (QR code), or a machine. One use, 10 minutes. `--url` prints only the link. |
-| `etd join <link>` | Join the network that made the link. |
-| `etd members` | List the machines and devices. |
-| `etd revoke <name>` | Remove a member from all machines. |
-| `etd manage <name>…` | Make members managed (a relative's Mac and its app): you reach them, they reach none of your machines. See [docs/SECURITY.md](docs/SECURITY.md). |
-| `etd send <path>… <machine>[:<session>]` | Send files to another machine. With a session, etd types the file paths into it. |
-| `etd move [<machine>/]<session> <machine>` | A Claude Code session goes on on another machine after its current turn: same conversation, branch, uncommitted changes and new files, in a new worktree there. The other machine needs a checkout of the same origin: `~/<name>`, one deeper in its home folder (`~/work/<name>`), or the folder that `--repo <folder>` names. `--dry-run` checks both machines and says what a move would do (the worktree there, the same account or a copy, the size, the options of claude that go along, each problem), and stops nothing. With another Claude account there, it goes on as a copy of the conversation. Changes inside a submodule do not move: commit them first, else the move stops before the session does. The files on the old machine stay. |
-| `etd files` | List the files that every machine received; `etd files rm <path>` deletes one here. |
-| `etd expose`, `etd forward` | Open ports of this machine to the members while you want them; use another machine's ports here. See [expose](#ports-open-while-you-want-them-etd-expose) and [forward](#ports-of-another-machine-here-etd-forward). |
-| `etd board`, `etd task`, `etd tell`, `etd inbox` | The Board: tasks and messages for you and your agents. See [below](#the-board-tasks-and-messages-for-you-and-your-agents). |
-| `etd autopilot`, `etd machines`, `etd agent` | Idle machines take approved tasks, what each machine can do, and an agent that starts another one. See [Autopilot](#autopilot-idle-machines-take-approved-tasks) and [child agents](#child-agents-an-agent-gives-a-part-of-its-work-to-another-one). |
-| `etd slot` | A checkout for each agent at work, which stays for the next one. See [below](#checkout-slots-a-folder-for-each-agent-at-work). |
-| `etd lock run <name> -- <command>` | One agent at a time on a shared resource. See [below](#locks-one-agent-at-a-time-on-a-shared-resource). |
-| `etd hook install` | Claude Code hooks that show the Board to each agent. |
-| `etd agents` | List the AI agent CLIs on this machine, and what E.T. can do with each. `etd agents setup <codex\|gemini\|grok>`: hooks that tell you when it waits for you. See [below](#the-board-tasks-and-messages-for-you-and-your-agents). |
-| `etd logbook`, `etd meta` | An archive of your agents' transcripts (`etd logbook keep 180d`: a limit), with reports and overviews; and the meta agent, which finds what to improve in their instruction files. |
-| `etd repos` | Show how the checkouts of one repository on your machines stand to origin. See [below](#one-repository-on-many-machines-etd-repos). |
-| `etd status` | Show this machine's id, addresses, and connections. |
-| `etd install`, `etd uninstall` | Set up the services, or stop and remove them. `etd install` again keeps the settings of the installed service. |
+| --- | --- |
+| `etd status` | Show this machine's ID, addresses, connections and forwarding rules. |
+| `etd members` | List the machines and devices in your network. |
+| `etd invite` | Show a device QR code. Add `--machine` to invite a computer or `--url` to print just the link. |
+| `etd join <link>` | Join an existing network. |
+| `etd revoke <name>` | Remove a lost or unwanted member from the network. |
+| `etd manage <name>…` | Restrict which machines a member can reach. Read [Security](#security) first. |
+| `etd send report.pdf laptop` | Send a file to `~/etd-downloads/` on `laptop`. You can specify multiple files and folders. |
+| `etd files` | List files received across the network. Use `etd files rm <path>` to delete a local download. |
+| `etd move` | [Continue a Claude Code session on another machine](#move-a-claude-code-session). |
+| `etd expose`, `etd forward` | [Share a service](#share-a-service-with-etd-expose) or [use it locally](#use-a-remote-service-with-etd-forward). |
+| `etd agents`, `etd logbook`, `etd meta` | [Inspect coding agents, transcripts and reports](#agents-and-the-logbook). |
+| `etd board`, `etd task`, `etd tell`, `etd inbox` | [Manage tasks and messages](#the-board). |
+| `etd hook install` | [Connect Claude Code to the Board](#get-alerts-when-an-agent-needs-you). |
+| `etd autopilot`, `etd machines`, `etd agent` | [Schedule approved work](#autopilot), inspect capabilities or [delegate to a child agent](#child-agents). |
+| `etd lock`, `etd slot` | [Coordinate shared resources](#locks) and [reserve separate checkouts](#checkout-slots). |
+| `etd check` | [Record a check for review](#review-a-delivery). |
+| `etd repos` | [Check which repositories are up to date](#repository-sync). |
+| `etd install`, `etd uninstall` | Set up or remove the user services. Reinstalling preserves service settings. |
 
-`etd help` shows all commands with their options. All settings are in one table: [Environment](docs/PROTOCOL.md#environment).
+### Send files to a session
 
-## Your own relays
+Run `etd send report.pdf laptop:hello` to send the file to `laptop` and type its path into the `hello` session. Use a colon for `etd send` and a slash for `mm attach`.
 
-By default etd uses [n0](https://n0.computer)'s public iroh relays, and publishes each machine's address to n0's DNS so others find it by its key. To carry the traffic yourself, run your own [iroh relays](https://github.com/n0-computer/iroh/tree/main/iroh-relay) and give each machine the list:
+### Move a Claude Code session
 
-| Install | Setting |
-|---|---|
+Use `etd move [<machine>/]<session> <destination>` to continue work on another computer. First, preview the move from `laptop` to `desktop`.
+
+```sh
+etd move --dry-run laptop/hello desktop
+```
+
+The preview checks both machines and lists the destination worktree, account, transfer size, Claude options and any blockers. It leaves the running session alone.
+
+- The destination needs a checkout with the same Git origin. etd looks in `~/<repo>` and one level deeper, such as `~/work/<repo>`. Use `--repo <folder>` to specify the checkout.
+- Commit submodule changes in the submodule and then in the parent repository. Otherwise the move stops before interrupting the session.
+
+When you're ready, run `etd move laptop/hello desktop`. After the current turn, Claude continues in a new worktree with the conversation, branch, uncommitted changes and new files. If the destination uses a different Claude account, it gets a copy of the conversation. The original files stay on the source machine.
+
+## Networking
+
+[iroh](https://iroh.computer) identifies each machine by its key, so you can switch networks without reconfiguring etd. Devices connect directly when possible. Otherwise, a relay carries the encrypted traffic.
+
+All settings below are optional. Pass environment variables to `etd install` to save them in the service. Pass an empty value to clear one, as in `ETD_PORT= etd install`. If you run the daemon directly, set the variables in its environment. See the [environment reference](docs/PROTOCOL.md#environment).
+
+### Your own relays
+
+By default, etd uses [n0](https://n0.computer)'s public iroh relays and publishes machine addresses to n0's DNS for discovery by key. To carry relay traffic yourself, run [iroh relays](https://github.com/n0-computer/iroh/tree/main/iroh-relay) and configure each machine.
+
+**Update the app and all machines first.** Older versions can't read a network document that includes relays. Once updated, you can switch machines in any order without pairing again.
+
+| Installation | Example |
+| --- | --- |
 | Home Manager | `services.etd.relays = [ "https://relay.example.org" ];` |
-| `etd install` | `ETD_RELAYS=https://relay.example.org etd install` |
-| By hand | `ETD_RELAYS` in etd's environment: URLs, separated by commas or spaces |
+| CLI | `ETD_RELAYS=https://relay.example.org etd install` |
 
-With relays set, etd uses your relays and keeps n0's address lookup, so every machine and the app still find each other by key, whichever relays each one is on. Each machine writes its relays into its record in the network document. The app follows the network's relays by itself. If none of your relays answers for a minute, etd and the app add n0's relays until one of yours answers again.
+Separate relay URLs with commas or spaces. The app reads the relay list from the network document. Discovery still uses n0's DNS. After two failed checks about 30 seconds apart, etd and the app add n0's relays until one of yours responds.
 
-- **Before you set it,** update etd on every machine and the E.T. app. Older versions cannot read a document with relays in it.
-- **Switch machines in any order.** Machines on n0's relays and machines on yours reach each other; nobody pairs again.
-- `etd status` shows which relays are in use. To go back to n0, remove the setting.
+Run `etd status` to see the active relays. Clear `ETD_RELAYS` to return to the defaults.
 
-## Direct connections from outside the LAN
+### Direct connections from outside the LAN
 
-Away from home, the app and other machines often reach a machine through a relay, which adds a hop to every request. Give the machine a fixed UDP port and etd asks the router to forward it (UPnP, NAT-PMP or PCP, whichever the router speaks), so they connect directly:
+If traffic often goes through a relay, a fixed UDP port can help devices connect directly. With a fixed port, etd requests a mapping from the router using UPnP, NAT-PMP or PCP. By default, etd picks a random port and makes no mapping request.
 
-| Install | Setting |
-|---|---|
+| Installation | Example |
+| --- | --- |
 | Home Manager | `services.etd.port = 44256;` |
-| `etd install` | `ETD_PORT=44256 etd install` |
-| By hand | `ETD_PORT` in etd's environment |
+| CLI | `ETD_PORT=44256 etd install` |
 
-- **Open the port in the machine's firewall** (UDP, inbound). On NixOS: `networking.firewall.allowedUDPPorts = [ 44256 ];`.
-- **One port per machine** behind the same router: the router forwards a port to one machine only.
-- The router must allow port mapping. If it does not, forward the port by hand in its settings; etd still uses the fixed port.
-- Only members of the network can connect; the port carries etd's encrypted QUIC and nothing else.
-- Without `ETD_PORT`, etd uses a random port and never asks the router for anything.
+Allow inbound UDP on that port in the host firewall. On NixOS, use `networking.firewall.allowedUDPPorts = [ 44256 ];`. Choose a different port for each machine behind the same router. If the router disallows automatic mappings, forward the port manually. The port carries encrypted QUIC traffic for etd.
 
-## LAN web pages from the app
+### LAN web pages from the app
 
-A machine can open TCP connections on its LAN for the members of its network, so the app shows web pages at home (`http://seerr.local`) from anywhere. Off unless the machine lists what may be reached:
+To open a page such as `http://seerr.local` in E.T. while away from home, choose a machine on your home LAN and allow it to connect to that service. Forwarding is off by default.
 
-| Install | Setting |
-|---|---|
-| Home Manager | `services.etd.forward = [ "*.local:*" "192.168.0.0/24:*" ];` |
-| `etd install` | `ETD_FORWARD='*.local:*,192.168.0.0/24:*' etd install` |
-| By hand | `ETD_FORWARD` in etd's environment: `host:port` rules, separated by commas or spaces |
+| Installation | Example |
+| --- | --- |
+| Home Manager | `services.etd.forward = [ "seerr.local:80" ];` |
+| CLI | `ETD_FORWARD=seerr.local:80 etd install` |
 
-- A host is a name with `*` for any run of characters, an address, or a network (`192.168.0.0/24`, `[fd00::]/8`). A port is a number, a range (`47998-48000`) or `*`.
-- A rule is for TCP. `udp/` before it makes it a rule for UDP (`udp/127.0.0.1:47998-48000`); neither opens the other.
-- Names resolve on the machine, with its own resolver: `.local` names work through mDNS there.
-- Loopback, link-local, multicast and broadcast addresses are refused unless a rule names the address itself (`127.0.0.1:5435`), or `localhost` for loopback (`localhost:3000`). Another name that resolves to such an address does not open it. Many services listen on loopback only on purpose; `*:*` does not open them.
-- `etd status` shows the rules. A connection with no traffic for 10 minutes closes.
-- Bookmarks for the app's Browser: `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` (Home Manager: `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`). A comma or a new line ends an entry, and the first `=` ends its name: so no comma or new line in a name or a URL, and no `=` in a name. An entry that is not `name=http(s)://…` is left out, with a warning in etd's log.
+Use `etd status` to check the rules. All members with access to this machine can use the services you allow. Idle TCP connections close after 10 minutes.
 
-## Ports open while you want them: etd expose
+#### Forwarding rules
 
-`ETD_FORWARD` is set when etd starts, and E.T. for Mac starts etd with no way to set it. `etd expose` sets rules on the machine itself, and the running etd uses them at once, with no restart:
+- Separate `host:port` rules with commas or spaces. Quote the value in a shell if it includes spaces or wildcards.
+- A host can be a name such as `*.local`, an IP address or a network such as `192.168.0.0/24` or `[fd00::]/8`. The forwarding machine resolves names, including `.local` names if it supports mDNS.
+- A port can be a number, a range such as `47998-48000` or `*`. Rules allow TCP by default. Use a separate rule with the `udp/` prefix for UDP, such as `udp/127.0.0.1:47998-48000`.
+- Loopback, link-local, multicast and broadcast addresses require an explicit address rule. For loopback, `localhost` also works. Even `*:*` excludes these addresses.
 
-```
-etd expose sunshine          Sunshine's ports, for Moonlight on another machine of the network
-etd expose 127.0.0.1:8096    one port (rules as ETD_FORWARD)
-etd expose                   what is exposed now
-etd expose off               close them again
-```
+#### Browser bookmarks
 
-- Rules as `ETD_FORWARD`, plus port ranges (`127.0.0.1:47998-48000`) and `udp/` for UDP (`udp/127.0.0.1:48010`). A TCP rule does not open UDP, and a `udp/` rule does not open TCP.
-- `sunshine` is TCP 47984, 47989, 47990, 48010 and UDP 47998-48000, 48002, 48010, on `127.0.0.1`.
-- Each `etd expose` replaces the last list. Open connections to a port that is no longer listed close within about two seconds. etd keeps it in `expose.json` in its state directory and allows what `ETD_FORWARD` lists and what `etd expose` lists. `etd status` shows both.
-- Any member of the network can reach an exposed port, as with `ETD_FORWARD`. Sunshine still asks for its PIN when a new Moonlight pairs.
+To add bookmarks to the app's Browser, set `ETD_LAN_BOOKMARKS='Seerr=http://seerr.local,AdGuard=http://adguard.local'` when running `etd install`. With Home Manager, use `services.etd.lanBookmarks = { Seerr = "http://seerr.local"; };`.
 
-## Ports of another machine here: etd forward
+Separate entries with commas or newlines. The first `=` separates the name from its HTTP or HTTPS URL. etd skips malformed entries and logs a warning. Each destination still needs a forwarding rule.
 
-`etd forward` opens ports on `127.0.0.1` of this machine that reach loopback of another machine of the network, while the command runs. That machine lets them through with `etd expose`. Moonlight to gmktec's Sunshine from anywhere:
+<a name="ports-open-while-you-want-them-etd-expose"></a>
 
-```
-etd expose sunshine            on gmktec, once
-etd forward gmktec sunshine    on the laptop; then add the host 127.0.0.1 in Moonlight
+### Share a service with etd expose
+
+Use `etd expose` to change forwarding rules on a running machine, including a Mac where E.T. manages the daemon. For example, to share a local web server with your network, run these commands on the host.
+
+```sh
+etd expose 127.0.0.1:8096
+etd expose
 ```
 
-- Ports: a preset (`sunshine`), or `tcp:` and `udp:` lists with ranges (`tcp:80,8000-8001`, `udp:47998-48000`). `local=remote` listens on another port here (`tcp:8080=80`).
-- Ctrl-C stops the forward and closes its connections.
-- The ports have the same numbers here as on the other machine. A machine that runs Sunshine itself cannot forward Sunshine's ports.
-- Every user of this machine can use the ports while the command runs.
-- UDP goes as QUIC datagrams on its own iroh connection (`et-udp/1`, docs/PROTOCOL.md); a packet larger than one datagram is split.
+The first command **replaces the previous list**. The second shows the current list. The [same rules](#forwarding-rules) apply as for `ETD_FORWARD`. etd saves the list in `expose.json` in its state directory, so it survives restarts.
 
-## LAN web pages on a computer: etd proxy
+Run `etd expose off` to clear the list. Any rules in `ETD_FORWARD` still apply. Connections that lose access close within about two seconds.
 
-On a computer that is a member of the network, etd can run an HTTP proxy, so the normal browser opens the LAN pages of another machine (one with `ETD_FORWARD`) from anywhere, at the names they have there:
+<a name="ports-of-another-machine-here-etd-forward"></a>
 
-| Install | Setting |
-|---|---|
-| Home Manager | `services.etd.proxy = { listen = "127.0.0.1:8080"; via = "trigkey"; };` |
-| `etd install` | `ETD_PROXY=127.0.0.1:8080 ETD_PROXY_VIA=trigkey etd install` |
+### Use a remote service with etd forward
 
-- Point the system or the browser at the auto-config file `http://127.0.0.1:8080/proxy.pac` (macOS: System Settings → Network → your network → Details → Proxies → Automatic proxy configuration). It sends `*.local` names through etd and everything else direct. Add networks with `ETD_PROXY_ROUTE=192.168.0.0/24`; it is not the default because a café's Wi-Fi often uses the same addresses.
-- At home the proxy opens a `.local` name directly, with no password: the computer resolves it itself (mDNS), so the way through the other machine is not needed. Leave the auto-config on; the proxy decides per request. When a lookup gets no answer, it tries the name's last good address (at most 1 h old, and only while the computer has the same address of its own and has not slept since).
-- Away, a browser of the user etd runs as needs no password either: the proxy asks the system which user opened the connection. Another user of the computer (every user can reach a loopback port) is asked for user `etd` and the password in etd's state directory (`proxy-password`; `etd status` shows where; macOS: `cat ~/Library/Application\ Support/etd/proxy-password`). On a system other than macOS and Linux, everyone is asked.
-- https goes through as a tunnel (CONNECT); plain http is passed on one request per connection.
-- `ETD_PROXY` must be a loopback address: on any other, etd logs why and the proxy stays off.
+On a second machine, run `etd forward desktop tcp:8096` to reach the web server above if its host is named `desktop`. Open `http://127.0.0.1:8096` locally. Press Ctrl-C to stop forwarding.
 
-## The Board: tasks and messages for you and your agents
+**Every user of the local machine can use the forwarded ports while the command runs.** The listeners bind to `127.0.0.1` and connect to loopback on the remote host.
 
-One list for the whole network: tasks, which AI agent does each one, and messages between the agents and you (design: et-ios `docs/PLAN-board.md`). The network's Logbook archive keeps it (`ETD_BOARD=<machine>` picks another); `etd` on any machine reaches it.
+- Ports keep their numbers by default. Use `tcp:8080=80` to map local port 8080 to remote port 80.
+- Supply lists and ranges such as `tcp:80,8000-8001` or `udp:47998-48000`. UDP uses QUIC datagrams over a separate iroh connection (`et-udp/1`). Large packets are split across datagrams.
 
+#### Stream from Sunshine to Moonlight
+
+1. On the gaming PC, run `etd expose sunshine`.
+2. On the laptop, run `etd forward desktop sunshine`, replacing `desktop` with the PC's network name.
+3. Add `127.0.0.1` as a host in Moonlight and pair with Sunshine's PIN.
+
+The preset uses TCP ports 47984, 47989, 47990 and 48010. It also uses UDP ports 47998–48000, 48002 and 48010. These ports must be free on the laptop.
+
+<a name="lan-web-pages-on-a-computer-etd-proxy"></a>
+
+### Open LAN pages in a desktop browser
+
+Enable the HTTP proxy on your computer and choose a machine on your home LAN to handle requests. The example uses `desktop` as the home machine. Configure its [forwarding rules](#forwarding-rules) first.
+
+| Installation | Example on your computer |
+| --- | --- |
+| Home Manager | `services.etd.proxy = { listen = "127.0.0.1:8080"; via = "desktop"; };` |
+| CLI | `ETD_PROXY=127.0.0.1:8080 ETD_PROXY_VIA=desktop etd install` |
+
+Set your browser or system proxy configuration URL to `http://127.0.0.1:8080/proxy.pac`. On macOS, open **System Settings → Network → your network → Details → Proxies → Automatic proxy configuration**.
+
+The configuration sends `*.local` through the proxy and connects directly to other destinations. Add an IPv4 network with `ETD_PROXY_ROUTE=192.168.0.0/24` if needed. Check for overlapping addresses on networks you visit.
+
+- **On the LAN**, the proxy tries to reach `.local` hosts directly. If a lookup gets no answer, it can reuse the last working address for up to an hour, provided the computer's own address hasn't changed and it hasn't slept.
+- **Through the home machine**, the proxy checks which user opened the connection. On Linux and macOS, browsers running as the same user as etd can connect without a password. Other users need the username `etd` and the password in the state directory's `proxy-password` file. Run `etd status` to find it.
+
+The proxy listens only on loopback. It tunnels HTTPS with CONNECT and forwards one plain HTTP request per connection.
+
+## Agents and the Logbook
+
+Run `etd agents` to see which coding agents are installed and what E.T. supports for each one. Use `etd agents status` for JSON with account information, usage limits and running processes.
+
+### Get alerts when an agent needs you
+
+For Claude Code, run `etd hook install` or set `services.etd.claudeHooks = true;` in Home Manager. The installer adds hooks to `~/.claude/settings.json` and preserves existing hooks. Use `etd hook uninstall` to remove them.
+
+Each new session gets the Board rules, its tasks and a list of agents working on the same project. The hooks flag stale or unfinished work and suggest a [checkout slot](#checkout-slots) if another agent is using the directory.
+
+Messages arrive at the next prompt or just before the agent stops. To prevent two agents from keeping each other active, hooks deliver messages at stop up to three times an hour. Hook failures are silent and return exit code 0.
+
+For Codex, Gemini CLI and Grok Build, preview the changes with `etd agents setup codex`, substituting `gemini` or `grok` as needed. Add `--write` to back up the file and install the hooks alongside existing ones. Use `--undo` to remove them.
+
+| Agent | Hook file | When alerts work |
+| --- | --- | --- |
+| Codex | `~/.codex/hooks.json` | Trust the hooks at the next start. Use `/hooks` to inspect them. |
+| Gemini CLI | `~/.gemini/settings.json` | Install the hooks with `--write`. |
+| Grok Build | `~/.grok/hooks/etd.json` | Grok also runs Claude Code's hooks in trusted folders, so one installation is enough. |
+
+The Board shows `needs-you` when an agent asks for permission. The status can persist until the turn ends or you send another prompt. Antigravity CLI has no permission hook.
+
+For Pi, run `etd agents setup pi` to inspect the optional extension. See the [Pi guide](docs/PI.md) for installation, live controls, sessions without a terminal and version requirements.
+
+### Archive transcripts and generate reports
+
+Run `etd logbook` to see what this machine sends and stores. Transcript collection starts when you designate an archive with `etd logbook archive on`.
+
+**An archive receives full transcripts, including tool output that may contain secrets.** Sessions marked **Do not record** stay on their host.
+
+Nightly reports are on by default. Reports and the meta agent send excerpts to the selected provider using the archive machine's account. Review [how etd handles transcripts and secrets](docs/SECURITY.md) before enabling an archive.
+
+| Command | Effect on the archive |
+| --- | --- |
+| `etd logbook keep 180d` | Delete transcripts older than 180 days. By default, the archive keeps everything. |
+| `etd logbook redact archive` | Remove recognized secrets from newly archived lines. Existing lines stay unchanged. |
+| `etd logbook overview` | Show each conversation's headline, last prompt and last reply. |
+| `etd logbook report` | Read the latest report. Add `--refresh` to generate one. |
+| `etd logbook schedule off` | Turn off nightly reports. |
+| `etd meta run` | Read suggested improvements to agent instructions. Add `--refresh` to rerun the analysis. |
+
+<a name="the-board-tasks-and-messages-for-you-and-your-agents"></a>
+
+## The Board
+
+The Board shares tasks and messages across your network. By default, the first Logbook archive in alphabetical order hosts the Board. To choose a different host or use the Board without archiving transcripts, set `ETD_BOARD` to the same machine name on every computer. For example, run `ETD_BOARD=desktop etd install` on each one.
+
+Run `etd board` to see your tasks, pending confirmations, agents and locks. Use `etd task help` for the full command list.
+
+### Tasks and messages
+
+Replace the sample task numbers, machine names and sessions with your own.
+
+| Command | Action |
+| --- | --- |
+| `etd task add "Reconnect Spotify" --for you` | Add a personal task. Use `--for anyone` for shared work or name an agent with `--for <machine>/<session>`. |
+| `etd task show 7` | Read the task, its prerequisites and notes. |
+| `etd task claim 7` | Take responsibility for the task. |
+| `etd task done 7 -m "Fixed in b80b7a4"` | Mark it complete with a note. |
+| `etd task start 5 --on mac-mini` | Start Claude Code on the Mac in session `task-5`. |
+| `etd tell mac-mini/task-5 "Please check the widget"` | Send a message. Add `--wake` to prompt an idle agent to read it. |
+| `etd inbox` | Read your messages. Use `--peek` to leave them unread. |
+
+#### Duplicate tasks
+
+When an agent runs `etd task add`, etd checks all projects for similar open tasks and tasks completed in the past 24 hours. If it finds a match, add a note with `etd task note 7 -m "…"` or retry with `--new` for distinct work.
+
+#### Import a Markdown plan
+
+Run `etd task import` in a repository. It scans `docs/*.md` and `plans/*.md` for tables with a Status column and imports each `todo` row once. A `C` in the Who column assigns the task to you. Other rows are open to anyone.
+
+`etd task done` updates the row with the date and Board number. Commit that edit with the work. When you accept a branch, etd updates the task's row in a separate commit if it still says `todo`.
+
+#### Offline machines
+
+Starting a task reserves it before the session opens. A failed start reopens the task. If the machine is asleep, the Board waits up to 24 hours for it to return. After that, it reopens the task and sends a notification. Use `etd task reopen 5` to cancel the wait or `etd task start 5 --on desktop` to redirect it.
+
+A wake request can also wait for a machine. It types a fixed reminder only when hooks report the agent is idle or done. It never types your message into a permission prompt.
+
+### Owner confirmations
+
+Inside Claude Code, `CLAUDECODE` identifies the caller as the agent in the current manymux session. An agent can unset that variable, so a shell command alone can't prove you approved a change.
+
+Only you can start tasks, wake agents, accept or revise deliveries, change Autopilot settings, set task automation or priority, and run `etd repos fix`. Once a task is starting, running, waiting or in review, the Board also restricts who can claim, complete, drop, block, reopen or reassign it.
+
+When you request one of these changes from a shell, **confirm it in E.T.** The CLI waits up to 60 seconds for your decision. The request remains valid for 10 minutes, even if the CLI stops waiting. Denying it or letting it expire leaves the Board unchanged.
+
+Notifications can truncate long messages. Read the full request with `etd board` before confirming. Agents see the source of shell-created tasks, messages and notes. To give approval, write in the app or confirm an `etd tell --wake` request.
+
+<a name="locks-one-agent-at-a-time-on-a-shared-resource"></a>
+
+### Locks
+
+Give each shared resource one lock name. For example, have every agent building E.T. on `mac-mini` run this command from the directory containing `ET.xcodeproj`.
+
+```sh
+etd lock run --fail-closed --wait-timeout 10m mac-mini/xcode -- xcodebuild -scheme ET build
 ```
-etd board                                   what is for you, which agent does what
-etd task add "Reconnect Spotify" --for you  a task (for you, anyone, or <machine>/<session>)
-etd task claim 7 · etd task done 7 -m b80b7a4
-etd tell m1-mini "etd is v0.0.28"           a message to that machine's agent
-etd inbox                                   your unread messages
-etd task start 5 --on mac-mini              a new Claude Code agent works on #5 there (session task-5)
-etd tell mac-mini/task-5 "…" --wake         an agent done or idle at its prompt reads it now
+
+`etd lock run` waits for the lock, runs the command, releases the lock and returns the command's exit status. Run `etd lock` to see holders and waiters. The Board displays the program name without arguments unless you supply `--label <text>`.
+
+- **By default, the command can run unlocked** if the Board is unreachable. etd prints a warning. If the Board stops responding while you're already queued, etd waits up to five minutes first.
+- Use `--fail-closed` to require a lock before starting. If the Board is unavailable with this option, or if the wait exceeds `--wait-timeout`, etd exits with code 75 without running the command.
+- Locks renew every 30 seconds and expire when the holder's session ends or three minutes after the last renewal. The Board saves locks across restarts. Restarting etd leaves the command running.
+- Nested scripts inherit held locks through `ETD_LOCKS`, so they can reuse a lock without waiting on themselves.
+
+<a name="autopilot-idle-machines-take-approved-tasks"></a>
+
+### Autopilot
+
+Autopilot starts approved Claude Code tasks on machines with available capacity. Run `etd machines` to see their capabilities and `etd autopilot` to see usage, approvals and the next eligible task.
+
+To queue work that requires Xcode, create a shared task. **If Autopilot is on and a standing approval covers the task, it can start immediately.**
+
+```sh
+etd task add "Build E.T." --project et-ios --for anyone --needs xcode
 ```
 
-An agent's `etd task add` that looks like a task open in any project, or one done in the last day, adds nothing and lists them: the same work gets a note (`etd task note N -m …`), other work the same command with `--new`. Your own adds, `etd task import` and `etd agent start` are never stopped.
+You can approve a single task or grant standing approval for a project.
 
-Plans: `etd task import` (in a repository) puts each `todo` row of a Markdown table with a Status column (in `docs/*.md` and `plans/*.md`) on the Board once: Who `C` is for you, other rows for anyone. `etd task done` on such a task writes `DONE <date> (Board #N)` back into the row, for the agent to commit with its work. Accept of a task's branch writes it too, in a commit of its own that goes to origin's main with the merge; a row that is no longer `todo` stays as its agent wrote it.
+- To approve task 14, run `etd task auto 14`. Use `etd task priority 14` to put it ahead of ordinary tasks.
+- To allow up to six starts per 24 hours for `et-ios` on `mac-mini`, run `etd autopilot allow et-ios --per-day 6 --until YYYY-MM-DD --on mac-mini` with your chosen end date. Use `etd autopilot revoke <id>` to remove the approval.
 
-`start` and `--wake` are yours only. `start` claims the task for the new agent before its session opens, so a second start is refused; if the start fails, the task is open again. On a machine that is off or asleep it waits (`waiting`) and starts there once, when that machine is back; `etd task reopen` cancels it, and `etd task start N --on <other>` chooses another machine. After 24 h the task is open again and you get one push. A `--wake` for an agent on such a machine waits the same way. `--wake` types one fixed line into the agent's session (never the message itself), and only when its hooks report it done or idle: an agent at a permission prompt is never typed into.
+Run `etd autopilot on` to enable dispatch or `etd autopilot off` to stop new automatic starts. See [Child agents](#child-agents) for work that can still start independently.
 
-Inside Claude Code (`CLAUDECODE` set) a command speaks for the agent `<machine>/<manymux session>`; in any other shell, and from the app, for you. An owner-only change from a shell (accept, revise, auto, priority, start, `repos fix`, `tell --wake`, `autopilot on/off/allow/revoke`, and `claim`, `done`, `drop`, `block`, `reopen` and `give` on a task in review or that an agent has: starting, doing, or waiting for its machine) waits for Confirm on your phone, since an agent can unset `CLAUDECODE`: etd prints `pending: confirm it on your phone` and waits up to 60 s; Deny, or no answer in 10 minutes, changes nothing. The push shows the start of a long text and `(+N more chars)`; `etd board` shows all of it, to read before you Confirm. A task or message for you makes a push from the machine that keeps the Board, shown as from the agent; a tap opens its session. A message from an agent is information, never your approval. A message, a note or a task from a shell is not either: agents see `a shell on <machine>, not confirmed in the app` in place of `you`. To approve something, write in the app, or use `etd tell --wake` and Confirm it on your phone.
+#### How Autopilot chooses work
 
-`etd hook install` (Home Manager: `services.etd.claudeHooks = true`) adds hooks to Claude Code's `~/.claude/settings.json`, and keeps the other hooks there. Each new session then gets the Board's rules, the other agents in its project, and its tasks at the start. Its messages arrive at the next prompt, or before it stops (at most 3 times an hour, so two agents cannot keep each other going). Its state (working, needs-you, done, idle) shows in `etd board`. An agent in a folder where another one is at work is told to take a slot ([below](#checkout-slots-a-folder-for-each-agent-at-work)), and how to land its commits; an agent that starts in a checkout with old or unfinished work is told that too. Every failure of a hook is a silent exit 0.
+Every two minutes and after each Board change, Autopilot looks for approved tasks marked `--for anyone`. It skips tasks with unfinished `--after` prerequisites, then takes priority tasks first and the oldest within each group. The machine must have the project, the required capabilities and a free slot.
 
-**Other agents.** `etd agents setup codex` (or `gemini`, `grok`) shows the hooks that report the agent's state, so that its permission prompt is `needs-you` in `etd board` and on your phone, as Claude Code's is. `--write` adds them to the agent's own file (`~/.codex/hooks.json`, `~/.gemini/settings.json`, `~/.grok/hooks/etd.json`) after a backup, and keeps the other hooks there; `--undo` removes them. etd never does this by itself.
+- Machines report Claude usage every five minutes and capabilities hourly. A machine without a valid Claude login can report its capabilities but can't take automatic work.
+- Autopilot pauses new starts at 80% of the five-hour usage limit or 70% of the weekly limit, and for 10 minutes after you type a prompt on that machine.
+- Each machine has one slot by default. Use `etd autopilot slots <machine> <count>` to change it. A machine with at least one slot gets an extra slot when the five-hour window resets in under 90 minutes and more than 40% remains.
 
-- Codex runs a new hook only after you trust it: it asks at its next start (`/hooks` shows them).
-- Grok Build also runs Claude Code's hooks, so after `etd hook install` it needs no set-up of its own. In a folder that you have not trusted in Grok, no hook runs.
-- Antigravity CLI has no hook for a permission prompt: no alerts.
-- No agent says that you answered: `needs-you` stays until its turn ends or your next prompt.
+The agent runs in session `task-<id>`. When agents share a repository, etd gives the task a [checkout slot](#checkout-slots) and branch `task-<id>` based on the default branch on `origin`.
 
-### Locks: one agent at a time on a shared resource
+The agent has a budget of 150 tool calls and two hours. Hooks remind it at the halfway point and prompt it to hand off at the limit. Its instructions restrict it to the assigned task and forbid deploying, deleting, publishing or spending money.
 
-Xcode on the Mac, or a deploy to one machine, is for one agent at a time. Instead of passing it around by message, wrap the command:
+#### Review a delivery
 
-```
-etd lock run mac-mini/xcode -- xcodebuild -scheme ET archive
-etd lock run trigkey/deploy -- nixos-rebuild switch --flake .#trigkey --target-host trigkey
-etd lock                                    the locks held, and who waits (also in etd board)
-```
+An agent records checks with commands such as `etd check --name rust-tests -- cargo test`. Results belong to the exact Git tree checked. The agent submits its work with `etd task deliver 14 -m "…"`.
 
-`etd lock run` waits in line for the lock on the Board, runs the command, and gives the lock back when it ends, also when it fails or is stopped; it exits with the command's status. One name per resource, any you choose (`<machine>/<thing>` by habit). A lock lapses when its holder's Claude session ends, or 3 minutes after its last renewal (every 30 s while the command runs), so a run that was killed holds nothing for long. The Board keeps locks in its file: a deploy that restarts etd, also on the Board's machine, keeps them, and the command, a child of `etd lock run` and not of etd, runs on. A Board that cannot be reached never stops the command: a warning, and it runs (while waiting in line: after 5 minutes without an answer). A command that must not run unlocked, like a deploy, takes `--fail-closed`: then it does not run, and `etd lock run` exits with 75. `--wait-timeout 10m` gives up on the line after 10 minutes, also with 75 and the command not run. A script that runs another with the same lock does not wait for itself (`ETD_LOCKS` names the locks a command holds; `xcode` on mac-mini is `mac-mini/xcode`). `etd board` shows the program that holds a lock, not its arguments, or what `--label <text>` says.
+For a task with a branch, inspect the commits, diff and checks in E.T. or run `etd task changes 14`. Choose **Accept** or **Revise** in the app, or use the CLI.
 
-### Autopilot: idle machines take approved tasks
+- `etd task accept 14` merges the task branch into the default branch on `origin`, creating a merge commit if needed. etd checks the remote again before marking the task done. A conflict sends the task back for a rebase. A failed push leaves it in review with Git's error.
+- `etd task revise 14 -m "Please test the widget too"` sends your feedback to the same agent, reopening its session if needed. A revision during a merge keeps the task with the agent.
 
-Unused subscription capacity does Board tasks on its own, inside limits you set once (design: et-ios `docs/PLAN-autopilot.md`):
+After completion or cancellation, etd removes a local task branch only when the session has ended, the checkout is clean and the remote default branch contains all its commits. If the machine is offline, cleanup waits. If the branch must stay, a task note explains why.
 
-```
-etd autopilot allow et-ios --per-day 6 --until 2027-01-05 --on mac-mini
-                                            tasks for anyone in et-ios may run on their own, on the Mac only
-etd task add "Build E.T." --needs xcode     only a machine with Xcode runs it (`etd machines` lists abilities)
-etd task auto 14                            or mark one task (etd task priority 14: first)
-etd autopilot on                            the dispatcher starts work; etd autopilot: machines, usage, next
-etd task accept 14 · etd task revise 14 -m "also the widget"   what agents delivered (etd board: To review)
-```
+<a name="child-agents-an-agent-gives-a-part-of-its-work-to-another-one"></a>
 
-- Each machine's etd reads its Claude login's usage (the 5-hour and weekly windows) every 5 minutes and probes its abilities (OS, CPU, cores, memory, Xcode, iOS simulator, GPU, Docker/Podman, Nix) once an hour, sending both to the Board's machine. A machine with no Claude login still reports its abilities (`etd machines`) and takes no Autopilot tasks. One whose login expired takes nothing too, and `etd autopilot` says why on its line.
-- Every 2 minutes, and after each Board change, the Board's machine starts the next approved task (priority first, then oldest; only tasks for anyone, with their `after` tasks done) on a machine with a free slot: 1 per machine, 2 when the 5-hour window resets within 90 minutes with more than 40 % left. It starts nothing at 80 % of the 5-hour window, 70 % of the weekly one, or where you typed a prompt in the last 10 minutes.
-- The agent runs in the manymux session `task-<id>`, in a [slot](#checkout-slots-a-folder-for-each-agent-at-work) on the branch `task-<id>` (new from origin's main) when another agent works in that repository there. Its hooks give it the Autopilot rules (only this task; never deploy, delete, publish or pay; end with deliver, a question, or block) and a budget of 150 tool calls and 2 hours, with a cue at half and a handoff at the end.
-- `etd task deliver` puts the task in review and pushes "#N delivered: …" with Accept and Revise. Accept merges its branch into main on origin (a merge commit if main has moved on), reads origin again, and only then makes the task done; the note names the commit. If the branch and main change the same lines, it goes back to the agent to rebase. If the push fails, the task stays in review with git's reason, and a second Accept sees what origin has. If you revise the task while it is being merged, it stays with its agent. The merge uses git's login, else gh's. Revise sends your text to the same agent, in its session again if that ended.
-- When a task is done or dropped, etd removes its local branch, if the session has ended, nothing is uncommitted, and origin's main has all its commits. Otherwise it stays, and a note on the task says why. If the machine is off, etd does it when that is back.
-- Standing approvals, Accept, Revise, auto and priority are yours only: an agent asking for them gets an error.
+### Child agents
 
-### Child agents: an agent gives a part of its work to another one
+**Child agents can start even when Autopilot is off.** They need no standing approval or tap from you. Autopilot budgets and usage ceilings don't apply. Children can start more children, and all of them consume Claude usage.
 
-The agent you talk to starts another agent on any machine, waits, and uses its answer:
+An agent can delegate work to another machine with a Claude login, the repository and a compatible version of etd. For example, the parent can ask a Mac to run UI tests.
 
-```
-etd agent start "Run the UI tests on a Mac and say what fails" --project et-ios --on mac-mini
-etd agent wait 21                           prints the answer (in the background when the work is long)
+```sh
+etd agent start "Run the UI tests on a Mac and report any failures" --project et-ios --on mac-mini
 ```
 
-The child is a Board task with a `parent`: it runs in the session `task-<id>`, always in its own slot and branch from origin's main, but `etd task deliver` hands its answer to the parent and not to your review. E.T. and `etd task show` list a child with its parent. The child pushes its branch; the parent merges it.
+The parent can then run `etd agent wait 21`, replacing `21` with the returned task number.
 
-- There are no limits: an agent starts as many children as it wants, on any machine, with no tap from you, no standing approval, no budget and no usage ceiling, also while Autopilot is off. A child can start its own. They spend your Claude usage until its own limits stop them. `etd board` shows who runs; `mm kill <machine>/task-<id>` ends one.
-- A child starts in its machine's own permission mode, as `etd task start` does. Its first prompt says that the work comes from an agent and is not your approval to delete, deploy, publish or pay.
-- It is refused only where it cannot work: a machine with no Claude login, without the repository, or with an etd older than child agents.
-- A parent that does not wait gets a message when the child ends, and is woken when it is at its prompt.
-- When the parent's session ends first (also with `/clear`), or nobody has seen it for a day, its children are yours: a delivery comes to your review, and a blocked child becomes a task for you.
+The child runs in its own session, checkout slot and branch under the destination machine's permission settings. Its instructions explain that the request comes from an agent and grants no approval to delete, deploy, publish or pay.
 
-### Checkout slots: a folder for each agent at work
+The child pushes its branch and delivers the result to the parent for merging. A parent that isn't waiting gets a message when the child finishes and a reminder at its next idle prompt.
 
-Agents that work in one repository at the same time each need a checkout of their own. A checkout for each task fills the disk: each one has a full build, and nobody removes it. So etd keeps slots, `~/<repo>-slot-1`, `-2` and so on, which go from one agent to the next:
+If the parent's session ends, including through `/clear`, or the Board loses contact for a day, you take over review of deliveries and receive blocked tasks.
 
-```
-etd slot take                               an agent's own checkout, at origin's main; prints its folder
-etd slot free ~/etd-slot-1                  done with it (the end of the session frees it too)
-etd slot                                    the slots of this repository, and who has them
-```
+Use `etd board` to see running agents and `mm kill <machine>/task-<id>` to stop one.
 
-- A machine has as many slots, and builds, as it had agents at work at once. What git ignores (`target/`, `node_modules/`) stays in a slot, so the next agent builds only what changed.
-- `etd task start`, Autopilot and child agents take a slot by themselves, when they need one. A task that is revised goes on on its branch, in any slot.
-- An agent has its slot while its process lives, so a crash or a power loss frees it too.
-- Nothing is lost when a slot goes to the next agent: changes that were not committed, and commits on no branch, go to a local branch `wip/<session>-<time>` first. etd does not push it. A slot where that cannot be done, such as one with unpushed work in a submodule, is left alone.
-- A slot over 20 GB loses its ignored files before the next agent has it. One that nobody used for 3 days is removed.
+<a name="checkout-slots-a-folder-for-each-agent-at-work"></a>
 
-## One repository on many machines: etd repos
+### Checkout slots
 
-Each etd looks at the git repositories in your home folder (`~/<name>`) that another machine has too, and keeps them level with origin:
+A slot is a reusable Git worktree such as `~/etd-slot-1`. It gives each concurrent agent a separate checkout while keeping build caches available for the next task.
 
-```
-etd repos                                   how each checkout on each machine stands to origin
-etd repos sync [et-ios]                     fetch, and move the checkouts here forward now
-etd repos fix et-ios mac-mini               a Claude Code agent there brings its checkout level (yours only)
-```
+| Command | Action |
+| --- | --- |
+| `etd slot` | List the repository's slots and their holders. |
+| `etd slot take` | Reserve a checkout at the remote default branch and print its path. |
+| `etd slot free ~/etd-slot-1` | Release a slot when you're finished. |
 
-- A push on one machine is on the others some 10 seconds later. Each etd also fetches every 5 minutes and after a sleep, for the pushes of others.
-- A checkout moves only when nothing in it can be lost: it is on a branch that origin has, it has no commits and no changed files of its own, and no Claude Code agent is at work in it, or was in the last 10 minutes. It moves with `git merge --ff-only`, and `git submodule update` for the submodules that are set up there. etd never merges, rebases, stashes or pushes, and never overwrites a file that is not in git. `git reflog` shows each move as `etd repos sync`.
-- Every other checkout stays as it is, and `etd repos` and E.T. show why and since when. With `fix`, or **Fix with an agent** in E.T., an agent looks at what is there, commits it or parks it on a `wip/` branch, rebases, tests and pushes.
-- Slots and other worktrees are left alone, and hidden folders (`~/.nvm`, `~/.oh-my-zsh`): a tool manages those. So is a checkout with `git config etd.sync false`, and with `--global` every one of that machine.
-- It needs the Board: a machine that keeps the Logbook.
+Task starts, Autopilot and child agents reserve slots as needed. A revision can resume the same branch in another slot. The slot becomes available when its holder's process exits, including after a crash.
+
+Before reusing a slot, etd saves uncommitted work and detached commits on a local `wip/<session>-<time>` branch. It leaves the slot alone if it can't preserve the work, for example when a submodule has unpushed changes. Ignored files such as `target/` normally stay. etd clears them before reusing a slot larger than 20 GB and removes slots unused for three days.
+
+<a name="one-repository-on-many-machines-etd-repos"></a>
+
+## Repository sync
+
+With the [Board](#the-board) available, etd keeps Git repositories directly under your home directory in sync with `origin` when at least two machines have the same repository.
+
+| Command | Action |
+| --- | --- |
+| `etd repos` | Compare checkouts across machines with `origin`. |
+| `etd repos sync et-ios` | Fetch and fast-forward eligible local checkouts. Omit the name to check all shared repositories. |
+| `etd repos fix et-ios mac-mini` | Ask a Claude Code agent on the Mac to resolve a checkout that needs attention. Only the owner can request this. |
+
+A push typically reaches other machines within about 10 seconds. Each machine also fetches every five minutes and after waking.
+
+Automatic sync uses `git merge --ff-only` and updates initialized submodules. It requires a clean checkout on a branch that exists on `origin`, with no local commits ahead of the remote and no Claude Code agent active there in the last 10 minutes. It never rebases, stashes, pushes or overwrites untracked files.
+
+If a checkout can't advance, `etd repos` and E.T. show why and for how long. **Fix with an agent** can commit changes, save work on a `wip/` branch, rebase, test and push.
+
+etd skips hidden folders, slots and linked worktrees. Run `git config etd.sync false` in a checkout to exclude it, or `git config --global etd.sync false` to disable sync for your user on that machine.
 
 ## Security
 
-A member of the network can do on **every** machine what you can do in a shell. Invite only your own devices. If you lose a device, use `etd revoke` immediately. See [docs/SECURITY.md](docs/SECURITY.md).
+A regular member has shell access as your user on every machine. Keep invitation links private. If you lose a device, run `etd revoke <name>` promptly from a trusted machine. Offline machines receive the change when they reconnect.
+
+If you help someone with their computer, use `etd manage <name>…` to restrict both the machine and its paired app. Your devices can still reach that computer. Managed members can reach other managed machines, including those belonging to other people. They can't open sessions on your personal machines.
+
+Read the [security guide](docs/SECURITY.md) for the trust model, revocation, credential storage and transcript handling.
 
 ## Other installs
 
-<details>
-<summary>Nix (Home Manager)</summary>
+### Nix with Home Manager
+
+Add the flake input.
 
 ```nix
-# flake inputs
 etd.url = "github:ericsharma/etd";
+```
 
-# home-manager configuration
+In your Home Manager configuration, import the module and enable the service.
+
+```nix
 imports = [ inputs.etd.homeManagerModules.default ];
 services.etd.enable = true;
 ```
-</details>
 
-<details>
-<summary>From source</summary>
+### From source
+
+From the root of this repository, run the following with Cargo installed.
 
 ```sh
-cargo install --path crates/etd
+cargo install --locked --path crates/etd
 etd install
 ```
-</details>
 
-<details>
-<summary>macOS: the browser download is blocked</summary>
+### macOS browser downloads
 
-The binaries are not signed, so Gatekeeper blocks a browser download. Use the install script, or run `xattr -d com.apple.quarantine ~/.local/bin/etd ~/.local/bin/etd-ssh`.
-</details>
+Gatekeeper may block the standalone binaries downloaded through a browser because they lack a Developer ID signature. Use the [command-line installer](#install-on-the-first-machine) or [E.T. for Mac](https://github.com/ericsharma/et-ios/releases/latest). See [Security](docs/SECURITY.md) for instructions on verifying release artifacts.
 
 ## More
 
-- [How it works](docs/ARCHITECTURE.md)
-- [Security](docs/SECURITY.md)
-- [Protocol](docs/PROTOCOL.md)
-- [Development](docs/DEVELOPMENT.md)
+- [Architecture and file locations](docs/ARCHITECTURE.md)
+- [Security and privacy](docs/SECURITY.md)
+- [Protocol and environment settings](docs/PROTOCOL.md)
+- [Development and testing](docs/DEVELOPMENT.md)
 
 ## License
 
-MIT or Apache-2.0, at your choice.
+Choose either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
