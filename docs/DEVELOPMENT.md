@@ -24,7 +24,7 @@ nix develop -c scripts/check.sh rust-tests
 | `rust-tests` | Every test of the workspace, doc tests too; none is skipped. The tests with a real Pi are `#[ignore]` and not in it | Rust, node, tmux, mm | each push (Linux), each night (macOS) |
 | `protocol-contract` | Part of `rust-tests`: the unit tests of et-proto, et-transcript and et-link, and the fixtures shared with the apps (`contract.rs`, `transcripts.rs`). et-ios has a check of this name for the Swift side of the same files | Rust | in `rust-tests` |
 | `live-integration` | Part of `rust-tests`: live and managed sessions with the fake Pi, the daemon with a real tmux, manymux with a real `mm` | Rust, node, tmux, mm | in `rust-tests` |
-| `macos-check` | clippy for the workspace on macOS, the Swift package EtLink (built, linked for iOS) and its tests. No Rust test runs: that is `rust-tests` on a Mac | A Mac with Xcode, Rust, rustup | for a change that needs it (Board #414) |
+| `macos-check` | clippy for the workspace on macOS, the Swift package EtLink (built, linked for iOS) and its tests, but `testEndToEnd`, which needs a real etd (`ET_PAIR_URL`) and is skipped. No Rust test runs: that is `rust-tests` on a Mac | A Mac with Xcode, Rust, rustup | for a change that needs it (Board #414) |
 | `ios-check` | The workspace with its tests compiles for macOS, and et-link for iOS. Nothing is linked | Rust, rustup | each push |
 
 Rust is the version of `ci.yml`, node, `mm` and tmux those of `scripts/check-test-tools.sh`. `nix develop` has all but rustup.

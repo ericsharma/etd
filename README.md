@@ -453,6 +453,7 @@ Gatekeeper may block the standalone binaries downloaded through a browser becaus
 - [Security and privacy](docs/SECURITY.md)
 - [Protocol and environment settings](docs/PROTOCOL.md)
 - [Development and testing](docs/DEVELOPMENT.md)
+- [Contributing: before a change, where it goes, checks and delivery](AGENTS.md)
 
 ## License
 

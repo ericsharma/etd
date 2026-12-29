@@ -320,3 +320,22 @@ fn the_guide_and_ci_have_the_names() {
         assert!(ci.contains(&format!("run: scripts/check.sh {suite}\n")), "ci.yml: {suite}");
     }
 }
+
+/// AGENTS.md and the guide name only scripts and checks that are there.
+#[test]
+fn the_guides_name_what_is_there() {
+    for guide in ["AGENTS.md", "docs/DEVELOPMENT.md"] {
+        let text = std::fs::read_to_string(root().join(guide)).unwrap();
+        let word =
+            |at: usize, more: &str| text[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || more.contains(*c)).collect::<String>();
+        for (at, _) in text.match_indices("scripts/") {
+            let path = word(at, "/-_.").trim_end_matches('.').to_string();
+            assert!(root().join(&path).exists(), "{guide}: {path} is not there");
+        }
+        for (at, start) in text.match_indices("check.sh ") {
+            // A word of the sentence has no dash, each name of a check has.
+            let suite = word(at + start.len(), "-");
+            assert!(!suite.contains('-') || SUITES.contains(&suite.as_str()), "{guide}: check.sh {suite} is no check");
+        }
+    }
+}
