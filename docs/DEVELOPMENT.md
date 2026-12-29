@@ -7,7 +7,37 @@ env -u TMUX cargo test
 
 The tests start their own etds, tmux servers and manymux nodes (`mm --socket <temp>`, with private config and log directories). They never touch your running sessions. Remove `$TMUX` anyway: inside a tmux pane, a tmux command without `-S` goes to that pane's server.
 
-Some tests need programs besides cargo, which `nix develop` has: `mm` (the manymux tests), `node` (the fake Pi of et-link's live tests: 16.6, and 22.18 for the extension's) and tmux. Without one, such a test passes and tests nothing. `scripts/test.sh` runs all tests and then lists each test that was skipped, with what it lacked; `scripts/check-test-tools.sh` says at once what is missing. In CI (`CI` is set) and with `ETD_REQUIRE_TOOLS=1`, a missing program fails the test instead; `scripts/selftest-tools.sh` shows both, with a PATH that has no node and no mm. A new test that needs one asks `tools::mm()` or `tools::node(…)` (`crates/etd/tests/support/tools.rs`).
+Some tests need programs besides cargo, which `nix develop` has: `mm` (the manymux tests), `node` (the fake Pi of et-link's live tests: 16.6, and 22.18 for the extension's) and tmux. Without one, such a test passes and tests nothing. `scripts/test.sh` runs all tests and then lists each test that was skipped, with what it lacked (it records nothing: [Named checks](#named-checks)); `scripts/check-test-tools.sh` says at once what is missing. In CI (`CI` is set) and with `ETD_REQUIRE_TOOLS=1`, a missing program fails the test instead; `scripts/selftest-tools.sh` shows both, with a PATH that has no node and no mm. A new test that needs one asks `tools::mm()` or `tools::node(…)` (`crates/etd/tests/support/tools.rs`).
+
+## Named checks
+
+`scripts/check.sh <name>` runs a check and records it under that name with `etd check --name`: the exit code and the end of the output, on the tree of the checkout as it is at the start. Commit exactly that, and the owner's review on the Board has the check. Use it, not `etd check -- cargo test …`: the Board compares checks by name, and lists each name that main's last 100 commits have as one that a delivery should have.
+
+```sh
+nix develop -c scripts/check.sh rust-tests
+```
+
+| Name | Scope | Needs | In CI |
+|---|---|---|---|
+| `rust-format` | The format of every crate | Rust with rustfmt | each push |
+| `rust-clippy` | clippy on every crate and its tests, warnings are errors, for the system it runs on | Rust with clippy | each push |
+| `rust-tests` | Every test of the workspace, doc tests too; none is skipped. The tests with a real Pi are `#[ignore]` and not in it | Rust, node, tmux, mm | each push (Linux), each night (macOS) |
+| `protocol-contract` | Part of `rust-tests`: the unit tests of et-proto, et-transcript and et-link, and the fixtures shared with the apps (`contract.rs`, `transcripts.rs`). et-ios has a check of this name for the Swift side of the same files | Rust | in `rust-tests` |
+| `live-integration` | Part of `rust-tests`: live and managed sessions with the fake Pi, the daemon with a real tmux, manymux with a real `mm` | Rust, node, tmux, mm | in `rust-tests` |
+| `macos-check` | clippy for the workspace on macOS, the Swift package EtLink (built, linked for iOS) and its tests. No Rust test runs: that is `rust-tests` on a Mac | A Mac with Xcode, Rust, rustup | for a change that needs it (Board #414) |
+| `ios-check` | The workspace with its tests compiles for macOS, and et-link for iOS. Nothing is linked | Rust, rustup | each push |
+
+Rust is the version of `ci.yml`, node, `mm` and tmux those of `scripts/check-test-tools.sh`. `nix develop` has all but rustup.
+
+- **A focused run is an extra.** Arguments make a run a part of its suite, with a name of its own: `scripts/check.sh rust-tests -p etd --test board` is recorded as `rust-tests (focused)`, and its last lines say what it was. It never stands for `rust-tests`. `protocol-contract` and `live-integration` are quick evidence for a change there; neither replaces `rust-tests`. `macos-check` and `ios-check` have no parts.
+- **A failure stays.** Its exit code and output are recorded, also after a later run passes. The review shows the last run on the delivered commit.
+- **Exit 3: it did not run.** Each thing that is missing is named, and the run is recorded as failed, not left out.
+- **Exit 4: the checkout changed while it ran.** The result is for neither state: run it again.
+- **Other checks keep one name each**: `etd check --name pins -- scripts/check-pins.sh`, `--name shellcheck`, `--name stress -- scripts/stress.sh`, `--name nix-module` for the Home Manager test. A diagnostic that nobody will repeat runs without `etd check`.
+
+`crates/etd/tests/checks.rs` checks all this with stand-ins for cargo and the programs. Do not rename a suite: earlier commits have the old name. A change of a scope goes into this table and that test.
+
+## More on the tests
 
 `crates/et-proto/tests/pi_worker` is a trial and no part of etd: a Pi worker for the Board, with crashes ([PI-WORKER.md](PI-WORKER.md)). Its tests with the real Pi are ignored; `scripts/pi-worker-offline.sh` runs them in a box.
 
@@ -43,18 +73,18 @@ A test waits for a thing to happen, not for a time to pass: `until` in `crates/e
 
 CI tests each push on Linux only. `scripts/affected.sh origin/main HEAD` says which targeted checks a change needs, one line for each file and why:
 
-- `macos`: platform code (a `.rs` file with `cfg(target_os)` or `cfg(unix)`, before or after), processes, the Swift bridge, dependencies. On a Mac, `scripts/check-apple.sh --etlink`: clippy for the workspace and its tests on macOS, then `build-ios.sh` (the Swift package EtLink, linked for iOS, and its tests). Without `--etlink` it only compiles, also on Linux (CI runs that at each push), with `true` for the C compiler: a4e7492 broke `capture::args` on macOS, and that check finds such a break.
+- `macos`: platform code (a `.rs` file with `cfg(target_os)` or `cfg(unix)`, before or after), processes, the Swift bridge, dependencies. On a Mac, `scripts/check.sh macos-check` (`check-apple.sh --etlink`): clippy for the workspace and its tests on macOS, then `build-ios.sh` (the Swift package EtLink, linked for iOS, and its tests). `scripts/check.sh ios-check` only compiles, also on Linux (CI runs that at each push), with `true` for the C compiler: a4e7492 broke `capture::args` on macOS, and that check finds such a break.
 - `lifecycle`: what starts, ends or retries a daemon, a live session or a managed Pi. `scripts/stress.sh` runs those tests 10 rounds with a busy loop for each CPU beside them (`-n`, `-l`; a failed round's output stays in `target/stress/`). A round takes about 40 seconds on mac-mini.
 
-`.github/workflows/macos.yml` runs both on each push to main that needs them, and nobody waits for it. Until agents may push workflow files (Board #409) it waits in `scripts/workflows-399.patch`, with the step of ci.yml that runs `scripts/check-test-tools.sh` before the tests.
+`.github/workflows/macos.yml` runs both on each push to main that needs them, and nobody waits for it, once `scripts/workflows-399.patch` is applied (Board #414), with the step of ci.yml that runs `scripts/check-test-tools.sh` before the tests.
 
 When no macOS runner takes the job (it ends after 15 minutes, "not acquired by Runner"), or before the push of such a change, run it on a Mac. On mac-mini, outside `nix develop` (its rustc has no iOS target):
 
 ```sh
-RUSTUP_TOOLCHAIN=1.99.0-aarch64-apple-darwin etd check -- scripts/check-apple.sh --etlink
+RUSTUP_TOOLCHAIN=1.99.0-aarch64-apple-darwin scripts/check.sh macos-check
 ```
 
-From another machine: `etd agent start "Run scripts/check-apple.sh --etlink at <commit> and report the result" --project etd --on mac-mini`. A rerun is `gh run rerun <run id> --failed`.
+From another machine: `etd agent start "Run scripts/check.sh macos-check at <commit> and report the result" --project etd --on mac-mini`. The record stays on that machine: say its result in the delivery. A rerun is `gh run rerun <run id> --failed`.
 
 A defect found after its delivery gets a test that fails without the fix, and every time: hold open the moment that load only sometimes hits. `a_command_to_a_session_that_is_over_is_gone_before_it_is_dropped` (`live/serve.rs`) keeps an ended session in the registry, where the race of #390 lasted 100 ms.
 
@@ -66,7 +96,7 @@ A defect found after its delivery gets a test that fails without the fix, and ev
 
 ## CI
 
-`.github/workflows/ci.yml` runs on Linux at each push to main and on pull requests: `cargo fmt --check`, clippy (warnings are errors), all tests, and the job `pins, shellcheck, iOS`: every place names the same manymux commit and Rust version (`scripts/check-pins.sh`), the shell scripts, and etd with its tests compiles for macOS, et-link for iOS (`scripts/check-apple.sh`). A missing `mm` or `node` fails the tests there. The tests on macOS run every night and for each release, not at each push: GitHub is short of macOS runners. A change that can break the Mac gets its own check ([above](#changes-that-can-break-the-mac-or-a-lifecycle)).
+`.github/workflows/ci.yml` runs on Linux at each push to main and on pull requests: `rust-format`, `rust-clippy` and `rust-tests` (the [named checks](#named-checks), through the same script, with nothing recorded), and the job `pins, shellcheck, iOS`: every place names the same manymux commit and Rust version (`scripts/check-pins.sh`), the shell scripts, and `ios-check`. A missing `mm` or `node` fails the tests there. The tests on macOS run every night and for each release, not at each push: GitHub is short of macOS runners. A change that can break the Mac gets its own check ([above](#changes-that-can-break-the-mac-or-a-lifecycle)).
 
 - **Do not wait for CI after a normal commit.** Push and go on; a red run is the next thing to fix.
 - A newer push stops the older run, so a commit can be without a result: use a later one.

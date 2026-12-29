@@ -1,12 +1,12 @@
 Board #399: the workflow part, for when agents may push workflow files (Board #409).
-ci.yml: ETD_REQUIRE_TOOLS=1, and scripts/check-test-tools.sh before the tests;
-the Apple step runs scripts/check-apple.sh. New macos.yml: the targeted Mac and
-lifecycle checks of a push (scripts/affected.sh). Removes the shim check-ios.sh.
+ci.yml: scripts/check-test-tools.sh before the tests, so a missing program is
+said at once. New macos.yml: the targeted Mac and lifecycle checks of a push
+(scripts/affected.sh).
 Apply: git apply scripts/workflows-399.patch && git rm scripts/workflows-399.patch
 It applies before or after scripts/release-smoke/workflows.patch (Board #412).
 
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 7ea9910..90af8b2 100644
+index 3934547..2fec283 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -1,6 +1,7 @@
@@ -17,16 +17,7 @@ index 7ea9910..90af8b2 100644
  name: ci
  
  on:
-@@ -32,6 +33,8 @@ env:
-   CARGO_INCREMENTAL: "0"
-   CARGO_TERM_COLOR: always
-   RUST_BACKTRACE: "1"
-+  # A test without its program (mm, node) fails, not passes: support/tools.rs.
-+  ETD_REQUIRE_TOOLS: "1"
- 
- jobs:
-   test:
-@@ -58,13 +61,15 @@ jobs:
+@@ -58,13 +59,15 @@ jobs:
              sudo apt-get update -q && sudo apt-get install -yq tmux
            fi
            tmux -V
@@ -41,33 +32,24 @@ index 7ea9910..90af8b2 100644
 +      - name: The tests' programs
 +        id: tools
 +        run: scripts/check-test-tools.sh
-       - run: cargo fmt --all --check
+       # The named checks (docs/DEVELOPMENT.md): what an agent runs before a commit.
+       - run: scripts/check.sh rust-format
        # Each check runs also when the one before it failed: one run shows everything.
-       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-@@ -91,6 +96,6 @@ jobs:
-         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
-         with:
-           save-if: ${{ github.ref == 'refs/heads/main' }}
--      - name: et-link compiles for iOS
-+      - name: etd compiles for macOS, et-link for iOS
-         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
--        run: scripts/check-ios.sh
-+        run: scripts/check-apple.sh
 diff --git a/.github/workflows/macos.yml b/.github/workflows/macos.yml
 new file mode 100644
-index 0000000..0581b2d
+index 0000000..d839707
 --- /dev/null
 +++ b/.github/workflows/macos.yml
 @@ -0,0 +1,89 @@
 +# The targeted checks of a push to main (scripts/affected.sh says which):
 +# - mac: a change that builds on Linux and can break the Mac (platform code,
 +#   processes, the Swift bridge, dependencies): the workspace with clippy on
-+#   macOS, and the Swift package EtLink with its tests (check-apple.sh --etlink).
++#   macOS, and the Swift package EtLink with its tests (check.sh macos-check).
 +# - lifecycle: what starts, ends or retries a daemon, a live session or a
 +#   managed Pi: those tests five times under load (stress.sh).
 +# Nobody waits for them. Each push has its own run: a newer one stops none.
 +# A macOS job that got no runner ends after 15 minutes ("not acquired by
-+# Runner"): run `scripts/check-apple.sh --etlink` on a Mac (docs/DEVELOPMENT.md).
++# Runner"): run `scripts/check.sh macos-check` on a Mac (docs/DEVELOPMENT.md).
 +name: macos
 +
 +on:
@@ -125,7 +107,7 @@ index 0000000..0581b2d
 +      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 +        with:
 +          save-if: ${{ github.ref == 'refs/heads/main' }}
-+      - run: scripts/check-apple.sh --etlink
++      - run: scripts/check.sh macos-check
 +
 +  lifecycle:
 +    needs: affected
@@ -148,13 +130,3 @@ index 0000000..0581b2d
 +            cargo install --locked --force --git https://github.com/rayfish/manymux --rev "$rev" --bin mm manymux
 +      - run: scripts/check-test-tools.sh
 +      - run: scripts/stress.sh -n 5
-diff --git a/scripts/check-ios.sh b/scripts/check-ios.sh
-deleted file mode 100755
-index ad9a4ef..0000000
---- a/scripts/check-ios.sh
-+++ /dev/null
-@@ -1,4 +0,0 @@
--#!/usr/bin/env bash
--# ci.yml still calls this name: it is scripts/check-apple.sh now, which checks
--# macOS too. scripts/workflows-399.patch calls that and removes this file.
--exec "$(dirname "$0")/check-apple.sh" "$@"

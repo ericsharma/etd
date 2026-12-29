@@ -23,7 +23,7 @@ for t in "${TARGETS[@]}"; do add+=(--target "$t"); done
 # --force-non-host: rustup itself may be the x86_64 one.
 rustup toolchain install "$TC" --profile minimal --force-non-host "${add[@]}" >/dev/null
 
-# --locked: the versions that scripts/check-ios.sh checked in CI.
+# --locked: the versions that scripts/check.sh ios-check has in CI.
 for t in "${TARGETS[@]}"; do
   cargo "+$TC" rustc --locked -p et-link --release --lib --crate-type staticlib --target "$t"
 done

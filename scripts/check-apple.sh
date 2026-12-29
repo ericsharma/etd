@@ -5,13 +5,15 @@
 # dependency can break iOS alone: libc 0.2.190 took names away from iOS that
 # iroh 1.4's netdev used.
 #
+# scripts/check.sh runs it as `ios-check`, and with --etlink as `macos-check`.
+#
 # On Linux (CI's job `pins, shellcheck, iOS`, at each push), with rustup:
 # `cargo check` reads only the Rust code, so where there is no Apple SDK,
 # `true` stands in for the C compiler of the build scripts. It does not link.
 # On a Mac: clippy for macOS, as the nightly run has it, and with --etlink
 # also scripts/build-ios.sh: the real library, the Swift package EtLink linked
-# for iOS, and its tests. macos.yml runs that for a change that needs it
-# (scripts/affected.sh); without a macOS runner, run it on a Mac by hand.
+# for iOS, and its tests. For a change that needs it
+# (scripts/affected.sh): by macos.yml, or on a Mac by hand.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

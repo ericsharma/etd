@@ -60,9 +60,9 @@ index 7ea9910..e8ab590 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -71,6 +71,9 @@ jobs:
-         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+         run: scripts/check.sh rust-clippy
        - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-         run: env -u TMUX cargo test --workspace --locked --no-fail-fast
+         run: scripts/check.sh rust-tests
 +      # The release gate with broken packages (cargo test built etd's programs).
 +      - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
 +        run: scripts/release-smoke/selftest.sh target/debug

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Which of the targeted checks does a change need? `scripts/affected.sh <base>
 # [<head>]` prints one line for each reason, and nothing when it needs neither:
-#   macos <file>      scripts/check-apple.sh --etlink on a Mac: platform code
+#   macos <file>      scripts/check.sh macos-check on a Mac: platform code
 #                     (a .rs file with cfg(target_os) or cfg(unix), before or
 #                     after), processes, the Swift bridge, dependencies.
 #   lifecycle <file>  scripts/stress.sh: what starts, ends, or retries a
@@ -31,7 +31,7 @@ platform() {
 
 for f in $files; do
   case "$f" in
-    crates/et-link/* | apple/* | scripts/build-ios.sh | scripts/check-apple.sh | Cargo.lock | Cargo.toml | crates/*/Cargo.toml | crates/*/build.rs | \
+    crates/et-link/* | apple/* | scripts/build-ios.sh | scripts/check.sh | scripts/check-apple.sh | Cargo.lock | Cargo.toml | crates/*/Cargo.toml | crates/*/build.rs | \
       crates/etd/src/live/* | crates/etd/src/logbook/capture.rs | crates/etd/src/logbook/processes.rs | crates/etd/src/service.rs | \
       .github/workflows/*)
       echo "macos $f" ;;

@@ -65,12 +65,13 @@ jobs:
           rev="$(sed -n 's/^manymux = .*rev = "\([0-9a-f]*\)".*/\1/p' crates/etd/Cargo.toml)"
           cargo install --locked --git https://github.com/rayfish/manymux --rev "$rev" --bin mm manymux
           mm --version
-      - run: cargo fmt --all --check
+      # The named checks (docs/DEVELOPMENT.md): what an agent runs before a commit.
+      - run: scripts/check.sh rust-format
       # Each check runs also when the one before it failed: one run shows everything.
       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: scripts/check.sh rust-clippy
       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-        run: env -u TMUX cargo test --workspace --locked --no-fail-fast
+        run: scripts/check.sh rust-tests
 
   checks:
     name: pins, shellcheck, iOS
@@ -91,6 +92,6 @@ jobs:
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: et-link compiles for iOS
+      - name: etd compiles for macOS, et-link for iOS
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
-        run: scripts/check-ios.sh
+        run: scripts/check.sh ios-check
