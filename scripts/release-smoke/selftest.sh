@@ -15,10 +15,10 @@ SMOKE_HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck disable=SC1091 # checked by itself
 . "$SMOKE_HERE/lib.sh"
 
-[ $# -ge 1 ] && [ $# -le 2 ] || {
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
   echo "usage: selftest.sh <folder with etd, etd-ssh and etd-probe> [<older package>]" >&2
   exit 2
-}
+fi
 build=$(cd "$1" && pwd)
 older=${2:-}
 
@@ -54,7 +54,8 @@ pack() {
   dir=$2
   shift 2
   [ $# -gt 0 ] || set -- etd etd-ssh
-  tar -czf "$out" -C "$dir" "$@"
+  # Quick, not small: a debug build has 200 MB.
+  tar -cf - -C "$dir" "$@" | gzip -1 >"$out"
   echo "$(sha256 "$out")  ${out##*/}" >"$out.sha256"
   echo "$out"
 }

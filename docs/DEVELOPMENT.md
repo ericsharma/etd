@@ -130,9 +130,9 @@ git tag -a v0.0.45 -m "etd 0.0.45"
 git push --atomic origin HEAD:main v0.0.45
 ```
 
-`release.yml` makes the release at once, and adds each platform's file as soon as it is built: Linux after about 4 minutes, Apple silicon 7, Intel Macs 13. It does not wait for the tests, and no platform waits for another. `install.sh` takes the newest release that has a file for its machine.
+`release.yml` makes the release at once, and adds each platform's file as soon as it is built and its [smoke test](#release-smoke-test) passed: Linux after about 4 minutes, Apple silicon 7, Intel Macs 13. It does not wait for the tests, and no platform waits for another. `install.sh` takes the newest release that has a file for its machine.
 
-The tests of the tag run at the same time and only report. When they are red, the release stays: put the fix on the Board (`etd task add`), and it goes into the next version.
+The tests of the tag run at the same time and only report: the job `report` says which platforms the release is installable for, and what the tests found. When they are red, the release stays: put the fix on the Board (`etd task add`), and it goes into the next version.
 
 It makes no release when the tag is not the version in `Cargo.toml`, and adds no file that does not build, whose `etd --version` prints another version, or whose `etd version --json` names another commit than the tag's ([build identity](ARCHITECTURE.md#build-identity)).
 
@@ -140,9 +140,7 @@ It makes no release when the tag is not the version in `Cargo.toml`, and adds no
 
 `scripts/release-smoke/` holds a small gate for each platform's package, with its fixtures. `smoke.sh` checks, in a minute and offline: the checksum, that the package has etd and etd-ssh for its target, their version and the commit etd was built from, install.sh's install over an older etd (`ETD_FILES_ONLY=1`, files from `fixtures/curl`), the upgrade from the last release (its key and its paired device stay), etd's start in its own folders, pairing and hello with `etd-probe --local` (an et/1 client of the same commit, on 127.0.0.1), a ping and a command, and the stop. `gate.sh` runs it in build.yml with the last release as the older package: a package that fails is not uploaded, install.sh keeps that platform at the older release, and the other platforms go on. `report.sh` says afterwards which platforms the release is installable for, and the long tests' result, apart from the packages.
 
-The workflows do not call them yet: the workflow change is `scripts/release-smoke/workflows.patch`, applied with Board #412 once agents may push workflow files (#409).
-
-Test the gate with broken packages, a missing target and the fallback to an older release, without a tag:
+CI tests the gate at each push (`selftest.sh`): with broken packages, a missing target and the fallback to an older release, without a tag. The same here, on a machine with its tools in `/usr/bin` (not NixOS):
 
 ```sh
 nix develop -c cargo build -p etd --bins

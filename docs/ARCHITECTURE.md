@@ -63,12 +63,12 @@ The version names a release, and every build of main until the next release has 
 | E.T. for macOS, of the running daemon | `etd status --json` → `version` and `revision`, next to `pid`, `manager` and the rest |
 | A person | `etd version`, and the line `revision` of `etd status` |
 
-`etd --version` still prints only `etd 0.0.51`: `build.yml` compares it with the tag.
+`etd --version` still prints only `etd 0.0.51`: the release smoke test compares it with the tag.
 
 **Where it comes from**, at build time, the first that has one:
 
 1. `ETD_REVISION`, as it is. The flake sets it to `self.rev`, or `self.dirtyRev` for a checkout with changes: its source has no .git.
-2. git, when the crate is in a checkout of etd, also a submodule (E.T.'s `Vendor/etd`, built by `scripts/build-etd-mac.sh` there): the full commit of `HEAD`, with `-dirty` when `Cargo.toml`, `Cargo.lock` or `crates/` differ from it (a file nobody added does not count). A release is built in the tag's checkout, and `build.yml` checks that each package says the tag's commit.
+2. git, when the crate is in a checkout of etd, also a submodule (E.T.'s `Vendor/etd`, built by `scripts/build-etd-mac.sh` there): the full commit of `HEAD`, with `-dirty` when `Cargo.toml`, `Cargo.lock` or `crates/` differ from it (a file nobody added does not count). A release is built in the tag's checkout, and the [release smoke test](DEVELOPMENT.md#release-smoke-test) in `build.yml` checks that each package says the tag's commit.
 3. None: a source archive, or a folder inside another repository.
 
 No time and no machine goes into it. One tree built twice says the same, and cargo builds nothing again when nothing changed.

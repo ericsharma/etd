@@ -23,10 +23,10 @@ SMOKE_HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck disable=SC1091 # checked by itself
 . "$SMOKE_HERE/lib.sh"
 
-[ $# -ge 4 ] && [ $# -le 5 ] || {
+if [ $# -lt 4 ] || [ $# -gt 5 ]; then
   echo "usage: smoke.sh <etd-TAG-TARGET.tar.gz> <tag> <target> <etd-probe> [<older package>]" >&2
   exit 2
-}
+fi
 package=$1 tag=$2 target=$3 probe=$4 older=${5:-}
 name=etd-$tag-$target.tar.gz
 version=${tag#v}
@@ -119,7 +119,7 @@ case $target in
   *) fail "package: no such target: $target" ;;
 esac
 for f in etd etd-ssh; do
-  [ -f "$work/pkg/$f" ] && [ ! -L "$work/pkg/$f" ] && [ -x "$work/pkg/$f" ] || fail "package: $f is not a program"
+  if [ ! -f "$work/pkg/$f" ] || [ -L "$work/pkg/$f" ] || [ ! -x "$work/pkg/$f" ]; then fail "package: $f is not a program"; fi
   file -b "$work/pkg/$f" | grep -Eq "$kind" || fail "package: $f is $(file -b "$work/pkg/$f"); expected $kind"
 done
 ok package

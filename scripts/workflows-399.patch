@@ -3,7 +3,7 @@ ci.yml: scripts/check-test-tools.sh before the tests, so a missing program is
 said at once. New macos.yml: the targeted Mac and lifecycle checks of a push
 (scripts/affected.sh).
 Apply: git apply scripts/workflows-399.patch && git rm scripts/workflows-399.patch
-It applies before or after scripts/release-smoke/workflows.patch (Board #412).
+It applies on the workflows as Board #412 left them.
 
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 index 3934547..2fec283 100644

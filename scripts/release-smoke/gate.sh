@@ -29,7 +29,9 @@ for t in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 10 --json tagName
   [ "$t" != "$tag" ] || continue
   gh release download "$t" --repo "$GITHUB_REPOSITORY" --dir older --clobber --pattern "etd-$t-$target.tar.gz*" 2>/dev/null || continue
   f=older/etd-$t-$target.tar.gz
-  [ -f "$f" ] && [ "$(sha256 "$f")" = "$(cut -d ' ' -f 1 "$f.sha256")" ] || fail "gate: $t's package for $target does not have its sum"
+  if [ ! -f "$f" ] || [ "$(sha256 "$f")" != "$(cut -d ' ' -f 1 "$f.sha256")" ]; then
+    fail "gate: $t's package for $target does not have its sum"
+  fi
   older=$f
   break
 done

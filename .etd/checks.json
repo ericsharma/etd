@@ -65,8 +65,8 @@
     },
     {
       "name": "shellcheck",
-      "run": "etd check --name shellcheck -- nix shell github:NixOS/nixpkgs/nixos-23.11#shellcheck -c shellcheck install.sh scripts/*.sh",
-      "paths": ["*.sh"]
+      "run": "etd check --name shellcheck -- nix shell github:NixOS/nixpkgs/nixos-23.11#shellcheck -c shellcheck install.sh scripts/*.sh scripts/release-smoke/*.sh scripts/release-smoke/fixtures/*",
+      "paths": ["*.sh", "scripts/release-smoke/fixtures/*"]
     },
     {
       "name": "nix-module",

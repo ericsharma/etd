@@ -72,6 +72,9 @@ jobs:
         run: scripts/check.sh rust-clippy
       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: scripts/check.sh rust-tests
+      # The release gate with broken packages (cargo test built etd's programs).
+      - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: scripts/release-smoke/selftest.sh target/debug
 
   checks:
     name: pins, shellcheck, iOS
@@ -84,7 +87,7 @@ jobs:
           persist-credentials: false
       - run: scripts/check-pins.sh
       - if: ${{ !cancelled() }}
-        run: shellcheck install.sh scripts/*.sh
+        run: shellcheck install.sh scripts/*.sh scripts/release-smoke/*.sh scripts/release-smoke/fixtures/*
       - if: ${{ !cancelled() }}
         id: rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-ios

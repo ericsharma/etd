@@ -1,5 +1,5 @@
-# For release.yml: builds etd and etd-ssh for one target, runs them, and adds
-# the package to the tag's release.
+# For release.yml: builds etd and etd-ssh for one target, runs the smoke test
+# on them, and adds the package to the tag's release when it passes.
 name: build
 
 on:
@@ -32,7 +32,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
-      - run: cargo build --release --locked -p etd --bin etd --bin etd-ssh --target "$TARGET"
+      # etd-probe is no part of the package: the smoke test's et/1 client.
+      - run: cargo build --release --locked -p etd --bin etd --bin etd-ssh --bin etd-probe --target "$TARGET"
       - name: Package
         run: |
           name="etd-$TAG-$TARGET.tar.gz"
@@ -42,21 +43,13 @@ jobs:
           else
             sha256sum "$name" > "$name.sha256"
           fi
-      - name: What is in the package runs
-        run: |
-          mkdir smoke
-          tar xzf "etd-$TAG-$TARGET.tar.gz" -C smoke
-          version="$(smoke/etd --version)"
-          echo "$version"
-          [ "$version" = "etd ${TAG#v}" ]
-          # The commit it was built from (crates/etd/src/revision.rs): the tag's.
-          build="$(smoke/etd version --json)"
-          echo "$build"
-          echo "$build" | grep -qF "\"revision\": \"$(git rev-parse HEAD)\""
-          # Without arguments etd-ssh prints its usage and fails.
-          usage="$(smoke/etd-ssh 2>&1 || true)"
-          echo "$usage"
-          [[ "$usage" == *"usage: etd-ssh"* ]]
+      # Checksum, package, version, install and upgrade, start, protocol, a
+      # session, stop (scripts/release-smoke). Red: nothing is uploaded, and
+      # install.sh keeps this platform at the older release.
+      - name: Smoke test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-smoke/gate.sh "$TAG" "$TARGET" "target/$TARGET/release/etd-probe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.target }}
@@ -85,4 +78,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber etd-*.tar.gz*
+        # The package before its .sha256: install.sh takes a release for this
+        # platform as soon as the .sha256 is there.
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber etd-*.tar.gz
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber etd-*.tar.gz.sha256
