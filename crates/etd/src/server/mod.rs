@@ -324,6 +324,10 @@ impl State {
 /// Binds the endpoint and serves until SIGINT or SIGTERM.
 /// `show_pairing`: print a pairing QR code once online (a first run by hand).
 pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Result<()> {
+    // First: a TERM while etd starts (Board #411) is kept for the stop below,
+    // not the default action that ends etd before it takes its files away.
+    let stop = stop_signal()?;
+    tokio::pin!(stop);
     // One etd per key: a second one (Nix and the app, say) would fight over it.
     let _lock = config::DaemonLock::take(&paths)?;
     let env = tmux::login_env().await;
@@ -457,29 +461,48 @@ pub async fn run(paths: Paths, key: SecretKey, show_pairing: bool) -> anyhow::Re
     let watcher = tokio::spawn(watch(endpoint.clone(), state, tmux_text));
     // etd-ssh (manymux's MM_SSH) reaches the other machines through this.
     let local = local::spawn(endpoint.clone(), state_paths.clone(), connections);
-    if tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
-        warn!("no relay after {ONLINE_TIMEOUT:?}; direct connections only until it comes up");
-    }
-    info!("online; run `etd invite` to add a device, `etd invite --machine` to add a machine");
-    if show_pairing {
-        if let Err(e) = pair::print(&state_paths, &state_for_pairing.public_addr(&endpoint), &tmux::host_name(), Kind::Device, false) {
-            warn!("pairing code: {e:#}");
+    let online = async {
+        if tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
+            warn!("no relay after {ONLINE_TIMEOUT:?}; direct connections only until it comes up");
         }
-    }
-
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        info!("online; run `etd invite` to add a device, `etd invite --machine` to add a machine");
+        if show_pairing {
+            if let Err(e) = pair::print(&state_paths, &state_for_pairing.public_addr(&endpoint), &tmux::host_name(), Kind::Device, false) {
+                warn!("pairing code: {e:#}");
+            }
+        }
+    };
+    // A stop during the online wait (up to ONLINE_TIMEOUT) stops at once.
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+        _ = &mut stop => {}
+        _ = online => stop.await,
     }
     info!("stopping");
+    // Ended, not only told to end: a status or socket written after the
+    // removal below would stay.
     watcher.abort();
     local.abort();
+    let _ = watcher.await;
+    let _ = local.await;
     local::remove(&state_paths);
     crate::live::stop_managed(&managing).await;
     let _ = std::fs::remove_file(status_path);
     router.shutdown().await?;
     Ok(())
+}
+
+/// SIGINT or SIGTERM. Both are taken when this is made: one that comes
+/// before the future is awaited ends it at once when it is.
+fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = term.recv() => {}
+        }
+    })
 }
 
 /// Accepts et/1 and et-udp/1 on `endpoint`. Revokes, status and network sync run in [`watch`].
