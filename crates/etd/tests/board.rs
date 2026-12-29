@@ -984,6 +984,28 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     let out = shell(&["task", "edit", "1", "Ship all of it"], "1").await.unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("edit takes only options"), "{out:?}");
 
+    // A routine (Board #320): the owner's only, and `etd autopilot` says when it is next.
+    let out =
+        shell(&["autopilot", "every", "0 3 * * *", "Sweep", "the tests", "--project", "etd", "-m", "All of them."], "1").await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let what = "(a routine for Autopilot in etd, at \"0 3 * * *\" UTC: title: Sweep the tests body: All of them. (from a shell on ";
+    assert!(!out.status.success() && stderr.contains(what), "{stderr}");
+    let routine = et_proto::autopilot::NewRoutine {
+        every: "0 3 * * *".into(),
+        title: "Sweep the tests".into(),
+        project: "etd".into(),
+        ..Default::default()
+    };
+    let added = app(&hub, &hub_paths, &hub_connections, Op::RoutineAdd { routine }).await.unwrap();
+    assert_eq!(added, Reply::Added { id: 1 });
+    let out = shell(&["autopilot"], "1").await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Routines (1)\n  1    etd              Sweep the tests · 0 3 * * * UTC · next 20"), "{stdout}");
+    assert!(stdout.contains("\n       no standing approval lets a task of etd start then\n"), "{stdout}");
+    let out = shell(&["autopilot", "routine", "1", "off"], "1").await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("(turn off routine 1 (Sweep the tests) (from a shell on "), "{stderr}");
+
     // A delivered task: `done` from the shell waits too, and it stays in review.
     let worker = || Caller::Agent { session: "worker".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
     for change in [Change::Claim, Change::Deliver { note: "abc1234, tests pass".into(), tip: String::new(), delivery: None }] {

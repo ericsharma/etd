@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::autopilot::EVERY_PROJECT;
+use et_proto::autopilot::{NewRoutine, EVERY_PROJECT};
 use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Reply, Status, Task, TaskEdit, Who};
 use et_proto::{Request, Response};
 
@@ -224,6 +224,14 @@ pub const USAGE: &str = "\
                                machines (a project that needs a Mac: --on mac-mini). '*' (quoted):
                                every project that has no approval of its own, N a day in all
   etd autopilot revoke ID      (you)
+  etd autopilot every \"<cron>\" <title> [-m body] [--project P] [--needs A]…
+                               (you) a routine: this task again and again, at the times of <cron>
+                               (minute hour day month weekday, in UTC: \"0 3 * * *\" is each night at
+                               3), when a machine has a free slot that no other task takes. One at a
+                               time: while its last task is not closed, it adds none. It needs a
+                               standing approval of P (default: this repository), and counts there
+  etd autopilot routine ID on|off|remove
+                               (you); `etd autopilot` lists them
   etd autopilot slots <machine> N
                                (you) Autopilot agents at a time on <machine> (default 1, at most
                                8; 0: none there)
@@ -290,6 +298,23 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
             on: args.on.iter().flat_map(|on| on.split(',')).map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(),
         },
         ("autopilot", ["revoke", n]) => Op::Revoke { id: n.parse().with_context(|| format!("{n}: not an approval number"))? },
+        ("autopilot", ["every", every, title @ ..]) if !title.is_empty() => Op::RoutineAdd {
+            routine: NewRoutine {
+                every: every.to_string(),
+                title: title.join(" "),
+                body: args.message.clone().unwrap_or_default(),
+                project: args.project.clone().unwrap_or_else(|| caller().project().to_string()),
+                needs: args.needs.clone().unwrap_or_default(),
+            },
+        },
+        ("autopilot", ["routine", n, what]) => {
+            let id = n.parse().with_context(|| format!("{n}: not a routine's number"))?;
+            match *what {
+                "on" | "off" => Op::RoutineSet { id, on: *what == "on" },
+                "remove" => Op::RoutineRemove { id },
+                other => bail!("{other}: on, off or remove"),
+            }
+        }
         ("autopilot", ["slots", machine, n]) => {
             Op::Slots { machine: machine.to_string(), slots: n.parse().with_context(|| format!("{n}: not a number of slots"))? }
         }
@@ -730,7 +755,7 @@ fn print(reply: &Reply, caller: &Caller) {
                 println!("Autopilot on: {} running, {} free slot(s) (etd autopilot)", autopilot.running, autopilot.free);
             }
         }
-        Reply::Autopilot { on, machines, approvals, next, next_why } => {
+        Reply::Autopilot { on, machines, approvals, routines, next, next_why } => {
             println!("Autopilot {}", if *on { "on" } else { "off (etd autopilot on)" });
             println!("\nMachines ({})", machines.len());
             for m in machines {
@@ -755,6 +780,21 @@ fn print(reply: &Reply, caller: &Caller) {
                 let on = if a.on.is_empty() { String::new() } else { format!(" · on {}", a.on.join(", ")) };
                 let project = if a.project == EVERY_PROJECT { "every other project" } else { &a.project };
                 println!("  {:<4} {project:<16} for {for_} · {} a day ({} today){on}{end}", a.id, a.per_day, a.used_today);
+            }
+            if !routines.is_empty() {
+                println!("\nRoutines ({})", routines.len());
+            }
+            for r in routines {
+                let when = match r.on {
+                    true if r.due > config::now_secs() => format!("next {}", et_proto::time::utc(r.due)),
+                    true => format!("due since {}", et_proto::time::utc(r.due)),
+                    false => "off".into(),
+                };
+                let last = r.task.zip(r.last).map(|(id, at)| format!(" · last #{id} {}", ago(at))).unwrap_or_default();
+                println!("  {:<4} {:<16} {} · {} UTC · {when}{last}", r.id, r.project, r.title, r.every);
+                if !r.why.is_empty() {
+                    println!("       {}", r.why);
+                }
             }
             match next {
                 Some(id) if next_why.is_empty() => println!("\nNext: #{id}"),

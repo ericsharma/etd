@@ -244,6 +244,23 @@
         ]
       }
     ],
+    "routines": [
+      {
+        "id": 2,
+        "every": "0 3 * * 1-5",
+        "title": "Run every test and fix what fails",
+        "body": "Report what you skipped.",
+        "project": "etd",
+        "needs": [
+          "nix"
+        ],
+        "on": true,
+        "due": 1766718000,
+        "task": 7,
+        "last": 1766631600,
+        "why": "#7 is doing: no other until it is closed"
+      }
+    ],
     "next": 8,
     "next_why": "#8 needs xcode"
   },

@@ -24,6 +24,7 @@ use crate::autopilot::Autopilot;
 use crate::confirm::Confirm;
 
 pub use live::{ActivityEvent, Live, LIVE_DONE, LIVE_MAX};
+pub(crate) use ops::plain;
 pub use types::*;
 
 /// Messages kept; the oldest go first.

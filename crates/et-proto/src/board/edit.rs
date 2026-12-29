@@ -9,7 +9,7 @@ use crate::abilities;
 impl TaskEdit {
     /// The rules of a new task and of an edit: each text and list that is
     /// there, trimmed, with the needs as Autopilot knows them.
-    pub(super) fn checked(mut self) -> Result<TaskEdit, String> {
+    pub(crate) fn checked(mut self) -> Result<TaskEdit, String> {
         if let Some(title) = &mut self.title {
             text_ok("the title", title, MAX_TITLE)?;
             *title = title.trim().to_string();

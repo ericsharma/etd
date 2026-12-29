@@ -6,7 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::abilities::Abilities;
-use crate::autopilot::{ApprovalView, Budget, MachineView, Summary, Window, EVERY_PROJECT};
+use crate::autopilot::{ApprovalView, Budget, MachineView, NewRoutine, RoutineView, Summary, Window, EVERY_PROJECT};
 use crate::children::{ChildView, Parent};
 use crate::confirm::{said_by, ConfirmView};
 use crate::evidence::{Accepted, Delivery};
@@ -16,8 +16,8 @@ pub const MAX_TEXT: usize = 8000;
 /// `Start`'s `with`: the most tasks one agent takes after its first.
 pub const MAX_WITH: usize = 9;
 
-/// Standing approvals at one time.
-pub(super) const MAX_APPROVALS: usize = 100;
+/// Standing approvals at one time, and routines.
+pub(crate) const MAX_APPROVALS: usize = 100;
 /// `after`, `refs`, `needs` and `on`, each.
 pub(super) const MAX_LIST: usize = 100;
 /// One of `refs`, and an error that a machine reports.
@@ -309,6 +309,36 @@ pub struct Tree {
 }
 
 impl Task {
+    /// An open one, with nothing but this.
+    pub(crate) fn new(id: u32, title: String, for_: Who, by: Who, now: u64) -> Task {
+        Task {
+            id,
+            title,
+            body: String::new(),
+            project: String::new(),
+            for_,
+            status: Status::Open,
+            by,
+            created: now,
+            updated: now,
+            after: vec![],
+            refs: vec![],
+            notes: vec![],
+            auto: false,
+            priority: false,
+            branch: String::new(),
+            trees: vec![],
+            budget: None,
+            needs: vec![],
+            parent: None,
+            shell: String::new(),
+            resume: None,
+            reviewed: String::new(),
+            delivery: None,
+            accepted: None,
+        }
+    }
+
     /// Who added it, in words.
     pub fn said_by(&self) -> String {
         said_by(&self.by, &self.shell)
@@ -675,6 +705,20 @@ pub enum Op {
     Revoke {
         id: u32,
     },
+    /// The owner only: a task that comes again (Board #320,
+    /// `autopilot/routines.rs`). Answer: `Added`, with the routine's number.
+    RoutineAdd {
+        routine: NewRoutine,
+    },
+    /// The owner only: a routine on or off. Answer: `Autopilot`.
+    RoutineSet {
+        id: u32,
+        on: bool,
+    },
+    /// The owner only: takes a routine away; its tasks stay.
+    RoutineRemove {
+        id: u32,
+    },
     /// A machine's etd: its Claude login's usage (§3.1) and abilities (Board #118).
     /// `limited_until`: an agent there hit a usage limit.
     Capacity {
@@ -810,6 +854,9 @@ pub enum Reply {
         on: bool,
         machines: Vec<MachineView>,
         approvals: Vec<ApprovalView>,
+        /// The tasks that come again (Board #320).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        routines: Vec<RoutineView>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<u32>,
         /// Why the next task (or one ahead of it) cannot start on any machine (Board #118).

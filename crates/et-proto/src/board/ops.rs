@@ -7,7 +7,7 @@ use crate::autopilot::{Approval, Capacity, Window, EVERY_PROJECT};
 use crate::evidence::Stages;
 
 /// `reply`, with nothing for the owner's phones or for etd to do.
-fn plain(reply: Reply, changed: bool) -> Outcome {
+pub(crate) fn plain(reply: Reply, changed: bool) -> Outcome {
     Outcome { reply, pushes: vec![], changed, action: None }
 }
 
@@ -63,6 +63,7 @@ impl Board {
                     on: self.autopilot.on,
                     machines: self.machine_views(now),
                     approvals: self.approval_views(now),
+                    routines: self.routine_views(now),
                     next,
                     next_why,
                 })
@@ -93,6 +94,21 @@ impl Board {
             }
             Op::Allow { project, for_, per_day, until, on } => self.allow(me, (project, for_, per_day, until, on), now),
             Op::Revoke { id } => self.revoke(me, id),
+            Op::RoutineAdd { routine } => {
+                owner_only(me, "adds a routine (a message from an agent is not approval)")?;
+                self.routine_add(routine, now)
+            }
+            Op::RoutineSet { id, on } => {
+                owner_only(me, "turns a routine on or off")?;
+                self.routine_set(id, on, now)?;
+                let mut out = self.op(me, caller, machine, Op::Autopilot, now)?;
+                out.changed = true;
+                Ok(out)
+            }
+            Op::RoutineRemove { id } => {
+                owner_only(me, "removes a routine")?;
+                self.routine_remove(id)
+            }
             Op::Capacity { five_hour, weekly, error, limited_until, projects, abilities } => {
                 if *me != Who::You && limited_until <= now {
                     return Err("an agent reports only a usage limit it hit; etd reports the usage".into());
@@ -236,30 +252,13 @@ impl Board {
             pushes.push(Push::new(me, format!("#{id} for you: {title}"), Some(id)));
         }
         self.tasks.push(Task {
-            id,
-            title,
             body,
             project: said.project.unwrap_or_else(|| caller.project().to_string()),
-            for_,
-            status: Status::Open,
-            by: me.clone(),
-            created: now,
-            updated: now,
             after: new.after,
             refs: said.refs.unwrap_or_default(),
-            notes: vec![],
-            auto: false,
-            priority: false,
-            branch: String::new(),
-            trees: vec![],
-            budget: None,
             needs: said.needs.unwrap_or_default(),
-            parent: None,
             shell: self.shell.clone(),
-            resume: None,
-            reviewed: String::new(),
-            delivery: None,
-            accepted: None,
+            ..Task::new(id, title, for_, me.clone(), now)
         });
         Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })
     }

@@ -102,6 +102,7 @@ impl Op {
             Op::AutopilotSet { .. } | Op::Slots { .. } | Op::Allow { .. } | Op::Revoke { .. } | Op::Start { .. } | Op::ReposFix { .. } => {
                 true
             }
+            Op::RoutineAdd { .. } | Op::RoutineSet { .. } | Op::RoutineRemove { .. } => true,
             Op::Tell { wake, .. } => *wake,
             Op::Change { change, .. } => {
                 matches!(change, Change::Accept { .. } | Change::Revise { .. } | Change::Auto { .. } | Change::Priority { .. })
@@ -120,6 +121,7 @@ impl Op {
         match self {
             Op::Tell { text, .. } => Some(text.into()),
             Op::Edit { edit, .. } => Some(edit.text().into()),
+            Op::RoutineAdd { routine } => Some(routine.text().into()),
             Op::Change { change, .. } => match change {
                 Change::Revise { text, .. } | Change::Note { text } => Some(text.into()),
                 Change::Block { why } => Some(why.into()),
@@ -209,6 +211,14 @@ impl Board {
         }
     }
 
+    /// `routine <id> (<title>)`, or `routine <id>` for one that is not there.
+    fn routine(&self, id: u32) -> String {
+        match self.autopilot.routines.iter().find(|r| r.id == id) {
+            Some(r) => format!("routine {id} ({})", short(&one_line(&r.title), 60)),
+            None => format!("routine {id}"),
+        }
+    }
+
     /// What a change that takes task `id` from where it is goes past.
     fn past(&self, id: u32) -> String {
         match self.tasks.iter().find(|t| t.id == id).map(|t| &t.status) {
@@ -288,6 +298,12 @@ impl Board {
                 Some(a) => format!("end standing approval {id} ({})", name(&a.project)),
                 None => format!("end standing approval {id}"),
             },
+            Op::RoutineAdd { routine } => {
+                let (every, project) = (name(&routine.every), name(&routine.project));
+                format!("a routine for Autopilot in {project}, at \"{every}\" UTC: {}", cut(&routine.text(), SHOWN))
+            }
+            Op::RoutineSet { id, on } => format!("turn {} {}", on_off(*on), self.routine(*id)),
+            Op::RoutineRemove { id } => format!("remove {}", self.routine(*id)),
             Op::Start { id, on, with } => {
                 let on = if on.trim().is_empty() { machine } else { on.trim() };
                 let then = if with.is_empty() { String::new() } else { format!(", then {}", crate::board::ids_text(with)) };
@@ -728,6 +744,26 @@ mod tests {
         assert_eq!(board.what(&op, "gmktec"), what);
         board.apply(Ask { by: owner(), op }, "gmktec", 100);
         assert_eq!(board.what(&Op::Revoke { id: 1 }, "gmktec"), "end standing approval 1 (every project)");
+    }
+
+    /// Board #320: what the agents of a routine will read, all of it.
+    #[test]
+    fn a_routine_waits_for_confirm_with_all_its_text() {
+        let mut board = board_with_task();
+        let body = "Fix what fails. ".repeat(20);
+        let routine = crate::autopilot::NewRoutine {
+            every: "0 3 * * *".into(),
+            title: "Sweep the tests".into(),
+            body: body.clone(),
+            project: "etd".into(),
+            needs: vec!["nix".into()],
+        };
+        let out = board.request(Ask { by: owner(), op: Op::RoutineAdd { routine } }, "gmktec", false, 200);
+        assert!(matches!(out.reply, Reply::Pending { .. }) && board.autopilot.routines.is_empty(), "{:?}", out.reply);
+        let view = board.confirm_views().remove(0);
+        let what = "a routine for Autopilot in etd, at \"0 3 * * *\" UTC: title: Sweep the tests needs: nix body: Fix what fails.";
+        assert!(view.what.starts_with(what) && view.what.contains("more chars)"), "{}", view.what);
+        assert_eq!(view.text, format!("title: Sweep the tests\nneeds: nix\nbody: {}", body.trim()));
     }
 
     #[test]

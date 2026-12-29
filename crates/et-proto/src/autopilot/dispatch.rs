@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 
 use super::eligible::{pct, Room};
 use super::types::*;
-use crate::board::{session_ok, Action, Board, Note, Status, Who, AGENT_FRESH, GONE, WAKEABLE};
+use crate::board::{session_ok, Action, Board, Note, Status, Task, Who, AGENT_FRESH, GONE, WAKEABLE};
 
 impl Board {
     /// The dispatcher (§3.3): tidies up Autopilot tasks whose session is
-    /// gone, then claims the next eligible tasks for free slots, best
-    /// machine first. Returns what etd must end and start, and whether the
-    /// Board changed. Does nothing while Autopilot is off, except tidying up.
+    /// gone, then claims the next eligible tasks for free slots, best machine
+    /// first, and then those of the routines that are due. Returns what etd
+    /// must end and start, and whether the Board changed. Does nothing while
+    /// Autopilot is off, except tidying up.
     pub fn dispatch(&mut self, now: u64) -> (Vec<Action>, bool) {
         let (mut starts, mut changed) = self.tidy(now);
         if !self.autopilot.on {
@@ -26,56 +27,72 @@ impl Board {
             .collect();
         let ids: Vec<u32> = self.eligible(now).iter().map(|t| t.id).collect();
         for id in ids {
-            if free.values().all(|n| *n == 0) {
-                break;
-            }
-            let task = self.task(id).expect("listed");
-            let headroom = |m: &str| self.autopilot.machines.get(m).and_then(|c| c.five_hour.as_ref()).map_or(100.0, |w| w.used);
-            // Best machine: allowed, has the repository and required abilities, then the most headroom.
-            let Some(machine) = free
-                .iter()
-                .filter(|(m, n)| {
-                    // An approval's count may have run out in this round.
-                    **n > 0
-                        && self.allowed_on(task, m, now).is_some()
-                        && self.has_project(m, &task.project)
-                        && self.has_needs(m, &task.needs)
-                })
-                .min_by(|(a, _), (b, _)| headroom(a).total_cmp(&headroom(b)))
-                .map(|(m, _)| m.clone())
-            else {
-                continue;
-            };
-            let approval = self.allowed_on(task, &machine, now).flatten();
-            let resume = task.resume_on(&machine);
-            let branch = if self.shared_repo(&machine, &task.project, now) { format!("task-{id}") } else { String::new() };
-            let used = headroom(&machine);
-            let session = format!("task-{id}");
-            let agent = Who::Agent(format!("{machine}/{session}"));
-            let why = match approval {
-                None => "marked auto".to_string(),
-                Some(a) => format!("standing approval {a}"),
-            };
-            let task = self.task_mut(id).expect("listed");
-            // Claimed for that agent until it reports (its first hook): then doing.
-            task.status = Status::Starting { by: agent, since: now, with: vec![] };
-            task.budget = Some(Budget::new(now));
-            task.resume = None;
-            task.branch = branch.clone();
-            task.tree_on(&machine);
-            let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
-            let text = format!("Autopilot started it on {machine} ({why}; 5h: {} used{place})", pct(used));
-            task.notes.push(Note::new(Who::You, now, text));
-            task.updated = now;
-            if let Some(a) = approval.and_then(|a| self.autopilot.approvals.iter_mut().find(|x| x.id == a)) {
-                a.starts.retain(|t| now.saturating_sub(*t) < DAY);
-                a.starts.push(now);
-            }
-            *free.get_mut(&machine).expect("free") -= 1;
-            starts.push(Action::Start { id, machine, session, resume });
+            let Some(machine) = self.place(self.task(id).expect("listed"), &free, now) else { continue };
+            starts.push(self.begin(id, &machine, &mut free, now));
+            changed = true;
+        }
+        // What is still free is idle: for the routines (§3.8), each task added
+        // only when it can start.
+        let (due, passed) = self.due_routines(now);
+        changed |= passed;
+        for routine in due {
+            let Some(task) = self.routine_task(routine, now) else { continue };
+            let Some(machine) = self.place(&task, &free, now) else { continue };
+            let id = task.id;
+            self.routine_adds(routine, task, now);
+            starts.push(self.begin(id, &machine, &mut free, now));
             changed = true;
         }
         (starts, changed)
+    }
+
+    /// How much of the 5-hour window `machine` has used, in percent.
+    fn used(&self, machine: &str) -> f64 {
+        self.autopilot.machines.get(machine).and_then(|c| c.five_hour.as_ref()).map_or(100.0, |w| w.used)
+    }
+
+    /// The best of the `free` machines (with their slots) for `task`: allowed,
+    /// has the repository and the required abilities, then the most headroom.
+    fn place(&self, task: &Task, free: &BTreeMap<String, u32>, now: u64) -> Option<String> {
+        let fits = |m: &str| {
+            // An approval's count may have run out in this round.
+            self.allowed_on(task, m, now).is_some() && self.has_project(m, &task.project) && self.has_needs(m, &task.needs)
+        };
+        let best = free.iter().filter(|(m, n)| **n > 0 && fits(m)).min_by(|(a, _), (b, _)| self.used(a).total_cmp(&self.used(b)));
+        best.map(|(m, _)| m.clone())
+    }
+
+    /// Claims task `id` for its agent on `machine` (`place`), in a slot of
+    /// `free`: what etd starts.
+    fn begin(&mut self, id: u32, machine: &str, free: &mut BTreeMap<String, u32>, now: u64) -> Action {
+        let task = self.task(id).expect("placed");
+        let approval = self.allowed_on(task, machine, now).flatten();
+        let resume = task.resume_on(machine);
+        let branch = if self.shared_repo(machine, &task.project, now) { format!("task-{id}") } else { String::new() };
+        let used = self.used(machine);
+        let session = format!("task-{id}");
+        let agent = Who::Agent(format!("{machine}/{session}"));
+        let why = match approval {
+            None => "marked auto".to_string(),
+            Some(a) => format!("standing approval {a}"),
+        };
+        let task = self.task_mut(id).expect("placed");
+        // Claimed for that agent until it reports (its first hook): then doing.
+        task.status = Status::Starting { by: agent, since: now, with: vec![] };
+        task.budget = Some(Budget::new(now));
+        task.resume = None;
+        task.branch = branch.clone();
+        task.tree_on(machine);
+        let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
+        let text = format!("Autopilot started it on {machine} ({why}; 5h: {} used{place})", pct(used));
+        task.notes.push(Note::new(Who::You, now, text));
+        task.updated = now;
+        if let Some(a) = approval.and_then(|a| self.autopilot.approvals.iter_mut().find(|x| x.id == a)) {
+            a.starts.retain(|t| now.saturating_sub(*t) < DAY);
+            a.starts.push(now);
+        }
+        *free.get_mut(machine).expect("free") -= 1;
+        Action::Start { id, machine: machine.to_string(), session, resume }
     }
 
     /// Started agents that never reported (in `START_GRACE`), and running

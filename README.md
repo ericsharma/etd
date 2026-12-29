@@ -332,6 +332,20 @@ You can approve a single task or grant standing approval for a project.
 
 Run `etd autopilot on` to enable dispatch or `etd autopilot off` to stop new automatic starts. See [Child agents](#child-agents) for work that can still start independently.
 
+#### Routines
+
+A routine adds the same task again and again, at the times of a cron line in UTC. It needs a standing approval of its project, and each start counts there.
+
+```sh
+etd autopilot every "0 3 * * *" "Run every test and fix what fails" --project etd -m "Report what you skipped."
+etd autopilot every "0 4 * * 1" "Compare the docs with the code and fix what drifted" --project etd
+etd autopilot every "30 4 * * 6" "Repository hygiene: old branches, dead code, stale dependencies" --project etd
+```
+
+- When the time comes, the routine waits for a machine with a free slot that no other task takes. That is an idle login, or quota that expires soon.
+- It has one task at a time. If you have not accepted or closed the last one, that time passes. Missed times count once.
+- `etd autopilot` lists the routines, when each is next, and what it waits for. `etd autopilot routine <id> off`, `on` or `remove` changes one. You confirm each change in E.T.
+
 #### How Autopilot chooses work
 
 Every two minutes and after each Board change, Autopilot looks for approved tasks marked `--for anyone`. It skips tasks with unfinished `--after` prerequisites, then takes priority tasks first and the oldest within each group. The machine must have the project, the required capabilities and a free slot.

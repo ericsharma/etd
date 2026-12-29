@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::Routine;
 use crate::abilities::Abilities;
 use crate::board::{Task, Who};
 
@@ -77,6 +78,10 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+fn is_none(n: &u32) -> bool {
+    *n == 0
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -142,6 +147,10 @@ pub struct Autopilot {
     pub next_approval: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<Approval>,
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub next_routine: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<Routine>,
     /// Each machine's last report, by its network name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machines: BTreeMap<String, Capacity>,

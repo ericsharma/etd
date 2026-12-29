@@ -23,6 +23,7 @@ pub mod autopilot;
 pub mod board;
 pub mod children;
 pub mod confirm;
+mod cron;
 pub mod evidence;
 pub mod files;
 pub mod hints;

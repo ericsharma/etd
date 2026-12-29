@@ -6,12 +6,15 @@
 //! the dispatcher on the Board's machine and starts what it picks.
 //!
 //! `types` has what the Board keeps of it and the answers, `eligible` which
-//! tasks may run and where, `dispatch` the choice, `views` what is shown.
+//! tasks may run and where, `dispatch` the choice, `routines` the tasks that
+//! come again, `views` what is shown.
 mod dispatch;
 mod eligible;
+mod routines;
 #[cfg(test)]
 mod tests;
 mod types;
 mod views;
 
+pub use routines::{NewRoutine, Routine, RoutineView};
 pub use types::*;

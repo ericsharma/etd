@@ -239,6 +239,185 @@ fn an_approval_for_every_project_leaves_the_named_ones_alone() {
     assert!(matches!(ask(&mut board, agent("x", "etd"), "trigkey", op, NOW).reply, Reply::Error { .. }));
 }
 
+const NIGHT: u64 = 1_800_068_400; // 2027-01-16 03:00 UTC
+
+fn routine(every: &str, title: &str, project: &str) -> Op {
+    let routine = NewRoutine { every: every.into(), title: title.into(), project: project.into(), ..Default::default() };
+    Op::RoutineAdd { routine }
+}
+
+/// The titles of the tasks that a round starts at `now`.
+fn starts(board: &mut Board, now: u64) -> Vec<String> {
+    let (actions, _) = board.dispatch(now);
+    let started = actions.iter().filter_map(|a| if let Action::Start { id, .. } = a { Some(*id) } else { None });
+    started.map(|id| board.task(id).unwrap().title.clone()).collect()
+}
+
+/// A machine with `etd` and a slot, and an approval of 9 starts a day.
+fn night_board() -> Board {
+    let mut board = Board::default();
+    board.autopilot.on = true;
+    here(&mut board, 10.0, NIGHT - 60);
+    assert_eq!(allow(&mut board, "etd", 9, &[]), Reply::Added { id: 1 });
+    board
+}
+
+/// trigkey reports `used` percent of its 5-hour window.
+fn here(board: &mut Board, used: f64, now: u64) {
+    let op = Op::Capacity {
+        five_hour: Some(Window { used, resets: Some(now + 4 * 3600) }),
+        weekly: Some(Window { used: 10.0, resets: None }),
+        error: String::new(),
+        limited_until: 0,
+        projects: vec!["etd".into()],
+        abilities: None,
+    };
+    ask(board, you(), "trigkey", op, now);
+}
+
+fn close(board: &mut Board, id: u32, now: u64) {
+    assert!(matches!(change(board, you(), "trigkey", id, Change::Drop { note: String::new() }, now).reply, Reply::Changed { .. }));
+}
+
+/// Board #320: at its time, once, and the next time when that task is closed.
+#[test]
+fn a_routine_adds_its_task_at_its_time_one_at_a_time() {
+    let mut board = night_board();
+    assert_eq!(
+        ask(&mut board, you(), "trigkey", routine(" 0  3 * * * ", "Sweep the tests", "etd"), NIGHT - 60).reply,
+        Reply::Added { id: 1 }
+    );
+    let view = |board: &Board, now| board.routine_views(now).remove(0);
+    assert_eq!((view(&board, NIGHT - 60).due, view(&board, NIGHT - 60).why.as_str()), (NIGHT, ""));
+    assert!(starts(&mut board, NIGHT - 1).is_empty() && board.tasks.is_empty(), "not yet");
+    assert_eq!(starts(&mut board, NIGHT), ["Sweep the tests"]);
+    let task = board.tasks[0].clone();
+    assert_eq!((task.id, task.by.clone(), task.for_.clone(), task.project.as_str()), (1, Who::You, Who::Anyone, "etd"));
+    assert!(!task.auto && task.shell.is_empty() && task.budget.is_some(), "a task like any other");
+    assert_eq!(task.notes[0].text, "added by routine 1 (0 3 * * * UTC)");
+    assert!(task.notes[1].text.contains("standing approval 1"), "{}", task.notes[1].text);
+    assert_eq!(board.approval_views(NIGHT)[0].used_today, 1, "it counts there");
+    let seen = view(&board, NIGHT + 60);
+    assert_eq!((seen.task, seen.last, seen.due), (Some(1), Some(NIGHT), NIGHT + 86400));
+    assert_eq!(seen.why, "#1 is starting: no other until it is closed");
+
+    // The next night it is not closed (here: blocked, it never reported): that time passes.
+    here(&mut board, 10.0, NIGHT + 86400);
+    assert!(starts(&mut board, NIGHT + 86400).is_empty());
+    assert_eq!((board.tasks.len(), view(&board, NIGHT + 86400).due), (1, NIGHT + 2 * 86400));
+    close(&mut board, 1, NIGHT + 86500);
+    // What the approval is at the next time counts, not what it is now.
+    board.autopilot.approvals[0].starts = vec![NIGHT + 86300; 9];
+    assert_eq!(view(&board, NIGHT + 86500).why, "");
+    board.autopilot.approvals[0].until = Some(NIGHT + 86500 + 60);
+    assert_eq!(view(&board, NIGHT + 86500).why, "no standing approval lets a task of etd start then");
+    (board.autopilot.approvals[0].until, board.autopilot.approvals[0].starts) = (None, vec![]);
+    assert!(starts(&mut board, NIGHT + 86600).is_empty(), "not in the middle of the day");
+    here(&mut board, 10.0, NIGHT + 2 * 86400);
+    assert_eq!(starts(&mut board, NIGHT + 2 * 86400), ["Sweep the tests"]);
+}
+
+/// Board #320: it takes a slot that nobody else wants, of a login that has
+/// room, under the approval of its project. Until then no task is added.
+#[test]
+fn a_routine_waits_for_an_idle_slot() {
+    let mut board = night_board();
+    ask(&mut board, you(), "trigkey", routine("0 3 * * *", "Sweep the tests", "etd"), NIGHT - 60);
+    let why = |board: &Board, now| board.routine_views(now).remove(0).why;
+    let task = add(&mut board, "Asked for", "etd");
+    here(&mut board, 10.0, NIGHT);
+    assert_eq!(starts(&mut board, NIGHT), ["Asked for"], "a task that somebody asked for is first");
+    assert_eq!(why(&board, NIGHT), "due; waits for a machine with a free slot");
+    close(&mut board, task, NIGHT + 60);
+    here(&mut board, FIVE_HOUR_CEILING, NIGHT + 60);
+    assert!(starts(&mut board, NIGHT + 60).is_empty(), "the login is busy");
+    board.autopilot.on = false;
+    here(&mut board, 10.0, NIGHT + 120);
+    assert!(starts(&mut board, NIGHT + 120).is_empty());
+    assert_eq!(why(&board, NIGHT + 120), "due; Autopilot is off");
+    board.autopilot.on = true;
+    // Two nights late it is one task, not two.
+    here(&mut board, 10.0, NIGHT + 86400 + 60);
+    assert_eq!(starts(&mut board, NIGHT + 86400 + 60), ["Sweep the tests"]);
+    assert_eq!(board.routine_views(NIGHT + 86400 + 60)[0].due, NIGHT + 2 * 86400);
+
+    // A routine is no approval, and its needs count.
+    let mut board = night_board();
+    board.autopilot.approvals.clear();
+    ask(&mut board, you(), "trigkey", routine("0 3 * * *", "Sweep the tests", "etd"), NIGHT - 60);
+    here(&mut board, 10.0, NIGHT);
+    assert!(starts(&mut board, NIGHT).is_empty() && board.tasks.is_empty());
+    assert_eq!(why(&board, NIGHT), "no standing approval lets a task of etd start now");
+    allow(&mut board, "*", 1, &[]);
+    board.autopilot.routines[0].needs = vec!["xcode".into()];
+    assert!(starts(&mut board, NIGHT).is_empty());
+    assert_eq!(why(&board, NIGHT), "no machine has xcode");
+    board.autopilot.routines[0].needs.clear();
+    assert_eq!(starts(&mut board, NIGHT), ["Sweep the tests"], "an approval for every project covers it");
+}
+
+/// Board #320: quota that is about to be lost opens a second slot, and a
+/// routine takes it.
+#[test]
+fn a_routine_takes_the_slot_of_expiring_quota() {
+    let mut board = night_board();
+    ask(&mut board, you(), "trigkey", routine("0 3 * * *", "Sweep the tests", "etd"), NIGHT - 60);
+    let task = add(&mut board, "Asked for", "etd");
+    here(&mut board, 10.0, NIGHT);
+    assert_eq!(starts(&mut board, NIGHT), ["Asked for"]);
+    seen_in(&mut board, "trigkey", &format!("task-{task}"), "etd", "working", NIGHT + 60);
+    let cap = board.autopilot.machines.get_mut("trigkey").unwrap();
+    cap.five_hour = Some(Window { used: 10.0, resets: Some(NIGHT + 60 + LOSE_IT_SECS) });
+    assert!(starts(&mut board, NIGHT + 60).is_empty());
+    assert_eq!(starts(&mut board, NIGHT + 61), ["Sweep the tests"]);
+    assert_eq!(board.tasks[1].branch, "task-2", "beside the other agent: a branch");
+}
+
+#[test]
+fn only_the_owner_has_routines() {
+    let mut board = night_board();
+    let error = |board: &mut Board, by: Caller, op: Op| match ask(board, by, "trigkey", op, NIGHT).reply {
+        Reply::Error { error } => error,
+        other => panic!("{other:?}"),
+    };
+    let sweep = || routine("0 3 * * *", "Sweep the tests", "etd");
+    for op in [sweep(), Op::RoutineSet { id: 1, on: false }, Op::RoutineRemove { id: 1 }] {
+        assert!(op.owner_only(), "from a shell it waits for Confirm: {op:?}");
+        assert!(error(&mut board, agent("x", "etd"), op).starts_with("only the owner"));
+    }
+    for (op, why) in [
+        (routine("nightly", "x", "etd"), "not five fields"),
+        (routine("0 3 * * *", " ", "etd"), "the title is empty"),
+        (routine("0 3 * * *", "x", ""), "which project?"),
+        (routine("0 3 * * *", "x", "*"), "not a path"),
+        (Op::RoutineSet { id: 1, on: true }, "no routine 1"),
+        (Op::RoutineRemove { id: 1 }, "no routine 1"),
+    ] {
+        let error = error(&mut board, you(), op);
+        assert!(error.contains(why), "{error}");
+    }
+    ask(&mut board, you(), "trigkey", sweep(), NIGHT - 60);
+    assert!(error(&mut board, you(), sweep()).contains("routine 1 does that already"));
+    assert_eq!(board.what(&Op::RoutineRemove { id: 1 }, "trigkey"), "remove routine 1 (Sweep the tests)");
+
+    // Off: its time passes. On again: from the next one.
+    let Reply::Autopilot { routines, .. } = ask(&mut board, you(), "trigkey", Op::RoutineSet { id: 1, on: false }, NIGHT - 60).reply else {
+        panic!()
+    };
+    assert!(!routines[0].on);
+    here(&mut board, 10.0, NIGHT);
+    assert!(starts(&mut board, NIGHT).is_empty());
+    ask(&mut board, you(), "trigkey", Op::RoutineSet { id: 1, on: true }, NIGHT + 60);
+    assert!(starts(&mut board, NIGHT + 60).is_empty());
+    assert_eq!(board.routine_views(NIGHT + 60)[0].due, NIGHT + 86400);
+    // What the Board keeps reads again; an older Board has none.
+    let kept: Board = serde_json::from_str(&serde_json::to_string(&board).unwrap()).unwrap();
+    assert_eq!(kept.autopilot, board.autopilot);
+    assert!(serde_json::from_str::<Autopilot>("{}").unwrap().routines.is_empty());
+    assert_eq!(ask(&mut board, you(), "trigkey", Op::RoutineRemove { id: 1 }, NIGHT + 60).reply, Reply::Ok);
+    assert!(board.autopilot.routines.is_empty());
+}
+
 #[test]
 fn capacity_decides_where_and_whether() {
     let mut board = Board::default();
@@ -1068,6 +1247,11 @@ fn json_matches_the_apps_protocol() {
     let op: Op = serde_json::from_str(r#"{"op":"allow","project":"et-ios","per_day":6,"until":1799280000}"#).unwrap();
     assert_eq!(op, Op::Allow { project: "et-ios".into(), for_: None, per_day: 6, until: Some(1_799_280_000), on: vec![] });
     assert_eq!(serde_json::from_str::<Op>(r#"{"op":"autopilot_set","on":true}"#).unwrap(), Op::AutopilotSet { on: true });
+    let op: Op = serde_json::from_str(r#"{"op":"routine_add","routine":{"every":"0 3 * * *","title":"t","project":"etd"}}"#).unwrap();
+    assert_eq!(op, routine("0 3 * * *", "t", "etd"));
+    let op: Op = serde_json::from_str(r#"{"op":"routine_set","id":1,"on":false}"#).unwrap();
+    assert_eq!(op, Op::RoutineSet { id: 1, on: false });
+    assert_eq!(serde_json::from_str::<Op>(r#"{"op":"routine_remove","id":1}"#).unwrap(), Op::RoutineRemove { id: 1 });
     let view = MachineView {
         machine: "trigkey".into(),
         slots: 1,
