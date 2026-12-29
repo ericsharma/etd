@@ -65,7 +65,7 @@
     },
     {
       "name": "shellcheck",
-      "run": "etd check --name shellcheck -- shellcheck install.sh scripts/*.sh",
+      "run": "etd check --name shellcheck -- nix shell github:NixOS/nixpkgs/nixos-23.11#shellcheck -c shellcheck install.sh scripts/*.sh",
       "paths": ["*.sh"]
     },
     {

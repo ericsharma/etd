@@ -33,8 +33,10 @@ mac_paths=$(rule macos-check .paths)
 mac_code=$(rule macos-check .code.paths)
 mac_words=$(rule macos-check .code.words)
 stress_paths=$(rule stress .paths)
-[ -n "$mac_paths" ] && [ -n "$mac_words" ] && [ -n "$stress_paths" ] ||
-  { echo "affected.sh: $rules has no macos-check or no stress" >&2 && exit 1; }
+if [ -z "$mac_paths" ] || [ -z "$mac_words" ] || [ -z "$stress_paths" ]; then
+  echo "affected.sh: $rules has no macos-check or no stress" >&2
+  exit 1
+fi
 
 # among <file> <patterns, one a line>
 among() {

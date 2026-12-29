@@ -33,7 +33,7 @@ Rust is the version of `ci.yml`, node, `mm` and tmux those of `scripts/check-tes
 - **A failure stays.** Its exit code and output are recorded, also after a later run passes. The review shows the last run on the delivered commit.
 - **Exit 3: it did not run.** Each thing that is missing is named, and the run is recorded as failed, not left out.
 - **Exit 4: the checkout changed while it ran.** The result is for neither state: run it again.
-- **Other checks keep one name each**: `etd check --name pins -- scripts/check-pins.sh`, `--name shellcheck`, `--name stress -- scripts/stress.sh`, `--name nix-module` for the Home Manager test. A diagnostic that nobody will repeat runs without `etd check`.
+- **Other checks keep one name each**: `etd check --name pins -- scripts/check-pins.sh`, `--name shellcheck` (with 0.9.0, CI's: it stops at more than a newer one; the command is in `.etd/checks.json`), `--name stress -- scripts/stress.sh`, `--name nix-module` for the Home Manager test. A diagnostic that nobody will repeat runs without `etd check`.
 
 `crates/etd/tests/checks.rs` checks all this with stand-ins for cargo and the programs. Do not rename a suite: earlier commits have the old name. A change of a scope goes into this table and that test.
 
