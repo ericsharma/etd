@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, Target, Ticket, ALPN};
 use etd::config::{self, Paths};
-use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
-use iroh::EndpointId;
+use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const USAGE: &str = "\
-usage: etd-probe [--relay-only] <command>
+usage: etd-probe [--relay-only | --local] <command>
   id                              print this probe's endpoint id
   pair <et://pair link> [name]    pair this probe with the etd that made the link
   hello <etd-id>                  print host info
@@ -23,6 +23,9 @@ usage: etd-probe [--relay-only] <command>
   attach <etd-id> <session>       print tmux -C output; stdin lines are tmux commands
   bench <etd-id> <session> [n]    time n tmux command round trips (default 20)
 
+--local: no relay and no lookup, only 127.0.0.1 and the port of the etd that runs with the
+same files (the release smoke test, scripts/release-smoke).
+
 The probe key is probe.key next to etd's files ($ETD_HOME or the config directory).";
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
@@ -31,7 +34,8 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 async fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let relay_only = args.first().is_some_and(|a| a == "--relay-only");
-    if relay_only {
+    let local = args.first().is_some_and(|a| a == "--local");
+    if relay_only || local {
         args.remove(0);
     }
     let paths = Paths::from_env()?;
@@ -67,9 +71,14 @@ async fn main() -> anyhow::Result<()> {
     // the running etd's. None: n0's, as etd.
     let from_ticket: Vec<_> = addr.relay_urls().filter(|u| !et_proto::relays::is_n0(u)).cloned().collect();
     let relays = if from_ticket.is_empty() { config::relays_for_command(&paths)? } else { from_ticket };
-    let builder = et_proto::relays::builder(&relays).secret_key(key).transport_config(transport);
-    let builder = if relay_only { builder.clear_ip_transports() } else { builder };
-    let endpoint = builder.bind().await?;
+    let (endpoint, addr) = if local {
+        let addr = local_addr(&paths, addr.id)?;
+        (Endpoint::builder(presets::Minimal).secret_key(key).transport_config(transport).bind().await?, addr)
+    } else {
+        let builder = et_proto::relays::builder(&relays).secret_key(key).transport_config(transport);
+        let builder = if relay_only { builder.clear_ip_transports() } else { builder };
+        (builder.bind().await?, addr)
+    };
     let bound = start.elapsed();
     let connect = tokio::time::timeout(CONNECT_LIMIT, endpoint.connect(addr, ALPN));
     let conn = connect.await.with_context(|| format!("no connection in {CONNECT_LIMIT:?}"))?.context("connect")?;
@@ -119,6 +128,18 @@ async fn main() -> anyhow::Result<()> {
     conn.close(0u32.into(), b"bye");
     endpoint.close().await;
     Ok(())
+}
+
+/// `id` at 127.0.0.1, on the UDP port of the etd that runs with these files.
+fn local_addr(paths: &Paths, id: EndpointId) -> anyhow::Result<EndpointAddr> {
+    let status = config::running_status(paths)?.context("--local: no etd runs with these files")?;
+    if status.addr.id != id {
+        bail!("--local: the etd that runs here is {}, not {id}", status.addr.id);
+    }
+    // A LAN address has the port that etd bound; a public one may have the router's.
+    let ours = |a: &&std::net::SocketAddr| matches!(a.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback());
+    let port = status.addr.ip_addrs().find(ours).context("--local: the etd that runs here has no LAN IPv4 address yet")?.port();
+    Ok(EndpointAddr::new(id).with_ip_addr(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))))
 }
 
 /// The selected path: "direct <addr>" or "relay <url>", with its RTT.

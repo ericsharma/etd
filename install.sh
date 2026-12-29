@@ -3,6 +3,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/ericsharma/etd/main/install.sh | sh
 # ETD_VERSION=v0.0.6  pins a release (default: the newest, prereleases too).
 # ETD_BIN=~/bin       installs to another directory (default: ~/.local/bin).
+# ETD_FILES_ONLY=1    only puts etd and etd-ssh there, without `etd install`
+#                     (the release smoke test, scripts/release-smoke).
 set -eu
 
 repo=ericsharma/etd
@@ -86,6 +88,7 @@ main() {
   mv -f "$new/etd-ssh" "$bin/etd-ssh"
   mv -f "$new/etd" "$bin/etd"
   echo "etd: installed $version to $bin"
+  [ "${ETD_FILES_ONLY:-}" != 1 ] || return 0
 
   "$bin/etd" install
 

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Another machine for install.sh when $SMOKE_UNAME is set ("Linux x86_64"),
+# else the real uname.
+if [ -n "${SMOKE_UNAME:-}" ]; then
+  case $1 in
+    -s) echo "${SMOKE_UNAME% *}" ;;
+    *) echo "${SMOKE_UNAME#* }" ;;
+  esac
+  exit 0
+fi
+for real in /usr/bin/uname /bin/uname; do
+  [ ! -x "$real" ] || exec "$real" "$@"
+done
+exit 1

@@ -71,6 +71,21 @@ The tests of the tag run at the same time and only report. When they are red, th
 
 It makes no release when the tag is not the version in `Cargo.toml`, and adds no file that does not build or whose `etd --version` prints another version.
 
+### Release smoke test
+
+`scripts/release-smoke/` holds a small gate for each platform's package, with its fixtures. `smoke.sh` checks, in a minute and offline: the checksum, that the package has etd and etd-ssh for its target, their version, install.sh's install over an older etd (`ETD_FILES_ONLY=1`, files from `fixtures/curl`), the upgrade from the last release (its key and its paired device stay), etd's start in its own folders, pairing and hello with `etd-probe --local` (an et/1 client of the same commit, on 127.0.0.1), a ping and a command, and the stop. `gate.sh` runs it in build.yml with the last release as the older package: a package that fails is not uploaded, install.sh keeps that platform at the older release, and the other platforms go on. `report.sh` says afterwards which platforms the release is installable for, and the long tests' result, apart from the packages.
+
+The workflows do not call them yet: the workflow change is `scripts/release-smoke/workflows.patch`, applied with Board #412 once agents may push workflow files (#409).
+
+Test the gate with broken packages, a missing target and the fallback to an older release, without a tag:
+
+```sh
+nix develop -c cargo build -p etd --bins
+scripts/release-smoke/selftest.sh target/debug
+```
+
+With an older package for this machine (`gh release download v0.0.51 --pattern 'etd-v0.0.51-aarch64-apple-darwin.tar.gz*'`) as a second argument it tests the upgrade too. `SMOKE_KEEP=1` keeps smoke.sh's folders and logs.
+
 A release has `etd-<version>-<target>.tar.gz` (with `.sha256`) for aarch64 and x86_64, macOS and Linux. `install.sh` finds the newest release by itself. Each file has a signed statement that this workflow built it: `gh attestation verify <file> --repo ericsharma/etd`.
 
 A macOS job that got no runner ends after 15 minutes ("not acquired by Runner"): `gh run rerun <run id> --failed`.

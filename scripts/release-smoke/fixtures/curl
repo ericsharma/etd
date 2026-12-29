@@ -1,0 +1,12 @@
+#!/bin/sh
+# install.sh's curl in the smoke test: serves files from $SMOKE_WWW by the last
+# part of the URL, and logs each call. A missing file is curl's HTTP error.
+echo "$*" >>"$SMOKE_WWW/curl.log"
+out='' url=''
+while [ $# -gt 0 ]; do
+  case $1 in -o) out=$2; shift ;; https://*) url=$1 ;; esac
+  shift
+done
+file=$SMOKE_WWW/${url##*/}
+[ -f "$file" ] || exit 22
+if [ -n "$out" ]; then cat "$file" >"$out"; else cat "$file"; fi

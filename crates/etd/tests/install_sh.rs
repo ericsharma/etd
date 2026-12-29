@@ -87,10 +87,14 @@ if [ -n "$out" ]; then cat "$DIR/www/${url##*/}" > "$out"; else cat "$DIR/www/${
     }
 
     fn install(&self, version: Option<&str>) -> Output {
+        self.install_with(version, &[])
+    }
+
+    fn install_with(&self, version: Option<&str>, env: &[(&str, &str)]) -> Output {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
         let mut cmd = Command::new(self.at("bin/sh"));
         cmd.arg(script).env_clear().env("PATH", self.at("bin")).env("HOME", self.at("home")).env("DIR", self.dir.path());
-        cmd.env("TMPDIR", self.dir.path()).envs(version.map(|v| ("ETD_VERSION", v))).output().unwrap()
+        cmd.env("TMPDIR", self.dir.path()).envs(version.map(|v| ("ETD_VERSION", v))).envs(env.iter().copied()).output().unwrap()
     }
 
     /// It fails with a text that has `why`, and the old etd stays.
@@ -129,6 +133,19 @@ fn installs_the_newest_release_over_the_old_one() {
     assert_eq!(std::fs::read_to_string(m.at("etd.log")).unwrap(), "etd install\n");
     let calls = std::fs::read_to_string(m.at("curl.log")).unwrap();
     assert!(calls.lines().count() == 3 && calls.lines().all(|l| l.starts_with("--proto =https --tlsv1.2 ")), "{calls}");
+    m.nothing_left();
+}
+
+/// The release smoke test (scripts/release-smoke) puts the files in place
+/// and starts etd by itself, in its own folders.
+#[test]
+fn files_only_does_not_run_etd_install() {
+    let m = Machine::new();
+    let out = m.install_with(None, &[("ETD_FILES_ONLY", "1")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("installed v9.9.9 to"));
+    assert!(std::fs::read_to_string(m.at("home/.local/bin/etd-ssh")).unwrap().contains("echo new"));
+    assert!(!m.at("etd.log").exists(), "it ran etd install");
     m.nothing_left();
 }
 
