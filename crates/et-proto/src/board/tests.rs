@@ -96,7 +96,11 @@ fn a_claim_lapses_when_its_agent_is_gone_or_unseen() {
         board.apply(Ask { by: agent(session, "etd"), op: Op::Change { id: 1, change: Change::Claim } }, "trigkey", now).reply
     };
     let report = |board: &mut Board, session: &str, state: &str, now: u64| {
-        board.apply(Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        board.apply(
+            Ask { by: agent(session, "etd"), op: Op::Seen { state: state.into(), about: String::new(), messages: false } },
+            "trigkey",
+            now,
+        );
     };
     add(&mut board, you(), "trigkey", "Bump etd", Some("anyone"));
     assert!(matches!(claim(&mut board, "a", 100), Reply::Changed { .. }));
@@ -173,7 +177,7 @@ fn a_session_outside_manymux_is_not_woken() {
     };
     let mut board = Board::default();
     let seen = |board: &mut Board, state: &str, now| {
-        board.apply(Ask { by: outside(), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        board.apply(Ask { by: outside(), op: Op::Seen { state: state.into(), about: String::new(), messages: false } }, "trigkey", now);
     };
     seen(&mut board, "done", 100);
     let to = || "trigkey/claude-1234abcd".parse::<Who>().unwrap();
@@ -251,8 +255,13 @@ fn tell_resolves_a_machine_and_inbox_marks_read() {
         "trigkey",
         141,
     );
-    let Reply::Inbox { messages } =
-        board.apply(Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), messages: true } }, "m1-mini", 142).reply
+    let Reply::Inbox { messages } = board
+        .apply(
+            Ask { by: agent("et-ios", "et-ios"), op: Op::Seen { state: "working".into(), about: String::new(), messages: true } },
+            "m1-mini",
+            142,
+        )
+        .reply
     else {
         panic!()
     };
@@ -454,7 +463,7 @@ fn a_request_for_an_agent_keeps_what_is_known_of_it() {
     let mut board = Board::default();
     let whole = Caller::Agent { session: "fix".into(), claude_session: "u1".into(), project: "etd".into(), cwd: "/home/e/etd".into() };
     let bare = Caller::Agent { session: "fix".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
-    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    let seen = |state: &str| Op::Seen { state: state.into(), about: String::new(), messages: false };
     board.apply(Ask { by: whole.clone(), op: seen("working") }, "trigkey", 100);
     board.apply(Ask { by: bare.clone(), op: Op::Overview }, "trigkey", 200);
     let a = board.agents["trigkey/fix"].clone();
@@ -475,7 +484,7 @@ fn lock_beat_from_gone_agent_does_not_start_new_task_or_overwrite_metadata() {
     let mut board = Board::default();
     add(&mut board, you(), "trigkey", "Fix it", Some("anyone"));
     let start = || Op::Start { id: 1, on: "trigkey".into(), with: vec![] };
-    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    let seen = |state: &str| Op::Seen { state: state.into(), about: String::new(), messages: false };
     let lock = |keep| Op::Lock { name: "deploy".into(), token: "1".into(), label: String::new(), keep };
     let unlock = || Op::Unlock { name: "deploy".into(), token: "1".into() };
     let caller = |claude_session: &str, project: &str, cwd: &str| Caller::Agent {
@@ -522,7 +531,7 @@ fn agent_cli_from_other_cwd_keeps_hook_project_and_cwd() {
         project: project.into(),
         cwd: cwd.into(),
     };
-    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    let seen = |state: &str| Op::Seen { state: state.into(), about: String::new(), messages: false };
     let known = |board: &Board| {
         let a = &board.agents["trigkey/fix"];
         (a.claude_session.clone(), a.project.clone(), a.cwd.clone(), a.seen)
@@ -550,7 +559,11 @@ fn agent_cli_from_other_cwd_keeps_hook_project_and_cwd() {
 fn a_stop_that_gets_messages_leaves_the_agent_working() {
     let mut board = Board::default();
     let stop = |board: &mut Board, now| {
-        board.apply(Ask { by: agent("a", "etd"), op: Op::Seen { state: "done".into(), messages: true } }, "trigkey", now);
+        board.apply(
+            Ask { by: agent("a", "etd"), op: Op::Seen { state: "done".into(), about: String::new(), messages: true } },
+            "trigkey",
+            now,
+        );
         board.agents["trigkey/a"].clone()
     };
     assert_eq!(stop(&mut board, 100).state, "done");
@@ -560,7 +573,7 @@ fn a_stop_that_gets_messages_leaves_the_agent_working() {
     assert_eq!((a.state.as_str(), a.prompted), ("working", 0), "blocked, and nobody typed");
     assert_eq!(stop(&mut board, 400).state, "done");
     // Blocked for another reason: the hook says so itself (Board #266).
-    let works = |messages| Op::Seen { state: "working".into(), messages };
+    let works = |messages| Op::Seen { state: "working".into(), about: String::new(), messages };
     board.apply(Ask { by: agent("a", "etd"), op: works(false) }, "trigkey", 500);
     assert_eq!((board.agents["trigkey/a"].state.as_str(), board.agents["trigkey/a"].prompted), ("working", 0));
     board.apply(Ask { by: agent("a", "etd"), op: works(true) }, "trigkey", 600);
@@ -598,7 +611,11 @@ fn a_project_is_a_folder_name() {
 fn wake_only_an_agent_at_its_prompt() {
     let mut board = Board::default();
     let report = |board: &mut Board, state: &str| {
-        board.apply(Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), messages: false } }, "mac-mini", 100);
+        board.apply(
+            Ask { by: agent("work", ""), op: Op::Seen { state: state.into(), about: String::new(), messages: false } },
+            "mac-mini",
+            100,
+        );
     };
     let tell = |board: &mut Board, by: Caller| {
         board.apply(
@@ -618,6 +635,8 @@ fn wake_only_an_agent_at_its_prompt() {
     assert_eq!(tell(&mut board, you()).action, Some(Action::Wake { machine: "mac-mini".into(), session: "work".into() }));
     let Reply::Error { error } = tell(&mut board, agent("other", "")).reply else { panic!() };
     assert!(error.contains("only the owner wakes"), "{error}");
+    report(&mut board, "failed");
+    assert!(tell(&mut board, you()).action.is_some(), "after an error it is at its prompt");
     report(&mut board, GONE);
     let out = tell(&mut board, you());
     assert_eq!(out.action, None, "an ended session has no prompt to type into");
@@ -626,10 +645,33 @@ fn wake_only_an_agent_at_its_prompt() {
 }
 
 #[test]
+fn an_agent_says_what_it_asks_until_its_next_state() {
+    let mut board = Board::default();
+    let report = |board: &mut Board, state: &str, about: &str| {
+        let op = Op::Seen { state: state.into(), about: about.into(), messages: false };
+        board.apply(Ask { by: agent("work", ""), op }, "mac-mini", 100);
+        board.agents["mac-mini/work"].about.clone()
+    };
+    assert_eq!(report(&mut board, "needs-you", "Bash: git push"), "Bash: git push");
+    board.apply(Ask { by: agent("work", ""), op: Op::Overview }, "mac-mini", 101);
+    assert_eq!(board.agents["mac-mini/work"].about, "Bash: git push", "a command of it changes nothing");
+    assert_eq!(report(&mut board, "needs-you", ""), "", "another prompt, with no words");
+    assert_eq!(report(&mut board, "failed", &"é".repeat(MAX_ABOUT + 5)).chars().count(), MAX_ABOUT);
+    assert_eq!(report(&mut board, "working", ""), "");
+    // An etd before this field.
+    let old: Op = serde_json::from_str(r#"{"op":"seen","state":"needs-you"}"#).unwrap();
+    assert_eq!(old, Op::Seen { state: "needs-you".into(), about: String::new(), messages: false });
+}
+
+#[test]
 fn live_activities_follow_the_agents() {
     let mut board = Board::default();
     let report = |board: &mut Board, state: &str, now: u64| {
-        board.apply(Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        board.apply(
+            Ask { by: agent("task-21", "etd"), op: Op::Seen { state: state.into(), about: String::new(), messages: false } },
+            "trigkey",
+            now,
+        );
     };
     let events =
         |board: &mut Board, now: u64| board.live_events(now).into_iter().map(|e| (e.event, e.state, e.task, e.since)).collect::<Vec<_>>();
@@ -673,7 +715,11 @@ fn live_activities_follow_the_agents() {
 fn old_and_gone_agents_leave_the_record() {
     let mut board = Board::default();
     let report = |board: &mut Board, session: &str, state: &str, now: u64| {
-        board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", now);
+        board.apply(
+            Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), about: String::new(), messages: false } },
+            "trigkey",
+            now,
+        );
     };
     report(&mut board, "old", "idle", 100);
     report(&mut board, "ended", "working", 100);
@@ -708,7 +754,11 @@ fn a_gone_agent_leaves_the_overview_until_it_comes_back() {
         agents.into_iter().map(|a| a.agent.name).collect::<Vec<_>>()
     };
     let report = |board: &mut Board, session: &str, state: &str| {
-        board.apply(Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100);
+        board.apply(
+            Ask { by: agent(session, ""), op: Op::Seen { state: state.into(), about: String::new(), messages: false } },
+            "trigkey",
+            100,
+        );
     };
     report(&mut board, "claude-1234abcd", "idle");
     report(&mut board, "task-7", "working");
@@ -728,7 +778,7 @@ fn a_gone_agent_leaves_the_overview_until_it_comes_back() {
 #[test]
 fn an_agent_that_only_looks_changes_nothing() {
     let mut board = Board::default();
-    let seen = |state: &str| Op::Seen { state: state.into(), messages: false };
+    let seen = |state: &str| Op::Seen { state: state.into(), about: String::new(), messages: false };
     let ask = |board: &mut Board, op: Op, now: u64| board.apply(Ask { by: agent("a", "etd"), op }, "trigkey", now).changed;
     assert!(ask(&mut board, Op::Overview, 100), "a new agent");
     assert!(ask(&mut board, seen("working"), 101));
@@ -827,7 +877,11 @@ fn what_a_request_brings_has_its_limits() {
     // Agents: those that ended leave first.
     for n in 0..1500 {
         let state = if n < 600 { GONE } else { "working" };
-        board.apply(Ask { by: agent(&format!("s{n}"), ""), op: Op::Seen { state: state.into(), messages: false } }, "trigkey", 100 + n);
+        board.apply(
+            Ask { by: agent(&format!("s{n}"), ""), op: Op::Seen { state: state.into(), about: String::new(), messages: false } },
+            "trigkey",
+            100 + n,
+        );
     }
     assert!(board.agents.len() == 1000 && board.agents.contains_key("trigkey/s600"), "{}", board.agents.len());
 }

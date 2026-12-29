@@ -641,6 +641,9 @@ fn print(reply: &Reply, caller: &Caller) {
                 let doing = if doing.is_empty() { "no task".to_string() } else { format!("doing {}", doing.join(", ")) };
                 let state = if a.agent.state.is_empty() { String::new() } else { format!("{} · ", a.agent.state) };
                 println!("  {:<24} {:<14} {state}{doing} · {}", a.agent.name, a.agent.project, ago(a.agent.seen));
+                for line in a.agent.about.lines() {
+                    println!("      {line}");
+                }
             }
             if !locks.is_empty() {
                 println!("\nLocks ({}): etd lock run <name> -- <command>", locks.len());

@@ -265,6 +265,45 @@ async fn agents_and_the_owner_share_one_board() {
     };
     assert!(agents.iter().all(|a| a.agent.name != "laptop/work"), "gone: out of the overview");
 
+    // What it asks, and why it failed. etd knows its transcript, which is not paused.
+    let mut status: serde_json::Value = serde_json::from_slice(&std::fs::read(laptop_paths.logbook_status()).unwrap()).unwrap();
+    status["transcripts"] =
+        serde_json::json!([{ "session_id": "0123456789", "mm_session": "work", "status": "busy", "size": 1, "sent": {}, "paused": false }]);
+    for (key, value) in [("note", serde_json::Value::Null), ("updated", 1.into())] {
+        status.as_object_mut().unwrap().entry(key).or_insert(value);
+    }
+    std::fs::write(laptop_paths.logbook_status(), status.to_string()).unwrap();
+    let question =
+        serde_json::json!({ "questions": [{ "question": "Where to?", "options": [{ "label": "Staging" }, { "label": "Production" }] }] });
+    let push = serde_json::json!({ "command": "git push" });
+    let steps = [
+        (serde_json::json!({ "hook_event_name": "UserPromptSubmit" }), "working", ""),
+        (serde_json::json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": push }), "working", ""),
+        (serde_json::json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt" }), "needs-you", "Bash: git push"),
+        (serde_json::json!({ "hook_event_name": "Notification", "notification_type": "elicitation_dialog" }), "needs-you", ""),
+        (
+            serde_json::json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_input": question }),
+            "needs-you",
+            "Where to?\n1. Staging\n2. Production",
+        ),
+        (serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": question }), "working", ""),
+        (
+            serde_json::json!({ "hook_event_name": "StopFailure", "error": "unknown", "last_assistant_message": "API Error: 400 test failure" }),
+            "failed",
+            "API Error: 400 test failure",
+        ),
+        (serde_json::json!({ "hook_event_name": "UserPromptSubmit" }), "working", ""),
+    ];
+    for (mut event, state, about) in steps {
+        event["session_id"] = "0123456789".into();
+        event["cwd"] = "/".into();
+        assert_eq!(hook(event.clone()).await.trim(), "", "{event}");
+        let overview = board::ask_as(&hub_paths, Caller::You { project: String::new() }, Op::Overview).await.unwrap();
+        let Reply::Overview { agents, .. } = overview else { panic!() };
+        let agent = &agents.iter().find(|a| a.agent.name == "laptop/work").unwrap().agent;
+        assert_eq!((agent.state.as_str(), agent.about.as_str()), (state, about), "{event}");
+    }
+
     // Plan tables: import the todo rows as the owner, once; done writes the row back.
     let repo = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(repo.path().join(".git")).unwrap();
@@ -550,11 +589,13 @@ async fn start_and_wake_run_on_the_agents_machine() {
     // Wake: only an agent done at its prompt gets the typed line, on its machine.
     let agent_work = Caller::Agent { session: "work".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
     let tell = || Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "rebase first".into(), wake: true };
-    board::ask_as(&laptop_paths, agent_work.clone(), Op::Seen { state: "working".into(), messages: false }).await.unwrap();
+    board::ask_as(&laptop_paths, agent_work.clone(), Op::Seen { state: "working".into(), about: String::new(), messages: false })
+        .await
+        .unwrap();
     let Reply::Told { wake, .. } = app(&hub, &hub_paths, &hub_connections, tell()).await.unwrap() else { panic!() };
     assert!(wake.contains("is working"), "{wake}");
     assert!(!etd_log.exists(), "nothing typed into a working agent");
-    board::ask_as(&laptop_paths, agent_work, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+    board::ask_as(&laptop_paths, agent_work, Op::Seen { state: "done".into(), about: String::new(), messages: false }).await.unwrap();
     let Reply::Told { wake, .. } = app(&hub, &hub_paths, &hub_connections, tell()).await.unwrap() else { panic!() };
     assert_eq!(wake, "woken: typed a line into laptop/work");
     assert_eq!(std::fs::read_to_string(&etd_log).unwrap().trim(), "hook wake work");
@@ -635,7 +676,7 @@ async fn autopilot_starts_delivers_and_merges() {
     git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
     git(&repo, &["push", "-q", "origin", "main"]);
     let mine = Caller::Agent { session: "claude-mine".into(), claude_session: String::new(), project: "proj".into(), cwd: String::new() };
-    board::ask_as(&laptop_paths, mine, Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+    board::ask_as(&laptop_paths, mine, Op::Seen { state: "done".into(), about: String::new(), messages: false }).await.unwrap();
 
     let owner = || Caller::You { project: String::new() };
     let new = |title: &str| Op::Add {
@@ -693,7 +734,9 @@ async fn autopilot_starts_delivers_and_merges() {
     git(&worktree, &["add", "."]);
     git(&worktree, &["commit", "-q", "-m", "b"]);
     let worker = Caller::Agent { session: "task-1".into(), claude_session: "abc-123".into(), project: "proj".into(), cwd: String::new() };
-    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "working".into(), messages: false }).await.unwrap();
+    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "working".into(), about: String::new(), messages: false })
+        .await
+        .unwrap();
     let deliver = |note: &str| Op::Change { id: 1, change: et_proto::board::Change::Deliver { note: note.into(), tip: String::new() } };
     board::ask_as(&laptop_paths, worker.clone(), deliver("b.txt added in task-1")).await.unwrap();
     let push = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
@@ -709,7 +752,7 @@ async fn autopilot_starts_delivers_and_merges() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "c"]);
     git(&repo, &["push", "-q", "origin", "main"]);
-    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+    board::ask_as(&laptop_paths, worker.clone(), Op::Seen { state: "done".into(), about: String::new(), messages: false }).await.unwrap();
     let accept = || Op::Change { id: 1, change: et_proto::board::Change::Accept { tip: String::new() } };
     let Reply::Changed { task } = app(&hub, &hub_paths, &hub_connections, accept()).await.unwrap() else { panic!() };
     assert_eq!(task.status.word(), "doing", "{task:?}");
@@ -1419,7 +1462,7 @@ async fn a_start_waits_for_a_machine_that_is_off() {
         anyway: false,
     };
     board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
-    board::ask_as(&laptop_paths, agent("work"), Op::Seen { state: "done".into(), messages: false }).await.unwrap();
+    board::ask_as(&laptop_paths, agent("work"), Op::Seen { state: "done".into(), about: String::new(), messages: false }).await.unwrap();
 
     // The laptop's etd stops. The start waits, and so does the wake.
     router.shutdown().await.unwrap();

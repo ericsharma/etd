@@ -14,7 +14,7 @@ use anyhow::{bail, Context};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{asks, edit_hooks, install_hooks, patient, read_input, seen, Hook, LIMIT};
+use super::{about, asks, edit_hooks, install_hooks, patient, read_input, seen_with, Hook, LIMIT};
 use crate::board;
 use crate::config::{env_word, Paths};
 use crate::ops::home;
@@ -34,7 +34,7 @@ const GEMINI: &str = "command -v etd >/dev/null 2>&1 && etd hook gemini || true"
 const GROK: &str = "command -v etd >/dev/null 2>&1 && etd hook grok || true";
 
 const fn hook(event: &'static str, command: &'static str, timeout: u32) -> Hook {
-    Hook { event, command, timeout }
+    Hook { event, matcher: "", command, timeout }
 }
 
 const AGENTS: [Agent; 3] = [
@@ -101,6 +101,23 @@ struct Event {
     /// Grok: the event is a subagent's.
     #[serde(rename = "subagentType")]
     subagent: Option<String>,
+    /// Codex's `PermissionRequest`.
+    tool_name: Option<String>,
+    tool_input: Value,
+    /// Grok's `StopFailure`.
+    last_assistant_message: Option<String>,
+    error: Value,
+}
+
+/// What it asks, or why it failed.
+fn words(event: &Event) -> String {
+    match event.hook_event_name.as_deref() {
+        Some("PermissionRequest") => about::call(event.tool_name.as_deref().unwrap_or_default(), &event.tool_input),
+        Some("StopFailure") => {
+            about::failure(event.last_assistant_message.as_deref().unwrap_or_default(), event.error.as_str().unwrap_or_default())
+        }
+        _ => String::new(),
+    }
 }
 
 /// The state that `event` reports; None: it changes nothing.
@@ -120,7 +137,8 @@ fn state(event: &Event) -> Option<&'static str> {
         "Notification" => asks(&text(&event.notification_type), &text(&event.message)).then_some("needs-you"),
         // Grok's second `Stop`, at the same time as its `SessionEnd`.
         "Stop" if matches!(reason.as_str(), "shutdown" | "channel_closed") => None,
-        "Stop" | "AfterAgent" | "Interrupt" | "StopFailure" | "StopCancelled" => Some("done"),
+        "StopFailure" => Some("failed"),
+        "Stop" | "AfterAgent" | "Interrupt" | "StopCancelled" => Some("done"),
         // `/clear`: a new conversation begins in the same session.
         "SessionEnd" if reason == "clear" => None,
         "SessionEnd" => Some(et_proto::board::GONE),
@@ -137,8 +155,10 @@ pub async fn report(paths: &Paths) {
     }
     let Some(event) = read_input::<Event>().await else { return };
     let Some(state) = state(&event) else { return };
-    let by = board::caller_from(&event.session_id.unwrap_or_default(), Path::new(&event.cwd.unwrap_or_default()));
-    let _ = tokio::time::timeout(patient(LIMIT), seen(paths, &by, state, false)).await;
+    let about = words(&event);
+    let session_id = event.session_id.unwrap_or_default();
+    let by = board::caller_from(&session_id, Path::new(&event.cwd.unwrap_or_default()));
+    let _ = tokio::time::timeout(patient(LIMIT), seen_with(paths, &by, state, &session_id, about)).await;
 }
 
 /// The file with the agent's hooks. Codex and Grok have one for hooks only.
@@ -246,6 +266,7 @@ mod tests {
         // Codex 0.171.0, as it sent them (its transcript can be null).
         let asks = json!({"session_id":"01a2","turn_id":"01a3","transcript_path":null,"cwd":"/w","hook_event_name":"PermissionRequest",
             "model":"m","permission_mode":"default","tool_name":"Bash","tool_input":{"command":"touch x","description":"make the file"}});
+        assert_eq!(words(&serde_json::from_value(asks.clone()).unwrap()), "Bash: touch x");
         assert_eq!(state_of(asks), Some("needs-you"));
         assert_eq!(state_of(with("SessionStart", "source", "startup")), Some("idle"));
         assert_eq!(state_of(with("SessionStart", "source", "compact")), None);
@@ -263,6 +284,8 @@ mod tests {
         assert_eq!(state_of(with("Stop", "reason", "shutdown")), None);
         assert_eq!(state_of(with("StopCancelled", "reason", "permission_rejected")), Some("done"));
         assert_eq!(state_of(with("StopCancelled", "subagentType", "explore")), None);
+        assert_eq!(state_of(event("StopFailure")), Some("failed"));
+        assert_eq!(words(&serde_json::from_value(with("StopFailure", "error", "overloaded")).unwrap()), "overloaded");
         assert_eq!(state_of(event("Later")), None);
     }
 

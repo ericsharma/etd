@@ -539,7 +539,7 @@ fn a_revision_would_give_pis_session_to_claude() {
     world.call(edit("two"));
     world.call(Tool::Push {});
     world.call(deliver("done"));
-    world.agent(Op::Seen { state: et_proto::board::GONE.into(), messages: false });
+    world.agent(Op::Seen { state: et_proto::board::GONE.into(), about: String::new(), messages: false });
     let out = world.change(1, Change::Revise { text: "more".into(), tip: String::new() });
     let Some(Action::Start { resume, .. }) = out.action else { panic!("{:?}", out.action) };
     assert_eq!(resume, "pi-1");

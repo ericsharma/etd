@@ -223,7 +223,7 @@ For Codex, Gemini CLI and Grok Build, preview the changes with `etd agents setup
 | Gemini CLI | `~/.gemini/settings.json` | Install the hooks with `--write`. |
 | Grok Build | `~/.grok/hooks/etd.json` | Grok also runs Claude Code's hooks in trusted folders, so one installation is enough. |
 
-The Board shows `needs-you` when an agent asks for permission. The status can persist until the turn ends or you send another prompt. Antigravity CLI has no permission hook.
+The Board shows `needs-you` when an agent asks for permission or, in Claude Code, asks you a question. For Claude Code and Codex it also says what the agent wants: the command, the file, or the question with its choices. Sessions marked **Do not record** keep those words on their machine. The status can persist until the turn ends or you send another prompt. When an error such as a usage limit ends a turn of Claude Code or Grok Build, the Board shows `failed` and the reason. Run `etd hook install` again after an update to add new hooks. Antigravity CLI has no permission hook.
 
 For Pi, run `etd agents setup pi` to inspect the optional extension. See the [Pi guide](docs/PI.md) for installation, live controls, sessions without a terminal and version requirements.
 

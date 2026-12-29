@@ -299,7 +299,7 @@ mod tests {
 
         // apply: an agent asks (it would be seen, and push); gate: a shell's start.
         // Not `working`: a typed prompt would keep Autopilot off this machine.
-        let seen = || Op::Seen { state: "needs-you".into(), messages: false };
+        let seen = || Op::Seen { state: "needs-you".into(), about: String::new(), messages: false };
         for (by, op) in
             [(worker(), add("for you", Who::You)), (worker(), seen()), (owner(), Op::Start { id: 1, on: "hub".into(), with: vec![] })]
         {

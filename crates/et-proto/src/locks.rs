@@ -287,7 +287,7 @@ mod tests {
         let mut board = Board::default();
         lock(&mut board, agent("a"), "1", false, 100);
         assert!(!lock(&mut board, agent("b"), "2", false, 101).0);
-        let gone = Op::Seen { state: "gone".into(), messages: false };
+        let gone = Op::Seen { state: "gone".into(), about: String::new(), messages: false };
         board.apply(Ask { by: agent("a"), op: gone }, "gmktec", 102);
         assert_eq!(lock(&mut board, agent("b"), "2", false, 103), (true, Some(b()), vec![]));
         // The ended session's run beats on: it does not come back, and holds nothing.

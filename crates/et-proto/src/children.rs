@@ -331,7 +331,7 @@ mod tests {
     }
 
     fn seen(board: &mut Board, session: &str, state: &str, now: u64) {
-        ask(board, agent(session), "trigkey", Op::Seen { state: state.into(), messages: false }, now);
+        ask(board, agent(session), "trigkey", Op::Seen { state: state.into(), about: String::new(), messages: false }, now);
     }
 
     /// Autopilot off, no standing approval, both logins nearly used up: none
@@ -356,7 +356,7 @@ mod tests {
     /// Child `id` on gmktec reports, then ends with `change`.
     fn ends(board: &mut Board, id: u32, change: Change, now: u64) -> Outcome {
         let child = agent(&format!("task-{id}"));
-        ask(board, child.clone(), "gmktec", Op::Seen { state: "working".into(), messages: false }, now);
+        ask(board, child.clone(), "gmktec", Op::Seen { state: "working".into(), about: String::new(), messages: false }, now);
         ask(board, child, "gmktec", Op::Change { id, change }, now)
     }
 
@@ -429,7 +429,7 @@ mod tests {
         let ids: Vec<u32> = (0..12).map(|_| start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap()).collect();
         assert_eq!(ids, (1..=12).collect::<Vec<_>>());
         // A child of a child: below the child's task, and its answer is the child's.
-        ask(&mut board, agent("task-1"), "gmktec", Op::Seen { state: "working".into(), messages: false }, NOW);
+        ask(&mut board, agent("task-1"), "gmktec", Op::Seen { state: "working".into(), about: String::new(), messages: false }, NOW);
         let id = start(&mut board, "task-1", "gmktec", "trigkey", NOW).unwrap();
         let parent = task(&board, id).parent.clone().unwrap();
         assert_eq!((parent.by.to_string(), parent.task), ("gmktec/task-1".into(), Some(1)));
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!((state.as_str(), text.as_str()), ("delivered", "6"));
         // The child in the middle ends without its own child: that one is the owner's.
         let id = start(&mut board, "task-1", "gmktec", "trigkey", NOW).unwrap();
-        ask(&mut board, agent("task-1"), "gmktec", Op::Seen { state: GONE.into(), messages: false }, NOW + 1);
+        ask(&mut board, agent("task-1"), "gmktec", Op::Seen { state: GONE.into(), about: String::new(), messages: false }, NOW + 1);
         assert!(task(&board, id).parent.as_ref().unwrap().ended);
         assert!(task(&board, 2).parent_waits(), "the others keep their parent");
     }
@@ -537,7 +537,13 @@ mod tests {
     fn a_parent_that_waits_saves_nothing() {
         let mut board = board();
         let id = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
-        ask(&mut board, agent(&format!("task-{id}")), "gmktec", Op::Seen { state: "working".into(), messages: false }, NOW);
+        ask(
+            &mut board,
+            agent(&format!("task-{id}")),
+            "gmktec",
+            Op::Seen { state: "working".into(), about: String::new(), messages: false },
+            NOW,
+        );
         let poll = |board: &mut Board, now: u64| ask(board, agent("work"), "trigkey", Op::AgentWait { id }, now).changed;
         for now in (NOW + 10..NOW + 600).step_by(10) {
             assert!(!poll(&mut board, now), "a poll at {now}");

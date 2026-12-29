@@ -367,10 +367,13 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
     pub seen: u64,
-    /// `working`, `needs-you`, `done`, `idle` (PLAN-multi-agent M3), `gone`
-    /// (its session ended); empty: unknown.
+    /// `working`, `needs-you`, `done`, `idle` (PLAN-multi-agent M3), `failed`
+    /// (an error ended its turn), `gone` (its session ended); empty: unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub state: String,
+    /// In `needs-you`: what it asks. In `failed`: the error. Empty: not known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub about: String,
     /// When a prompt was last typed into it (`UserPromptSubmit`): the owner
     /// is at that machine (PLAN-autopilot §3.1).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -595,6 +598,9 @@ pub enum Op {
     Seen {
         #[serde(default)]
         state: String,
+        /// `Agent::about`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        about: String,
         #[serde(default)]
         messages: bool,
     },
@@ -904,7 +910,10 @@ pub struct Outcome {
 }
 
 /// The states in which an agent waits at its prompt, so typed text is a prompt.
-pub const WAKEABLE: [&str; 2] = ["done", "idle"];
+pub const WAKEABLE: [&str; 3] = ["done", "idle", "failed"];
+
+/// Longest `Agent::about`, in characters.
+pub const MAX_ABOUT: usize = 600;
 
 /// What `Action::Wake` types (then Enter). Fixed: never a message's text.
 pub const WAKE_LINE: &str =

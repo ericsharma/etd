@@ -49,12 +49,13 @@ fn set(mark: Option<PathBuf>, on: bool) {
 const TOLD: &str = "told-shared";
 const STALE: &str = "autopilot-stale";
 const SPENT: &str = "autopilot";
+const WANTS: &str = "hook-wants";
 
 /// Removes the marks and the budgets of sessions that said nothing for a
 /// long time: how many.
 pub(super) fn clean(paths: &Paths, now: u64) -> std::io::Result<usize> {
     let mut removed = 0;
-    for kind in [TOLD, STALE, SPENT] {
+    for kind in [TOLD, STALE, SPENT, WANTS] {
         for (name, path) in retention::entries(&paths.state.join(kind)) {
             // A lock is as old as its file: it goes with that one.
             let held = name.ends_with(".lock") && path.with_extension("json").exists();
@@ -93,6 +94,21 @@ pub(super) fn mark_stale(paths: &Paths, session_id: &str) {
 
 pub(super) fn is_stale(paths: &Paths, session_id: &str) -> bool {
     is_marked(stale_file(paths, session_id))
+}
+
+/// What the permission prompt of a session wants, until its notice comes.
+/// For the owner only: it can be a command.
+pub(super) fn note_wants(paths: &Paths, session_id: &str, wants: &str) {
+    let Some(file) = mark(paths, WANTS, session_id) else { return };
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let _ = et_proto::private::write_unsynced(&file, wants.as_bytes());
+}
+
+pub(super) fn take_wants(paths: &Paths, session_id: &str) -> String {
+    let Some(file) = mark(paths, WANTS, session_id) else { return String::new() };
+    let wants = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(file);
+    wants
 }
 
 /// When each session's `Stop` was last blocked for messages.

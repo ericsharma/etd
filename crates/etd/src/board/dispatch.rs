@@ -513,7 +513,7 @@ mod tests {
         let now = config::now_secs();
         {
             let mut board = hub.store.board.lock().await;
-            board.apply(Ask { by: parent(), op: Op::Seen { state: "done".into(), messages: false } }, "laptop", now);
+            board.apply(Ask { by: parent(), op: Op::Seen { state: "done".into(), about: String::new(), messages: false } }, "laptop", now);
             let by = Who::Agent("laptop/work".into());
             let parent = et_proto::children::Parent { by, task: None, ended: false, waited: 0, told: false };
             board.tasks[0].parent = Some(parent);

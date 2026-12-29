@@ -152,12 +152,13 @@ impl Board {
                     cwd: cwd.clone(),
                     seen: now,
                     state: String::new(),
+                    about: String::new(),
                     prompted: 0,
                 };
                 if let Some(known) = known {
                     agent.prompted = known.prompted;
                     if !gone {
-                        agent.state = known.state;
+                        (agent.state, agent.about) = (known.state, known.about);
                     }
                     // A command runs in any folder (`cd /tmp && etd task
                     // list`): only a hook says where the session works.

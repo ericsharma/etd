@@ -9,7 +9,13 @@
 //! - `Stop`: unread messages block the stop, so the agent reads them first.
 //!   At most `STOP_BLOCKS` times an hour per session: two agents must not
 //!   keep each other going. After that, messages wait for the next prompt.
-//! - `Notification`: needs-you. `SessionEnd`: gone, out of the overview.
+//! - `Notification`: needs-you, with what the last `PermissionRequest` wants
+//!   (about.rs). That event alone says nothing to the Board: an answer that
+//!   comes at once would leave needs-you until the end of the turn.
+//! - `AskUserQuestion`: needs-you with the question, and working again when
+//!   the owner answered.
+//! - `StopFailure` (instead of `Stop`): failed, with the error.
+//! - `SessionEnd`: gone, out of the overview.
 //!
 //! An Autopilot agent (`ETD_AUTOPILOT=<task>`, set by `etd task work`;
 //! et-ios docs/PLAN-autopilot.md §3.4, §3.5) also gets: its rules at
@@ -23,6 +29,7 @@
 //!
 //! `etd hook install` adds the hooks to Claude Code's `settings.json` and
 //! keeps everything else there; `etd hook uninstall` takes them out.
+mod about;
 pub mod others;
 mod state;
 
@@ -39,7 +46,7 @@ use tokio::io::AsyncReadExt;
 use crate::board;
 use crate::config::{self, env_word, Paths};
 use crate::group::run_with_group_timeout;
-use state::{is_stale, mark_stale, note_stop, note_told, stop_allowed, was_told, Spent};
+use state::{is_stale, mark_stale, note_stop, note_told, note_wants, stop_allowed, take_wants, was_told, Spent};
 
 const LIMIT: Duration = Duration::from_secs(3);
 /// What runs: nothing, and no error in Claude Code, where etd is not installed.
@@ -50,19 +57,25 @@ const AUTOPILOT_COMMAND: &str = "[ -n \"$ETD_AUTOPILOT\" ] && command -v etd >/d
 /// A hook in an agent's settings.
 struct Hook {
     event: &'static str,
+    /// Only for this tool; empty: always.
+    matcher: &'static str,
     command: &'static str,
     /// In the agent's own unit.
     timeout: u32,
 }
 
 /// What `etd hook install` registers.
-const HOOKS: [Hook; 6] = [
-    Hook { event: "SessionStart", command: COMMAND, timeout: 5 },
-    Hook { event: "UserPromptSubmit", command: COMMAND, timeout: 5 },
-    Hook { event: "Stop", command: COMMAND, timeout: 5 },
-    Hook { event: "Notification", command: COMMAND, timeout: 5 },
-    Hook { event: "SessionEnd", command: COMMAND, timeout: 5 },
-    Hook { event: "PostToolUse", command: AUTOPILOT_COMMAND, timeout: 5 },
+const HOOKS: [Hook; 10] = [
+    Hook { event: "SessionStart", matcher: "", command: COMMAND, timeout: 5 },
+    Hook { event: "UserPromptSubmit", matcher: "", command: COMMAND, timeout: 5 },
+    Hook { event: "Stop", matcher: "", command: COMMAND, timeout: 5 },
+    Hook { event: "Notification", matcher: "", command: COMMAND, timeout: 5 },
+    Hook { event: "SessionEnd", matcher: "", command: COMMAND, timeout: 5 },
+    Hook { event: "PostToolUse", matcher: "", command: AUTOPILOT_COMMAND, timeout: 5 },
+    Hook { event: "PermissionRequest", matcher: "", command: COMMAND, timeout: 5 },
+    Hook { event: "PreToolUse", matcher: about::QUESTION, command: COMMAND, timeout: 5 },
+    Hook { event: "PostToolUse", matcher: about::QUESTION, command: COMMAND, timeout: 5 },
+    Hook { event: "StopFailure", matcher: "", command: COMMAND, timeout: 5 },
 ];
 /// Longest `git status` for a folder that others are in too.
 const GIT_LIMIT: Duration = Duration::from_millis(800);
@@ -98,6 +111,17 @@ struct Event {
     /// `SessionStart`: `startup`, `resume`, `clear` or `compact`.
     #[serde(default)]
     source: String,
+    /// `PermissionRequest`, `PreToolUse`, `PostToolUse`.
+    #[serde(default)]
+    tool_name: String,
+    #[serde(default)]
+    tool_input: serde_json::Value,
+    /// `StopFailure`: Claude Code's words for the owner, and the error's name.
+    /// Any can be null.
+    #[serde(default)]
+    last_assistant_message: Option<String>,
+    #[serde(default)]
+    error: serde_json::Value,
 }
 
 /// What the agent tells its hook, on standard input.
@@ -158,10 +182,16 @@ fn caller(event: &Event) -> Caller {
 }
 
 async fn seen(paths: &Paths, by: &Caller, state: &str, messages: bool) -> anyhow::Result<Vec<Message>> {
-    match board::ask_as(paths, by.clone(), Op::Seen { state: state.into(), messages }).await? {
+    match board::ask_as(paths, by.clone(), Op::Seen { state: state.into(), about: String::new(), messages }).await? {
         Reply::Inbox { messages } => Ok(messages),
         _ => Ok(vec![]),
     }
+}
+
+/// `state` with the words `about` it, if they may leave this machine.
+async fn seen_with(paths: &Paths, by: &Caller, state: &str, session_id: &str, about: String) -> anyhow::Result<()> {
+    let about = about::allowed(paths, session_id, about);
+    board::ask_as(paths, by.clone(), Op::Seen { state: state.into(), about, messages: false }).await.map(drop)
 }
 
 fn context(event: &str, text: String) -> String {
@@ -324,6 +354,27 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
             }
             Ok((!text.is_empty()).then(|| context("UserPromptSubmit", text)))
         }
+        // Kept here until the notice of the prompt.
+        "PermissionRequest" => {
+            note_wants(paths, &event.session_id, &about::call(&event.tool_name, &event.tool_input));
+            Ok(None)
+        }
+        "PreToolUse" if event.tool_name == about::QUESTION => {
+            let asks = about::call(&event.tool_name, &event.tool_input);
+            // Its notice can come too.
+            note_wants(paths, &event.session_id, &asks);
+            seen_with(paths, &by, "needs-you", &event.session_id, asks).await?;
+            Ok(None)
+        }
+        // In an Autopilot session both of its hooks come here: the call counts twice.
+        "PostToolUse" if event.tool_name == about::QUESTION => {
+            take_wants(paths, &event.session_id);
+            seen(paths, &by, "working", false).await?;
+            match ap {
+                Some(ap) => Ok(budget(paths, &by, ap).await),
+                None => Ok(None),
+            }
+        }
         "PostToolUse" => match ap {
             Some(ap) => Ok(budget(paths, &by, ap).await),
             None => Ok(None),
@@ -356,7 +407,22 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
         // your input" is an agent done at its prompt: it stays done (and can be woken).
         "Notification" => {
             if asks(&event.notification_type, &event.message) {
-                seen(paths, &by, "needs-you", false).await?;
+                // Another kind of prompt is not what that request was about.
+                let own = matches!(event.notification_type.as_str(), "permission_prompt" | "");
+                let wants = take_wants(paths, &event.session_id);
+                let wants = if own { wants } else { String::new() };
+                seen_with(paths, &by, "needs-you", &event.session_id, wants).await?;
+            }
+            Ok(None)
+        }
+        // An error ended the turn. Claude Code reads no answer here.
+        "StopFailure" => {
+            let said = event.last_assistant_message.as_deref().unwrap_or_default();
+            let why = about::failure(said, event.error.as_str().unwrap_or_default());
+            seen_with(paths, &by, "failed", &event.session_id, why).await?;
+            // The machine's limit, and why the task waits.
+            if let Some(ap) = ap.filter(|_| hit_limit(said) && !is_stale(paths, &event.session_id)) {
+                autopilot_stop(paths, &by, event, ap, left).await?;
             }
             Ok(None)
         }
@@ -938,20 +1004,26 @@ fn edit_hooks(mut settings: serde_json::Value, ours: &[Hook], add: bool) -> anyh
     let Some(root) = settings.as_object_mut() else { bail!("not a JSON object") };
     let hooks = root.entry("hooks").or_insert_with(|| serde_json::json!({}));
     let Some(hooks) = hooks.as_object_mut() else { bail!("hooks is not an object") };
-    for Hook { event, command, timeout } in ours {
-        let list = hooks.entry(*event).or_insert_with(|| serde_json::json!([]));
+    // First all of ours go: an event can have two.
+    for Hook { event, .. } in ours {
+        let Some(list) = hooks.get_mut(*event) else { continue };
         let Some(list) = list.as_array_mut() else { bail!("hooks.{event} is not a list") };
         // Ours: a group whose commands are all etd's own.
         list.retain(|group| {
             let commands: Vec<&str> = group["hooks"].as_array().into_iter().flatten().filter_map(|h| h["command"].as_str()).collect();
             commands.is_empty() || !commands.iter().all(|c| is_ours(c, ours))
         });
-        if add {
-            list.push(serde_json::json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }));
-        }
         if list.is_empty() {
             hooks.remove(*event);
         }
+    }
+    for Hook { event, matcher, command, timeout } in ours.iter().filter(|_| add) {
+        let mut group = serde_json::json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] });
+        if !matcher.is_empty() {
+            group["matcher"] = (*matcher).into();
+        }
+        let list = hooks.entry(*event).or_insert_with(|| serde_json::json!([]));
+        list.as_array_mut().with_context(|| format!("hooks.{event} is not a list"))?.push(group);
     }
     if hooks.is_empty() {
         root.remove("hooks");
@@ -1023,7 +1095,9 @@ fn install_hooks(file: &Path, hooks: &[Hook], add: bool) -> anyhow::Result<()> {
     }
     std::fs::rename(&tmp, file)?;
     if add {
-        let events: Vec<&str> = hooks.iter().map(|hook| hook.event).collect();
+        let mut events: Vec<&str> = hooks.iter().map(|hook| hook.event).collect();
+        events.sort_unstable();
+        events.dedup();
         println!("{}: etd's hooks on {} (new sessions)", file.display(), events.join(", "));
     } else {
         println!("{}: etd's hooks removed", file.display());
@@ -1077,6 +1151,12 @@ mod tests {
         assert_eq!(once["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(once["hooks"]["SessionStart"][0]["hooks"][0]["command"], COMMAND);
         assert_eq!(once["hooks"]["PostToolUse"][0]["hooks"][0]["command"], AUTOPILOT_COMMAND, "a shell test only, outside Autopilot");
+        // The question's own hook, next to Autopilot's on the same event.
+        assert_eq!(once["hooks"]["PostToolUse"][1]["matcher"], about::QUESTION);
+        assert_eq!(
+            once["hooks"]["PreToolUse"],
+            serde_json::json!([{ "matcher": about::QUESTION, "hooks": [{ "type": "command", "command": COMMAND, "timeout": 5 }] }])
+        );
         assert_eq!(edit(once, false).unwrap(), start, "uninstall gives back the start");
     }
 

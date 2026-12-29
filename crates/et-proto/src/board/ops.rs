@@ -34,7 +34,7 @@ impl Board {
             Op::AgentStart { prompt, project, on } => self.start_child(me, caller, machine, (prompt, project, on), now),
             Op::AgentWait { id } => self.wait_child(me, id, now),
             Op::Inbox { peek } => Ok(self.inbox(me, peek, now)),
-            Op::Seen { state, messages } => self.seen(me, state, messages, now),
+            Op::Seen { state, about, messages } => self.seen(me, state, about, messages, now),
             Op::Lock { name, token, label, keep } => self.lock(me, machine, name, token, label, keep, now),
             Op::Unlock { name, token } => Ok(self.unlock(machine, &name, &token, now)),
             Op::Repos => read(Reply::Repos { repos: self.repo_views(now) }),
@@ -357,7 +357,7 @@ impl Board {
     }
 
     /// A hook reports the state of its agent, and takes its messages if it can show them.
-    fn seen(&mut self, me: &Who, state: String, messages: bool, now: u64) -> Result<Outcome, String> {
+    fn seen(&mut self, me: &Who, state: String, about: String, messages: bool, now: u64) -> Result<Outcome, String> {
         let Who::Agent(name) = me else {
             return Err("only an agent reports its state".into());
         };
@@ -373,7 +373,7 @@ impl Board {
             if state == "working" && messages {
                 agent.prompted = now;
             }
-            agent.state = state;
+            (agent.state, agent.about) = (state, first_chars(about, MAX_ABOUT));
         }
         // `apply` sees what is new of the agent itself.
         if !messages {

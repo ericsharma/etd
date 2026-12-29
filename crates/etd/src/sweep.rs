@@ -49,7 +49,7 @@ async fn sweep(state: &State) -> anyhow::Result<()> {
             project: agent.project.clone(),
             cwd: agent.cwd.clone(),
         };
-        ask(state, by, Op::Seen { state: GONE.into(), messages: false }).await?;
+        ask(state, by, Op::Seen { state: GONE.into(), about: String::new(), messages: false }).await?;
     }
     Ok(())
 }
@@ -91,6 +91,7 @@ mod tests {
             cwd: String::new(),
             seen,
             state: state.into(),
+            about: String::new(),
             prompted: 0,
         };
         AgentView { agent, doing: vec![] }

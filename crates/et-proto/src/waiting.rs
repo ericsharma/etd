@@ -225,7 +225,7 @@ mod tests {
         board.wait_start(1, "laptop", "task-1", "", Some(NOW), NOW + 80).unwrap();
         assert_eq!(board.tasks[0].notes.len(), notes);
         assert_eq!(board.back("laptop", NOW + 90), [Waited { action: start_on("laptop"), since: NOW }]);
-        ask(&mut board, agent("task-1"), "laptop", Op::Seen { state: "idle".into(), messages: false }, NOW + 95);
+        ask(&mut board, agent("task-1"), "laptop", Op::Seen { state: "idle".into(), about: String::new(), messages: false }, NOW + 95);
         assert_eq!(board.tasks[0].status.word(), "doing");
         assert_eq!(board.wait_start(1, "laptop", "task-1", "", Some(NOW), NOW + 99), None, "it runs: it does not wait");
     }
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn a_wake_waits_too() {
         let seen = |board: &mut Board, state: &str, now| {
-            ask(board, agent("work"), "laptop", Op::Seen { state: state.into(), messages: false }, now);
+            ask(board, agent("work"), "laptop", Op::Seen { state: state.into(), about: String::new(), messages: false }, now);
         };
         let tell = |board: &mut Board, now| {
             let op = Op::Tell { to: "laptop/work".parse().unwrap(), task: None, text: "rebase".into(), wake: true };

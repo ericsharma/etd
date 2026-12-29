@@ -88,7 +88,8 @@
         "project": "etd",
         "cwd": "/home/me/etd",
         "seen": 1766650000,
-        "state": "working",
+        "state": "needs-you",
+        "about": "Bash: git push origin main",
         "prompted": 1766650000,
         "doing": [
           [

@@ -57,7 +57,7 @@ impl World {
         board.tasks[0].branch = BRANCH.into();
         board.tasks[0].budget = Some(et_proto::autopilot::Budget::new(self.now()));
         self.write("board.json", &board);
-        self.agent(Op::Seen { state: "working".into(), messages: false });
+        self.agent(Op::Seen { state: "working".into(), about: String::new(), messages: false });
         let run = Run {
             task: 1,
             epoch: 0,
