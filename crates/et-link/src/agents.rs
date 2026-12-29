@@ -137,7 +137,8 @@ pub struct AgentProcess {
     /// Unix seconds: its last change.
     pub updated: Option<u64>,
     /// The entry that it is at, where its session file is a tree (Pi): give
-    /// it to `LogReader::select` to show that branch.
+    /// it to `LogReader::select` to show that branch. None while it writes a
+    /// turn, or not known: select nothing, the reader follows its new lines.
     pub leaf: Option<String>,
     /// What its machine cannot do for it: "transcript" (no session file that
     /// is surely its own), "branch" (which branch it is on). Empty: all.

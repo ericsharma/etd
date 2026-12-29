@@ -18,7 +18,7 @@ turns.replaceSubrange(Int(change.first)..., with: change.turns)
 - **After a lost connection**: follow from `reader.nextOffset()` and go on with the same reader.
 - **The end of a transcript only**: follow from any byte. The archive begins at the next whole line. What comes before the first prompt is the turn `leading`, with an empty prompt. When the last line is longer than what was asked for, no line comes, and `startOffset()` is nil: ask from farther back.
 - **Load earlier**: follow from an earlier byte with a new reader, and show its turns once a change is `live`. What both readers have is the same; only `leading` becomes the end of the turn that it belongs to. There is nothing before `startOffset()` 0.
-- **Pi**: its file is a tree, and the turns are one branch of it. Give `AgentProcess.leaf` to `reader.select(leaf:)` when it changes; the change has the turns from `first` on. A leaf before what was read gives no turns: load earlier. See [Pi](PI.md).
+- **Pi**: its file is a tree, and the turns are one branch of it. Give `AgentProcess.leaf` to `reader.select(leaf:)` when it is there and changes (it is empty while Pi writes a turn: select nothing, the reader follows the new lines); the change has the turns from `first` on. A leaf before what was read gives no turns: load earlier. See [Pi](PI.md).
 - **A missing chunk**: a chunk that does not go on where the last one ended starts the reader again, from that chunk. The change then has `reset`, and `startOffset()` says from where. The same happens when the archive's copy became shorter.
 
 The older calls (`logbookFollow` and its `LogChunk`, `logbookSend`) are as they were.

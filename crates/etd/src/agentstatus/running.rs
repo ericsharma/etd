@@ -145,19 +145,20 @@ fn other(live: Live) -> AgentProcess {
 /// A Pi that etd's extension registered: the model and context of the last
 /// reply on the branch that it is at.
 fn pi_process(pi: crate::logbook::pi::Registered) -> AgentProcess {
+    let leaf = pi.leaf_now().map(String::from);
     let mut process = AgentProcess { agent: "pi".into(), pid: pi.pid, session_id: pi.session_id, cwd: pi.cwd, ..Default::default() };
     if let Some(transcript) = &pi.transcript {
-        let lines = match &pi.leaf {
+        let lines = match &leaf {
             Some(leaf) => crate::logbook::pi::branch_tail(transcript, leaf, TAIL),
             None => jsonl::tail(transcript, TAIL),
         };
         let last = jsonl::Usage::last("pi", &lines.unwrap_or_default());
         (process.model, process.context) = (last.model, last.context.unwrap_or(0));
         let state = reader::States::default().of("pi", transcript);
-        process.state = waiting(if state == "unknown" { "" } else { &state }, "pi", transcript, pi.leaf.as_deref());
+        process.state = waiting(if state == "unknown" { "" } else { &state }, "pi", transcript, leaf.as_deref());
         process.updated = reader::written(transcript);
     }
-    (process.leaf, process.missing) = (pi.leaf, pi.missing);
+    (process.leaf, process.missing) = (leaf, pi.missing);
     process
 }
 
@@ -251,6 +252,38 @@ mod tests {
         fs::write(&gemini, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
         assert_eq!(last_reply("gemini", &gemini), (Some("gemini-3-pro".into()), 9000));
         assert_eq!(last_reply("antigravity", &gemini), (None, 0));
+    }
+
+    /// While Pi writes a turn, its registration still names the last entry
+    /// of the turn before: that one would hide the turn that runs.
+    #[test]
+    fn pis_leaf_only_while_its_registration_is_newer_than_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let reply = |id: &str, parent: &str, model: &str, input: u64| {
+            json!({"type": "message", "id": id, "parentId": parent, "message": {"role": "assistant", "model": model,
+                "content": [{"type": "text", "text": "x"}], "usage": {"input": input, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": input}}})
+            .to_string()
+        };
+        fs::write(&path, [reply("a1", "", "one", 100), reply("b1", "a1", "two", 200)].join("\n") + "\n").unwrap();
+        let written = fs::metadata(&path).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let at = |leaf: &str, updated: u64, transcript: Option<&Path>| {
+            let process = pi_process(crate::logbook::pi::Registered {
+                pid: 1,
+                cwd: "/w".into(),
+                session_id: "s".into(),
+                leaf: Some(leaf.into()),
+                updated,
+                transcript: transcript.map(Path::to_path_buf),
+                missing: Vec::new(),
+            });
+            (process.leaf, process.model, process.context)
+        };
+        let file = Some(path.as_path());
+        assert_eq!(at("a1", written, file), (Some("a1".into()), Some("one".into()), 100), "/tree");
+        assert_eq!(at("b1", written, file), (Some("b1".into()), Some("two".into()), 200), "/tree back to the last entry");
+        assert_eq!(at("a1", written - 1, file), (None, Some("two".into()), 200), "Pi wrote b1 after it said a1");
+        assert_eq!(at("a1", written, None), (None, None, 0), "no session file");
     }
 
     #[test]

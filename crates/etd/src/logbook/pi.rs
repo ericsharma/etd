@@ -58,6 +58,7 @@ pub(crate) struct Registered {
     pub cwd: String,
     /// Empty: none (a broken file).
     pub session_id: String,
+    /// As the extension said it last: `leaf_now` for where Pi is.
     pub leaf: Option<String>,
     /// Unix milliseconds: when `leaf` was so.
     pub updated: u64,
@@ -208,6 +209,17 @@ fn own_file(path: &Path) -> Option<Registration> {
     (named && registration.etd == FORMAT).then_some(registration)
 }
 
+impl Registered {
+    /// The entry that Pi is at, while the registration `holds`; None while
+    /// Pi writes a turn (it is at its file's last entry then), and without a
+    /// session file. Also said when it is the last entry: a reader that
+    /// shows another branch comes back to it after `/tree`.
+    pub(crate) fn leaf_now(&self) -> Option<&str> {
+        let file = fs::metadata(self.transcript.as_ref()?).ok()?;
+        self.leaf.as_deref().filter(|_| holds(&file, self.updated))
+    }
+}
+
 impl Reader for Pi {
     fn agent(&self) -> &'static str {
         "pi"
@@ -230,14 +242,11 @@ impl Reader for Pi {
 
 impl Pi {
     /// Whether Pi is at `leaf`, and that is not the last entry of
-    /// `transcript`: `/tree` with no new line. Only a registration written
-    /// after the file's last change says so (`updated`): an entry that Pi
-    /// writes is the selected one, and the extension says so only at the
-    /// end of a turn.
+    /// `transcript`: `/tree` with no new line. Only a registration that
+    /// `holds` says so.
     fn elsewhere(&mut self, transcript: &Path, leaf: &str, updated: u64) -> bool {
         let Ok(meta) = fs::metadata(transcript) else { return false };
-        let written = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(u64::MAX, |t| t.as_millis() as u64);
-        if updated < written {
+        if !holds(&meta, updated) {
             return false;
         }
         let size = meta.len();
@@ -252,6 +261,15 @@ impl Pi {
         };
         last.as_deref() != Some(leaf)
     }
+}
+
+/// Whether the leaf of a registration written at `updated` is where Pi is
+/// now: only when the session file has not changed since. An entry that Pi
+/// writes is the selected one, and the extension says so only at the end of
+/// a turn.
+fn holds(file: &fs::Metadata, updated: u64) -> bool {
+    let written = file.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    written.is_some_and(|t| t.as_millis() as u64 <= updated)
 }
 
 /// The id of the last entry of the session file `path`, as a file that Pi

@@ -94,7 +94,7 @@ etd agents setup pi --write
 
 3. Start Pi again, or type `/reload` in a running one.
 
-`etd agents status` then shows each Pi with its `session_id` and `leaf`, and an empty `missing`.
+`etd agents status` then shows each Pi with its `session_id` and an empty `missing`, and with its `leaf` while no turn runs.
 
 ## Remove it
 
@@ -214,7 +214,8 @@ Both forget Pi's model. Do this before you go back to an etd before 0.0.52: that
 A Pi session file is a tree (session format 3): each entry has an `id` and a `parentId`, and the file has every branch. A reader shows one: the path from the selected entry to the root (`et-transcript`'s `Tree`). Siblings are never shown, and a `branch_summary` (another branch, summed up) is not shown either.
 
 - **Which entry**: Pi appends an entry as a child of the selected one, which it then is, and opens a file at its last entry (`SessionManager._buildIndex`). A new line on another branch therefore selects that branch. `/tree` with no new line is only known from the extension: `AgentProcess::leaf`, which the apps give to `LogReader::select` (`Turns::select` underneath). etd reads the branch at it for a process's model and context, and for the question that waits.
-- **On the archive**: when Pi is at another entry than its file's last line, the machine that runs it tells the archive which one (`LogLeaf`, since 0.0.52). It does so only when the registration was written after the file's last change: the extension says where Pi is at the end of a turn, and an entry that Pi writes in between is the selected one. While Pi runs, "Send to session" and the overview (the question, the last prompt and reply) read the branch at that entry. Once Pi ends they read the last line's branch again, where Pi opens the file. An archive before 0.0.52 reads the last line's branch.
+- **While a turn runs**: the extension says where Pi is at the end of a turn and after `/tree`, and Pi writes entries in between. `AgentProcess::leaf` is therefore there only when the registration was written after the session file's last change. Otherwise it is empty, Pi is at its file's last entry, and etd reads the model, the context and the question there. An app then selects nothing: `LogReader` follows the new lines. An etd before 0.0.52 gives the entry of the turn before, which hides the turn that runs.
+- **On the archive**: when Pi is at another entry than its file's last line, the machine that runs it tells the archive which one (`LogLeaf`, since 0.0.52). It does so by the same rule: only when the registration was written after the file's last change. While Pi runs, "Send to session" and the overview (the question, the last prompt and reply) read the branch at that entry. Once Pi ends they read the last line's branch again, where Pi opens the file. An archive before 0.0.52 reads the last line's branch.
 - **Signals**: an entry that goes on from another one than the line before it is on another branch. A signal from it names the turn of its own branch, and the scan goes on as at the end of that branch (its last reply for `asked-needlessly`, its open tool calls). Signals of a branch that was left stay: they happened.
 - **The end of a file only**: the selected branch in it is the entries that lead to the selected one. When that entry is before what was read, etd reads the file from farther back (`branch_tail`); the app follows from an earlier byte with a new reader.
 - **Another branch**: the turns are read again from the branch's lines, and a change says from which turn on they differ (`LogChange::first`).

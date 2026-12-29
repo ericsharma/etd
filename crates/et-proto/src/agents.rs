@@ -138,6 +138,7 @@ pub struct AgentProcess {
     pub updated: Option<u64>,
     /// The entry that it is at in its session file, where the agent's file
     /// is a tree (Pi: its extension says it). A reader shows that branch.
+    /// None while it writes a turn: it is at its file's last entry then.
     pub leaf: Option<String>,
     /// What etd cannot do for it, and why not: `transcript` (no session file
     /// that is surely its own), `branch` (which branch it is on). Empty: all.
