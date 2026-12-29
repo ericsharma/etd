@@ -595,7 +595,7 @@ fn a_session_name_is_no_flag_and_no_dot_folder() {
 #[test]
 fn a_project_is_a_folder_name() {
     assert!(["", "etd", "My Repo", ".dotfiles"].iter().all(|p| project_ok(p)));
-    assert!(!["/tmp/clone", "..", ".", "a/b", "../x"].iter().any(|p| project_ok(p)));
+    assert!(!["/tmp/clone", "..", ".", "a/b", "../x", "*"].iter().any(|p| project_ok(p)));
     let mut board = Board::default();
     let task = NewTask {
         title: "x".into(),
@@ -1077,4 +1077,108 @@ fn an_older_peer_gets_the_delivery_as_text() {
     // An answer of an older etd: no stages, so the app shows its checks as before.
     let changes: crate::review::Changes = serde_json::from_str(r#"{"id":1,"usual":["cargo test"]}"#).unwrap();
     assert!(changes.stages.is_none() && changes.results.is_empty() && changes.usual == ["cargo test"]);
+}
+
+fn edit(board: &mut Board, by: Caller, machine: &str, edit: TaskEdit) -> Result<Task, String> {
+    match board.apply(Ask { by, op: Op::Edit { id: 1, edit } }, machine, 300).reply {
+        Reply::Changed { task } => Ok(task),
+        Reply::Error { error } => Err(error),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn titled(title: &str) -> TaskEdit {
+    TaskEdit { title: Some(title.into()), ..Default::default() }
+}
+
+/// Board #319: what is named changes, by the rules of a new task; the rest,
+/// and what is empty on purpose, is as it was asked.
+#[test]
+fn an_edit_changes_what_it_names() {
+    let op: Op = serde_json::from_str(r#"{"op":"edit","id":1,"edit":{"title":"Fix it well","needs":["Xcode"," xcode"]}}"#).unwrap();
+    let some = TaskEdit { needs: Some(vec!["Xcode".into(), " xcode".into()]), ..titled("Fix it well") };
+    assert_eq!(op, Op::Edit { id: 1, edit: some.clone() });
+    assert_eq!(serde_json::to_string(&Op::Edit { id: 2, edit: titled("x") }).unwrap(), r#"{"op":"edit","id":2,"edit":{"title":"x"}}"#);
+
+    let mut board = Board::default();
+    add(&mut board, you(), "hub", "Fix it", Some("anyone"));
+    let task = edit(&mut board, you(), "hub", some).unwrap();
+    assert_eq!((task.title.as_str(), task.needs.as_slice(), task.updated), ("Fix it well", &["xcode".to_string()][..], 300));
+    assert_eq!(task.notes.last().unwrap().text, "edited: title (was \"Fix it\"), needs");
+    let more = TaskEdit { body: Some(" how\n".into()), project: Some("etd".into()), refs: Some(vec!["a.rs".into()]), ..Default::default() };
+    let task = edit(&mut board, you(), "hub", more.clone()).unwrap();
+    assert_eq!((task.title.as_str(), task.body.as_str(), task.project.as_str(), task.refs.len()), ("Fix it well", "how", "etd", 1));
+    assert_eq!(task.notes.last().unwrap().text, "edited: project (was none), refs, body");
+    // The same again: nothing new, and no note.
+    let out = board.apply(Ask { by: you(), op: Op::Edit { id: 1, edit: more } }, "hub", 400);
+    assert!(!out.changed && board.tasks[0].notes.len() == 2 && board.tasks[0].updated == 300);
+    let none = TaskEdit { body: Some(String::new()), refs: Some(vec![]), needs: Some(vec![]), ..Default::default() };
+    let task = edit(&mut board, you(), "hub", none).unwrap();
+    assert!(task.body.is_empty() && task.refs.is_empty() && task.needs.is_empty());
+
+    let before = board.tasks.clone();
+    let project = |p: &str| TaskEdit { project: Some(p.into()), ..Default::default() };
+    for (wrong, says) in [
+        (TaskEdit::default(), "what to change"),
+        (titled(" "), "the title is empty"),
+        (titled(&"x".repeat(MAX_TITLE + 1)), "longer than 200"),
+        (project("../x"), "not a path"),
+        (project("*"), "not a path"),
+        (TaskEdit { body: Some("x".repeat(MAX_TEXT + 1)), ..titled("ok") }, "longer than 8000"),
+        (TaskEdit { needs: Some(vec!["a fast one".into()]), ..titled("ok") }, "a fast one"),
+    ] {
+        let error = edit(&mut board, you(), "hub", wrong).unwrap_err();
+        assert!(error.contains(says), "{error}");
+    }
+    assert_eq!(board.tasks, before, "one wrong part: nothing of it is made");
+}
+
+/// Board #319: an agent edits only what it added, and only while nobody else
+/// has it and the owner has not said yes to it as it is.
+#[test]
+fn an_agent_edits_only_its_own_task() {
+    let mut board = Board::default();
+    add(&mut board, agent("a", "etd"), "hub", "Mine", None);
+    assert!(edit(&mut board, agent("b", "etd"), "hub", titled("Theirs")).unwrap_err().contains("added by hub/a"));
+    assert!(edit(&mut board, agent("a", "etd"), "laptop", titled("Theirs")).is_err(), "another machine's `a`");
+    assert_eq!(edit(&mut board, agent("a", "etd"), "hub", titled("Mine, better")).unwrap().title, "Mine, better");
+    change(&mut board, you(), "hub", 1, Change::Auto { on: true });
+    assert!(edit(&mut board, agent("a", "etd"), "hub", titled("Something else")).unwrap_err().contains("marked #1 auto"));
+    change(&mut board, you(), "hub", 1, Change::Auto { on: false });
+    // Doing it itself it can; another agent's work it leaves alone, a delivery too.
+    change(&mut board, agent("a", "etd"), "hub", 1, Change::Claim);
+    edit(&mut board, agent("a", "etd"), "hub", titled("Mine, now")).unwrap();
+    change(&mut board, agent("a", "etd"), "hub", 1, Change::Reopen);
+    change(&mut board, agent("b", "etd"), "hub", 1, Change::Claim);
+    assert!(edit(&mut board, agent("a", "etd"), "hub", titled("x")).unwrap_err().contains("being done by hub/b"));
+    change(&mut board, agent("b", "etd"), "hub", 1, Change::Deliver { note: "abc".into(), tip: String::new(), delivery: None });
+    assert!(edit(&mut board, agent("a", "etd"), "hub", titled("x")).unwrap_err().contains("review"));
+    change(&mut board, you(), "hub", 1, Change::Accept { tip: String::new() });
+    assert!(edit(&mut board, you(), "hub", titled("x")).unwrap_err().contains("reopen it first"));
+    // The owner's task is the owner's.
+    let mut board = Board::default();
+    add(&mut board, you(), "hub", "Yours", Some("anyone"));
+    change(&mut board, agent("a", "etd"), "hub", 1, Change::Claim);
+    assert!(edit(&mut board, agent("a", "etd"), "hub", titled("Easier")).unwrap_err().contains("added by you"));
+}
+
+/// Board #319: the agent at work hears of the owner's edit; the project of a
+/// task that has a checkout somewhere stays.
+#[test]
+fn an_edit_of_a_task_at_work_tells_its_agent() {
+    let mut board = Board::default();
+    add(&mut board, you(), "hub", "Fix it", Some("anyone"));
+    change(&mut board, agent("a", "etd"), "hub", 1, Change::Claim);
+    edit(&mut board, you(), "hub", TaskEdit { body: Some("also the docs".into()), ..Default::default() }).unwrap();
+    let message = board.messages.last().unwrap();
+    assert_eq!((message.to.to_string().as_str(), message.task), ("hub/a", Some(1)));
+    assert_eq!(message.text, "#1 was edited: body. `etd task show 1` has what it says now.");
+    let project = || TaskEdit { project: Some("other".into()), ..Default::default() };
+    assert!(edit(&mut board, you(), "hub", project()).unwrap_err().contains("its project stays"));
+    change(&mut board, you(), "hub", 1, Change::Reopen);
+    board.tasks[0].trees.push(Tree { machine: "hub".into(), tried: None, off: false });
+    assert!(edit(&mut board, you(), "hub", project()).is_err(), "etd removes that checkout by the project's name");
+    board.tasks[0].trees.clear();
+    assert_eq!(edit(&mut board, you(), "hub", project()).unwrap().project, "other");
+    assert_eq!(board.messages.len(), 1, "nobody is at work on it");
 }

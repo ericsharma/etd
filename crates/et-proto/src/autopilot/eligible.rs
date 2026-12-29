@@ -89,7 +89,9 @@ impl Board {
         if task.auto {
             return vec![None];
         }
-        self.autopilot.approvals.iter().filter(|a| a.matches(task, now)).map(|a| Some(a.id)).collect()
+        let approvals = &self.autopilot.approvals;
+        let named = approvals.iter().any(|a| a.names(task, now));
+        approvals.iter().filter(|a| a.matches(task, named, now)).map(|a| Some(a.id)).collect()
     }
 
     /// The first of them that lets `task` run on `machine`.

@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 
 use super::types::*;
 use super::{first_chars, list_ok, text_ok, Board};
-use crate::abilities;
-use crate::autopilot::{Approval, Capacity, Window};
+use crate::autopilot::{Approval, Capacity, Window, EVERY_PROJECT};
 use crate::evidence::Stages;
 
 /// `reply`, with nothing for the owner's phones or for etd to do.
@@ -38,6 +37,7 @@ impl Board {
                 }
                 self.change(me, id, change, now)
             }
+            Op::Edit { id, edit } => self.edit(me, id, edit, now),
             Op::Tell { to, task, text, wake } => self.tell(me, (to, task, text, wake), now),
             Op::Start { id, on, with } => self.start(me, machine, (id, on, with), now),
             Op::AgentStart { prompt, project, on } => self.start_child(me, caller, machine, (prompt, project, on), now),
@@ -211,19 +211,10 @@ impl Board {
     }
 
     fn add(&mut self, me: &Who, caller: &Caller, new: NewTask, now: u64) -> Result<Outcome, String> {
-        text_ok("the title", &new.title, MAX_TITLE)?;
-        if let Some(project) = new.project.as_deref().filter(|p| !project_ok(p)) {
-            return Err(format!("{project}: a project is the name of a folder in the home directory, not a path"));
-        }
-        if new.body.chars().count() > MAX_TEXT {
-            return Err(format!("the body is longer than {MAX_TEXT} characters"));
-        }
         list_ok("after", &new.after)?;
-        list_ok("needs", &new.needs)?;
-        list_ok("refs", &new.refs)?;
-        if new.refs.iter().any(|r| r.chars().count() > MAX_REF) {
-            return Err(format!("a ref is longer than {MAX_REF} characters"));
-        }
+        let NewTask { title, body, project, refs, needs, .. } = new;
+        let said = TaskEdit { title: Some(title), body: Some(body), project, refs: Some(refs), needs: Some(needs) }.checked()?;
+        let (title, body) = (said.title.unwrap_or_default(), said.body.unwrap_or_default());
         let for_ = match new.for_ {
             Some(w) => self.resolve(w, me, now)?,
             None if *me == Who::You => Who::You,
@@ -233,21 +224,13 @@ impl Board {
             self.task(*id)?;
         }
         if *me != Who::You && !new.anyway {
-            let alike = self.alike(&new.title, &new.body, now);
+            let alike = self.alike(&title, &body, now);
             if !alike.is_empty() {
                 return Err(crate::alike::refusal(&alike));
             }
         }
-        let mut needs = Vec::new();
-        for raw in &new.needs {
-            let norm = abilities::normalize_need(raw)?;
-            if !needs.contains(&norm) {
-                needs.push(norm);
-            }
-        }
         self.next_task += 1;
         let id = self.next_task;
-        let title = new.title.trim().to_string();
         let mut pushes = vec![];
         if for_ == Who::You && *me != Who::You {
             pushes.push(Push::new(me, format!("#{id} for you: {title}"), Some(id)));
@@ -255,22 +238,22 @@ impl Board {
         self.tasks.push(Task {
             id,
             title,
-            body: new.body.trim().to_string(),
-            project: new.project.unwrap_or_else(|| caller.project().to_string()),
+            body,
+            project: said.project.unwrap_or_else(|| caller.project().to_string()),
             for_,
             status: Status::Open,
             by: me.clone(),
             created: now,
             updated: now,
             after: new.after,
-            refs: new.refs,
+            refs: said.refs.unwrap_or_default(),
             notes: vec![],
             auto: false,
             priority: false,
             branch: String::new(),
             trees: vec![],
             budget: None,
-            needs,
+            needs: said.needs.unwrap_or_default(),
             parent: None,
             shell: self.shell.clone(),
             resume: None,
@@ -445,9 +428,9 @@ impl Board {
         owner_only(me, "makes a standing approval (a message from an agent is not approval)")?;
         let project = project.trim().to_string();
         if project.is_empty() {
-            return Err("which project? (a repository folder name)".into());
+            return Err("which project? (a repository folder name, or * for every project)".into());
         }
-        if !project_ok(&project) {
+        if project != EVERY_PROJECT && !project_ok(&project) {
             return Err(format!("{project}: a project is the name of a folder in the home directory, not a path"));
         }
         if per_day == 0 {

@@ -33,6 +33,8 @@ pub const REPORT_FRESH: u64 = 20 * 60;
 /// An Autopilot session that no hook reported this long after its start, or
 /// after it was woken for a revision, did not start.
 pub const START_GRACE: u64 = 10 * 60;
+/// An approval's `project` for every project that no approval names.
+pub const EVERY_PROJECT: &str = "*";
 /// A standing approval's `per_day` counts starts in this window.
 pub(super) const DAY: u64 = 24 * 3600;
 
@@ -80,7 +82,10 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// A standing approval (§3.2, D1): tasks of `project` may run on their own,
-/// `per_day` a day, until `until`. Only the owner makes one.
+/// `per_day` a day, until `until`. Only the owner makes one. One for
+/// `EVERY_PROJECT` counts its starts in all of them together, and says nothing
+/// of a project that has an approval of its own: that one's machines and
+/// number stay the limit there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub id: u32,
@@ -112,11 +117,19 @@ impl Approval {
         self.until.is_none_or(|u| now < u)
     }
 
-    pub(super) fn matches(&self, task: &Task, now: u64) -> bool {
-        self.valid(now)
-            && self.project == task.project
-            && self.for_.as_ref().is_none_or(|w| *w == task.for_)
-            && self.used_today(now) < self.per_day
+    /// It is for `task`'s project by name, used up today or not.
+    pub(super) fn names(&self, task: &Task, now: u64) -> bool {
+        self.project == task.project && self.takes(task, now)
+    }
+
+    fn takes(&self, task: &Task, now: u64) -> bool {
+        self.valid(now) && self.for_.as_ref().is_none_or(|w| *w == task.for_)
+    }
+
+    /// It lets `task` run. `named`: some approval `names` its project.
+    pub(super) fn matches(&self, task: &Task, named: bool, now: u64) -> bool {
+        let project = if named { self.project == task.project } else { self.project == EVERY_PROJECT && !task.project.is_empty() };
+        project && self.takes(task, now) && self.used_today(now) < self.per_day
     }
 }
 

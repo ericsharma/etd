@@ -191,6 +191,54 @@ fn approvals_count_per_day_and_end() {
     assert!(board.autopilot.approvals.is_empty());
 }
 
+fn allow(board: &mut Board, project: &str, per_day: u32, on: &[&str]) -> Reply {
+    let on = on.iter().map(|m| m.to_string()).collect();
+    ask(board, you(), "trigkey", Op::Allow { project: project.into(), for_: None, per_day, until: None, on }, NOW).reply
+}
+
+/// Board #319: an approval for every project covers those that no approval
+/// names, and none of the limits of those that one does.
+#[test]
+fn an_approval_for_every_project_leaves_the_named_ones_alone() {
+    let mut board = Board::default();
+    board.autopilot.on = true;
+    for m in ["gmktec", "trigkey"] {
+        let op = Op::Capacity {
+            five_hour: Some(Window { used: 10.0, resets: None }),
+            weekly: Some(Window { used: 10.0, resets: None }),
+            error: String::new(),
+            limited_until: 0,
+            projects: ["etd", "et-ios", "blog"].map(String::from).to_vec(),
+            abilities: None,
+        };
+        ask(&mut board, you(), m, op, NOW);
+        ask(&mut board, you(), "trigkey", Op::Slots { machine: m.into(), slots: 8 }, NOW);
+    }
+    assert_eq!(allow(&mut board, "*", 2, &[]), Reply::Added { id: 1 });
+    assert_eq!(allow(&mut board, "et-ios", 1, &["mac-mini"]), Reply::Added { id: 2 });
+    let started = |board: &mut Board| -> Vec<u32> {
+        let (actions, _) = board.dispatch(NOW);
+        actions.iter().filter_map(|a| if let Action::Start { id, .. } = a { Some(*id) } else { None }).collect()
+    };
+    let mac = add(&mut board, "For the Mac", "et-ios");
+    let nowhere = add(&mut board, "Of no project", "");
+    assert!(started(&mut board).is_empty(), "#{mac} waits for the Mac that its approval names, and #{nowhere} has no project");
+    let ids = [add(&mut board, "One", "etd"), add(&mut board, "Two", "blog"), add(&mut board, "Three", "etd")];
+    assert_eq!(started(&mut board), ids[..2], "2 a day in all projects together");
+    let approvals = board.approval_views(NOW);
+    assert_eq!((approvals[0].project.as_str(), approvals[0].used_today, approvals[1].used_today), ("*", 2, 0));
+    // The project's own approval is used up: that is its limit, not `*`'s.
+    board.autopilot.approvals[0].starts.clear();
+    board.autopilot.approvals[1] = Approval { starts: vec![NOW], on: vec![], ..board.autopilot.approvals[1].clone() };
+    assert_eq!(started(&mut board), ids[2..], "#{mac} waits for tomorrow");
+    // Without one it is a project like the others.
+    ask(&mut board, you(), "trigkey", Op::Revoke { id: 2 }, NOW);
+    assert_eq!(started(&mut board), [mac]);
+    // An agent makes none.
+    let op = Op::Allow { project: "*".into(), for_: None, per_day: 2, until: None, on: vec![] };
+    assert!(matches!(ask(&mut board, agent("x", "etd"), "trigkey", op, NOW).reply, Reply::Error { .. }));
+}
+
 #[test]
 fn capacity_decides_where_and_whether() {
     let mut board = Board::default();

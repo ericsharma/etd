@@ -269,6 +269,8 @@ Replace the sample task numbers, machine names and sessions with your own.
 
 #### Duplicate tasks
 
+To correct a task, name only what changes: `etd task edit 7 --title "…" -m "…" --project etd --needs xcode`. Each `--ref` or `--needs` list replaces the old one, and `''` clears a field. An agent can edit only a task it added, until another agent takes it or you mark it auto. The agent at work on a task gets a message about your edit.
+
 When an agent runs `etd task add`, etd checks all projects for similar open tasks and tasks completed in the past 24 hours. If it finds a match, add a note with `etd task note 7 -m "…"` or retry with `--new` for distinct work.
 
 #### Import a Markdown plan
@@ -287,7 +289,7 @@ A wake request can also wait for a machine. It types a fixed reminder only when 
 
 Inside Claude Code, `CLAUDECODE` identifies the caller as the agent in the current manymux session. An agent can unset that variable, so a shell command alone can't prove you approved a change.
 
-Only you can start tasks, wake agents, accept or revise deliveries, change Autopilot settings, set task automation or priority, and run `etd repos fix`. Once a task is starting, running, waiting or in review, the Board also restricts who can claim, complete, drop, block, reopen or reassign it.
+Only you can start tasks, wake agents, accept or revise deliveries, change Autopilot settings, set task automation or priority, and run `etd repos fix`. Once a task is starting, running, waiting or in review, the Board also restricts who can claim, complete, drop, block, reopen or reassign it. Editing a task that you wrote or marked auto, or that an agent has, needs you too.
 
 When you request one of these changes from a shell, **confirm it in E.T.** The CLI waits up to 60 seconds for your decision. The request remains valid for 10 minutes, even if the CLI stops waiting. Denying it or letting it expire leaves the Board unchanged.
 
@@ -326,6 +328,7 @@ You can approve a single task or grant standing approval for a project.
 
 - To approve task 14, run `etd task auto 14`. Use `etd task priority 14` to put it ahead of ordinary tasks.
 - To allow up to six starts per 24 hours for `et-ios` on `mac-mini`, run `etd autopilot allow et-ios --per-day 6 --until YYYY-MM-DD --on mac-mini` with your chosen end date. Use `etd autopilot revoke <id>` to remove the approval.
+- To cover every project that has no approval of its own, name `'*'` in quotes: `etd autopilot allow '*' --per-day 3`. The number counts all of those projects together. A project with its own approval keeps that one's machines and number, also when it is used up for the day.
 
 Run `etd autopilot on` to enable dispatch or `etd autopilot off` to stop new automatic starts. See [Child agents](#child-agents) for work that can still start independently.
 

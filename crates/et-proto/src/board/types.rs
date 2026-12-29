@@ -6,7 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::abilities::Abilities;
-use crate::autopilot::{ApprovalView, Budget, MachineView, Summary, Window};
+use crate::autopilot::{ApprovalView, Budget, MachineView, Summary, Window, EVERY_PROJECT};
 use crate::children::{ChildView, Parent};
 use crate::confirm::{said_by, ConfirmView};
 use crate::evidence::{Accepted, Delivery};
@@ -475,6 +475,22 @@ pub struct NewTask {
     pub anyway: bool,
 }
 
+/// What `Op::Edit` changes of a task. None: that stays as it is; an empty
+/// text or list takes it away.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Change {
@@ -564,6 +580,12 @@ pub enum Op {
     Change {
         id: u32,
         change: Change,
+    },
+    /// What task `id` says (Board #319, `edit.rs`): the owner, or the agent
+    /// that added it. Answer: `Changed`.
+    Edit {
+        id: u32,
+        edit: TaskEdit,
     },
     Tell {
         to: Who,
@@ -986,5 +1008,5 @@ fn first_line(text: &str) -> String {
 /// A task's project is the name of a folder in the home directory: never a
 /// path that leaves it (etd trusts it in Claude Code, Board #165). Or none.
 pub fn project_ok(name: &str) -> bool {
-    !name.contains(['/', '\0']) && !matches!(name, "." | "..") && name.len() <= MAX_NAME
+    !name.contains(['/', '\0']) && !matches!(name, "." | ".." | EVERY_PROJECT) && name.len() <= MAX_NAME
 }

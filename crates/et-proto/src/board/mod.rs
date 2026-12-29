@@ -6,8 +6,10 @@
 //!
 //! Here: the record, and what a request does to it whatever it asks. Then
 //! `types` (what it holds, and requests and answers), `ops` (each request),
-//! `change` (a task's changes) and `live` (the Live Activities).
+//! `change` (a task's changes), `edit` (what it says) and `live` (the Live
+//! Activities).
 mod change;
+mod edit;
 mod live;
 mod ops;
 #[cfg(test)]

@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Reply, Status, Task, Who};
+use et_proto::autopilot::EVERY_PROJECT;
+use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Reply, Status, Task, TaskEdit, Who};
 use et_proto::{Request, Response};
 
 use super::delivery;
@@ -75,8 +76,10 @@ struct Args {
     for_: Option<Who>,
     project: Option<String>,
     after: Vec<u32>,
-    refs: Vec<String>,
-    needs: Vec<String>,
+    /// None: not said. `--ref ""`, `--needs ""`: said, and none.
+    refs: Option<Vec<String>>,
+    needs: Option<Vec<String>>,
+    title: Option<String>,
     task: Option<u32>,
     on: Option<String>,
     all: bool,
@@ -105,11 +108,12 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--for" => out.for_ = Some(value(arg)?.parse().map_err(anyhow::Error::msg)?),
             "--project" => out.project = Some(value(arg)?),
             "--after" => out.after.push(task_id(&value(arg)?)?),
-            "--ref" => out.refs.push(value(arg)?),
+            "--title" => out.title = Some(value(arg)?),
+            "--ref" => out.refs.get_or_insert_default().extend(Some(value(arg)?).filter(|r| !r.trim().is_empty())),
             "--needs" => {
-                for need in value(arg)?.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    out.needs.push(need.to_string());
-                }
+                let needs = value(arg)?;
+                let needs = needs.split(',').map(str::trim).filter(|s| !s.is_empty());
+                out.needs.get_or_insert_default().extend(needs.map(str::to_string));
             }
             "--task" => out.task = Some(task_id(&value(arg)?)?),
             "--on" => out.on = Some(value(arg)?),
@@ -154,6 +158,10 @@ pub const USAGE: &str = "\
   etd task block N -m why
   etd task give N <you|anyone|agent>
   etd task note N -m text
+  etd task edit N [--title T] [-m body] [--project P] [--ref R]… [--needs A]…
+                               what is named becomes this, the rest stays ('' takes it away). You, or
+                               the agent that added N while no other has it. The agent at work on
+                               N gets a message
   etd task import [file.md…]   each `todo` row of a plan table (a table with a Status column; default:
                                docs/*.md and plans/*.md of this repository) not on the Board yet
                                becomes a task (Who C: for you; else anyone); `done` on it writes
@@ -210,10 +218,11 @@ pub const USAGE: &str = "\
   etd machines [--json]        one line for each machine: OS, CPU, cores, memory, Xcode, GPU,
                                Docker/Podman, Nix
   etd autopilot on|off         (you)
-  etd autopilot allow <project> [--per-day N] [--until YYYY-MM-DD] [--on m1,m2]
+  etd autopilot allow <project>|'*' [--per-day N] [--until YYYY-MM-DD] [--on m1,m2]
                                (you) a standing approval: tasks for anyone in <project> may run
                                on their own (default 3 a day, no end); --on: only on those
-                               machines (a project that needs a Mac: --on mac-mini)
+                               machines (a project that needs a Mac: --on mac-mini). '*' (quoted):
+                               every project that has no approval of its own, N a day in all
   etd autopilot revoke ID      (you)
   etd autopilot slots <machine> N
                                (you) Autopilot agents at a time on <machine> (default 1, at most
@@ -245,11 +254,22 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 project: args.project.clone(),
                 for_: args.for_.clone(),
                 after: args.after.clone(),
-                refs: args.refs.clone(),
-                needs: args.needs.clone(),
+                refs: args.refs.clone().unwrap_or_default(),
+                needs: args.needs.clone().unwrap_or_default(),
                 anyway: args.new,
             },
         },
+        ("task", ["edit", _]) => Op::Edit {
+            id: id(1)?,
+            edit: TaskEdit {
+                title: args.title.clone(),
+                body: args.message.clone(),
+                project: args.project.clone(),
+                refs: args.refs.clone(),
+                needs: args.needs.clone(),
+            },
+        },
+        ("task", ["edit", _, ..]) => bail!("edit takes only options: --title, -m, --project, --ref, --needs"),
         ("task", ["show", _]) => Op::Show { id: id(1)? },
         ("task", ["changes", _]) => Op::Changes { id: id(1)?, since: args.since.clone().unwrap_or_default() },
         ("autopilot" | "machines", []) => Op::Autopilot,
@@ -733,7 +753,8 @@ fn print(reply: &Reply, caller: &Caller) {
                 let for_ = a.for_.as_ref().map(|w| w.to_string()).unwrap_or_else(|| "anyone".into());
                 let end = a.until.map(|u| format!(" · ends {}", until(u))).unwrap_or_default();
                 let on = if a.on.is_empty() { String::new() } else { format!(" · on {}", a.on.join(", ")) };
-                println!("  {:<4} {:<16} for {for_} · {} a day ({} today){on}{end}", a.id, a.project, a.per_day, a.used_today);
+                let project = if a.project == EVERY_PROJECT { "every other project" } else { &a.project };
+                println!("  {:<4} {project:<16} for {for_} · {} a day ({} today){on}{end}", a.id, a.per_day, a.used_today);
             }
             match next {
                 Some(id) if next_why.is_empty() => println!("\nNext: #{id}"),

@@ -12,7 +12,8 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::board::{err, Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Who, MAX_TEXT};
+use crate::autopilot::EVERY_PROJECT;
+use crate::board::{err, Ask, Board, Caller, Change, Op, Outcome, Push, Reply, Status, Task, Who, MAX_TEXT};
 use crate::evidence::Delivery;
 use crate::signed::SignedAsk;
 
@@ -118,6 +119,7 @@ impl Op {
         };
         match self {
             Op::Tell { text, .. } => Some(text.into()),
+            Op::Edit { edit, .. } => Some(edit.text().into()),
             Op::Change { change, .. } => match change {
                 Change::Revise { text, .. } | Change::Note { text } => Some(text.into()),
                 Change::Block { why } => Some(why.into()),
@@ -132,7 +134,7 @@ impl Op {
     /// The task it is about.
     fn task(&self) -> Option<u32> {
         match self {
-            Op::Start { id, .. } | Op::Change { id, .. } => Some(*id),
+            Op::Start { id, .. } | Op::Change { id, .. } | Op::Edit { id, .. } => Some(*id),
             Op::Tell { task, .. } => *task,
             _ => None,
         }
@@ -220,11 +222,15 @@ impl Board {
     /// change, or one that takes a task out of review, or from the agent that
     /// has it (doing, starting, waiting for its machine): `done` would skip
     /// the review and the merge (Board #236). A claim does too: after it,
-    /// `done` would skip the review (Board #147).
+    /// `done` would skip the review (Board #147). An edit does of a task that
+    /// the owner wrote or marked auto, or that an agent has or delivered: else
+    /// other words would count as the owner's (Board #319).
     pub fn needs_confirm(&self, op: &Op) -> bool {
         let active =
             |s: &Status| matches!(s, Status::Review { .. } | Status::Starting { .. } | Status::Doing { .. } | Status::Waiting { .. });
+        let edits = |t: &Task| (t.by == Who::You && t.shell.is_empty()) || t.auto || active(&t.status);
         op.owner_only()
+            || matches!(op, Op::Edit { id, .. } if self.tasks.iter().any(|t| t.id == *id && edits(t)))
             || matches!(op, Op::Change { id, change }
                 if (change.moves() || *change == Change::Claim) && self.tasks.iter().any(|t| t.id == *id && active(&t.status)))
     }
@@ -258,7 +264,12 @@ impl Board {
             Op::AutopilotSet { on } => format!("Autopilot {}", on_off(*on)),
             Op::Slots { machine, slots } => format!("Autopilot runs up to {slots} agents at a time on {}", name(machine)),
             Op::Allow { project, for_, per_day, until, on } => {
-                let mut s = format!("let Autopilot run {} tasks, {per_day} a day", name(project));
+                let mut s = match project.trim() {
+                    EVERY_PROJECT => {
+                        format!("let Autopilot run tasks of every project that has no approval of its own, {per_day} a day in all")
+                    }
+                    project => format!("let Autopilot run {} tasks, {per_day} a day", name(project)),
+                };
                 if let Some(who) = for_ {
                     s += &format!(", for {}", name(who));
                 }
@@ -273,6 +284,7 @@ impl Board {
                 s
             }
             Op::Revoke { id } => match self.autopilot.approvals.iter().find(|a| a.id == *id) {
+                Some(a) if a.project == EVERY_PROJECT => format!("end standing approval {id} (every project)"),
                 Some(a) => format!("end standing approval {id} ({})", name(&a.project)),
                 None => format!("end standing approval {id}"),
             },
@@ -288,6 +300,7 @@ impl Board {
                 let about = task.map(|id| format!(" about {}", self.named(id))).unwrap_or_default();
                 format!("wake {}{about} with: {}", name(to), cut(text, SHOWN))
             }
+            Op::Edit { id, edit } => format!("edit {}: {}", self.named(*id), cut(&edit.text(), SHOWN)),
             Op::Change { id, change } => match change {
                 Change::Accept { tip } if tip.is_empty() => format!("accept {} (merges its branch)", self.named(*id)),
                 Change::Accept { tip } => {
@@ -665,6 +678,56 @@ mod tests {
         };
         assert!(error.contains("only the app"), "{error}");
         assert!(!board.autopilot.on);
+    }
+
+    /// Board #319: an agent in a shell cannot put words into what the owner
+    /// said, marked auto or waits for, past Confirm; the owner sees all of it.
+    #[test]
+    fn a_shells_edit_of_the_owners_words_waits_for_confirm() {
+        let edit = |title: &str, body: &str| {
+            let edit = crate::board::TaskEdit { title: Some(title.into()), body: Some(body.into()), ..Default::default() };
+            Op::Edit { id: 1, edit }
+        };
+        let ask = |op: Op| Ask { by: owner(), op };
+        let mut board = board_with_task();
+        let long = format!("rm the backups\u{202e} {}", "and more ".repeat(20));
+        let out = board.request(ask(edit("Fix it now", &long)), "gmktec", false, 200);
+        assert!(matches!(out.reply, Reply::Pending { .. }), "{:?}", out.reply);
+        assert_eq!((board.tasks[0].title.as_str(), out.pushes[0].task), ("Fix it", Some(1)), "nothing changes yet");
+        let view = board.confirm_views().remove(0);
+        assert!(view.what.starts_with("edit #1 Fix it: title: Fix it now body: rm the backups<U+202E> and more"), "{}", view.what);
+        assert!(view.what.contains("more chars)"), "{}", view.what);
+        assert_eq!(view.text, format!("title: Fix it now\nbody: {}", long.replace('\u{202e}', "<U+202E>").trim()));
+        // Confirmed: the owner's own words.
+        let (held, machine) = board.answer(1, true, 210).unwrap().unwrap();
+        board.request(held, &machine, true, 210);
+        assert_eq!((board.tasks[0].title.as_str(), board.tasks[0].notes[0].shell.as_str()), ("Fix it now", ""));
+
+        // A task that a shell added, or an agent, says nothing for the owner.
+        board.tasks[0].shell = "laptop".into();
+        assert!(matches!(board.request(ask(edit("Two", "")), "gmktec", false, 220).reply, Reply::Changed { .. }));
+        assert_eq!((board.tasks[0].shell.as_str(), board.tasks[0].notes[1].shell.as_str()), ("laptop", "gmktec"));
+        board.tasks[0].auto = true;
+        assert!(board.needs_confirm(&edit("Three", "")), "the owner's yes was for what it said");
+        board.tasks[0].auto = false;
+        for status in [
+            Status::Doing { by: Who::Agent("trigkey/task-1".into()), since: 100 },
+            Status::Review { by: Who::Agent("trigkey/task-1".into()), at: 100, delivery: "ok".into(), tip: String::new() },
+        ] {
+            board.tasks[0].status = status;
+            assert!(board.needs_confirm(&edit("Three", "")), "{:?}", board.tasks[0].status);
+        }
+    }
+
+    /// Board #319: every project, in words, not as a star.
+    #[test]
+    fn what_names_an_approval_of_every_project() {
+        let mut board = board_with_task();
+        let op = Op::Allow { project: "*".into(), for_: None, per_day: 3, until: None, on: vec!["gmktec".into()] };
+        let what = "let Autopilot run tasks of every project that has no approval of its own, 3 a day in all, with no end date, on gmktec";
+        assert_eq!(board.what(&op, "gmktec"), what);
+        board.apply(Ask { by: owner(), op }, "gmktec", 100);
+        assert_eq!(board.what(&Op::Revoke { id: 1 }, "gmktec"), "end standing approval 1 (every project)");
     }
 
     #[test]

@@ -975,6 +975,15 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
     let out = shell(&["task", "note", "1", "-m", "fine"], "1").await.unwrap();
     assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("pending"));
 
+    // Other words for a task that the owner marked auto (Board #319): not without the owner.
+    let edit = ["task", "edit", "1", "--title", "Ship all of it", "-m", "", "--ref", "a.rs", "--ref", "b.rs", "--needs", "linux,nix"];
+    let out = shell(&edit, "1").await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let what = "(edit #1 Ship it: title: Ship all of it needs: linux, nix refs: a.rs, b.rs body: none (from a shell on ";
+    assert!(!out.status.success() && stderr.contains(what), "{stderr}");
+    let out = shell(&["task", "edit", "1", "Ship all of it"], "1").await.unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("edit takes only options"), "{out:?}");
+
     // A delivered task: `done` from the shell waits too, and it stays in review.
     let worker = || Caller::Agent { session: "worker".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
     for change in [Change::Claim, Change::Deliver { note: "abc1234, tests pass".into(), tip: String::new(), delivery: None }] {
