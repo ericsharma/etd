@@ -7,7 +7,7 @@
 //! manymux writes pasted files under `/tmp/manymux-<uid>` whatever the socket.
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,14 +22,11 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 
 #[path = "../../etd/src/testing.rs"]
 mod testing;
+#[path = "../../etd/tests/support/tools.rs"]
+mod tools;
 #[path = "../../etd/tests/support/wait.rs"]
 mod wait;
 use wait::until as until_true;
-
-fn real_mm() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
-}
 
 /// A manymux node on its own socket, stopped on drop (its sessions with it).
 struct Node {
@@ -117,8 +114,7 @@ async fn names(host: &RemoteHost, machine: Option<String>) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manymux_through_et_link() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);

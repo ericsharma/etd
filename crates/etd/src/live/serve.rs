@@ -238,4 +238,28 @@ mod tests {
         let Err(e) = read::<Command>(secret) else { panic!("a kind that is none") };
         assert!(!json(*e).contains("hunter2"));
     }
+
+    /// A crashed session is over at once, and `end_gone` drops it a moment
+    /// later. A retry in between is `gone`, not the answer of before (Board
+    /// #390). The managed test met that moment only under load; here it lasts.
+    #[tokio::test]
+    async fn a_command_to_a_session_that_is_over_is_gone_before_it_is_dropped() {
+        use super::super::{session::Session, Entry};
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::new(crate::config::Paths::at(dir.path().into()), Default::default());
+        let session = Arc::new(Session::new("i".into(), "pi", 1, 0));
+        let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let ask = |again: bool| {
+            let generation = session.generation();
+            format!(r#"{{"v":1,"instance":"i","generation":{generation},"id":"c","again":{again},"kind":"prompt","text":"crash"}}"#)
+        };
+        let asker = Asker { id: peer.to_string(), name: "phone".into(), device: true };
+        session.command(&asker, &read::<Command>(&ask(false)).unwrap(), Instant::now());
+        session.end(session.generation());
+        let entry = Entry { session: session.clone(), leader: 0, had_file: false, detached: None, managed: true };
+        state.agents_live().all.lock().unwrap().insert("i".into(), entry);
+        let Response::LiveCommand { json } = command(&state, peer, true, &ask(true)).await else { panic!("not a LiveCommand") };
+        let Ok(Reply::Command { command, .. }) = serde_json::from_str(&json) else { panic!("{json}") };
+        assert_eq!((command.is.as_str(), command.why.as_deref()), ("unknown", Some("gone")), "{json}");
+    }
 }

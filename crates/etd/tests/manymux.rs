@@ -19,14 +19,11 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/tools.rs"]
+mod tools;
 #[path = "support/wait.rs"]
 mod wait;
 use wait::until;
-
-fn real_mm() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
-}
 
 /// A manymux node on its own socket, stopped on drop.
 struct Node {
@@ -134,8 +131,7 @@ async fn etd_on(book: &MemoryLookup, name: &str, env: etd::tmux::Env) -> (Endpoi
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manymux_through_etd() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);
@@ -198,8 +194,7 @@ async fn manymux_through_etd() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bells_run_the_notify_command() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);
@@ -246,8 +241,7 @@ async fn bells_run_the_notify_command() {
 /// forever.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_follower_starts_no_node() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -276,8 +270,7 @@ async fn the_follower_starts_no_node() {
 /// waits for the service's node, and starts none (Board #113).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peers_agent_waits_for_the_services_node() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     // `Node::start` waits for its socket, so the late node is started by hand.
@@ -328,8 +321,7 @@ async fn a_peers_agent_waits_for_the_services_node() {
 /// request per connection, so each list must work, not only the first.
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_can_be_listed_again_and_again() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);
@@ -360,8 +352,7 @@ async fn sessions_can_be_listed_again_and_again() {
 /// for a new one by the same name.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_same_session_is_ended() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);

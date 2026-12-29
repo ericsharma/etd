@@ -53,7 +53,7 @@ impl Host {
 /// The fake Pi is a script for node (`Array.at`: 16.6). Without node, etd
 /// says that Pi is not installed.
 fn fake_pi_runs() -> bool {
-    has_node(16, 6)
+    tools::node(16, 6)
 }
 
 fn new(id: &str, host: &Host) -> LiveStart {

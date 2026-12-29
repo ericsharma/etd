@@ -16,6 +16,8 @@ use iroh::{Endpoint, EndpointAddr};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/tools.rs"]
+mod tools;
 #[path = "support/wait.rs"]
 mod wait;
 use wait::until;
@@ -226,8 +228,7 @@ impl Drop for Node {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn etd_send_types_the_paths_into_a_session() {
-    let Some(real) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("mm")).find(|p| p.is_file())) else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);

@@ -4,7 +4,7 @@
 //! Isolation: the manymux node has its own socket, config and log
 //! directories; endpoints are offline and find each other in memory.
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,14 +19,11 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/tools.rs"]
+mod tools;
 #[path = "support/wait.rs"]
 mod wait;
 use wait::until;
-
-fn real_mm() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
-}
 
 /// A manymux node on its own socket, with `bin/mm` always passing it.
 struct Node {
@@ -148,8 +145,7 @@ async fn wait_for(path: &Path, text: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bell_on_one_machine_is_pushed_by_another() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);
@@ -198,8 +194,7 @@ async fn a_bell_on_one_machine_is_pushed_by_another() {
 /// machine's, which is the one that reaches the phone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_storm_of_bells_is_few_pushes_and_a_slow_command_holds_up_nobody() {
-    let Some(real) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
+    let Some(real) = tools::mm() else {
         return;
     };
     let node = Node::start(&real);

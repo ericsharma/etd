@@ -21,6 +21,8 @@ use iroh::{Endpoint, EndpointAddr};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/tools.rs"]
+mod tools;
 #[path = "support/wait.rs"]
 mod wait;
 use wait::until;
@@ -34,7 +36,7 @@ struct Node {
 impl Node {
     /// None: no `mm` on this machine.
     fn start() -> Option<Self> {
-        let real = std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("mm")).find(|p| p.is_file())?;
+        let real = tools::mm()?;
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("mm.sock");
         std::fs::create_dir(dir.path().join("bin")).unwrap();
@@ -143,7 +145,6 @@ fn append(path: &Path, text: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_question_is_pushed_and_answered_once() {
     let Some(node) = Node::start() else {
-        eprintln!("skipped: no `mm` on PATH");
         return;
     };
     let book = MemoryLookup::new();

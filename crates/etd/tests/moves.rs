@@ -20,6 +20,8 @@ use iroh::{Endpoint, EndpointAddr};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/tools.rs"]
+mod tools;
 
 const ID: &str = "14bbbb56-d376-4aeb-868a-1e3b09abb04e";
 const COPY: &str = "2e178e16-da5b-45d8-b068-0e8a5df28d68";
@@ -68,11 +70,6 @@ trap 'rm -f "$me"; exit 0' HUP TERM
 echo "{\"pid\":$$,\"sessionId\":\"$id\",\"cwd\":\"$cwd\",\"status\":\"$status\"}" > "$me"
 while :; do sleep 0.2; done
 "#;
-
-fn real_mm() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("mm")).find(|p| p.is_file())
-}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -199,10 +196,7 @@ async fn until(what: &str, mut ready: impl FnMut() -> bool) {
 /// alpha has claude in session `fix`, in ~/proj on branch `feature`: a commit
 /// that origin does not have, a staged and an unstaged change, new files.
 async fn machines(dir: &Path, beta_has_it: bool) -> Option<(Machine, Machine)> {
-    let Some(mm) = real_mm() else {
-        eprintln!("skipped: no `mm` on PATH");
-        return None;
-    };
+    let mm = tools::mm()?;
     let book = MemoryLookup::new();
     let alpha = Machine::start(&mm, dir, &book, "alpha").await;
     let beta = Machine::start(&mm, dir, &book, "beta").await;
