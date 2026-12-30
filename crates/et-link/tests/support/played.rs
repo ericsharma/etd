@@ -10,7 +10,7 @@ use et_link::{ControlStream, ControlTarget, Link, LogKey, LogStream, MmAttachmen
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, ALPN};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, SecretKey};
 use manymux::proto::{self as mp, tag, FrameReader};
 
 /// The answer must come now, not at a timeout of the connection (30 s).
@@ -29,11 +29,16 @@ pub struct Pair {
 
 impl Pair {
     pub async fn new() -> Self {
-        let machine = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        Self::with_keys(SecretKey::generate(), SecretKey::generate()).await
+    }
+
+    /// With ids that are the same each time.
+    pub async fn with_keys(machine: SecretKey, app: SecretKey) -> Self {
+        let machine = Endpoint::builder(presets::Minimal).secret_key(machine).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
         let port = machine.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
         let book = MemoryLookup::new();
         book.add_endpoint_info(EndpointAddr::new(machine.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))));
-        let link = Link::from_endpoint(Endpoint::builder(presets::Minimal).address_lookup(book).bind().await.unwrap());
+        let link = Link::from_endpoint(Endpoint::builder(presets::Minimal).secret_key(app).address_lookup(book).bind().await.unwrap());
         let accept = async { machine.accept().await.unwrap().await.unwrap() };
         let (host, conn) = soon("connect", async { tokio::join!(link.connect(machine.id().to_string(), None), accept) }).await;
         Self { host: host.unwrap(), conn, link, machine }

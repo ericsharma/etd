@@ -1,0 +1,35 @@
+{
+  "name": "home",
+  "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+  "members": [
+    {
+      "endpoint_id": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1",
+      "name": "gmktec",
+      "is_machine": true,
+      "managed": false,
+      "relay_urls": ["https://relay.example/"]
+    },
+    {
+      "endpoint_id": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "name": "hub",
+      "is_machine": true,
+      "managed": false,
+      "relay_urls": []
+    },
+    {
+      "endpoint_id": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "name": "dads-mac",
+      "is_machine": true,
+      "managed": true,
+      "relay_urls": ["https://relay.example/"]
+    },
+    {
+      "endpoint_id": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "name": "iPhone",
+      "is_machine": false,
+      "managed": false,
+      "relay_urls": []
+    }
+  ],
+  "archive": ["hub"]
+}

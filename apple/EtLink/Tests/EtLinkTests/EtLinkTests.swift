@@ -44,6 +44,27 @@ final class EtLinkTests: XCTestCase {
         })
     }
 
+    /// What `network()` gives of a network with a managed machine: the app may
+    /// not let that one stand in for its hub.
+    func testNetworkMembersAreTheFixture() throws {
+        struct Expected: Decodable {
+            struct Member: Decodable {
+                var endpoint_id, name: String
+                var is_machine, managed: Bool
+                var relay_urls: [String]
+            }
+            var members: [Member]
+        }
+        let members = try JSONDecoder().decode(Expected.self, from: fixture("network-info.json")).members.map {
+            NetworkMember(
+                endpointId: $0.endpoint_id, name: $0.name, isMachine: $0.is_machine, managed: $0.managed,
+                relayUrls: $0.relay_urls
+            )
+        }
+        XCTAssertEqual(members.filter(\.managed).map(\.name), ["dads-mac"])
+        XCTAssertEqual(members.filter { $0.isMachine && !$0.managed }.map(\.name).sorted(), ["gmktec", "hub"])
+    }
+
     func testLinkStarts() async throws {
         let start = Date()
         let link = try await Link.start(secretKey: generateSecretKey(), relays: [])

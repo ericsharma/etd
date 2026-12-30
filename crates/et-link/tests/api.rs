@@ -4,14 +4,15 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use et_link::{
-    ControlEvent, ControlTarget, LanBookmark, LinkError, LogKey, LogSelection, MmEventKind, MmOutput, MmSize, PathKind, ReportProgress,
-    SendProgress,
+    ControlEvent, ControlTarget, LanBookmark, LinkError, LogKey, LogSelection, MmEventKind, MmOutput, MmSize, NetworkInfo, NetworkMember,
+    PathKind, ReportProgress, SendProgress,
 };
 use et_proto::logbook::{LogListKind, LogPage};
 use et_proto::network::{Kind, Network};
 use et_proto::{logbook, write_frame, ControlFrame, Request, Response, Target};
 use iroh::SecretKey;
 use manymux::proto::{self as mp, tag};
+use serde_json::{json, Value};
 
 #[path = "support/played.rs"]
 mod played;
@@ -397,19 +398,34 @@ async fn an_older_archive_answers_whole_lists() {
     assert_eq!((asked, got.unwrap()), (Request::LogSignals { since: 6 }, json()));
 }
 
+/// Every field: a new one does not compile here until it is in the fixture too.
+fn as_json(network: NetworkInfo) -> Value {
+    let NetworkInfo { name, key, members, archive } = network;
+    let members: Vec<Value> = members
+        .into_iter()
+        .map(|NetworkMember { endpoint_id, name, is_machine, managed, relay_urls }| {
+            json!({ "endpoint_id": endpoint_id, "name": name, "is_machine": is_machine, "managed": managed, "relay_urls": relay_urls })
+        })
+        .collect();
+    json!({ "name": name, "key": key, "members": members, "archive": archive })
+}
+
 /// The network document: the archives come with it, and a managed device
-/// sees only the managed members (docs/SECURITY.md).
+/// sees only the managed members (docs/SECURITY.md). What the app gets is
+/// `fixtures/network-info.json`, which the apps' tests read too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_managed_device_sees_only_managed_members() {
-    let pair = Pair::new().await;
-    let (key, hub) = (SecretKey::generate(), pair.machine.id());
+    let [key, machine, app, dads_mac, gmktec] = [1, 2, 3, 4, 5].map(|n| SecretKey::from_bytes(&[n; 32]));
+    let pair = Pair::with_keys(machine, app).await;
+    let hub = pair.machine.id();
     let app = pair.link.endpoint_id().parse().unwrap();
     let mut network = Network::new(&key, "home", hub, "hub");
     network.set(app, et_proto::network::State::member("iPhone".into(), Kind::Device, vec![]), hub);
-    let relay = "https://relay.example/".parse().unwrap();
-    let mac = SecretKey::generate().public();
-    network.set(mac, et_proto::network::State::member("dads-mac".into(), Kind::Machine, vec![relay]), hub);
-    network.manage(mac, hub).unwrap();
+    for (id, name) in [(dads_mac.public(), "dads-mac"), (gmktec.public(), "gmktec")] {
+        let relay = "https://relay.example/".parse().unwrap();
+        network.set(id, et_proto::network::State::member(name.into(), Kind::Machine, vec![relay]), hub);
+    }
+    network.manage(dads_mac.public(), hub).unwrap();
 
     // `network()` asks for the document, then for the archives; a managed
     // device does not ask for those (no machine has any for it).
@@ -436,23 +452,15 @@ async fn a_managed_device_sees_only_managed_members() {
             got.unwrap()
         }
     };
-    let names = |n: &et_link::NetworkInfo| n.members.iter().map(|m| (m.name.clone(), m.is_machine)).collect::<BTreeSet<_>>();
-    let all = read(network.clone(), true).await;
-    assert_eq!(
-        (all.name.as_str(), all.key.as_str(), all.archive.as_slice()),
-        ("home", key.public().to_string().as_str(), &["hub".to_string()][..])
-    );
-    assert_eq!(names(&all), [("hub".into(), true), ("iPhone".into(), false), ("dads-mac".into(), true)].into());
-    let mac_row = all.members.iter().find(|m| m.name == "dads-mac").unwrap();
-    assert_eq!(
-        (mac_row.endpoint_id.as_str(), mac_row.relay_urls.as_slice()),
-        (mac.to_string().as_str(), &["https://relay.example/".to_string()][..])
-    );
+    let all = as_json(read(network.clone(), true).await);
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/network-info.json")).unwrap();
+    assert_eq!(all, fixture, "now: {all:#}");
 
     network.manage(app, hub).unwrap();
-    let managed = read(network.clone(), false).await;
-    assert_eq!(names(&managed), [("iPhone".into(), false), ("dads-mac".into(), true)].into());
-    assert!(managed.archive.is_empty());
+    let seen = read(network.clone(), false).await;
+    let names: BTreeSet<_> = seen.members.iter().map(|m| (m.name.as_str(), m.is_machine, m.managed)).collect();
+    assert_eq!(names, [("iPhone", false, true), ("dads-mac", true, true)].into());
+    assert!(seen.archive.is_empty());
 
     // A document that the network key did not sign is not shown.
     let mut forged = network.sign(&key).unwrap();

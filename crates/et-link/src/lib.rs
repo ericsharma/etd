@@ -519,6 +519,10 @@ pub struct NetworkMember {
     pub name: String,
     /// A machine runs etd (and has sessions); otherwise a phone or tablet.
     pub is_machine: bool,
+    /// Made managed with `etd manage`: a machine or device of someone you
+    /// help. It is never the hub's stand-in: it reaches no machine of the
+    /// owner, and gets none of their notes or transcripts (docs/SECURITY.md).
+    pub managed: bool,
     /// The machine's own relays. Empty: it is on n0's (found by its id).
     pub relay_urls: Vec<String>,
 }
@@ -767,6 +771,7 @@ impl RemoteHost {
                         endpoint_id: m.id.to_string(),
                         name: m.name.to_string(),
                         is_machine: m.kind == et_proto::network::Kind::Machine,
+                        managed: m.managed,
                         relay_urls: m.relays.iter().map(|u| u.to_string()).collect(),
                     })
                     .collect();
