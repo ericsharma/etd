@@ -12,7 +12,8 @@
 # this checkout's HEAD, the tag's, which etd must name too (SMOKE_REVISION: what
 # it must name instead, for a build of a checkout with changes).
 # With an older package (the last release for this target), its etd runs
-# first, and the new one must keep its key and its paired device.
+# first, and the new one must keep its key and its paired device. It is 0.0.52
+# or later: one before leaves its status when TERM comes early (Board #411).
 #
 # Checks: checksum, package, version, install, start, protocol, session, stop.
 # selftest.sh tests this script with broken packages. SMOKE_KEEP=1 keeps its
@@ -167,8 +168,6 @@ running() { in_box "$work/bin/etd" status --json 2>/dev/null | grep -q '"running
 # etd-probe --local needs etd's LAN address, for its port.
 has_lan() { grep -Eq '"Ip": *"(10|127|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.' "$work/etd/status.json" 2>/dev/null; }
 probe() { in_box "$probe" --local "$@" 2>>"$work/probe.log"; }
-# etd takes TERM only once it is online (a relay, or 15 s without one).
-online() { grep -q 'etd::server: online' "$1" 2>/dev/null; }
 
 if [ -n "$older" ]; then
   until_ "start: the older $was does not start" running
@@ -177,7 +176,6 @@ if [ -n "$older" ]; then
   # The new etd-probe pairs with the old etd: a new app, a machine not yet updated.
   probe pair "$(in_box "$work/bin/etd" invite --url 2>>"$work/probe.log")" smoke | grep -q '^Paired' || fail "protocol: no pairing with $was: $(cat "$work/probe.log")"
   probe hello "$id" | grep -q "etd_version: \"${was#etd }\"" || fail "protocol: $was does not say hello: $(cat "$work/probe.log")"
-  until_ "stop: the older $was is not online" online "$work/old.log"
   stop_daemon
   [ "$code" = 0 ] || fail "stop: the older $was ended with $code: $(tail -5 "$work/old.log")"
 fi
@@ -210,8 +208,8 @@ got=$(probe exec "$id" "echo smoke $tag")
 grep -q 'exit code Some(0)' "$work/probe.log" || fail "session: exec did not end with 0: $(cat "$work/probe.log")"
 ok session
 
-# stop: on TERM etd takes its status and socket away and ends with 0.
-until_ "stop: etd is not online: $(tail -5 "$work/etd.log")" online "$work/etd.log"
+# stop: on TERM etd takes its status and socket away and ends with 0, also while
+# it still waits for a relay (up to 15 s after its start): do not wait for that.
 stop_daemon
 [ "$code" = 0 ] || fail "stop: etd ended with $code: $(tail -5 "$work/etd.log")"
 [ ! -e "$work/run/etd.sock" ] || fail "stop: etd left its socket"
