@@ -177,6 +177,18 @@ async fn a_delivery_from_its_checks_to_its_release() {
     let main = world.git(&["rev-parse", "origin/main"]);
 
     let words = ["--skipped", "the iPad=no simulator", "--ran", "mac=passed on mac-mini", "--ran", "types=passed", "--risk", "slow"];
+    // lint ran only as another command: nothing goes to the owner, and the
+    // agent gets the check with its command (Board #446). What it names
+    // with --ran passes: mac did not run here, types not at all.
+    let (code, out, err) = world.etd(&[&["task", "deliver", "1", "-m", "Faster."], &words[..]].concat());
+    assert!(code != 0 && err.contains("nothing delivered: 1 required check") && err.contains("run: ./check lint"), "{out}{err}");
+    assert!(!err.lines().any(|l| l.starts_with("  mac ") || l.starts_with("  types ")), "{err}");
+    match serde_json::from_str(&world.ok(&["task", "show", "1", "--json"])).unwrap() {
+        Reply::Task { task, .. } => assert!(matches!(task.status, Status::Doing { .. }), "{:?}", task.status),
+        other => panic!("{other:?}"),
+    }
+    // Said why: delivered, and the review shows it as the agent's word.
+    let words = [&words[..], &["--skipped", "lint=ran by hand"]].concat();
     world.ok(&[&["task", "deliver", "1", "-m", "Faster."], &words[..]].concat());
     let changes = world.changes("1");
     let first = [
@@ -200,6 +212,7 @@ async fn a_delivery_from_its_checks_to_its_release() {
         "Other runs on",
         "the agent says: passed on mac-mini",
         "Skipped: the iPad: no simulator",
+        "Skipped: lint: ran by hand",
         "accepted     no",
         "released     no: not in v0.0.1",
     ] {

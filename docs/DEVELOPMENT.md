@@ -52,6 +52,7 @@ It lists the checks that your change since origin's main needs, committed or not
 - A change of the file counts once it is on main: a branch cannot take out a check of its own.
 - `protocol-contract` and `live-integration` are not in it: `rust-tests` has them. `ios-check` is not: CI runs it at each push.
 - A check that ran on another machine has its record there, so the review shows it as missing here. Say it in the delivery: `--ran "macos-check=passed on mac-mini, tree 4c9b6d4"`. The review shows that as your word.
+- `etd task deliver` by an agent looks first, in its own checkout: while a required check of the delivered commit failed, is missing or ran on another state, nothing is delivered, and it prints each such check with its `run` (Board #446). Run them on exactly that state, commit it and deliver again. One that cannot run on this machine: `--skipped "ios-build=this machine has no Xcode"`; one that ran on another: `--ran`. Your own delivery from a shell, one without a commit, a child agent's for its parent, and a project without this file are not held; neither is `etd task done`.
 
 ## More on the tests
 

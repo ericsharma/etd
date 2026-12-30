@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::Context;
-use et_proto::evidence::{results, Class, Found, Need, Rule, Rules, State, RULES_FILE};
+use et_proto::evidence::{results, CheckResult, Class, Found, Need, Rule, Rules, State, RULES_FILE};
 use et_proto::review::{Check, CheckRun, NOTES_REF};
 
 use crate::check::tree;
@@ -96,6 +96,40 @@ pub fn found(dir: &Path, at: &str, from: &str, tip: &str) -> Found {
 pub(crate) fn origin_main(dir: &Path) -> Option<String> {
     let commit = |branch: String| git(dir, &["rev-parse", "-q", "--verify", &format!("refs/remotes/origin/{branch}^{{commit}}")]).ok();
     crate::board::trunks(dir).into_iter().filter_map(commit).map(|c| c.trim().to_string()).find(|c| !c.is_empty())
+}
+
+/// What `etd check` recorded on the trees of the commits `from..to`: of the
+/// newest commit first, as `results` takes them.
+fn runs(dir: &Path, from: &str, to: &str) -> Result<Vec<CheckRun>, String> {
+    let list = git(dir, &["notes", "--ref", NOTES_REF, "list"]).unwrap_or_default();
+    // `<note> <tree>`
+    let noted: BTreeSet<&str> = list.lines().filter_map(|l| l.split_whitespace().nth(1)).collect();
+    let mut runs = vec![];
+    for line in git(dir, &["log", "--format=%H %T", &format!("{from}..{to}"), "--"])?.lines() {
+        let Some((commit, tree)) = line.split_once(' ').filter(|(_, tree)| noted.contains(tree)) else { continue };
+        let notes = git(dir, &["notes", "--ref", NOTES_REF, "show", tree])?;
+        runs.extend(notes.lines().filter_map(|l| serde_json::from_str::<Check>(l).ok()).map(|c| CheckRun::new(commit, c)));
+    }
+    Ok(runs)
+}
+
+/// The required checks of a delivery of commit `source` that did not pass on
+/// its exact tree, as the owner's review will find them in this checkout
+/// (Board #446): failed, missing, or run on another state. Its work is from
+/// where it left origin's main, by main's rules; when main has it already,
+/// from `base`, by the rules there (the script of op `changes` does the
+/// same). None: the project has no rules there.
+pub(crate) fn unmet(dir: &Path, source: &str, base: &str) -> Result<Option<Vec<CheckResult>>, String> {
+    let main = origin_main(dir).ok_or("this checkout has no origin/main")?;
+    let fork = git(dir, &["merge-base", &main, source])?.trim().to_string();
+    let (from, at) = if fork == source { (base, base) } else { (fork.as_str(), main.as_str()) };
+    if from.is_empty() {
+        return Err(format!("nothing says where the work of {source} started"));
+    }
+    let Some(rules) = rules(dir, at)? else { return Ok(None) };
+    let needs = needs(dir, &rules, from, source)?;
+    let rows = results(Some(&needs), &[], &runs(dir, from, source)?, &[], source);
+    Ok(Some(rows.into_iter().filter(|r| r.class == Class::Required && r.state != State::Passed).collect()))
 }
 
 /// `etd check --expected`: the checks that the change since origin's main

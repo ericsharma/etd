@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use anyhow::{bail, Context};
+use et_proto::board::Caller;
 use et_proto::evidence::{CheckResult, Class, Delivery, Dependency, Said, Stages, State, Verified};
 
 use super::cli::ago;
@@ -124,6 +125,55 @@ pub(super) fn of(dir: &Path, text: String, tip: &str, options: &Options) -> anyh
 
 fn short(hash: &str) -> String {
     hash.chars().take(7).collect()
+}
+
+/// What holds an agent's `etd task deliver` (Board #446): each required check
+/// of the delivered commit that did not pass there, and that the agent does
+/// not name with `--skipped` or `--ran` (the review shows those as its word).
+/// Never held: the owner's own delivery, one without a commit, and a project
+/// without `.etd/checks.json` on main. Rules or a repository that cannot be
+/// read hold nothing either: that is said, and the review says the same.
+pub(super) fn unmet(by: &Caller, dir: &Path, delivery: Option<&Delivery>) -> Vec<CheckResult> {
+    let Some(delivery) = delivery.filter(|d| !d.source.is_empty() && matches!(by, Caller::Agent { .. })) else { return vec![] };
+    let rows = match crate::evidence::unmet(dir, &delivery.source, &delivery.base) {
+        Ok(rows) => rows.unwrap_or_default(),
+        Err(why) => {
+            eprintln!("the checks were not looked at before the delivery: {why}");
+            return vec![];
+        }
+    };
+    // `--skipped "ios-build: no Xcode here"` names ios-build too.
+    let named =
+        |check: &str| delivery.ran.iter().chain(&delivery.skipped).any(|s| s.name.split(':').next().unwrap_or_default().trim() == check);
+    rows.into_iter().filter(|r| !named(&r.name)).collect()
+}
+
+/// Why nothing was delivered, and what to do: each check with its command.
+pub(super) fn refusal(id: u32, unmet: &[CheckResult], source: &str) -> String {
+    let mut lines = vec![format!(
+        "nothing delivered: {} required check{} of .etd/checks.json did not pass on {}:",
+        unmet.len(),
+        if unmet.len() == 1 { "" } else { "s" },
+        short(source)
+    )];
+    for r in unmet {
+        let about = match (r.state, r.run.as_ref()) {
+            (State::Failed, Some(run)) => format!(" (exit {}, {})", run.code, ago(run.at)),
+            (State::Older, Some(run)) => format!(" ({}, not on this commit)", short(&run.commit)),
+            (State::OtherCommand, Some(run)) => format!(" ({})", run.cmd),
+            _ => String::new(),
+        };
+        lines.push(format!("  {:<18} {}{about}", r.name, r.state.word()));
+        if !r.how.is_empty() {
+            lines.push(format!("  {:<18} run: {}", "", r.how));
+        }
+    }
+    let name = &unmet[0].name;
+    lines.push(format!(
+        "Run each on this exact state, commit exactly that and deliver #{id} again. One that cannot run here: \
+         --skipped \"{name}=<why>\"; one that ran on another machine: --ran \"{name}=<where, result>\"."
+    ));
+    lines.join("\n")
 }
 
 /// The rows of `etd task changes`: the required (or usual) checks, then every
@@ -265,5 +315,95 @@ mod tests {
         assert!(wrong("", &|o| o.base = Some("main".into())).contains("--commit"));
         assert!(wrong(&tip, &|o| o.depends = vec!["Vendor/etd=1111111".into()]).contains("the commit has Vendor/etd at 3f6c2a9"));
         assert!(wrong(&tip, &|o| o.ran = vec!["rust-tests".into()]).contains("<name>=<text>"));
+    }
+
+    /// Board #446: an agent's delivery waits while a required check of its
+    /// commit failed, is missing, or ran on another state; what it names with
+    /// --skipped or --ran goes through, and the owner's never waits.
+    #[test]
+    fn a_delivery_waits_for_its_required_checks() {
+        use et_proto::evidence::RULES_FILE;
+        use et_proto::review::{Check, NOTES_REF};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, repo) = (dir.path().join("origin"), dir.path().join("app"));
+        std::fs::create_dir(&origin).unwrap();
+        run(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        run(dir.path(), &["clone", "-q", origin.to_str().unwrap(), repo.to_str().unwrap()]);
+        let write = |file: &str, text: &str| {
+            std::fs::create_dir_all(repo.join(file).parent().unwrap()).unwrap();
+            std::fs::write(repo.join(file), text).unwrap();
+        };
+        let commit = |message: &str| {
+            run(&repo, &["add", "-A"]);
+            run(&repo, &["commit", "-q", "-m", message]);
+            commit(&repo, "HEAD").unwrap()
+        };
+        write(
+            RULES_FILE,
+            r#"{"checks":[
+            {"name":"tests","run":"scripts/check tests","cmd":"scripts/check --run tests","paths":["*.rs"]},
+            {"name":"ios","run":"scripts/check ios","paths":["*.swift"]}]}"#,
+        );
+        commit("rules");
+        run(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        run(&repo, &["fetch", "-q"]);
+        run(&repo, &["switch", "-q", "-c", "task-1"]);
+        write("a.rs", "fn a() {}\n");
+        let tip = commit("a");
+        // As `etd check` records it: a line of the note of the tree.
+        let ran = |cmd: &str, code: i32| {
+            let check = Check { name: "tests".into(), cmd: cmd.into(), code, at: 1, secs: 2, by: "mac/a".into(), tail: "boom".into() };
+            let line = serde_json::to_string(&check).unwrap();
+            run(&repo, &["notes", "--ref", NOTES_REF, "append", "-m", &line, "HEAD^{tree}"]);
+        };
+        let agent = Caller::Agent { session: "a".into(), claude_session: "c".into(), project: "app".into(), cwd: String::new() };
+        let held = |by: &Caller, tip: &str, change: &dyn Fn(&mut Options)| {
+            let mut options = Options::default();
+            change(&mut options);
+            let (_, delivery) = of(&repo, "x".into(), tip, &options).unwrap();
+            unmet(by, &repo, delivery.as_deref()).into_iter().map(|r| (r.name, r.state)).collect::<Vec<_>>()
+        };
+        let as_is = |_: &mut Options| {};
+        let missing = vec![("tests".to_string(), State::Missing)];
+
+        // Missing: held, with the command; ios is not needed for a.rs.
+        assert_eq!(held(&agent, &tip, &as_is), missing);
+        let (_, delivery) = of(&repo, "x".into(), &tip, &Options::default()).unwrap();
+        let said = refusal(1, &unmet(&agent, &repo, delivery.as_deref()), &tip);
+        assert!(said.starts_with("nothing delivered: 1 required check of .etd/checks.json did not pass on "), "{said}");
+        assert!(said.contains("tests              missing\n                     run: scripts/check tests"), "{said}");
+        assert!(said.contains("--skipped \"tests=<why>\""), "{said}");
+        // The owner's own delivery, and one with no commit, never wait.
+        assert_eq!(held(&Caller::You { project: "app".into() }, &tip, &as_is), []);
+        assert_eq!(held(&agent, "", &as_is), []);
+
+        // Only a part of it (another command): held. Failed: held.
+        ran("scripts/check --run tests --filter a", 0);
+        assert_eq!(held(&agent, &tip, &as_is), [("tests".to_string(), State::OtherCommand)]);
+        ran("scripts/check --run tests", 101);
+        assert_eq!(held(&agent, &tip, &as_is), [("tests".to_string(), State::Failed)]);
+        // What the agent names goes through, as its word in the review.
+        assert_eq!(held(&agent, &tip, &|o| o.skipped = vec!["tests=no time".into()]), []);
+        assert_eq!(held(&agent, &tip, &|o| o.skipped = vec!["tests: this machine has no Rust".into()]), []);
+        assert_eq!(held(&agent, &tip, &|o| o.ran = vec!["tests=passed on mac-mini".into()]), []);
+        assert_eq!(held(&agent, &tip, &|o| o.skipped = vec!["ios=no Xcode".into()]).len(), 1, "another check");
+        // Passed on this exact tree, after the failure: delivered.
+        ran("scripts/check --run tests", 0);
+        assert_eq!(held(&agent, &tip, &as_is), []);
+
+        // An edit after the check: the new commit has no run of its own.
+        write("a.rs", "fn a() { b() }\n");
+        let edited = commit("b");
+        let rows = held(&agent, &edited, &as_is);
+        assert_eq!(rows, [("tests".to_string(), State::Older)]);
+        // Uncommitted, it is not delivered: the branch's tip is.
+        write("a.rs", "fn a() {}\n");
+        assert_eq!(held(&agent, &edited, &as_is), rows);
+        // On main, with no branch: the commit named, by the rules of where it started.
+        run(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        run(&repo, &["fetch", "-q"]);
+        assert_eq!(held(&agent, "", &|o| o.commit = Some(edited.clone())), [("tests".to_string(), State::Missing)]);
+        assert_eq!(held(&agent, "", &|o| (o.commit, o.base) = (Some(edited.clone()), Some("origin/main~2".into()))), rows);
     }
 }

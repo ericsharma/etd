@@ -181,7 +181,10 @@ pub const USAGE: &str = "\
   etd inbox [--peek]           your messages; marked read unless --peek
   etd task deliver N -m \"<what changed, commit, how checked>\"
                                hand in N for the owner's review (PLAN-autopilot); it sends the
-                               tip of the branch task-N here, which the review shows
+                               tip of the branch task-N here, which the review shows. An agent's
+                               waits while a required check of that commit (.etd/checks.json on
+                               main) failed, is missing or ran on another state: it lists them;
+                               --skipped or --ran with a check's name lets that one through
     also, for deliver and done:
       --commit C [--base B]    the commit of the work (deliver: task-N), and the one before its
                                first (default: where it left main; on main the commit before C)
@@ -347,8 +350,13 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 "block" => Change::Block { why: message() },
                 "note" => Change::Note { text: message() },
                 "deliver" => {
-                    let tip = branch_tip(id(1)?);
-                    let (note, delivery) = delivery::of(&std::env::current_dir()?, message(), &tip, &args.delivery)?;
+                    let (id, cwd) = (id(1)?, std::env::current_dir()?);
+                    let tip = branch_tip(id);
+                    let (note, delivery) = delivery::of(&cwd, message(), &tip, &args.delivery)?;
+                    let unmet = delivery::unmet(&caller(), &cwd, delivery.as_deref());
+                    if !unmet.is_empty() && !parent_waits(paths, id).await {
+                        bail!("{}", delivery::refusal(id, &unmet, &delivery.as_ref().map(|d| d.source.clone()).unwrap_or_default()));
+                    }
                     Change::Deliver { note, tip, delivery }
                 }
                 "accept" => Change::Accept { tip: String::new() },
@@ -398,6 +406,12 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         eprintln!("the etd that keeps the Board is older: it has the text, not the commit and the other fields");
     }
     Ok(())
+}
+
+/// Task `id` is a child agent's, whose parent waits: its delivery is the
+/// parent's to judge, and no check holds it (Board #446).
+async fn parent_waits(paths: &Paths, id: u32) -> bool {
+    matches!(ask_as(paths, caller(), Op::Show { id }).await, Ok(Reply::Task { task, .. }) if task.parent_waits())
 }
 
 /// `etd task deliver N`: the tip of the branch `task-N` in this folder's
