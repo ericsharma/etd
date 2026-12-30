@@ -26,6 +26,7 @@ pub(crate) mod processes;
 pub mod reader;
 pub(crate) mod results;
 pub(crate) mod run;
+pub mod search;
 pub mod send;
 pub mod serve;
 pub mod signals;
@@ -103,7 +104,7 @@ pub(crate) async fn clean(paths: &Paths, local: &Local, now: u64) -> anyhow::Res
     if !settings.archive {
         return Ok(());
     }
-    let (store, logbook) = (local.get(paths).await?, paths.logbook());
+    let (store, logbook, search) = (local.get(paths).await?, paths.logbook(), local.search.clone());
     tokio::task::spawn_blocking(move || {
         let (pruned, bytes, keys) = {
             let mut store = store.blocking_lock();
@@ -116,6 +117,7 @@ pub(crate) async fn clean(paths: &Paths, local: &Local, now: u64) -> anyhow::Res
         let forgot = [
             ("overview", overview::forget(&logbook, &keys)),
             ("signals", signals::forget(&logbook, &keys)),
+            ("search index", search.forget(&logbook, &keys)),
             ("digests and reports", watcher::clean(&logbook, &keys)),
             ("meta runs", crate::meta::clean(&logbook)),
         ];
@@ -145,6 +147,7 @@ pub struct Local {
     recorded: std::sync::Mutex<Option<Recorded>>,
     /// Reports (watcher/).
     pub(crate) watcher: Arc<watcher::Watcher>,
+    search: search::Search,
 }
 
 /// What the owner lets be recorded, as the capture last found it.

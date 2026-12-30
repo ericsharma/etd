@@ -44,14 +44,20 @@ Keep `etd` and `etd-ssh` in the same directory.
 - Lines of `deliveries.jsonl` whose file is gone, and the files that a stopped etd was about to send (`logbook-send/`).
 - After 90 days: `config-backups/` (the newest 20 stay), the backups that `etd hook install` and `etd agents setup` made of an agent's settings (the newest 5 of each stay), and the hooks' marks (`told-shared/`, `autopilot-stale/`, `autopilot/`).
 - Checkout slots (`~/<repo>-slot-<n>`, `board/slots.rs`) that no agent used for 3 days, with what git ignores in them. Work in one goes to a `wip/` branch first. Who has a slot: `.git/worktrees/<name>/etd-slot.json` in the repository.
-- On an archive: reports and meta runs but the newest 90 (a run with an applied finding stays), and what was found in transcripts that are gone.
+- On an archive: reports and meta runs but the newest 90 (a run with an applied finding stays), and what was found in transcripts that are gone, their text in the search index too.
 - **Transcripts stay**, unless you set a limit on the archive: `etd logbook keep 180d 20GB` (either is enough to remove one; `all`: no limit). It says at once how many are past the limit.
 
 **Why the Logbook's index is JSON, not SQLite** (Board #323, measured on trigkey on 2026-12-26 with 288 transcripts, 848 MB):
 
 - `index.json` (168 KB), `overview.json` (159 KB) and `signals.json` (498 KB) are written whole. Each write with its fsync takes 1.3 to 2.2 ms. SQLite's commit of one row, also with fsync, takes 1.4 ms: most of the cost is the fsync, not the size.
-- SQLite would add a C library to each build (Linux, macOS, Nix) and a migration of `index.json`, the one of the three that cannot be made again from the transcripts.
-- Look again when `signals.json` is over 5 MB (about 10 times as many transcripts), or when an app needs search in the full text. For search, only a new file next to the others: an FTS5 index of what people and agents said (28 MB of text) took 3.4 s to make, is 46 MB, and answers in under 1 ms. The transcripts stay the source, so it can be deleted and made again.
+- `index.json` cannot be made again from the transcripts, so a move to SQLite would need a migration. Look again when `signals.json` is over 5 MB (about 10 times as many transcripts).
+
+**The one SQLite file** is `logbook/search.db`, for the app's full-text search (`LogSearch`, Board #431, `logbook/search.rs`): FTS5, one row per turn with the prompt and the agent's text. It is an index only, and the transcripts stay the source:
+
+- Each search first reads what is new, from the last turn that it has. Nothing reads for it when nobody searches.
+- A broken file, or one of another `VERSION` in `search.rs`, is deleted and made again. To do it by hand: stop etd, remove `search.db*`, start etd.
+- A transcript that retention removed goes from it too, at the next clean-up or search, and its text is overwritten in the file.
+- SQLite comes with etd (`rusqlite`, `bundled`), so each build compiles one C library more. et-link has none of it.
 
 One etd runs per state directory: it holds a lock on `etd.lock` there, and a second etd with the same files stops at start. All variables: [PROTOCOL.md](PROTOCOL.md#environment).
 

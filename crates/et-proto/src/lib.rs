@@ -379,6 +379,15 @@ pub enum Request {
         url: String,
         name: String,
     },
+    /// Logbook, to an archive (any member; since 0.0.53): the turns in which
+    /// people or agents said every word of `query`, or words that start with
+    /// them, newest first. `limit`: at most this many (0: 50, at most 200).
+    /// `cursor`: the last answer's `next` (None: the first page). `LogSearch`.
+    LogSearch {
+        query: String,
+        limit: u32,
+        cursor: Option<String>,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -592,6 +601,10 @@ pub enum Response {
         json: String,
     },
     InboxList(Vec<InboxItem>),
+    /// The turns found, as JSON: `{"hits":[…],"next":…}`.
+    LogSearch {
+        json: String,
+    },
 }
 
 /// A LAN web page a machine offers to the app (`ETD_LAN_BOOKMARKS`).
@@ -843,6 +856,7 @@ mod tests {
         let to = iroh::SecretKey::from_bytes(&[7; 32]).public();
         assert_eq!(index(&Request::NotifyFile { to, item }), 56);
         assert_eq!(index(&Request::JoinNetwork { url: String::new(), name: String::new() }), 57);
+        assert_eq!(index(&Request::LogSearch { query: String::new(), limit: 0, cursor: None }), 58);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }
@@ -861,5 +875,6 @@ mod tests {
         assert_eq!(index(&Response::LiveCommand { json: json() }), 40);
         assert_eq!(index(&Response::LiveStart { json: json() }), 41);
         assert_eq!(index(&Response::InboxList(Vec::new())), 42);
+        assert_eq!(index(&Response::LogSearch { json: json() }), 43);
     }
 }

@@ -290,6 +290,18 @@ impl RemoteHost {
         }
     }
 
+    /// Full-text search in what people and agents said, newest first (JSON:
+    /// `hits` with `key`, `turn`, `time` and `snippet`, and `next`). `limit`:
+    /// 0 for the archive's own. `cursor`: the last page's `next`. An archive
+    /// older than 0.0.53 does not know it: `Remote`.
+    pub async fn logbook_search(&self, query: String, limit: u32, cursor: Option<String>) -> Result<String, LinkError> {
+        match self.call(Request::LogSearch { query, limit, cursor }).await? {
+            Response::LogSearch { json } => Ok(json),
+            Response::Error(message) => Err(LinkError::Remote { message }),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// PLAN-logbook-v2 §4.3: the meta agent's last findings, or with
     /// `refresh` a new run (JSON).
     pub async fn meta(&self, refresh: bool, progress: Arc<dyn ReportProgress>) -> Result<String, LinkError> {

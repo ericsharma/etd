@@ -8,7 +8,7 @@ use std::path::Path;
 use et_proto::agents::AgentsInfo;
 use et_proto::board::Reply;
 use etd::agentcfg::Snapshot;
-use etd::logbook::{overview::Overview, signals::Signals, watcher::Report};
+use etd::logbook::{overview::Overview, search::Found, signals::Signals, watcher::Report};
 use etd::meta::MetaRun;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -33,6 +33,7 @@ fn etds_types_read_and_write_the_fixtures() {
     same::<Snapshot>("agent-config.json");
     same::<Overview>("logbook-overview.json");
     same::<Signals>("logbook-signals.json");
+    same::<Found>("logbook-search.json");
     same::<Report>("report.json");
     same::<MetaRun>("meta.json");
 }

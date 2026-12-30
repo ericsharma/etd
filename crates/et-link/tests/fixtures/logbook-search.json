@@ -1,0 +1,17 @@
+{
+  "hits": [
+    {
+      "key": "hub/s-1",
+      "turn": "u2",
+      "time": 1766650600,
+      "snippet": "The relay test fails because the port is taken. I pick a free one…"
+    },
+    {
+      "key": "laptop/s-2",
+      "turn": "turn-7@4096",
+      "time": 1766650000,
+      "snippet": "Why does the relay stop?"
+    }
+  ],
+  "next": "1766650000:3:laptop/s-2"
+}

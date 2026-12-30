@@ -265,6 +265,7 @@ pub(super) async fn serve_stream(
         },
         Request::LogOverview { since } => logbook::overview::serve(state, since).await,
         Request::LogSignals { since } => logbook::signals::serve(state, since).await,
+        Request::LogSearch { query, limit, cursor } => logbook::search::serve(state, &query, limit, cursor.as_deref()).await,
         Request::AgentConfig => crate::agentcfg::info(state.env()).await,
         Request::Meta { refresh } => return crate::meta::serve(state, refresh, send).await,
         Request::MetaDecision { json } => crate::meta::decision(state, &json).await,
@@ -312,6 +313,7 @@ fn request_summary(request: &Request) -> String {
         Request::LiveCommand { json } => format!("LiveCommand ({} bytes)", json.len()),
         Request::LiveStart { json } => format!("LiveStart ({} bytes)", json.len()),
         Request::MetaDecision { json } => format!("MetaDecision ({} bytes)", json.len()),
+        Request::LogSearch { query, .. } => format!("LogSearch ({} bytes)", query.len()),
         // The hash is all it takes to ask for the files.
         Request::Deliver { session, .. } => format!("Deliver (session {session:?})"),
         Request::Done { .. } => "Done".into(),
@@ -375,6 +377,7 @@ mod tests {
             Request::NotifyAsk { note, ask },
             Request::Grouping { change_json: S.into() },
             Request::MetaDecision { json: S.into() },
+            Request::LogSearch { query: S.into(), limit: 0, cursor: Some(S.into()) },
             Request::LiveSnapshot { json: S.into() },
             Request::LiveFollow { json: S.into() },
             Request::LiveCommand { json: S.into() },

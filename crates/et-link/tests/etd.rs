@@ -167,6 +167,21 @@ async fn the_logbook_of_an_archive() {
         "{signals}"
     );
 
+    // Full-text search: the turn, by the id that the app has, in pages.
+    let found = json(&host.logbook_search("fix".into(), 0, None).await.unwrap());
+    let hit = &found["hits"][0];
+    assert_eq!(
+        (hit["key"].as_str(), hit["turn"].as_str(), hit["snippet"].as_str()),
+        (Some("laptop/s-1"), Some("u1"), Some("Fix the build"))
+    );
+    assert_eq!((hit["time"].as_u64(), found["hits"].as_array().unwrap().len()), (Some(1_796_119_200), 1), "{found}");
+    assert!(found["next"].is_null(), "{found}");
+    let page = json(&host.logbook_search("i".into(), 1, None).await.unwrap());
+    assert_eq!(page["hits"][0]["turn"], "u2", "the newest first: {page}");
+    assert!(json(&host.logbook_search(" * ".into(), 0, None).await.unwrap())["hits"].as_array().unwrap().is_empty());
+    let bad = host.logbook_search("fix".into(), 0, Some("x".into())).await;
+    assert!(matches!(bad, Err(LinkError::Remote { .. })), "{bad:?}");
+
     host.logbook_pause("laptop".into(), "work".into(), true).await.unwrap();
     assert!(host.logbook_sessions(0).await.unwrap()[0].paused);
     host.logbook_pause("laptop".into(), "work".into(), false).await.unwrap();
