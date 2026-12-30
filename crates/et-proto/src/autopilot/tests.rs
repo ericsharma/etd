@@ -93,6 +93,28 @@ fn nothing_runs_without_the_owners_consent() {
     assert_eq!(board.dispatch(NOW + 60).0, vec![], "one slot (D3), in use");
 }
 
+/// Board #476: a task that came back from its date is first in its lists only
+/// until something happens to it. A start by Autopilot is that, and an edit.
+#[test]
+fn a_task_back_from_its_date_is_not_first_any_more_once_it_starts() {
+    let mut board = Board::default();
+    report(&mut board, "trigkey", 10.0, 10.0, NOW);
+    seen_in(&mut board, "trigkey", "claude-a", "et-ios", GONE, NOW - 7200);
+    board.autopilot.on = true;
+    for title in ["Bump deps", "Renew the key"] {
+        let id = add(&mut board, title, "et-ios");
+        change(&mut board, you(), "trigkey", id, Change::Later { why: String::new(), until: NOW + 100 }, NOW);
+    }
+    change(&mut board, you(), "trigkey", 1, Change::Auto { on: true }, NOW);
+    board.come_back(NOW + 100);
+    assert_eq!([board.tasks[0].back, board.tasks[1].back], [NOW + 100; 2]);
+    assert_eq!(board.dispatch(NOW + 100).0.len(), 1);
+    assert_eq!((board.tasks[0].status.word(), board.tasks[0].back), ("starting", 0));
+    let edit = crate::board::TaskEdit { title: Some("Renew the signing key".into()), ..Default::default() };
+    ask(&mut board, you(), "trigkey", Op::Edit { id: 2, edit }, NOW + 200);
+    assert_eq!((board.tasks[1].status.word(), board.tasks[1].back), ("open", 0));
+}
+
 /// Board #287: the owner sets a machine's slots; the default is not kept.
 #[test]
 fn the_owner_sets_a_machines_slots() {

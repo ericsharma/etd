@@ -99,6 +99,7 @@ impl Board {
         let made = made.join(", ");
         task.notes.push(Note { by: me.clone(), at: now, text: format!("edited: {made}"), shell: shell.clone() });
         task.updated = now;
+        task.back = 0;
         let task = task.clone();
         // The agent at work on it has read what it said before.
         if let Some(to) = task.status.holder().filter(|by| *by != me && **by != Who::You).cloned() {

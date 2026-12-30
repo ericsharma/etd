@@ -82,6 +82,7 @@ impl Board {
         task.status = Status::Starting { by: agent, since: now, with: vec![] };
         task.budget = Some(Budget { model: model.clone(), ..Budget::new(now) });
         task.resume = None;
+        task.back = 0;
         task.branch = branch.clone();
         task.tree_on(machine);
         let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
