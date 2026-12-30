@@ -14,6 +14,12 @@ use tokio::net::TcpListener;
 /// A daemon with `rules`, and a paired device connected to it. Keep the
 /// router: dropping it stops the daemon.
 async fn daemon_and_phone(rules: &str) -> (tempfile::TempDir, Router, Endpoint, Connection) {
+    let (files, router, phone, conn, _) = daemon_state_and_phone(rules).await;
+    (files, router, phone, conn)
+}
+
+/// `daemon_and_phone`, and the daemon's state.
+async fn daemon_state_and_phone(rules: &str) -> (tempfile::TempDir, Router, Endpoint, Connection, std::sync::Arc<server::State>) {
     let files = tempfile::tempdir().unwrap();
     let paths = Paths::at(files.path().into());
     let endpoint = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
@@ -22,7 +28,7 @@ async fn daemon_and_phone(rules: &str) -> (tempfile::TempDir, Router, Endpoint, 
     let state = server::State::new(paths.clone(), env);
     state.set_forward(forward::parse(rules).unwrap());
     state.set_lan_bookmarks(forward::parse_bookmarks("Echo=http://127.0.0.1/"));
-    let router = server::serve(endpoint.clone(), state);
+    let router = server::serve(endpoint.clone(), state.clone());
 
     let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
     let addr = EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
@@ -34,7 +40,55 @@ async fn daemon_and_phone(rules: &str) -> (tempfile::TempDir, Router, Endpoint, 
     send.finish().unwrap();
     let reply: Response = read_frame(&mut recv).await.unwrap().unwrap();
     assert!(matches!(reply, Response::Paired { .. }), "{reply:?}");
-    (files, router, phone, conn)
+    (files, router, phone, conn, state)
+}
+
+/// A port of the machine's loopback that a device opened (Board #452): that
+/// device reaches localhost:<port> there with LAN forwarding off, and no
+/// other port; a session that does not run there opens nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_reaches_the_loopback_port_it_opened_and_no_other() {
+    let (echo, other) = (echo_server().await, echo_server().await);
+    let (_files, _daemon, phone, conn, state) = daemon_state_and_phone("").await;
+    let ask = |request: Request| {
+        let conn = conn.clone();
+        async move {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &request).await.unwrap();
+            (send, recv)
+        }
+    };
+    let (mut send, mut recv) = ask(Request::LocalPort { session: "no-such-session".into(), port: echo, open: true }).await;
+    send.finish().unwrap();
+    match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
+        Response::Error(e) => assert!(e.contains("does not run on this machine"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    // As `LocalPort` opens it for a session that runs.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    state.local_ports().ask((et_proto::network::Kind::Device, phone.id()), ("task-7", echo, true), true, now).unwrap();
+    let (mut send, mut recv) = ask(Request::Connect { host: "localhost".into(), port: echo }).await;
+    let reply: Response = read_frame(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(reply, Response::Connected), "{reply:?}");
+    send.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    recv.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+    send.finish().unwrap();
+    // Another port: the LAN rules, which are off.
+    let (mut send, mut recv) = ask(Request::Connect { host: "localhost".into(), port: other }).await;
+    send.finish().unwrap();
+    match read_frame::<Response>(&mut recv).await.unwrap().unwrap() {
+        Response::Error(e) => assert!(e.contains("LAN forwarding is off"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    // Closed: the same.
+    let (mut send, mut recv) = ask(Request::LocalPort { session: "task-7".into(), port: echo, open: false }).await;
+    send.finish().unwrap();
+    assert!(matches!(read_frame::<Response>(&mut recv).await.unwrap().unwrap(), Response::LocalPort { until: 0 }));
+    let (mut send, mut recv) = ask(Request::Connect { host: "localhost".into(), port: echo }).await;
+    send.finish().unwrap();
+    assert!(matches!(read_frame::<Response>(&mut recv).await.unwrap().unwrap(), Response::Error(_)));
 }
 
 /// A TCP server on 127.0.0.1 that echoes each connection.

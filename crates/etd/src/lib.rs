@@ -24,6 +24,7 @@ pub mod live;
 pub mod local;
 pub mod lock;
 pub mod logbook;
+pub mod loopback;
 pub mod meta;
 pub mod mm;
 pub mod moves;

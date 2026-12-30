@@ -87,6 +87,8 @@ pub struct State {
     agents_live: crate::live::Registry,
     /// The event feed of this machine's manymux node is open (events.rs).
     follows: AtomicBool,
+    /// Ports of this machine's loopback that a device opened (loopback.rs).
+    local_ports: crate::loopback::Grants,
 }
 
 /// A member's open connection.
@@ -132,7 +134,13 @@ impl State {
             answered: Default::default(),
             agents_live: Default::default(),
             follows: AtomicBool::new(false),
+            local_ports: Default::default(),
         })
+    }
+
+    /// Ports of this machine's loopback that a device opened (Board #452).
+    pub fn local_ports(&self) -> &crate::loopback::Grants {
+        &self.local_ports
     }
 
     /// This machine uses its own relays (the endpoint is built with

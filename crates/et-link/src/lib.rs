@@ -705,6 +705,18 @@ impl RemoteHost {
         }
     }
 
+    /// Opens `port` of this machine's loopback for this device while
+    /// manymux session `session` runs, for an hour at most (`open`), or
+    /// closes it (Board #452): until when (Unix seconds; 0: closed). Then
+    /// `connect_lan("localhost", port)` reaches it. Only a device may; an
+    /// etd up to 0.0.52 does not know it: `Remote`.
+    pub async fn local_port(&self, session: String, port: u16, open: bool) -> Result<u64, LinkError> {
+        match self.call(Request::LocalPort { session, port, open }).await? {
+            Response::LocalPort { until } => Ok(until),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// One Board request (et-ios docs/PLAN-board.md): `board::Ask` as JSON
     /// in, `board::Reply` as JSON out. Any machine answers; one that does not
     /// keep the Board sends it on to the one that does. The app's own

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use et_proto::{read_frame, write_frame, Request, Response};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::EndpointId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
@@ -296,9 +297,66 @@ pub(crate) async fn open_on(conn: &Connection, host: &str, port: u16) -> anyhow:
     }
 }
 
-/// Serves one `Connect`: the answer, then bytes both ways while a rule
-/// allows it.
-pub(crate) async fn handle(state: &State, host: String, port: u16, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
+/// Serves one `Connect` from member `peer`: the answer, then bytes both ways
+/// while a rule allows it. A port of this machine's loopback that the device
+/// opened (loopback.rs) is its own way, while it is open.
+pub(crate) async fn handle(
+    state: &State,
+    peer: EndpointId,
+    host: String,
+    port: u16,
+    send: SendStream,
+    recv: RecvStream,
+) -> anyhow::Result<()> {
+    if let Some(addrs) = crate::loopback::addresses(&host, port) {
+        if let Some(grant) = state.local_ports().find(peer, port, crate::config::now_secs()) {
+            return local(state, grant, &addrs, send, recv).await;
+        }
+    }
+    lan(state, host, port, send, recv).await
+}
+
+/// `Connect` to `localhost:<port>` of a device that opened that port: IPv4,
+/// then IPv6 (a server on ::1 only), until the port closes.
+async fn local(
+    state: &State,
+    grant: crate::loopback::Grant,
+    addrs: &[SocketAddr],
+    mut send: SendStream,
+    recv: RecvStream,
+) -> anyhow::Result<()> {
+    let port = grant.port;
+    let mut tried = vec![];
+    let mut tcp = None;
+    for addr in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(open)) => {
+                tcp = Some(open);
+                break;
+            }
+            Ok(Err(e)) => tried.push(format!("{addr}: {e}")),
+            Err(_) => tried.push(format!("{addr}: timed out")),
+        }
+    }
+    let Some(tcp) = tcp else {
+        let why = format!("nothing listens on localhost:{port} on this machine ({})", tried.join("; "));
+        debug!("local: {why}");
+        write_frame(&mut send, &Response::Error(why)).await?;
+        send.finish()?;
+        return Ok(());
+    };
+    write_frame(&mut send, &Response::Connected).await?;
+    let label = format!("localhost:{port} of {}", grant.session);
+    debug!("local: {label} opened");
+    tokio::select! {
+        _ = pump(tcp, send, recv, &label) => {}
+        _ = crate::loopback::ended(state, &grant) => debug!("local: {label} closed: the port is not open any more"),
+    }
+    Ok(())
+}
+
+/// `Connect` by the LAN rules.
+async fn lan(state: &State, host: String, port: u16, mut send: SendStream, recv: RecvStream) -> anyhow::Result<()> {
     let opened = open(&state.forward(), &host, port).await.and_then(|tcp| {
         let addr = tcp.peer_addr()?.ip();
         still_allowed(state, Proto::Tcp, &host, port, addr)?;

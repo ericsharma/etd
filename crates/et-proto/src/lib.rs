@@ -405,6 +405,16 @@ pub enum Request {
         since: u64,
         task: Option<u32>,
     },
+    /// A device only (after 0.0.52, Board #452): `port` of this machine's
+    /// loopback for that device, while manymux session `session` runs here
+    /// and for an hour at most (`open`), or no more (`!open`). Meanwhile its
+    /// `Connect` to `localhost:<port>` (or `127.0.0.1`, `[::1]`) reaches
+    /// that port. `LocalPort`.
+    LocalPort {
+        session: String,
+        port: u16,
+        open: bool,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -629,6 +639,10 @@ pub enum Response {
     /// `logbook::UsageReport`, as JSON.
     LogUsage {
         json: String,
+    },
+    /// Until when the port is open (Unix seconds); 0: closed.
+    LocalPort {
+        until: u64,
     },
 }
 
@@ -884,6 +898,7 @@ mod tests {
         assert_eq!(index(&Request::LogSearch { query: String::new(), limit: 0, cursor: None }), 58);
         assert_eq!(index(&Request::FolderChanges { session: String::new(), folder: String::new(), since_start: false }), 59);
         assert_eq!(index(&Request::LogUsage { since: 0, task: None }), 60);
+        assert_eq!(index(&Request::LocalPort { session: String::new(), port: 0, open: false }), 61);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
         let (run_id, finding_id, proposal_id) = (String::new(), String::new(), String::new());
@@ -932,5 +947,6 @@ mod tests {
         assert_eq!(index(&Response::LogSearch { json: json() }), 43);
         assert_eq!(index(&Response::FolderChanges { json: json() }), 44);
         assert_eq!(index(&Response::LogUsage { json: json() }), 45);
+        assert_eq!(index(&Response::LocalPort { until: 0 }), 46);
     }
 }
