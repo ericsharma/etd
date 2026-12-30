@@ -120,6 +120,10 @@ fn runs(dir: &Path, from: &str, to: &str) -> Result<Vec<CheckRun>, String> {
 /// from `base`, by the rules there (the script of op `changes` does the
 /// same). None: the project has no rules there.
 pub(crate) fn unmet(dir: &Path, source: &str, base: &str) -> Result<Option<Vec<CheckResult>>, String> {
+    // git looks for the rules and their words from the folder it runs in: in
+    // one below the top it finds none (Board #478).
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let dir = Path::new(top.trim_end_matches('\n'));
     let main = origin_main(dir).ok_or("this checkout has no origin/main")?;
     let fork = git(dir, &["merge-base", &main, source])?.trim().to_string();
     let (from, at) = if fork == source { (base, base) } else { (fork.as_str(), main.as_str()) };

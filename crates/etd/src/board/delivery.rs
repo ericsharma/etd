@@ -378,6 +378,10 @@ mod tests {
         assert!(said.starts_with("nothing delivered: 1 required check of .etd/checks.json did not pass on "), "{said}");
         assert!(said.contains("tests              missing\n                     run: scripts/check tests"), "{said}");
         assert!(said.contains("--skipped \"tests=<why>\""), "{said}");
+        // In a folder of the checkout, too (Board #478).
+        std::fs::create_dir_all(repo.join("crates/a")).unwrap();
+        let rows = unmet(&agent, &repo.join("crates/a"), delivery.as_deref());
+        assert_eq!(rows.into_iter().map(|r| (r.name, r.state)).collect::<Vec<_>>(), missing);
         // The owner's own delivery, and one with no commit, never wait.
         assert_eq!(held(&Caller::You { project: "app".into() }, &tip, &as_is), []);
         assert_eq!(held(&agent, "", &as_is), []);
