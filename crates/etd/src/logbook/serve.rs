@@ -187,6 +187,9 @@ pub async fn markdown(state: &State, selection: &LogSelection) -> anyhow::Result
             let entries: Vec<store::Entry> = state.logbook().get(state.paths()).await?.lock().await.entries().cloned().collect();
             super::watcher::section(&state.paths().logbook(), &entries, report_id, project_id).map(clean)
         }
-        LogSelection::Finding { run_id, finding_id } => crate::meta::finding(state.paths(), run_id, finding_id).map(clean),
+        LogSelection::Finding { run_id, finding_id } => crate::meta::finding(state.paths(), run_id, finding_id, None).map(clean),
+        LogSelection::Proposal { run_id, finding_id, proposal_id } => {
+            crate::meta::finding(state.paths(), run_id, finding_id, Some(proposal_id)).map(clean)
+        }
     }
 }

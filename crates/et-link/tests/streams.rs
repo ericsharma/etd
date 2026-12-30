@@ -252,7 +252,7 @@ const ASKS: [(&str, Ask); 9] = [
     ("report", |h| Box::pin(async move { h.report(false, Arc::new(Quiet)).await.map(|_| ()) })),
     ("meta", |h| Box::pin(async move { h.meta(false, Arc::new(Quiet)).await.map(|_| ()) })),
     ("logbook_send", |h| {
-        let what = LogSelection::Finding { run_id: "r".into(), finding_id: "f".into() };
+        let what = LogSelection::Finding { run_id: "r".into(), finding_id: "f".into(), proposal_id: None };
         Box::pin(async move { h.logbook_send(what, "m".into(), String::new(), Arc::new(Quiet)).await.map(|_| ()) })
     }),
 ];

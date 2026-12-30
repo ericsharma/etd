@@ -267,8 +267,12 @@ async fn the_logbook() {
             logbook::LogSelection::ReportSection { report_id: "9".into(), project_id: "etd".into() },
         ),
         (
-            LogSelection::Finding { run_id: "8".into(), finding_id: "f1".into() },
+            LogSelection::Finding { run_id: "8".into(), finding_id: "f1".into(), proposal_id: None },
             logbook::LogSelection::Finding { run_id: "8".into(), finding_id: "f1".into() },
+        ),
+        (
+            LogSelection::Finding { run_id: "8".into(), finding_id: "f1".into(), proposal_id: Some("p2".into()) },
+            logbook::LogSelection::Proposal { run_id: "8".into(), finding_id: "f1".into(), proposal_id: "p2".into() },
         ),
     ] {
         let seen = Arc::new(Seen::default());

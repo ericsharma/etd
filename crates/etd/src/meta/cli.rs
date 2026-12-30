@@ -13,17 +13,20 @@ use crate::logbook::run::until_stopped;
 use crate::logbook::store::Store;
 use crate::tmux::Env;
 
-/// `LogSend` of `Finding`: the file name and the Markdown, for an agent
-/// that makes the change.
-pub fn finding(paths: &Paths, run_id: &str, finding_id: &str) -> anyhow::Result<(String, String)> {
+/// `LogSend` of `Finding`, or of one `Proposal` of it (`only`: its id): the
+/// file name and the Markdown, for an agent that makes the change.
+pub fn finding(paths: &Paths, run_id: &str, finding_id: &str, only: Option<&str>) -> anyhow::Result<(String, String)> {
     let run = load(&paths.logbook(), run_id)?;
     let f = run.findings.iter().find(|f| f.id == finding_id).with_context(|| format!("no finding {finding_id} in run {run_id}"))?;
+    if let Some(id) = only {
+        f.proposals.iter().find(|p| p.id == id).with_context(|| format!("no proposal {id} in finding {finding_id} of run {run_id}"))?;
+    }
     let mut doc = format!("# From the meta agent: {}\n\nRun {run_id}. {}\n\n## Evidence\n\n", f.title, f.why);
     for e in &f.evidence {
         let _ = writeln!(doc, "- {} ({}, turn {}): {}", e.key, e.kind, e.turn, e.excerpt);
     }
-    doc.push_str("\n## Proposed changes\n");
-    for p in &f.proposals {
+    doc.push_str(if only.is_some() { "\n## Proposed change\n" } else { "\n## Proposed changes\n" });
+    for p in f.proposals.iter().filter(|p| only.is_none_or(|id| p.id == id)) {
         if p.route == "note" {
             let _ = write!(doc, "\n### Note (no file etd may change)\n\n{}\n\nWhy: {}\n", p.patch, p.why);
             continue;
@@ -39,12 +42,15 @@ pub fn finding(paths: &Paths, run_id: &str, finding_id: &str) -> anyhow::Result<
             p.patch
         );
     }
+    doc.push_str("\n## What to do\n\n");
+    doc.push_str(if only.is_some() { "Make this change and no other." } else { "Make these changes." });
     doc.push_str(
-        "\n## What to do\n\nMake these changes. A file in a git repository (the skills repo): commit and push it as your \
+        " A file in a git repository (the skills repo): commit and push it as your \
          instructions say. A file Home Manager makes (a link into the Nix store): change its source in ~/nixos-config. A \
          file on another machine: change it there (etd-ssh <machine>). Then tell the owner what you changed.\n",
     );
-    Ok((format!("meta-{finding_id}-{}.md", config::now_secs()), doc))
+    let part = only.map(|id| format!("-{id}")).unwrap_or_default();
+    Ok((format!("meta-{finding_id}{part}-{}.md", config::now_secs()), doc))
 }
 
 /// Every machine's instruction files, through this machine's etd.

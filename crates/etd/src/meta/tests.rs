@@ -204,11 +204,51 @@ async fn a_run_reads_signals_asks_the_model_and_keeps_the_findings() {
     assert_eq!(latest(&logbook).unwrap().unwrap(), run);
 
     let paths = Paths { config: tmp.path().into(), state: tmp.path().into(), data: tmp.path().into() };
-    let (name, doc) = finding(&paths, &run.id, "stop-deleting").unwrap();
+    let (name, doc) = finding(&paths, &run.id, "stop-deleting", None).unwrap();
     assert!(name.starts_with("meta-stop-deleting-") && name.ends_with(".md"));
     assert!(doc.contains("# From the meta agent: Deletes without asking") && doc.contains("+- Ask before rm -rf."), "{doc}");
-    assert!(finding(&paths, &run.id, "nope").is_err());
-    assert!(finding(&paths, "../x", "stop-deleting").is_err());
+    assert!(finding(&paths, &run.id, "nope", None).is_err());
+    assert!(finding(&paths, "../x", "stop-deleting", None).is_err());
+}
+
+#[test]
+fn one_proposal_is_sent_without_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths { config: tmp.path().into(), state: tmp.path().into(), data: tmp.path().into() };
+    let signals = vec![signal("interrupt", "trigkey/a", "p1")];
+    let a = answer(serde_json::json!({"findings": [{"id": "f", "title": "Deletes without asking", "why": "It ran rm.",
+        "evidence": [{"key": "trigkey/a", "turn": "p1"}], "proposals": [
+            {"route": "change", "file": "~/.claude/CLAUDE.md", "machines": ["trigkey"], "find": "", "replace": "- First rule.", "why": "why one"},
+            {"route": "change", "file": "~/.claude/CLAUDE.md", "machines": ["trigkey"], "find": "", "replace": "- Second rule.", "why": "why two"},
+            {"route": "note", "file": "", "replace": "A note for the owner.", "why": "why three"}]}]}));
+    let run = settle(a, &signals, &snapshots(), &[], "1".into(), 1);
+    assert_eq!(run.findings[0].proposals.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1", "p2", "p3"], "{:?}", run.dropped);
+    runs(&paths.logbook()).save("1", &run).unwrap();
+
+    let parts = ["+- First rule.", "why one", "+- Second rule.", "why two", "A note for the owner.", "why three"];
+    let has = |doc: &str| parts.map(|part| doc.contains(part));
+    let (name, all) = finding(&paths, "1", "f", None).unwrap();
+    assert_eq!(has(&all), [true; 6], "{all}");
+    assert!(name.starts_with("meta-f-") && !name.starts_with("meta-f-p") && all.contains("Make these changes. A file"), "{name}\n{all}");
+
+    let (name, two) = finding(&paths, "1", "f", Some("p2")).unwrap();
+    assert_eq!(has(&two), [false, false, true, true, false, false], "{two}");
+    assert!(name.starts_with("meta-f-p2-") && name.ends_with(".md"), "{name}");
+    for same in [
+        "# From the meta agent: Deletes without asking",
+        "It ran rm.",
+        "- trigkey/a (interrupt, turn p1)",
+        "Make this change and no other. A file",
+    ] {
+        assert!(two.contains(same), "{same} in:\n{two}");
+    }
+    let (_, note) = finding(&paths, "1", "f", Some("p3")).unwrap();
+    assert_eq!(has(&note), [false, false, false, false, true, true], "{note}");
+
+    for unknown in ["p4", "", "P2"] {
+        let why = finding(&paths, "1", "f", Some(unknown)).unwrap_err().to_string();
+        assert_eq!(why, format!("no proposal {unknown} in finding f of run 1"));
+    }
 }
 
 #[test]

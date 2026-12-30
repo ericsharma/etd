@@ -66,10 +66,13 @@ pub enum LogSelection {
         report_id: String,
         project_id: String,
     },
-    /// One finding of a meta agent run (PLAN-logbook-v2 A4).
+    /// One finding of a meta agent run (PLAN-logbook-v2 A4), with all its
+    /// proposals, or only the one with `proposal_id` (its `id`; an archive
+    /// up to 0.0.52 answers that with "does not know this request").
     Finding {
         run_id: String,
         finding_id: String,
+        proposal_id: Option<String>,
     },
 }
 
@@ -350,7 +353,12 @@ impl RemoteHost {
             LogSelection::ReportSection { report_id, project_id } => {
                 et_proto::logbook::LogSelection::ReportSection { report_id, project_id }
             }
-            LogSelection::Finding { run_id, finding_id } => et_proto::logbook::LogSelection::Finding { run_id, finding_id },
+            LogSelection::Finding { run_id, finding_id, proposal_id: None } => {
+                et_proto::logbook::LogSelection::Finding { run_id, finding_id }
+            }
+            LogSelection::Finding { run_id, finding_id, proposal_id: Some(proposal_id) } => {
+                et_proto::logbook::LogSelection::Proposal { run_id, finding_id, proposal_id }
+            }
         };
         let mut down = self.ask(&Request::LogSend { selection, to, session }).await?;
         loop {

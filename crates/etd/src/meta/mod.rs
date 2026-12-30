@@ -5,7 +5,7 @@
 //! checks each proposal and turns it into the new content for each machine
 //! (settle.rs; fresh.rs: against the files as they are later); the owner
 //! decides each one (`MetaDecision`, decisions.rs) and the app writes it
-//! (`ConfigWrite`) or sends it to an agent (`LogSend` of a `Finding`).
+//! (`ConfigWrite`) or sends it to an agent (`LogSend` of a `Finding` or a `Proposal`).
 //! followup.rs counts what it changed.
 //!
 //! Files in `logbook/meta/`: `runs/<id>.json` (`id` = the time), and

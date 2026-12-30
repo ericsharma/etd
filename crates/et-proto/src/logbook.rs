@@ -95,6 +95,10 @@ pub enum LogSelection {
     /// One finding of a meta agent run, with its proposals
     /// (PLAN-logbook-v2 A4).
     Finding { run_id: String, finding_id: String },
+    /// One proposal of a finding, without its others (after 0.0.52). Not a
+    /// field of `Finding`: postcard is positional, so an older peer could
+    /// then read no `Finding` at all.
+    Proposal { run_id: String, finding_id: String, proposal_id: String },
 }
 
 /// The answer to `Report { refresh: false }` before the first report.

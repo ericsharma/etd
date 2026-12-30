@@ -873,6 +873,33 @@ mod tests {
         assert_eq!(index(&Request::FolderChanges { session: String::new(), folder: String::new(), since_start: false }), 59);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
+        let (run_id, finding_id, proposal_id) = (String::new(), String::new(), String::new());
+        assert_eq!(postcard::to_allocvec(&logbook::LogSelection::Proposal { run_id, finding_id, proposal_id }).unwrap()[0], 3);
+    }
+
+    /// A whole finding has the bytes it had before `Proposal` (0.0.52), so
+    /// older apps and archives still understand each other. One proposal is
+    /// a request that an older archive refuses: it never sends the whole
+    /// finding instead.
+    #[test]
+    fn one_proposal_does_not_change_a_findings_bytes() {
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        enum Before {
+            Turns { machine: String, session_id: String, turn_ids: Vec<String> },
+            ReportSection { report_id: String, project_id: String },
+            Finding { run_id: String, finding_id: String },
+        }
+        let send = |selection| Request::LogSend { selection, to: "hub".into(), session: "s".into() };
+        let whole = send(logbook::LogSelection::Finding { run_id: "8".into(), finding_id: "f1".into() });
+        let bytes = b"\x20\x02\x018\x02f1\x03hub\x01s";
+        assert_eq!(postcard::to_allocvec(&whole).unwrap(), bytes);
+        assert_eq!(postcard::from_bytes::<Request>(bytes).unwrap(), whole);
+
+        let one = logbook::LogSelection::Proposal { run_id: "8".into(), finding_id: "f1".into(), proposal_id: "p2".into() };
+        assert!(postcard::from_bytes::<Before>(&postcard::to_allocvec(&one).unwrap()).is_err());
+        let one = send(one);
+        assert_eq!(postcard::from_bytes::<Request>(&postcard::to_allocvec(&one).unwrap()).unwrap(), one);
     }
 
     #[test]
