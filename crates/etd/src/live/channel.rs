@@ -250,9 +250,25 @@ mod tests {
         assert!(Lines::new(&long[..]).next().await.is_err());
     }
 
+    /// `bind`, again while it is answered, as `listen` does. A program that
+    /// another test starts has a copy of each descriptor here until its exec,
+    /// so a listener that was dropped answers for some ms more (Board #459).
+    async fn bind_in_time(path: &Path) -> anyhow::Result<UnixListener> {
+        let bound = async {
+            loop {
+                if let Some((listener, _)) = bind(path).await? {
+                    return Ok(listener);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), bound).await.expect("it still answers")
+    }
+
     /// One socket, one etd; one that an etd left behind is taken over.
     #[tokio::test]
     async fn the_socket_is_this_users_alone_and_one_etds() {
+        use std::os::fd::AsFd;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("etd/etd.sock");
@@ -260,10 +276,16 @@ mod tests {
         assert!(bind(&path).await.unwrap().is_none(), "it answers");
         let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
+        // The copy of a program that starts just now: it answers until the
+        // last copy is closed, and is taken over then.
+        let copy = listener.as_fd().try_clone_to_owned().unwrap();
         drop(listener);
-        assert!(bind(&path).await.unwrap().is_some());
+        assert!(bind(&path).await.unwrap().is_none(), "the copy answers");
+        let (taken, ()) = tokio::join!(bind_in_time(&path), async { drop(copy) });
+        drop(taken.unwrap());
         // In a folder that others can write, no.
         std::fs::set_permissions(path.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(bind(&path).await.is_err());
+        let refused = bind_in_time(&path).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("not private"), "{refused:#}");
     }
 }
