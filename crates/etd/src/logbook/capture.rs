@@ -367,6 +367,8 @@ pub struct Capture {
     tracked: BTreeMap<String, Tracked>,
     /// The last transcript seen in each manymux session, for `previous`.
     last: HashMap<String, String>,
+    /// `Self::withheld`.
+    withheld: HashSet<String>,
     /// Agent pid → its session's leader pid, while both live.
     owners: HashMap<u32, u32>,
     /// Archives that did not answer, until when to leave them.
@@ -390,6 +392,7 @@ impl Capture {
             env,
             tracked: BTreeMap::new(),
             last: HashMap::new(),
+            withheld: HashSet::new(),
             owners: HashMap::new(),
             resting: HashMap::new(),
             git: HashMap::new(),
@@ -470,6 +473,13 @@ impl Capture {
         found
     }
 
+    /// The manymux sessions in which a conversation runs, or ran, that an
+    /// archive does not record, as the last round found them: also one of a
+    /// paused session that goes on in another (Board #479).
+    pub fn withheld(&self) -> &HashSet<String> {
+        &self.withheld
+    }
+
     /// One round. `sessions`: this machine's manymux sessions (name, leader
     /// pid).
     pub async fn tick(&mut self, sessions: &[(String, u32)], archives: &[Archive], net: &Net) -> Vec<TranscriptStatus> {
@@ -513,6 +523,12 @@ impl Capture {
         for archive in archives {
             lists.push((archive, archive.paused(&net.me).await));
         }
+        let paused = |names: &Names| lists.iter().any(|(archive, list)| names.for_archive(archive.name(&net.me), &list.paused).1);
+        let ran_in = |names: &Names| {
+            let last = names.names.last()?;
+            leaders.get(&names.leader).filter(|name| **name == last.name).cloned()
+        };
+        self.withheld = self.names.values().filter(|names| paused(names)).filter_map(ran_in).collect();
         let mut statuses = Vec::new();
         let ids: Vec<String> = self.tracked.keys().cloned().collect();
         for id in ids {

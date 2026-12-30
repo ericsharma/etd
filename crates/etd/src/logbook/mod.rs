@@ -163,6 +163,8 @@ struct Recorded {
     not: HashSet<String>,
     /// Each transcript that the capture follows: whether it is recorded.
     transcripts: HashMap<String, bool>,
+    /// `Capture::withheld`.
+    withheld: HashSet<String>,
 }
 
 /// `LogArchives` answers from the capture's last look if it is this fresh.
@@ -188,6 +190,14 @@ impl Local {
             return true;
         }
         !recorded.not.contains(mm_session) && recorded.transcripts.get(session_id).copied().unwrap_or(!had_file)
+    }
+
+    /// Whether what `mm_session` changed in its folder may go to the owner's
+    /// app (folder.rs): the files say nothing of which conversation wrote
+    /// them, so not if any that ran in it is not recorded.
+    pub(crate) fn shows_folder(&self, mm_session: &str) -> bool {
+        self.shows(mm_session, "", false)
+            && !self.recorded.lock().unwrap().as_ref().is_some_and(|recorded| recorded.withheld.contains(mm_session))
     }
 
     fn set_recorded(&self, recorded: Option<Recorded>) {
@@ -385,7 +395,12 @@ pub async fn run(state: Arc<State>) {
                             status.transcripts = capture.tick(&sessions, &archives, &net).await;
                             let transcripts = status.transcripts.iter().map(|t| (t.session_id.clone(), !t.paused)).collect();
                             let not = capture::not_recorded(&archives, &net.me).await;
-                            state.logbook().set_recorded(all.then_some(Recorded { archives: true, not, transcripts }));
+                            state.logbook().set_recorded(all.then_some(Recorded {
+                                archives: true,
+                                not,
+                                transcripts,
+                                withheld: capture.withheld().clone(),
+                            }));
                         }
                         Err(e) => status.note = Some(format!("{e:#}")),
                     }
@@ -401,10 +416,28 @@ pub async fn run(state: Arc<State>) {
 
 #[cfg(test)]
 mod tests {
-    use super::keep_silent;
+    use super::{keep_silent, Local, Recorded};
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// Board #479: conversation c1 of the paused session `secret` goes on in
+    /// `work`: neither its text nor what it changed leaves this machine.
+    #[test]
+    fn a_session_with_a_conversation_that_is_not_recorded_shows_no_folder() {
+        let local = Local::default();
+        assert!(!local.shows_folder("work"), "not known yet");
+        local.set_recorded(Some(Recorded {
+            archives: true,
+            not: ["secret".to_string()].into(),
+            transcripts: [("c1".to_string(), false)].into(),
+            withheld: ["work".to_string()].into(),
+        }));
+        assert!(!local.shows("work", "c1", true));
+        assert_eq!(["secret", "work", "other"].map(|s| local.shows_folder(s)), [false, false, true]);
+        local.set_recorded(Some(Recorded::default()));
+        assert!(local.shows_folder("work"), "no archive: nothing is recorded");
     }
 
     #[test]

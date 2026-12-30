@@ -684,9 +684,17 @@ async fn a_paused_conversation_that_goes_on_in_another_session_is_not_sent() {
     // `claude --resume X` in `work`: a new transcript, with X's lines.
     std::fs::write(&y, SECRET).unwrap();
     agents.run(2, Y, &y, Some((X, &x)));
-    let statuses = capture.tick(&in_session("work", 2), &wire.list(&["secret"]), &net).await;
+    let withheld = |capture: &Capture| capture.withheld().iter().cloned().collect::<Vec<_>>();
+    let mut sessions = in_session("work", 2);
+    sessions.push(("other".into(), 3));
+    let statuses = capture.tick(&sessions, &wire.list(&["secret"]), &net).await;
     assert!(statuses.iter().all(|s| s.paused), "{statuses:?}");
     assert_eq!((wire.text().as_str(), wire.sessions()), ("", vec!["secret".to_string()]));
+    // Nor what it changes in its folder (Board #479), also once it ended there.
+    assert_eq!(withheld(&capture), ["work"]);
+    agents.end();
+    capture.tick(&sessions, &wire.list(&["secret"]), &net).await;
+    assert_eq!(withheld(&capture), ["work"]);
 
     // The same transcript goes on, and etd restarts.
     for mut capture in [capture, agents.capture(dir.path())] {
@@ -698,8 +706,10 @@ async fn a_paused_conversation_that_goes_on_in_another_session_is_not_sent() {
 
     // The owner records `secret` again: the new lines go, as `work`'s.
     append(&x, "{\"open\":1}\n");
-    agents.capture(dir.path()).tick(&in_session("work", 2), &wire.list(&[]), &net).await;
+    let mut capture = agents.capture(dir.path());
+    capture.tick(&in_session("work", 2), &wire.list(&[]), &net).await;
     assert_eq!(wire.text(), "{\"open\":1}\n");
+    assert!(withheld(&capture).is_empty());
     assert!(wire.sessions().contains(&"work".to_string()));
 }
 

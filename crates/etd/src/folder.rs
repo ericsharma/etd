@@ -49,7 +49,7 @@ async fn changes(state: &State, session: &str, folder: &str, since_start: bool) 
     let began = |s: &manymux::proto::SessionInfo| s.started.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let sessions = crate::mm::list(state.env()).await?;
     let sessions: Vec<Session> = sessions.iter().map(|s| Session { name: s.name.clone(), pid: s.pid, began: began(s) }).collect();
-    let recorded = state.logbook().shows(session, "", false);
+    let recorded = state.logbook().shows_folder(session);
     let (session, folder) = (session.to_string(), PathBuf::from(folder));
     let work = tokio::task::spawn_blocking(move || look(&sessions, &processes::all(), &session, &folder, since_start, recorded));
     tokio::time::timeout(LIMIT, work).await.with_context(|| format!("git did not answer in {} s", LIMIT.as_secs()))??
