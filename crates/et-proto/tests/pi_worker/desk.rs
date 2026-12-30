@@ -388,6 +388,7 @@ impl Desk<'_> {
                     needs: vec![],
                     anyway: true,
                     choices: vec![],
+                    questions: vec![],
                 };
                 if self.question(tool).is_none() {
                     self.world.agent(Op::Add { task });

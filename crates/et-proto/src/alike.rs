@@ -233,6 +233,7 @@ mod tests {
             needs: vec![],
             anyway,
             choices: vec![],
+            questions: vec![],
         };
         board.apply(Ask { by, op: Op::Add { task } }, "mac-mini", NOW).reply
     }

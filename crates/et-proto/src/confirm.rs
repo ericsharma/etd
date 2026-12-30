@@ -487,6 +487,7 @@ mod tests {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         };
         board.apply(Ask { by: owner(), op: Op::Add { task } }, "trigkey", 100);
         board
@@ -572,6 +573,7 @@ mod tests {
                 needs: vec![],
                 anyway: false,
                 choices: vec!["Yes".into(), "No".into()],
+                questions: vec![],
             };
             board.apply(Ask { by: agent(), op: Op::Add { task } }, "mac-mini", 100);
             let done = Op::Seen { state: "done".into(), about: String::new(), messages: false };

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use et_proto::autopilot::{Ceilings, NewRoutine, EVERY_PROJECT};
-use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Reply, Status, Task, TaskEdit, Who};
+use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Question, Reply, Status, Task, TaskEdit, Who};
 use et_proto::{Request, Response};
 
 use super::delivery;
@@ -80,6 +80,8 @@ struct Args {
     refs: Option<Vec<String>>,
     needs: Option<Vec<String>>,
     choices: Vec<String>,
+    /// `--question`, each with the `--choice`s after it (Board #455).
+    questions: Vec<Question>,
     title: Option<String>,
     task: Option<u32>,
     on: Option<String>,
@@ -110,7 +112,12 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--project" => out.project = Some(value(arg)?),
             "--after" => out.after.push(task_id(&value(arg)?)?),
             "--title" => out.title = Some(value(arg)?),
-            "--choice" => out.choices.push(value(arg)?),
+            "--question" => out.questions.push(Question { text: value(arg)?, choices: vec![] }),
+            // After a --question, its own; before any, the task's.
+            "--choice" => match out.questions.last_mut() {
+                Some(question) => question.choices.push(value(arg)?),
+                None => out.choices.push(value(arg)?),
+            },
             "--ref" => out.refs.get_or_insert_default().extend(Some(value(arg)?).filter(|r| !r.trim().is_empty())),
             "--needs" => {
                 let needs = value(arg)?;
@@ -149,11 +156,14 @@ pub const USAGE: &str = "\
                                does what, open tasks, unread messages
   etd task [list] [--all] [--for you|me|anyone|<agent>] [--project P]
   etd task add <title> [-m body] [--for you|me|anyone|<agent>] [--project P] [--after N]… [--ref R]… [--needs A]… [--new]
-               [--choice C]…   for you: numbered steps; each command the owner runs alone in a
+               [--choice C]… | [--question Q [--choice C]…]…
+                               for you: numbered steps; each command the owner runs alone in a
                                ```sh block (E.T. shows a Copy button). A question for you:
                                --choice for each answer (up to 6, the best one marked
                                \"(Recommended)\"): E.T. shows them as buttons, and the owner's tap
-                               closes the task and comes to you as a message. --needs: abilities Autopilot
+                               closes the task and comes to you as a message. Several questions at once
+                               (up to 6): --question Q, then its --choice C…, for each; one tap on each
+                               and Send answer them all, in one message. --needs: abilities Autopilot
                                must match (macos, linux, arm64, x86_64, xcode, ios-simulator, gpu,
                                docker, podman, nix). An agent's add that looks like a task open in
                                any project (or done today) adds nothing and lists it: the same
@@ -293,6 +303,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 needs: args.needs.clone().unwrap_or_default(),
                 anyway: args.new,
                 choices: args.choices.clone(),
+                questions: args.questions.clone(),
             },
         },
         ("task", ["edit", _]) => Op::Edit {
@@ -416,7 +427,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         _ => bail!("usage:\n{USAGE}"),
     };
     let done = matches!(&op, Op::Change { change: Change::Done { .. }, .. });
-    let asks = matches!(&op, Op::Add { task } if !task.choices.is_empty());
+    let asks = matches!(&op, Op::Add { task } if !task.choices.is_empty() || !task.questions.is_empty());
     let fields =
         matches!(&op, Op::Change { change: Change::Done { delivery: Some(_), .. } | Change::Deliver { delivery: Some(_), .. }, .. });
     let reply = wait_for_app(paths, ask_as(paths, caller(), op).await?).await?;
@@ -446,7 +457,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
     }
 
     if let (true, Reply::Added { id }) = (asks, &reply) {
-        if matches!(ask_as(paths, caller(), Op::Show { id: *id }).await, Ok(Reply::Task { task, .. }) if task.choices.is_empty()) {
+        if matches!(ask_as(paths, caller(), Op::Show { id: *id }).await, Ok(Reply::Task { task, .. }) if !task.asks()) {
             eprintln!("the etd that keeps the Board is older: it dropped the choices. Say them in the text: etd task edit {id} -m \"…\"");
         }
     }
@@ -581,6 +592,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
                 needs: vec![],
                 anyway: true,
                 choices: vec![],
+                questions: vec![],
             };
             if let Reply::Added { id } = ask_as(paths, caller(), Op::Add { task }).await? {
                 println!("  #{id} {title}");
@@ -1052,6 +1064,20 @@ mod tests {
         let asked = ask_within(&paths, owner(), Op::Overview, Duration::from_millis(50));
         let answer = tokio::time::timeout(Duration::from_secs(5), asked).await.expect("it gives up");
         assert!(format!("{:#}", answer.unwrap_err()).contains("did not answer"));
+    }
+
+    /// A `--choice` after a `--question` is that question's (Board #455);
+    /// before any, the task's own, as ever.
+    #[test]
+    fn a_choice_belongs_to_the_question_before_it() {
+        let args =
+            parse(&["Two", "--question", "Which?", "--choice", "A", "--choice", "B", "--question", "Where?", "--choice", "here"]).unwrap();
+        let asked: Vec<(&str, Vec<&str>)> =
+            args.questions.iter().map(|q| (q.text.as_str(), q.choices.iter().map(String::as_str).collect())).collect();
+        assert_eq!(asked, [("Which?", vec!["A", "B"]), ("Where?", vec!["here"])]);
+        assert!(args.choices.is_empty());
+        let args = parse(&["One", "--choice", "Yes", "--choice", "No"]).unwrap();
+        assert_eq!((args.choices.len(), args.questions.len()), (2, 0));
     }
 
     /// `--until` (Board #450): a day is 9:00 there in this machine's zone,

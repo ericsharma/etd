@@ -260,7 +260,7 @@ async fn run(paths: &Paths, event: &Event, ap: Option<&Autopilot>, left: &Left) 
             let mut text = format!(
                 "The Board (etd) is one task list and message line for the owner and every AI agent of their network. You are {me}.\n\
                  - A thing only the owner can do (log in, approve, test hardware, run a denied deploy): `etd task add \"<short title>\" --for you -m \"<steps>\"`, as well as saying it in your reply.\n\
-                 - A question for the owner with a few answers: the same with `--choice \"<answer>\"` for each, the best one with \"(Recommended)\". One tap in E.T. answers it, and the answer comes to you as a message.\n\
+                 - A question for the owner with a few answers: the same with `--choice \"<answer>\"` for each, the best one with \"(Recommended)\". One tap in E.T. answers it, and the answer comes to you as a message. Several questions at once: `--question \"<question>\"` and its `--choice`s for each; the owner answers them all in one message.\n\
                  - Before you give the owner a command or a task, check that it is not done already (a deploy: the version that runs on each machine now). Done already: give no command, and close the Board tasks it settles yourself, the owner's too (`etd task done N -m \"<what you checked>\"`).\n\
                  - Anything the owner has to run (a task for you, a note, `etd tell you`): numbered steps, each command alone in a fenced ```sh block, exactly as it is pasted, nothing else in the block. E.T. gives every block a Copy button.\n\
                  - Before work, read `etd board`. Claim a task before you work on it (`etd task claim N`); at the end `etd task done N -m \"<commit or result>\"`.\n\
@@ -1563,6 +1563,7 @@ mod tests {
             delivery: None,
             accepted: None,
             choices: vec![],
+            questions: vec![],
             later: 0,
             back: 0,
         }

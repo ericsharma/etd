@@ -31,6 +31,7 @@ fn add_needs(board: &mut Board, title: &str, project: &str, needs: &[&str]) -> u
         needs: needs.iter().map(|s| s.to_string()).collect(),
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     let Reply::Added { id } = ask(board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
     id
@@ -668,6 +669,7 @@ fn priority_first_and_after_waits() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
     change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
@@ -683,6 +685,7 @@ fn priority_first_and_after_waits() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     let Reply::Added { id: named } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
     change(&mut board, you(), "trigkey", named, Change::Auto { on: true }, NOW);
@@ -901,6 +904,7 @@ fn an_agent_cannot_move_a_delivered_task() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     let Reply::Added { id: later } = ask(&mut board, you(), "trigkey", Op::Add { task }, NOW).reply else { panic!() };
     change(&mut board, you(), "trigkey", later, Change::Auto { on: true }, NOW);
@@ -1295,6 +1299,7 @@ fn task_needs_pick_a_fitting_machine_or_say_why() {
         needs: vec!["magic".into()],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     assert!(matches!(ask(&mut board, you(), "trigkey", Op::Add { task: bad }, NOW).reply, Reply::Error { .. }));
     let norm = add_needs(&mut board, "Aliases", "et-ios", &["Darwin", "macos", "aarch64"]);

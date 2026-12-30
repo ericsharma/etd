@@ -45,6 +45,7 @@ impl World {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         };
         world.owner(Op::Add { task });
         world

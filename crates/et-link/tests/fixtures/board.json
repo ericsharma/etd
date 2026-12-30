@@ -30,6 +30,36 @@
           "ISO (Recommended)",
           "Locale"
         ]
+      },
+      {
+        "id": 3,
+        "title": "Two things before I go on",
+        "body": "For the new logger.\n\nQuestions:\n1. Which date format?\n   - ISO (Recommended)\n   - Locale\n2. Where do the logs go?\n   - stdout\n   - A file (Recommended)\n   - Both",
+        "project": "etd",
+        "for": "you",
+        "status": {
+          "state": "open"
+        },
+        "by": "hub/task-7",
+        "created": 1766650040,
+        "updated": 1766650040,
+        "questions": [
+          {
+            "text": "Which date format?",
+            "choices": [
+              "ISO (Recommended)",
+              "Locale"
+            ]
+          },
+          {
+            "text": "Where do the logs go?",
+            "choices": [
+              "stdout",
+              "A file (Recommended)",
+              "Both"
+            ]
+          }
+        ]
       }
     ],
     "mine": [

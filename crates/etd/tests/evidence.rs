@@ -72,6 +72,7 @@ impl World {
                 needs: vec![],
                 anyway: true,
                 choices: vec![],
+                questions: vec![],
             };
             board.apply(Ask { by: owner(), op: Op::Add { task } }, &machine, now);
             board.apply(

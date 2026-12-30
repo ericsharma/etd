@@ -483,6 +483,7 @@ mod tests {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         };
         let set = async |status: Status| store.board.lock().await.tasks[0].status = status;
         let status = async || store.board.lock().await.tasks[0].status.clone();
@@ -565,6 +566,7 @@ mod tests {
                 needs: vec![],
                 anyway: false,
                 choices: vec![],
+                questions: vec![],
             };
             store.board.lock().await.apply(Ask { by: you(), op: Op::Add { task } }, "hub", 1);
         }

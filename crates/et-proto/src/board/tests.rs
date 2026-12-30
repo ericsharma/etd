@@ -22,6 +22,7 @@ fn add(board: &mut Board, by: Caller, machine: &str, title: &str, for_: Option<&
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     board.apply(Ask { by, op: Op::Add { task } }, machine, 100)
 }
@@ -150,6 +151,7 @@ fn done_of_your_task_pushes_and_after_waits() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 100);
     let Reply::Error { error } = change(&mut board, agent("a", ""), "trigkey", 2, Change::Claim) else { panic!() };
@@ -609,6 +611,7 @@ fn a_project_is_a_folder_name() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     assert!(matches!(board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 1).reply, Reply::Error { .. }));
     assert!(board.tasks.is_empty());
@@ -651,6 +654,77 @@ fn wake_only_an_agent_at_its_prompt() {
     assert!(wake.contains("session has ended"), "{wake}");
 }
 
+/// Board #455: several questions at once, each with its choices. One done
+/// answers them all: its note goes to the agent and wakes it; the second
+/// device finds it answered; an older app reads them in the text; a shell's
+/// answer waits for Confirm, as one question's does.
+#[test]
+fn several_questions_take_one_answer() {
+    let q = |text: &str, choices: &[&str]| Question { text: text.into(), choices: choices.iter().map(|c| c.to_string()).collect() };
+    let ask = |board: &mut Board, for_: &str, choices: &[&str], questions: Vec<Question>| {
+        let task = NewTask {
+            title: "Two things before I go on".into(),
+            body: "For the logs.".into(),
+            project: None,
+            for_: Some(for_.parse().unwrap()),
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: true,
+            choices: choices.iter().map(|c| c.to_string()).collect(),
+            questions,
+        };
+        board.apply(Ask { by: agent("work", "app"), op: Op::Add { task } }, "mac-mini", 100).reply
+    };
+    let mut board = Board::default();
+    let two = vec![q(" Which date format? ", &["ISO (Recommended)", "Locale"]), q("Where do logs go?", &["stdout", "a file"])];
+    assert_eq!(ask(&mut board, "you", &[], two.clone()), Reply::Added { id: 1 });
+    let task = board.task(1).unwrap().clone();
+    assert_eq!(task.questions[0].text, "Which date format?");
+    assert!(task.asks() && task.choices.is_empty());
+    assert_eq!(
+        task.body,
+        "For the logs.\n\nQuestions:\n1. Which date format?\n   - ISO (Recommended)\n   - Locale\n2. Where do logs go?\n   - stdout\n   - a file",
+        "an older app shows them"
+    );
+
+    // What cannot be asked.
+    let refused = |board: &mut Board, for_: &str, choices: &[&str], questions: Vec<Question>| match ask(board, for_, choices, questions) {
+        Reply::Error { error } => error,
+        other => panic!("{other:?}"),
+    };
+    assert!(refused(&mut board, "anyone", &[], two.clone()).contains("--for you"));
+    assert!(refused(&mut board, "you", &["A"], two.clone()).contains("not both"));
+    assert!(refused(&mut board, "you", &[], vec![q("Which?", &[])]).contains("no --choice"));
+    assert!(refused(&mut board, "you", &[], vec![q("Which?\nReally?", &["A"])]).contains("one line"));
+    assert!(refused(&mut board, "you", &[], (0..7).map(|_| q("Which?", &["A"])).collect()).contains("at most 6 questions"));
+    assert!(refused(&mut board, "you", &[], vec![q("Which?", &["A", "A"])]).contains("twice"));
+
+    // A shell's answer waits for the app's Confirm.
+    let answer = "1. Which date format? ISO\n2. Where do logs go? stdout";
+    let done = |note: &str| Change::Done { note: note.into(), delivery: None };
+    let held = board.request(Ask { by: you(), op: Op::Change { id: 1, change: done(answer) } }, "laptop", false, 150);
+    assert!(matches!(held.reply, Reply::Pending { .. }), "{:?}", held.reply);
+    assert!(!board.task(1).unwrap().status.closed());
+
+    // The app's one tap answers both, and wakes the agent.
+    board.apply(
+        Ask { by: agent("work", ""), op: Op::Seen { state: "done".into(), about: String::new(), messages: false } },
+        "mac-mini",
+        160,
+    );
+    let out = board.apply(Ask { by: you(), op: Op::Change { id: 1, change: done(answer) } }, "phone", 200);
+    assert!(matches!(&out.reply, Reply::Changed { task } if matches!(task.status, Status::Done { .. })), "{:?}", out.reply);
+    assert_eq!(out.action, Some(Action::Wake { machine: "mac-mini".into(), session: "work".into() }));
+    assert_eq!(board.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), [answer]);
+    let Reply::Error { error } = change(&mut board, you(), "ipad", 1, done("1. Which date format? Locale")) else { panic!() };
+    assert_eq!(error, "#1 is answered already");
+    // An older peer's task without the field.
+    let old: Task =
+        serde_json::from_str(r#"{"id":9,"title":"t","for":"you","status":{"state":"open"},"by":"you","created":1,"updated":1}"#).unwrap();
+    assert!(old.questions.is_empty() && !old.asks());
+}
+
 /// Board #447: an agent's question with choices. The owner's done with one
 /// as its note is the answer: it closes the task, goes to the agent as a
 /// Reply would and wakes it; the second answer, from another device, finds
@@ -669,6 +743,7 @@ fn a_question_takes_one_answer_and_it_goes_to_the_agent() {
             needs: vec![],
             anyway: true,
             choices: choices.iter().map(|c| c.to_string()).collect(),
+            questions: vec![],
         };
         board.apply(Ask { by, op: Op::Add { task } }, "mac-mini", 100).reply
     };
@@ -934,6 +1009,7 @@ fn what_a_request_brings_has_its_limits() {
         needs,
         anyway: true,
         choices: vec![],
+        questions: vec![],
     };
     assert!(matches!(
         board.apply(Ask { by: you(), op: Op::Add { task: task(vec![], vec![], vec![]) } }, "trigkey", 100).reply,
@@ -1291,7 +1367,6 @@ fn a_delivery_that_waits_for_review_takes_no_date() {
 
 /// Old peers (Board #405). An older Board or app reads what a new one sends,
 /// and the text it shows has every gap; a new one reads what an old one sends.
-
 #[test]
 fn an_older_peer_gets_the_delivery_as_text() {
     /// `Change::Deliver` and `Task` as etd 0.0.52 has them.

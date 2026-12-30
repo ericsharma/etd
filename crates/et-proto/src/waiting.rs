@@ -199,6 +199,7 @@ mod tests {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         };
         ask(&mut board, you(), "trigkey", Op::Add { task }, NOW);
         assert!(start(&mut board, "laptop", NOW).is_some());

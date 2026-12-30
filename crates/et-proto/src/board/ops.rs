@@ -29,6 +29,44 @@ fn choices_ok(choices: &[String]) -> Result<Vec<String>, String> {
     Ok(ok)
 }
 
+/// Several questions (Board #455), trimmed: each one line, with 1 to
+/// `MAX_CHOICES` choices.
+fn questions_ok(questions: &[Question]) -> Result<Vec<Question>, String> {
+    if questions.len() > MAX_QUESTIONS {
+        return Err(format!("a task asks at most {MAX_QUESTIONS} questions"));
+    }
+    let mut ok = vec![];
+    for q in questions {
+        let text = q.text.trim();
+        if text.is_empty() || text.contains('\n') || text.chars().count() > MAX_QUESTION {
+            return Err(format!("a question is one line of at most {MAX_QUESTION} characters: \"{}\"", first_chars(text.into(), 40)));
+        }
+        let choices = choices_ok(&q.choices)?;
+        if choices.is_empty() {
+            return Err(format!("\"{}\" has no --choice after it", first_chars(text.into(), 40)));
+        }
+        ok.push(Question { text: text.to_string(), choices });
+    }
+    Ok(ok)
+}
+
+/// `body` with the questions as its last lines, for an app that does not
+/// know them (et-ios `BoardQuestion.text` takes them out again).
+fn with_questions(body: &str, questions: &[Question]) -> String {
+    if questions.is_empty() {
+        return body.to_string();
+    }
+    let mut lines = vec!["Questions:".to_string()];
+    for (n, q) in questions.iter().enumerate() {
+        lines.push(format!("{}. {}", n + 1, q.text));
+        lines.extend(q.choices.iter().map(|c| format!("   - {c}")));
+    }
+    match body.trim() {
+        "" => lines.join("\n"),
+        body => format!("{body}\n\n{}", lines.join("\n")),
+    }
+}
+
 /// `body` with the choices as its last lines, for an app that does not know
 /// them (et-ios `BoardQuestion.text` takes them out again).
 fn with_choices(body: &str, choices: &[String]) -> String {
@@ -311,8 +349,12 @@ impl Board {
     fn add(&mut self, me: &Who, caller: &Caller, new: NewTask, now: u64) -> Result<Outcome, String> {
         list_ok("after", &new.after)?;
         let choices = choices_ok(&new.choices)?;
+        let questions = questions_ok(&new.questions)?;
+        if !choices.is_empty() && !questions.is_empty() {
+            return Err("a task has choices or questions, not both: put the choices under a --question".into());
+        }
         let NewTask { title, body, project, refs, needs, .. } = new;
-        let body = with_choices(&body, &choices);
+        let body = with_questions(&with_choices(&body, &choices), &questions);
         let said = TaskEdit { title: Some(title), body: Some(body), project, refs: Some(refs), needs: Some(needs) }.checked()?;
         let (title, body) = (said.title.unwrap_or_default(), said.body.unwrap_or_default());
         let for_ = match new.for_ {
@@ -320,7 +362,7 @@ impl Board {
             None if *me == Who::You => Who::You,
             None => Who::Anyone,
         };
-        if !choices.is_empty() && for_ != Who::You {
+        if (!choices.is_empty() || !questions.is_empty()) && for_ != Who::You {
             return Err("choices are for a question to the owner: add it --for you".into());
         }
         for id in &new.after {
@@ -346,6 +388,7 @@ impl Board {
             needs: said.needs.unwrap_or_default(),
             shell: self.shell.clone(),
             choices,
+            questions,
             ..Task::new(id, title, for_, me.clone(), now)
         });
         Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })

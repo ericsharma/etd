@@ -227,7 +227,7 @@ impl Making<'_> {
                 short_ok("the note", &note)?;
                 delivery.as_ref().map_or(Ok(()), |d| d.check())?;
                 // A question takes one answer, and none once its agent dropped it.
-                match (&self.task.status, self.task.choices.is_empty()) {
+                match (&self.task.status, !self.task.asks()) {
                     (Status::Done { .. }, false) => return Err(format!("#{id} is answered already")),
                     (Status::Done { .. }, true) => return Err(format!("#{id} is already done")),
                     (Status::Dropped { .. }, false) => return Err(format!("#{id} was dropped: nobody waits for its answer")),

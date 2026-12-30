@@ -243,6 +243,7 @@ mod tests {
                 needs: vec![],
                 anyway: false,
                 choices: vec![],
+                questions: vec![],
             };
             board.apply(Ask { by: you(), op: Op::Add { task } }, "hub", 1);
             let shell = gate(&here, change(you(), Change::Done { note: String::new(), delivery: None }), "hub", false);
@@ -292,6 +293,7 @@ mod tests {
                     needs: vec![],
                     anyway: true,
                     choices: vec![],
+                    questions: vec![],
                 },
             }
         };
@@ -425,6 +427,7 @@ mod tests {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         };
         ask(Op::Add { task }, false).await;
         let start = || Op::Start { id: 1, on: "hub".into(), with: vec![] };

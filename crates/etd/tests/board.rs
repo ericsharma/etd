@@ -126,6 +126,7 @@ async fn agents_and_the_owner_share_one_board() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     let added = board::ask_as(&laptop_paths, agent("work"), Op::Add { task }).await.unwrap();
     assert_eq!(added, Reply::Added { id: 1 });
@@ -565,6 +566,7 @@ async fn start_and_wake_run_on_the_agents_machine() {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         },
     };
     board::ask_as(&hub_paths, owner(), new("Board tab")).await.unwrap();
@@ -692,6 +694,7 @@ async fn autopilot_starts_delivers_and_merges() {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         },
     };
     board::ask_as(&hub_paths, owner(), new("Add b.txt")).await.unwrap();
@@ -843,6 +846,7 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
     let auto = || async {
@@ -1091,6 +1095,7 @@ async fn shell_tell_not_treated_as_app_approval() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     app(&hub, &paths, &connections, Op::Add { task }).await.unwrap();
     let show = etd(&["task", "show", "2"], true).wait_with_output().await.unwrap();
@@ -1507,6 +1512,7 @@ async fn a_start_waits_for_a_machine_that_is_off() {
         needs: vec![],
         anyway: false,
         choices: vec![],
+        questions: vec![],
     };
     board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
     board::ask_as(&laptop_paths, agent("work"), Op::Seen { state: "done".into(), about: String::new(), messages: false }).await.unwrap();

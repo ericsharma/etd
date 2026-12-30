@@ -141,6 +141,7 @@ impl Board {
             needs: vec![],
             anyway: true,
             choices: vec![],
+            questions: vec![],
         };
         let Reply::Added { id } = self.op(me, caller, machine, Op::Add { task: new }, now)?.reply else {
             return Err("the task was not added".into());
@@ -388,6 +389,7 @@ mod tests {
             needs: vec![],
             anyway: false,
             choices: vec![],
+            questions: vec![],
         };
         ask(&mut board, agent("work"), "trigkey", Op::Add { task: new }, NOW);
         ask(&mut board, agent("work"), "trigkey", Op::Change { id: 1, change: Change::Claim }, NOW);

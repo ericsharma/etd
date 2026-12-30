@@ -24,6 +24,9 @@ pub(super) const MAX_LIST: usize = 100;
 pub(super) const MAX_REF: usize = 1000;
 /// The latest date a task waits for (`Change::Later`, Board #450).
 pub const MAX_LATER: u64 = 5 * 366 * 24 * 3600;
+/// Questions asked at once (Board #455): the most, and the longest one.
+pub(super) const MAX_QUESTIONS: usize = 6;
+pub(super) const MAX_QUESTION: usize = 300;
 /// A question's choices (Board #447): the most, and the longest one.
 pub(super) const MAX_CHOICES: usize = 6;
 pub(super) const MAX_CHOICE: usize = 80;
@@ -297,6 +300,11 @@ pub struct Task {
     /// `done` with one as its note is the answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    /// Several questions to the owner at once, each with its answers to tap
+    /// (Board #455), also in `body` as lines for an app that does not know
+    /// them. The owner's `done` with a note that answers each is the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
     /// While it is blocked: when it comes back by itself (`Change::Later`,
     /// Board #450), Unix seconds; 0: never. It leaves the lists and counts
     /// until then.
@@ -306,6 +314,14 @@ pub struct Task {
     /// in its lists.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub back: u64,
+}
+
+/// One of several questions to the owner (Board #455).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub text: String,
+    /// The answers to tap; the recommended one marked "(Recommended)".
+    pub choices: Vec<String>,
 }
 
 /// A Claude session, on the machine that has its transcript.
@@ -356,9 +372,15 @@ impl Task {
             delivery: None,
             accepted: None,
             choices: vec![],
+            questions: vec![],
             later: 0,
             back: 0,
         }
+    }
+
+    /// A question to the owner: with `choices`, or several `questions`.
+    pub fn asks(&self) -> bool {
+        !self.choices.is_empty() || !self.questions.is_empty()
     }
 
     /// When it comes back, while it waits for a date (Board #450).
@@ -371,10 +393,11 @@ impl Task {
         said_by(&self.by, &self.shell)
     }
 
-    /// The agent that asked the owner this question (`choices`): the owner's
-    /// `done` with a note is the answer, which goes to it and wakes it.
+    /// The agent that asked the owner this question (`choices`, or several
+    /// `questions`): the owner's `done` with a note is the answer, which
+    /// goes to it and wakes it.
     pub(crate) fn asker(&self) -> Option<&Who> {
-        (!self.choices.is_empty() && matches!(self.by, Who::Agent(_))).then_some(&self.by)
+        (self.asks() && matches!(self.by, Who::Agent(_))).then_some(&self.by)
     }
 
     /// The Claude session that a new agent on `machine` goes on with, or empty.
@@ -540,6 +563,10 @@ pub struct NewTask {
     /// marked "(Recommended)" (`--choice`; Board #447). Only `for` you.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    /// Several questions at once, each with its choices (`--question` then
+    /// its `--choice`s; Board #455). Only `for` you, and not with `choices`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
 }
 
 /// What `Op::Edit` changes of a task. None: that stays as it is; an empty
