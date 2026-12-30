@@ -59,7 +59,7 @@ One Board task is one outcome. Keep it together, and split a large one into comm
 
 ## Checks
 
-Run the [named checks](docs/DEVELOPMENT.md#named-checks) on the final state, then commit exactly that. A result belongs to a tree: after one more edit, or a rebase that changes files, run them again.
+Run the [named checks](docs/DEVELOPMENT.md#named-checks) on the final state, then commit exactly that. A result belongs to a tree: after one more edit of yours, run them again. A rebase that brings only others' commits, none of which changes a file that you changed, keeps your results: push, and say in the delivery which tree they ran on and onto which commit you rebased (the review shows them as of an earlier commit; CI checks the two together on main). One that changes a file of yours too: run them again.
 
 ```sh
 nix develop -c scripts/check.sh rust-format
