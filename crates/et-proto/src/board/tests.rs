@@ -1273,6 +1273,22 @@ fn an_agent_dates_only_a_task_it_holds() {
     assert!(came && pushes.is_empty(), "for anyone: no push");
 }
 
+/// Board #477: a date would take a delivery out of review, and bring it back
+/// open: no Accept, and Autopilot would do the work again.
+#[test]
+fn a_delivery_that_waits_for_review_takes_no_date() {
+    let mut board = doing();
+    change(&mut board, you(), "trigkey", 1, Change::Auto { on: true });
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Deliver { note: "Faster.".into(), tip: String::new(), delivery: None });
+    let before = board.tasks[0].clone();
+    let reply = change(&mut board, you(), "trigkey", 1, Change::Later { why: "no time today".into(), until: 1000 });
+    assert!(matches!(&reply, Reply::Error { error } if error.contains("waits for your review")), "{reply:?}");
+    assert_eq!(board.tasks[0], before);
+    assert_eq!(board.come_back(1000), (vec![], false));
+    let reply = change(&mut board, you(), "trigkey", 1, Change::Accept { tip: String::new() });
+    assert!(matches!(&reply, Reply::Changed { task } if task.status.word() == "done"), "{reply:?}");
+}
+
 /// Old peers (Board #405). An older Board or app reads what a new one sends,
 /// and the text it shows has every gap; a new one reads what an old one sends.
 

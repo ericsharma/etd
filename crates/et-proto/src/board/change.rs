@@ -350,6 +350,10 @@ impl Making<'_> {
             return Err(format!("an agent sets a date only on a task it holds: #{id} is {}", self.task.status.word()));
         }
         self.not_closed()?;
+        // It would come back open, with no review: the work done again.
+        if matches!(self.task.status, Status::Review { .. }) {
+            return Err(format!("#{id} waits for your review: Accept or Revise it (a date would take it out of review)"));
+        }
         let why = match why.trim() {
             "" => "later".to_string(),
             why => why.to_string(),
