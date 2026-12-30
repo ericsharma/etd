@@ -13,6 +13,10 @@
 //!
 //! What an agent says is in memory: none of it is written to a file, and nothing
 //! goes to the Logbook, which reads the agent's own transcript.
+//!
+//! A change here can break the Mac, or a race: before the push, run
+//! `scripts/check.sh macos-check` on a Mac and `scripts/stress.sh`
+//! (docs/DEVELOPMENT.md). macos.yml runs both after it.
 mod channel;
 mod managed;
 mod rpc;

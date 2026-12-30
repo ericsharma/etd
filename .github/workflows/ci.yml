@@ -1,6 +1,7 @@
 # Format, clippy, all tests and the other checks, on Linux, at each push. Nobody
 # waits for it. On macOS only every night and for a release (release.yml calls
 # this file): GitHub is short of macOS runners, and no push may wait for one.
+# A push that can break the Mac gets a Mac check of its own: macos.yml.
 name: ci
 
 on:
@@ -58,13 +59,15 @@ jobs:
             sudo apt-get update -q && sudo apt-get install -yq tmux
           fi
           tmux -V
-      # Without mm on PATH the manymux tests pass and test nothing.
       - name: Install mm
-        id: tools
         run: |
           rev="$(sed -n 's/^manymux = .*rev = "\([0-9a-f]*\)".*/\1/p' crates/etd/Cargo.toml)"
           cargo install --locked --git https://github.com/rayfish/manymux --rev "$rev" --bin mm manymux
           mm --version
+      # Node (the runner's), tmux and mm at etd's commit, before the tests.
+      - name: The tests' programs
+        id: tools
+        run: scripts/check-test-tools.sh
       # The named checks (docs/DEVELOPMENT.md): what an agent runs before a commit.
       - run: scripts/check.sh rust-format
       # Each check runs also when the one before it failed: one run shows everything.

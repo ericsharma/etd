@@ -60,7 +60,7 @@
       "paths": [
         "scripts/check-pins.sh", "Cargo.lock", "crates/etd/Cargo.toml", "crates/et-link/Cargo.toml", "flake.nix",
         "flake.lock", "crates/etd/src/service.rs", "scripts/build-ios.sh", ".github/workflows/ci.yml",
-        ".github/workflows/build.yml"
+        ".github/workflows/build.yml", ".github/workflows/macos.yml"
       ]
     },
     {

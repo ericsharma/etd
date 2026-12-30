@@ -24,7 +24,7 @@ nix develop -c scripts/check.sh rust-tests
 | `rust-tests` | Every test of the workspace, doc tests too; none is skipped. The tests with a real Pi are `#[ignore]` and not in it | Rust, node, tmux, mm | each push (Linux), each night (macOS) |
 | `protocol-contract` | Part of `rust-tests`: the unit tests of et-proto, et-transcript and et-link, and the fixtures shared with the apps (`contract.rs`, `transcripts.rs`). et-ios has a check of this name for the Swift side of the same files | Rust | in `rust-tests` |
 | `live-integration` | Part of `rust-tests`: live and managed sessions with the fake Pi, the daemon with a real tmux, manymux with a real `mm` | Rust, node, tmux, mm | in `rust-tests` |
-| `macos-check` | clippy for the workspace on macOS, the Swift package EtLink (built, linked for iOS) and its tests, but `testEndToEnd`, which needs a real etd (`ET_PAIR_URL`) and is skipped. No Rust test runs: that is `rust-tests` on a Mac | A Mac with Xcode, Rust, rustup | for a change that needs it (Board #414) |
+| `macos-check` | clippy for the workspace on macOS, the Swift package EtLink (built, linked for iOS) and its tests, but `testEndToEnd`, which needs a real etd (`ET_PAIR_URL`) and is skipped. No Rust test runs: that is `rust-tests` on a Mac | A Mac with Xcode, Rust, rustup | for a change that needs it (`macos.yml`) |
 | `ios-check` | The workspace with its tests compiles for macOS, and et-link for iOS. Nothing is linked | Rust, rustup | each push |
 
 Rust is the version of `ci.yml`, node, `mm` and tmux those of `scripts/check-test-tools.sh`. `nix develop` has all but rustup.
@@ -82,7 +82,7 @@ A test waits for a thing to happen, not for a time to pass: `until` in `crates/e
 
 `scripts/build-ios.sh`, on a Mac with Xcode and rustup, builds et-link for the iPhone, the simulator and macOS, writes the Swift API, and puts both into the Swift package `apple/EtLink` (neither is in git). The old library stays until the new one is built. Then it links the package for iOS and runs its tests on the Mac.
 
-- **Rust 1.99.0**, the version in the flake's nixpkgs, in `ci.yml`, `build.yml` and `build-ios.sh`: change them together (`scripts/check-pins.sh` compares the last three). `RUST_TOOLCHAIN` chooses another one for `build-ios.sh`.
+- **Rust 1.99.0**, the version in the flake's nixpkgs, in `ci.yml`, `macos.yml`, `build.yml` and `build-ios.sh`: change them together (`scripts/check-pins.sh` compares the last four). `RUST_TOOLCHAIN` chooses another one for `build-ios.sh`.
 - A new version of a dependency can break the build for iOS only (libc 0.2.190 did, with iroh 1.4). On Linux, `scripts/check-apple.sh` finds one that does not compile (CI runs it); it does not link, so after an update run `build-ios.sh` too.
 
 ## Changes that can break the Mac, or a lifecycle
@@ -92,7 +92,7 @@ CI tests each push on Linux only. `scripts/affected.sh origin/main HEAD` says wh
 - `macos`: platform code (a `.rs` file with `cfg(target_os)` or `cfg(unix)`, before or after), processes, the Swift bridge, dependencies. On a Mac, `scripts/check.sh macos-check` (`check-apple.sh --etlink`): clippy for the workspace and its tests on macOS, then `build-ios.sh` (the Swift package EtLink, linked for iOS, and its tests). `scripts/check.sh ios-check` only compiles, also on Linux (CI runs that at each push), with `true` for the C compiler: a4e7492 broke `capture::args` on macOS, and that check finds such a break.
 - `lifecycle`: what starts, ends or retries a daemon, a live session or a managed Pi. `scripts/stress.sh` runs those tests 10 rounds with a busy loop for each CPU beside them (`-n`, `-l`; a failed round's output stays in `target/stress/`). A round takes about 40 seconds on mac-mini.
 
-`.github/workflows/macos.yml` runs both on each push to main that needs them, and nobody waits for it, once `scripts/workflows-399.patch` is applied (Board #414), with the step of ci.yml that runs `scripts/check-test-tools.sh` before the tests.
+`.github/workflows/macos.yml` runs both on each push to main that needs them (the stress check with 5 rounds), and nobody waits for it. Each push has its own run: a newer one stops none. By hand, both: `gh workflow run macos.yml`.
 
 When no macOS runner takes the job (it ends after 15 minutes, "not acquired by Runner"), or before the push of such a change, run it on a Mac. On mac-mini, outside `nix develop` (its rustc has no iOS target):
 
@@ -112,7 +112,7 @@ A defect found after its delivery gets a test that fails without the fix, and ev
 
 ## CI
 
-`.github/workflows/ci.yml` runs on Linux at each push to main and on pull requests: `rust-format`, `rust-clippy` and `rust-tests` (the [named checks](#named-checks), through the same script, with nothing recorded), and the job `pins, shellcheck, iOS`: every place names the same manymux commit and Rust version (`scripts/check-pins.sh`), the shell scripts, and `ios-check`. A missing `mm` or `node` fails the tests there. The tests on macOS run every night and for each release, not at each push: GitHub is short of macOS runners. A change that can break the Mac gets its own check ([above](#changes-that-can-break-the-mac-or-a-lifecycle)).
+`.github/workflows/ci.yml` runs on Linux at each push to main and on pull requests: `rust-format`, `rust-clippy` and `rust-tests` (the [named checks](#named-checks), through the same script, with nothing recorded), and the job `pins, shellcheck, iOS`: every place names the same manymux commit and Rust version (`scripts/check-pins.sh`), the shell scripts, and `ios-check`. `scripts/check-test-tools.sh` runs before the tests: a missing `mm`, `node` or tmux stops the job there. The tests on macOS run every night and for each release, not at each push: GitHub is short of macOS runners. A change that can break the Mac gets its own check ([above](#changes-that-can-break-the-mac-or-a-lifecycle)).
 
 - **Do not wait for CI after a normal commit.** Push and go on; a red run is the next thing to fix.
 - A newer push stops the older run, so a commit can be without a result: use a later one.
