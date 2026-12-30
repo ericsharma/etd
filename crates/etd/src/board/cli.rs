@@ -161,7 +161,11 @@ pub const USAGE: &str = "\
   etd task show|claim|reopen N
   etd task done|drop N [-m note]
                                done with --commit (below): what the owner can review later
-  etd task block N -m why
+  etd task block N -m why [--until YYYY-MM-DD[THH:MM]]
+                               --until: blocked until that day (9:00 here, or that time here),
+                               then open again by itself, first in its lists, with one push when it
+                               is for you. Until then it leaves the lists and counts (etd board says
+                               how many wait). An agent sets a date only on a task it holds
   etd task give N <you|anyone|agent>
   etd task note N -m text
   etd task edit N [--title T] [-m body] [--project P] [--ref R]… [--needs A]…
@@ -375,7 +379,10 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                     Change::Done { note, delivery }
                 }
                 "drop" => Change::Drop { note: message() },
-                "block" => Change::Block { why: message() },
+                "block" => match &args.until {
+                    Some(when) => Change::Later { why: message(), until: local_time(when)? },
+                    None => Change::Block { why: message() },
+                },
                 "note" => Change::Note { text: message() },
                 "deliver" => {
                     let (id, cwd) = (id(1)?, std::env::current_dir()?);
@@ -617,8 +624,14 @@ fn line(t: &Task) -> String {
         Status::Starting { by, since, .. } => meta.push(format!("starting for {by} since {}", ago(*since))),
         Status::Waiting { machine, since, .. } => meta.push(format!("starts when {machine} is back, waiting since {}", ago(*since))),
         Status::Review { by, at, .. } => meta.push(format!("delivered by {by} {}", ago(*at))),
-        Status::Blocked { why } => meta.push(format!("blocked: {why}")),
+        Status::Blocked { why } => match t.waits_until() {
+            Some(at) => meta.push(format!("later, until {}: {why}", until(at))),
+            None => meta.push(format!("blocked: {why}")),
+        },
         _ => {}
+    }
+    if t.back > 0 {
+        meta.push(format!("back {}", ago(t.back)));
     }
     if t.auto {
         meta.push("auto".into());
@@ -652,6 +665,35 @@ fn child_of(parent: &et_proto::children::Parent) -> String {
 }
 
 /// `in 2 h`, `in 5 min`, for reset times.
+/// `--until` of a block (Board #450): `YYYY-MM-DD` is 9:00 that day here,
+/// `YYYY-MM-DDTHH:MM` that time here; one with a zone (`Z`, `+01:00`) as it says.
+fn local_time(when: &str) -> anyhow::Result<u64> {
+    let when = when.trim();
+    let bad = || anyhow::anyhow!("--until {when}: a date (YYYY-MM-DD) or a time here (YYYY-MM-DDTHH:MM)");
+    let zoned = when.split_once('T').is_some_and(|(_, time)| time.contains(['Z', 'z', '+', '-']));
+    if zoned {
+        return et_proto::time::parse_time(when).ok_or_else(bad);
+    }
+    let local = if when.contains('T') { format!("{when}Z") } else { format!("{when}T09:00:00Z") };
+    let as_utc = et_proto::time::parse_time(&local).ok_or_else(bad)?;
+    // The offset here at that moment: a date after a change of summer time
+    // takes the offset it has then.
+    let guess = (as_utc as i64 - utc_offset(as_utc)).max(0) as u64;
+    Ok((as_utc as i64 - utc_offset(guess)).max(0) as u64)
+}
+
+/// This machine's offset from UTC at `at`, in seconds.
+fn utc_offset(at: u64) -> i64 {
+    let t = at as libc::time_t;
+    // SAFETY: an all-zero `tm` is valid; localtime_r only writes into it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff as i64
+}
+
 fn until(at: u64) -> String {
     let secs = at.saturating_sub(config::now_secs());
     match secs {
@@ -759,7 +801,7 @@ fn print_checks(c: &et_proto::review::Changes) {
 fn print(reply: &Reply, caller: &Caller) {
     let agent = matches!(caller, Caller::Agent { .. });
     match reply {
-        Reply::Overview { me, for_you, mine, agents, open, unread, review, autopilot, confirms, locks, .. } => {
+        Reply::Overview { me, for_you, mine, agents, open, unread, review, later, autopilot, confirms, locks, .. } => {
             if !confirms.is_empty() {
                 println!("Waiting for your phone ({}): Confirm or Deny there", confirms.len());
                 for c in confirms {
@@ -803,7 +845,14 @@ fn print(reply: &Reply, caller: &Caller) {
                     println!("{line}");
                 }
             }
+            if !later.is_empty() {
+                println!("\nLater ({}): each opens again on its day", later.len());
+                for t in later {
+                    println!("{}", line(t));
+                }
+            }
             println!("\n{open} open tasks (etd task) · {unread} unread messages for {me} (etd inbox)");
+
             if autopilot.on {
                 println!("Autopilot on: {} running, {} free slot(s) (etd autopilot)", autopilot.running, autopilot.free);
             }
@@ -876,6 +925,9 @@ fn print(reply: &Reply, caller: &Caller) {
             println!("  status   {}", t.status.word());
             if let Status::Blocked { why } = &t.status {
                 println!("  why      {why}");
+            }
+            if let Some(at) = t.waits_until() {
+                println!("  until    {} (then open again)", until(at));
             }
             if let Status::Waiting { machine, since, .. } = &t.status {
                 println!("  starts   when {machine} is back (waiting since {}, for 24 h)", ago(*since));
@@ -1000,5 +1052,18 @@ mod tests {
         let asked = ask_within(&paths, owner(), Op::Overview, Duration::from_millis(50));
         let answer = tokio::time::timeout(Duration::from_secs(5), asked).await.expect("it gives up");
         assert!(format!("{:#}", answer.unwrap_err()).contains("did not answer"));
+    }
+
+    /// `--until` (Board #450): a day is 9:00 there in this machine's zone,
+    /// whatever its offset that day; a time with a zone is that moment.
+    #[test]
+    fn until_is_a_time_of_this_machine_unless_it_says_its_zone() {
+        let day = local_time("2027-07-01").unwrap();
+        let utc9 = et_proto::time::parse_time("2027-07-01T09:00:00Z").unwrap();
+        assert_eq!(day as i64, utc9 as i64 - utc_offset(day));
+        assert_eq!(local_time("2027-07-01T17:30").unwrap(), day + 8 * 3600 + 1800);
+        assert_eq!(local_time("2027-07-01T09:00:00Z").unwrap(), utc9);
+        assert_eq!(local_time("2027-07-01T09:00+02:00").unwrap(), utc9 - 7200);
+        assert!(local_time("next week").is_err() && local_time("2027-13-01").is_err());
     }
 }

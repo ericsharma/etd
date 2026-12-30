@@ -22,6 +22,8 @@ pub(crate) const MAX_APPROVALS: usize = 100;
 pub(super) const MAX_LIST: usize = 100;
 /// One of `refs`, and an error that a machine reports.
 pub(super) const MAX_REF: usize = 1000;
+/// The latest date a task waits for (`Change::Later`, Board #450).
+pub const MAX_LATER: u64 = 5 * 366 * 24 * 3600;
 /// A question's choices (Board #447): the most, and the longest one.
 pub(super) const MAX_CHOICES: usize = 6;
 pub(super) const MAX_CHOICE: usize = 80;
@@ -295,6 +297,15 @@ pub struct Task {
     /// `done` with one as its note is the answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    /// While it is blocked: when it comes back by itself (`Change::Later`,
+    /// Board #450), Unix seconds; 0: never. It leaves the lists and counts
+    /// until then.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub later: u64,
+    /// When it came back from `later`, until its next change: it is first
+    /// in its lists.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub back: u64,
 }
 
 /// A Claude session, on the machine that has its transcript.
@@ -345,7 +356,14 @@ impl Task {
             delivery: None,
             accepted: None,
             choices: vec![],
+            later: 0,
+            back: 0,
         }
+    }
+
+    /// When it comes back, while it waits for a date (Board #450).
+    pub fn waits_until(&self) -> Option<u64> {
+        (matches!(self.status, Status::Blocked { .. }) && self.later > 0).then_some(self.later)
     }
 
     /// Who added it, in words.
@@ -591,13 +609,24 @@ pub enum Change {
     Priority {
         on: bool,
     },
+    /// Blocked until `until` (Unix seconds, in the future), then open again
+    /// by itself (Board #450). An agent only on a task it holds. A Board up
+    /// to etd 0.0.52 does not know it, and changes nothing.
+    Later {
+        #[serde(default)]
+        why: String,
+        until: u64,
+    },
 }
 
 impl Change {
     /// Takes a task out of the state it is in, other than by a claim or the
     /// review itself.
     pub fn moves(&self) -> bool {
-        matches!(self, Change::Done { .. } | Change::Drop { .. } | Change::Block { .. } | Change::Reopen | Change::Give { .. })
+        matches!(
+            self,
+            Change::Done { .. } | Change::Drop { .. } | Change::Block { .. } | Change::Later { .. } | Change::Reopen | Change::Give { .. }
+        )
     }
 }
 
@@ -873,6 +902,10 @@ pub enum Reply {
         /// Delivered, waiting on the owner (PLAN-autopilot §3.6).
         #[serde(default)]
         review: Vec<Task>,
+        /// Tasks that wait for a date, soonest first (Board #450): not in
+        /// `for_you`, `mine` or `open`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        later: Vec<Task>,
         #[serde(default)]
         autopilot: Summary,
         /// Owner-only changes from a shell, waiting for the app (Board #41).

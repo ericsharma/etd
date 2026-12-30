@@ -240,7 +240,7 @@ impl Board {
 
     /// The whole Board at a glance, for `me`.
     fn overview(&self, me: &Who, caller: &Caller, now: u64) -> Reply {
-        let for_you: Vec<Task> = self.sorted(|t| t.for_ == Who::You && !t.status.closed(), me);
+        let for_you: Vec<Task> = self.sorted(|t| t.for_ == Who::You && !t.status.closed() && t.waits_until().is_none(), me);
         let mine = if *me == Who::You { vec![] } else { self.default_list(me, caller.project(), false) };
         let agents = self
             .agents
@@ -256,14 +256,16 @@ impl Board {
                     .collect(),
             })
             .collect();
-        let open = self.tasks.iter().filter(|t| !t.status.closed()).count();
+        let open = self.tasks.iter().filter(|t| !t.status.closed() && t.waits_until().is_none()).count();
+        let mut later: Vec<Task> = self.tasks.iter().filter(|t| t.waits_until().is_some()).cloned().collect();
+        later.sort_by_key(|t| (t.later, t.id));
         let unread = self.messages.iter().filter(|m| m.to == *me && m.read.is_none()).count();
         let review = self.sorted(|t| matches!(t.status, Status::Review { .. }) && !t.parent_waits(), me);
         let autopilot = self.summary(now);
         let confirms = if *me == Who::You { self.confirm_views() } else { vec![] };
         let locks = self.lock_views(now);
         let opened = (*me == Who::You).then(|| self.opened.clone());
-        Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, autopilot, confirms, locks, opened }
+        Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, later, autopilot, confirms, locks, opened }
     }
 
     /// The newest time of any device counts. One ahead of this clock is now:
@@ -299,7 +301,9 @@ impl Board {
         }
         let for_ = for_.map(|w| self.resolve(w, me, now)).transpose()?;
         let keep = |t: &Task| {
-            (all || !t.status.closed()) && for_.as_ref().is_none_or(|w| t.for_ == *w) && project.as_ref().is_none_or(|p| t.project == *p)
+            (all || (!t.status.closed() && t.waits_until().is_none()))
+                && for_.as_ref().is_none_or(|w| t.for_ == *w)
+                && project.as_ref().is_none_or(|p| t.project == *p)
         };
         Ok(self.sorted(keep, me))
     }

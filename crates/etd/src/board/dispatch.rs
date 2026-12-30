@@ -354,13 +354,16 @@ pub(super) async fn round(store: &Store, now: u64) -> anyhow::Result<Round> {
     let mut board = store.board.lock().await;
     let back = store.back.lock().unwrap().clone();
     let round = store.mutate(&mut board, |board| {
-        let (pushes, expired) = board.expire_waits(now);
+        let (mut pushes, expired) = board.expire_waits(now);
+        // Tasks whose date came (Board #450).
+        let (returned, came) = board.come_back(now);
+        pushes.extend(returned);
         let waited: Vec<Waited> = back.iter().flat_map(|machine| board.back(machine, now)).collect();
         let (starts, changed) = board.dispatch(now);
         // Child agents that ended, or whose parent did (Board #119).
         let ends = board.children(now);
         let cleanups = board.cleanups(now);
-        let changed = changed || ends.changed || expired || !back.is_empty() || !cleanups.is_empty();
+        let changed = changed || ends.changed || expired || came || !back.is_empty() || !cleanups.is_empty();
         (Round { pushes, waited, starts, ends, cleanups }, changed)
     })?;
     store.back.lock().unwrap().retain(|machine| !back.contains(machine));

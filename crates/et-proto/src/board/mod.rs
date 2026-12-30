@@ -380,7 +380,7 @@ impl Board {
     pub(super) fn default_list(&self, me: &Who, project: &str, all: bool) -> Vec<Task> {
         self.sorted(
             |t| {
-                (all || !t.status.closed())
+                (all || (!t.status.closed() && t.waits_until().is_none()))
                     && (*me == Who::You
                         || t.for_ == *me
                         || matches!(&t.status, Status::Doing { by, .. } if by == me)
@@ -391,10 +391,32 @@ impl Board {
         )
     }
 
-    /// Those for `me` first, then by status, then oldest first.
+    /// Those for `me` first, then one that came back from a date (Board
+    /// #450), then by status, then oldest first.
     pub(super) fn sorted(&self, keep: impl Fn(&Task) -> bool, me: &Who) -> Vec<Task> {
         let mut tasks: Vec<Task> = self.tasks.iter().filter(|t| keep(t)).cloned().collect();
-        tasks.sort_by_key(|t| (t.for_ != *me, t.status.rank(), t.id));
+        tasks.sort_by_key(|t| (t.for_ != *me, t.back == 0, t.status.rank(), t.id));
         tasks
+    }
+
+    /// Each task whose date came (Board #450): open again, first in its
+    /// lists, with one push when it is for the owner. Also late: when the
+    /// Board's machine was off on that day, at its first round after.
+    pub fn come_back(&mut self, now: u64) -> (Vec<Push>, bool) {
+        let (mut pushes, mut came) = (vec![], false);
+        for task in self.tasks.iter_mut().filter(|t| t.waits_until().is_some_and(|at| at <= now)) {
+            let why = match &task.status {
+                Status::Blocked { why } => why.clone(),
+                _ => String::new(),
+            };
+            task.notes.push(Note::new(Who::You, now, format!("back: its date came ({})", crate::time::utc(task.later))));
+            (task.status, task.later, task.back, task.updated) = (Status::Open, 0, now, now);
+            came = true;
+            if task.for_ == Who::You {
+                let why = if why.is_empty() || why == "later" { String::new() } else { format!(" ({why})") };
+                pushes.push(Push::new(&Who::You, format!("#{} is back: {}{why}", task.id, task.title), Some(task.id)));
+            }
+        }
+        (pushes, came)
     }
 }

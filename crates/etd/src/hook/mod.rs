@@ -1563,6 +1563,8 @@ mod tests {
             delivery: None,
             accepted: None,
             choices: vec![],
+            later: 0,
+            back: 0,
         }
     }
 

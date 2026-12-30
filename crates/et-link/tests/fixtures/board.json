@@ -12,7 +12,8 @@
         },
         "by": "you",
         "created": 1766650000,
-        "updated": 1766650060
+        "updated": 1766650060,
+        "back": 1766650030
       },
       {
         "id": 2,
@@ -166,6 +167,29 @@
             "src/a.rs: the retry"
           ]
         }
+      }
+    ],
+    "later": [
+      {
+        "id": 23,
+        "title": "Xcode 27 SDK for E.T.",
+        "project": "et-ios",
+        "for": "you",
+        "status": {
+          "state": "blocked",
+          "why": "uploads need it from April"
+        },
+        "by": "you",
+        "created": 1766640000,
+        "updated": 1766650000,
+        "notes": [
+          {
+            "by": "you",
+            "at": 1766650000,
+            "text": "later, until 2027-02-01 14:00 UTC: uploads need it from April"
+          }
+        ],
+        "later": 1801490400
       }
     ],
     "autopilot": {

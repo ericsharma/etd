@@ -125,7 +125,7 @@ impl Op {
             Op::RoutineAdd { routine } => Some(routine.text().into()),
             Op::Change { change, .. } => match change {
                 Change::Revise { text, .. } | Change::Note { text } => Some(text.into()),
-                Change::Block { why } => Some(why.into()),
+                Change::Block { why } | Change::Later { why, .. } => Some(why.into()),
                 Change::Drop { note } => Some(note.into()),
                 Change::Done { note, delivery } | Change::Deliver { note, delivery, .. } => Some(said(note, delivery)),
                 _ => None,
@@ -340,6 +340,10 @@ impl Board {
                 }
                 Change::Drop { note } => format!("drop {}{}{}", self.named(*id), self.past(*id), noted(note)),
                 Change::Block { why } => format!("block {}: {}", self.named(*id), cut(why, SHOWN)),
+                Change::Later { why, until } => {
+                    format!("block {} until {}: {}", self.named(*id), crate::time::utc(*until), cut(why, SHOWN))
+                }
+
                 Change::Reopen => format!("reopen {}{}", self.named(*id), self.past(*id)),
                 Change::Give { to } => format!("give {} to {}{}", self.named(*id), name(to), self.past(*id)),
                 Change::Claim => format!("claim {} for you{}", self.named(*id), self.past(*id)),

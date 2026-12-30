@@ -49,6 +49,12 @@ impl Board {
         if !matches!(action, Some(Action::Merge { .. })) {
             task.updated = now;
         }
+        // A date counts while the task is blocked for it; any change ends
+        // its place on top (Board #450).
+        if !matches!(task.status, Status::Blocked { .. }) {
+            task.later = 0;
+        }
+        task.back = 0;
         let task = task.clone();
         if let Some((to, text)) = message {
             if wake && action.is_none() {
@@ -251,7 +257,9 @@ impl Making<'_> {
                 self.not_closed()?;
                 self.note(&format!("blocked: {}", why.trim()));
                 self.task.status = Status::Blocked { why: why.trim().to_string() };
+                self.task.later = 0;
             }
+            Change::Later { why, until } => self.later(&why, until)?,
             Change::Reopen => {
                 if self.task.status == Status::Open {
                     return Err(format!("#{id} is already open"));
@@ -322,6 +330,32 @@ impl Making<'_> {
             Some(by) => Err(format!("#{id} is being done by {by}: only it or the owner can {verb} it (`etd tell {by} \"…\"`)")),
             None => Ok(()),
         }
+    }
+
+    /// Blocked until `until`, then open again by itself (Board #450). An
+    /// agent sets a date only on a task it holds: never on one the owner
+    /// blocked, which only the owner reopens.
+    fn later(&mut self, why: &str, until: u64) -> Result<(), String> {
+        let id = self.task.id;
+        short_ok("the reason", why)?;
+        if until <= self.now {
+            return Err(format!("{} is past: give a later time, or block #{id} without a date", crate::time::utc(until)));
+        }
+        if until > self.now + MAX_LATER {
+            return Err(format!("{} is more than 5 years away", crate::time::date(until)));
+        }
+        if *self.me != Who::You && self.task.status.holder() != Some(self.me) {
+            return Err(format!("an agent sets a date only on a task it holds: #{id} is {}", self.task.status.word()));
+        }
+        self.not_closed()?;
+        let why = match why.trim() {
+            "" => "later".to_string(),
+            why => why.to_string(),
+        };
+        self.note(&format!("later, until {}: {why}", crate::time::utc(until)));
+        self.task.status = Status::Blocked { why };
+        self.task.later = until;
+        Ok(())
     }
 
     fn not_closed(&self) -> Result<(), String> {

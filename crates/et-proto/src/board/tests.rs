@@ -1188,8 +1188,94 @@ fn a_deliverys_pictures_are_on_record_and_fetched_by_hash() {
     }
 }
 
+/// A task that waits for a date (Board #450): out of the lists and counts
+/// until then, then open again on top with one push, also when the Board's
+/// machine was off that day; an agent dates only a task it holds.
+#[test]
+fn a_later_task_comes_back_on_its_day_with_one_push() {
+    const DAY: u64 = 86400;
+    let at = |board: &mut Board, by: Caller, id: u32, change: Change, now: u64| {
+        board.apply(Ask { by, op: Op::Change { id, change } }, "hub", now)
+    };
+    let later = |until: u64| Change::Later { why: "after the trip".into(), until };
+    let overview = |board: &Board| match board.clone().apply(Ask { by: you(), op: Op::Overview }, "hub", 300).reply {
+        Reply::Overview { for_you, open, later, .. } => {
+            (for_you.iter().map(|t| t.id).collect::<Vec<_>>(), open, later.iter().map(|t| t.id).collect::<Vec<_>>())
+        }
+        other => panic!("{other:?}"),
+    };
+    let mut board = Board::default();
+    add(&mut board, agent("a", "etd"), "trigkey", "Renew the certificate", Some("you"));
+    add(&mut board, agent("a", "etd"), "trigkey", "Log in to the store", Some("you"));
+    let until = 10 * DAY;
+    let out = at(&mut board, you(), 1, later(until), 300);
+    assert!(matches!(&out.reply, Reply::Changed { task } if task.waits_until() == Some(until)), "{:?}", out.reply);
+    assert!(matches!(&board.tasks[0].status, Status::Blocked { why } if why == "after the trip"));
+    assert_eq!(overview(&board), (vec![2], 1, vec![1]), "out of For you and the count, in later");
+    let listed = |board: &Board, all| match board
+        .clone()
+        .apply(Ask { by: you(), op: Op::List { all, for_: None, project: None } }, "hub", 300)
+        .reply
+    {
+        Reply::Tasks { tasks } => tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((listed(&board, false), listed(&board, true)), (vec![2], vec![2, 1]));
+
+    // Not before its time; then once, on top, with one push.
+    assert_eq!(board.come_back(until - 1), (vec![], false));
+    // The Board's machine was off that day: the first round after.
+    let (pushes, came) = board.come_back(until + 3 * DAY);
+    assert!(came);
+    assert_eq!(pushes, vec![Push::new(&Who::You, "#1 is back: Renew the certificate (after the trip)".into(), Some(1))]);
+    assert_eq!((board.tasks[0].status.word(), board.tasks[0].later, board.tasks[0].back), ("open", 0, until + 3 * DAY));
+    assert_eq!(board.come_back(until + 4 * DAY), (vec![], false), "one push, not one each round");
+    assert_eq!(overview(&board), (vec![1, 2], 2, vec![]), "first in For you");
+    at(&mut board, you(), 1, Change::Note { text: "seen".into() }, until + 4 * DAY);
+    assert_eq!(board.tasks[0].back, 0, "its next change ends its place on top");
+
+    // Now: the owner's reopen ends the wait.
+    at(&mut board, you(), 2, later(until + 20 * DAY), until + 4 * DAY);
+    at(&mut board, you(), 2, Change::Reopen, until + 4 * DAY);
+    assert_eq!((board.tasks[1].status.word(), board.tasks[1].later), ("open", 0));
+    // A block without a date replaces one with a date.
+    at(&mut board, you(), 2, later(until + 20 * DAY), until + 4 * DAY);
+    at(&mut board, you(), 2, Change::Block { why: "for good".into() }, until + 4 * DAY);
+    assert_eq!(board.tasks[1].waits_until(), None);
+    assert_eq!(board.come_back(until + 30 * DAY), (vec![], false));
+
+    // A date that is past, or too far.
+    for (until, says) in [(until, "is past"), (until + 4 * DAY + 6 * 366 * DAY, "more than 5 years")] {
+        let out = at(&mut board, you(), 1, later(until), until.min(10 * DAY) + 4 * DAY);
+        assert!(matches!(&out.reply, Reply::Error { error } if error.contains(says)), "{says}: {:?}", out.reply);
+    }
+}
+
+/// An agent dates only the task it holds: never one that is open for
+/// anyone, nor one that the owner blocked. A task for anyone comes back
+/// with no push.
+#[test]
+fn an_agent_dates_only_a_task_it_holds() {
+    let mut board = doing();
+    add(&mut board, you(), "trigkey", "Ask the owner", Some("anyone"));
+    let later = Change::Later { why: String::new(), until: 1000 };
+    let reply = change(&mut board, agent("b", "etd"), "trigkey", 1, later.clone());
+    assert!(matches!(&reply, Reply::Error { error } if error.contains("only on a task it holds")), "{reply:?}");
+    let reply = change(&mut board, agent("a", "etd"), "trigkey", 2, later.clone());
+    assert!(matches!(&reply, Reply::Error { error } if error.contains("only on a task it holds")), "{reply:?}");
+    change(&mut board, you(), "trigkey", 2, Change::Block { why: "not now".into() });
+    let reply = change(&mut board, agent("a", "etd"), "trigkey", 2, later.clone());
+    assert!(matches!(&reply, Reply::Error { error } if error.contains("only on a task it holds")), "{reply:?}");
+    let reply = change(&mut board, agent("a", "etd"), "trigkey", 1, later);
+    assert!(matches!(&reply, Reply::Changed { task } if task.waits_until() == Some(1000) && task.status.word() == "blocked"), "{reply:?}");
+    assert!(board.tasks[0].notes.last().unwrap().text.starts_with("later, until 1970-01-01 00:16 UTC: later"));
+    let (pushes, came) = board.come_back(1000);
+    assert!(came && pushes.is_empty(), "for anyone: no push");
+}
+
 /// Old peers (Board #405). An older Board or app reads what a new one sends,
 /// and the text it shows has every gap; a new one reads what an old one sends.
+
 #[test]
 fn an_older_peer_gets_the_delivery_as_text() {
     /// `Change::Deliver` and `Task` as etd 0.0.52 has them.

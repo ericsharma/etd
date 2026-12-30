@@ -348,6 +348,29 @@ mod tests {
         assert_eq!(load(&file).unwrap(), *board, "the file has what is in memory");
     }
 
+    /// A task's date came while the Board's machine was off (Board #450):
+    /// its first round brings it back, saved, with one push; the next none.
+    #[tokio::test]
+    async fn a_date_that_came_while_the_boards_machine_was_off_brings_the_task_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("board.json");
+        let store = Store::open(file.clone());
+        let now = config::now_secs();
+        {
+            let mut board = store.board.lock().await;
+            let task = NewTask { title: "Renew it".into(), for_: Some(Who::You), ..serde_json::from_str(r#"{"title":""}"#).unwrap() };
+            board.apply(Ask { by: owner(), op: Op::Add { task } }, "hub", now - 3 * 86400);
+            let later = Change::Later { why: String::new(), until: now - 86400 };
+            let out = board.apply(Ask { by: owner(), op: Op::Change { id: 1, change: later } }, "hub", now - 2 * 86400);
+            assert!(matches!(out.reply, Reply::Changed { .. }), "{:?}", out.reply);
+            store.write(&board).unwrap();
+        }
+        let first = round(&store, now).await.unwrap();
+        assert_eq!(first.pushes.iter().map(|p| p.body.as_str()).collect::<Vec<_>>(), ["#1 is back: Renew it"]);
+        assert_eq!(load(&file).unwrap().tasks[0].status.word(), "open", "saved");
+        assert!(round(&store, now + 120).await.unwrap().pushes.is_empty());
+    }
+
     /// `etd lock run` and `etd agent wait` ask every few seconds.
     #[tokio::test]
     async fn a_poll_does_not_write_the_board() {
