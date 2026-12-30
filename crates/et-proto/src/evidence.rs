@@ -368,6 +368,11 @@ pub struct Found {
     /// `Stages::release` and `Stages::last_release`.
     pub release: String,
     pub last_release: String,
+    /// What ran on the same work before a rebase that brought only others'
+    /// commits, none of which changes a file of it (Board #474), each on the
+    /// commit it had then. For `results` it is of an earlier commit.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<CheckRun>,
 }
 
 /// How a check stands on one commit: a row of the review.
@@ -424,7 +429,8 @@ pub enum State {
     Changed,
     /// Only another command ran under this name.
     OtherCommand,
-    /// No run on this tree, but one on an earlier commit (`run`).
+    /// No run on this tree, but one on an earlier commit, or on the same
+    /// work before a rebase (`run`).
     Older,
     /// No run.
     Missing,

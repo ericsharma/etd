@@ -255,6 +255,42 @@ async fn a_delivery_from_its_checks_to_its_release() {
     assert_eq!((stages.release.as_str(), stages.accepted.is_none()), ("v0.0.2", true), "a release is no Accept");
 }
 
+/// Board #474: checked, then rebased onto a commit of someone else that
+/// changes no file of the work: `--expected` says that the results count, the
+/// delivery goes through, and the review has them as of the commit before.
+#[tokio::test]
+async fn a_delivery_after_a_clean_rebase_keeps_its_results() {
+    let world = World::new().await;
+    world.write("a.rs", "b\n");
+    for name in ["tests", "lint", "types"] {
+        world.ok(&["check", "--name", name, "--", "sh", "ok.sh"]);
+    }
+    let checked = world.commit("faster");
+    world.git(&["switch", "-q", "main"]);
+    world.write("other.rs", "x\n");
+    world.commit("of someone else");
+    world.git(&["push", "-q", "origin", "main"]);
+    world.git(&["switch", "-q", "task-1"]);
+    world.git(&["rebase", "-q", "origin/main"]);
+    let tip = world.git(&["rev-parse", "HEAD"]);
+
+    let expected = world.ok(&["check", "--expected"]);
+    let line = |name: &str| expected.lines().find(|l| l.trim_start().starts_with(name)).unwrap_or_else(|| panic!("{expected}"));
+    assert!(line("tests ").contains(&format!("passed on {}, before the rebase: it counts", &checked[..7])), "{expected}");
+    assert!(line("mac ").contains("missing") && !expected.contains("./check tests"), "{expected}");
+    // Only what has no result at all is held.
+    let (code, out, err) = world.etd(&["task", "deliver", "1", "-m", "Faster."]);
+    assert!(code != 0 && err.contains("nothing delivered: 1 required check") && err.contains("./check mac"), "{out}{err}");
+    world.ok(&["task", "deliver", "1", "-m", "Faster.", "--skipped", "mac=no Mac here"]);
+    let changes = world.changes("1");
+    assert_eq!(changes.tip, tip);
+    assert_eq!(rows(&changes).iter().map(|r| r.2).collect::<Vec<_>>(), [State::Older, State::Older, State::Missing, State::Older]);
+    let run = changes.results[0].run.as_ref().unwrap();
+    assert_eq!((run.commit.as_str(), run.code), (checked.as_str(), 0));
+    assert_eq!(changes.stages.unwrap().verified, Verified::Incomplete, "not on exactly this commit");
+    assert!(world.ok(&["task", "changes", "1"]).contains(&format!("(passed on {}", &checked[..7])));
+}
+
 /// Work on main, closed with `done`: its commit says what it was; a text
 /// alone names no commit, and nothing is made up for it.
 #[tokio::test]

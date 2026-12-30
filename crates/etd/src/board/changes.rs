@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use et_proto::board::{session_ok, tip_ok, Reply};
-use et_proto::evidence::{results, Found, Need, Stages, Verified};
+use et_proto::evidence::{results, Found, Stages, Verified};
 use et_proto::review::{ChangedFile, Changes, Check, CheckRun, Commit, MAX_COMMITS, MAX_DIFF, NOTES_REF};
 
 use super::exec::{exec_on, is_off};
@@ -94,9 +94,9 @@ fn script(project: &str, branch: &str, commit: &str, base: &str, since: &str) ->
 }
 
 /// What `script` printed: the changes, without what the Board knows (`id`,
-/// `machine`, `project`, `branch`, `delivered`, `reviewed`), and the project's
-/// checks (None: not known).
-fn parse(output: &str) -> Result<(Changes, Option<Vec<Need>>), String> {
+/// `machine`, `project`, `branch`, `delivered`, `reviewed`), and what
+/// `etd check --evidence` found there.
+fn parse(output: &str) -> Result<(Changes, Found), String> {
     let unreadable = |what: &str| {
         let start: String = output.trim().chars().take(300).collect();
         format!("the changes script printed no {what}: {start}")
@@ -149,20 +149,21 @@ fn parse(output: &str) -> Result<(Changes, Option<Vec<Need>>), String> {
         }
         found.why = "main has it, and the delivery does not say where the work started: only its last commit is shown".into();
     }
-    (stages.release, stages.last_release, stages.why) = (found.release, found.last_release, found.why);
+    (stages.release, stages.last_release, stages.why) = (found.release.clone(), found.last_release.clone(), found.why.clone());
     changes.stages = Some(stages);
     if let Some(needs) = &found.needs {
         changes.usual = needs.iter().filter(|n| !n.files.is_empty()).map(|n| n.name.clone()).collect();
     }
-    Ok((changes, found.needs))
+    Ok((changes, found))
 }
 
 /// The rows of the checks, and what the Board knows, in what the script found.
-fn judged(known: Changes, (mut changes, needs): (Changes, Option<Vec<Need>>)) -> Changes {
+fn judged(known: Changes, (mut changes, found): (Changes, Found)) -> Changes {
     let said = known.delivery.as_ref().map(|d| d.ran.as_slice()).unwrap_or_default();
-    changes.results = results(needs.as_deref(), &changes.usual, &changes.checks, said, &changes.tip);
+    let runs = [found.before, changes.checks.clone()].concat();
+    changes.results = results(found.needs.as_deref(), &changes.usual, &runs, said, &changes.tip);
     let mut stages = changes.stages.take().unwrap_or_default();
-    stages.verified = Verified::of(&changes.results, needs.is_some());
+    stages.verified = Verified::of(&changes.results, found.needs.is_some());
     stages.accepted = known.stages.and_then(|s| s.accepted);
     let Changes { id, machine, project, branch, delivered, reviewed, delivery, .. } = known;
     Changes { id, machine, project, branch, delivered, reviewed, delivery, stages: Some(stages), ..changes }

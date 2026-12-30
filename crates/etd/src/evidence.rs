@@ -41,11 +41,17 @@ fn rules(dir: &Path, at: &str) -> Result<Option<Rules>, String> {
     Rules::read(&git(dir, &["cat-file", "blob", &format!("{at}:{RULES_FILE}")])?).map(Some)
 }
 
-/// The project's checks, with the files changed between `from` and `to` (a
-/// commit or a tree) that need each. A renamed file counts by both names.
-fn needs(dir: &Path, rules: &Rules, from: &str, to: &str) -> Result<Vec<Need>, String> {
+/// The files changed between two commits or trees. A renamed file counts by
+/// both names.
+fn changed(dir: &Path, from: &str, to: &str) -> Result<BTreeSet<String>, String> {
     let list = git(dir, &["diff", "--name-only", "--no-renames", "-z", from, to, "--"])?;
-    let changed: Vec<String> = names(&list).map(String::from).collect();
+    Ok(names(&list).map(String::from).collect())
+}
+
+/// The project's checks, with the files changed between `from` and `to` (a
+/// commit or a tree) that need each.
+fn needs(dir: &Path, rules: &Rules, from: &str, to: &str) -> Result<Vec<Need>, String> {
+    let changed: Vec<String> = changed(dir, from, to)?.into_iter().collect();
     // The files with a rule's words, before or after the change.
     let mut with: Vec<(&Rule, BTreeSet<String>)> = vec![];
     for rule in rules.checks.iter().filter(|r| !r.code.words.is_empty()) {
@@ -86,9 +92,10 @@ pub fn found(dir: &Path, at: &str, from: &str, tip: &str) -> Found {
         Ok(None) => (Rules::read("{}").expect("no rules"), None, format!("the project has no {RULES_FILE} there")),
         Err(why) => (Rules::read("{}").expect("no rules"), None, why),
     };
+    let before = before_rebase(dir, from, tip).unwrap_or_default();
     match releases(dir, &rules, tip) {
-        Ok((release, last_release)) => Found { needs, why, release, last_release },
-        Err(e) => Found { needs, why: if why.is_empty() { e } else { why }, ..Default::default() },
+        Ok((release, last_release)) => Found { needs, why, release, last_release, before },
+        Err(e) => Found { needs, why: if why.is_empty() { e } else { why }, before, ..Default::default() },
     }
 }
 
@@ -98,24 +105,74 @@ pub(crate) fn origin_main(dir: &Path) -> Option<String> {
     crate::board::trunks(dir).into_iter().filter_map(commit).map(|c| c.trim().to_string()).find(|c| !c.is_empty())
 }
 
+/// The trees that `etd check` recorded something on.
+fn noted(dir: &Path) -> BTreeSet<String> {
+    // `<note> <tree>`
+    let list = git(dir, &["notes", "--ref", NOTES_REF, "list"]).unwrap_or_default();
+    list.lines().filter_map(|l| l.split_whitespace().nth(1)).map(String::from).collect()
+}
+
+/// What it recorded on `tree`, as runs of `commit`.
+fn runs_on(dir: &Path, commit: &str, tree: &str) -> Result<Vec<CheckRun>, String> {
+    let notes = git(dir, &["notes", "--ref", NOTES_REF, "show", tree])?;
+    Ok(notes.lines().filter_map(|l| serde_json::from_str::<Check>(l).ok()).map(|c| CheckRun::new(commit, c)).collect())
+}
+
 /// What `etd check` recorded on the trees of the commits `from..to`: of the
 /// newest commit first, as `results` takes them.
 fn runs(dir: &Path, from: &str, to: &str) -> Result<Vec<CheckRun>, String> {
-    let list = git(dir, &["notes", "--ref", NOTES_REF, "list"]).unwrap_or_default();
-    // `<note> <tree>`
-    let noted: BTreeSet<&str> = list.lines().filter_map(|l| l.split_whitespace().nth(1)).collect();
+    let noted = noted(dir);
     let mut runs = vec![];
     for line in git(dir, &["log", "--format=%H %T", &format!("{from}..{to}"), "--"])?.lines() {
-        let Some((commit, tree)) = line.split_once(' ').filter(|(_, tree)| noted.contains(tree)) else { continue };
-        let notes = git(dir, &["notes", "--ref", NOTES_REF, "show", tree])?;
-        runs.extend(notes.lines().filter_map(|l| serde_json::from_str::<Check>(l).ok()).map(|c| CheckRun::new(commit, c)));
+        let Some((commit, tree)) = line.split_once(' ').filter(|(_, tree)| noted.contains(*tree)) else { continue };
+        runs.extend(runs_on(dir, commit, tree)?);
     }
     Ok(runs)
 }
 
+/// How many checked commits `before_rebase` looks at, the newest first.
+const MAX_BEFORE: usize = 50;
+
+/// What `etd check` recorded on the work `from..tip` (a commit or a tree) as
+/// it was before a rebase that brought only others' commits, none of which
+/// changes a file of the work (Board #474): the same files with the same
+/// content, from an earlier commit of main. The newest such commit first. The
+/// reflogs have it, also when it was made in another worktree.
+fn before_rebase(dir: &Path, from: &str, tip: &str) -> Result<Vec<CheckRun>, String> {
+    let work = changed(dir, from, tip)?;
+    let now = git(dir, &["rev-parse", "-q", "--verify", &format!("{tip}^{{tree}}")])?;
+    let noted = noted(dir);
+    if work.is_empty() || noted.is_empty() {
+        return Ok(vec![]);
+    }
+    let all = git(dir, &["rev-list", "--no-walk", "--reflog", "--format=%H %T"])?;
+    let checked = all.lines().filter_map(|l| l.split_once(' ')).filter(|(_, tree)| *tree != now.trim() && noted.contains(*tree));
+    let mut runs = vec![];
+    for (commit, tree) in checked.take(MAX_BEFORE) {
+        let base = git(dir, &["merge-base", from, commit])?;
+        let base = base.trim();
+        if !base.is_empty()
+            && changed(dir, base, commit)? == work
+            && changed(dir, base, from)?.is_disjoint(&work)
+            && changed(dir, commit, tip)?.is_disjoint(&work)
+        {
+            runs.extend(runs_on(dir, commit, tree)?);
+        }
+    }
+    Ok(runs)
+}
+
+/// The check has no run on this exact state, and passed on the same work
+/// before a rebase (`before`): that result still counts for a delivery.
+fn kept<'a>(row: &'a CheckResult, before: &[CheckRun]) -> Option<&'a CheckRun> {
+    let run = row.run.as_ref().filter(|run| row.state == State::Older && run.code == 0)?;
+    before.iter().any(|b| b.commit == run.commit).then_some(run)
+}
+
 /// The required checks of a delivery of commit `source` that did not pass on
 /// its exact tree, as the owner's review will find them in this checkout
-/// (Board #446): failed, missing, or run on another state. Its work is from
+/// (Board #446): failed, missing, or run on another state, but for the same
+/// work before a rebase onto others' commits (`before_rebase`). Its work is from
 /// where it left origin's main, by main's rules; when main has it already,
 /// from `base`, by the rules there (the script of op `changes` does the
 /// same). None: the project has no rules there.
@@ -132,8 +189,10 @@ pub(crate) fn unmet(dir: &Path, source: &str, base: &str) -> Result<Option<Vec<C
     }
     let Some(rules) = rules(dir, at)? else { return Ok(None) };
     let needs = needs(dir, &rules, from, source)?;
-    let rows = results(Some(&needs), &[], &runs(dir, from, source)?, &[], source);
-    Ok(Some(rows.into_iter().filter(|r| r.class == Class::Required && r.state != State::Passed).collect()))
+    let before = before_rebase(dir, from, source).unwrap_or_default();
+    let rows = results(Some(&needs), &[], &[before.clone(), runs(dir, from, source)?].concat(), &[], source);
+    let holds = |r: &CheckResult| r.class == Class::Required && r.state != State::Passed && kept(r, &before).is_none();
+    Ok(Some(rows.into_iter().filter(holds).collect()))
 }
 
 /// `etd check --expected`: the checks that the change since origin's main
@@ -148,15 +207,18 @@ pub fn expected(dir: &Path) -> anyhow::Result<()> {
     };
     let needs = needs(&top, &rules, &fork, &tree).map_err(anyhow::Error::msg)?;
     let notes = git(&top, &["notes", "--ref", NOTES_REF, "show", &tree]).unwrap_or_default();
-    let runs = notes.lines().filter_map(|l| serde_json::from_str::<Check>(l).ok()).map(|c| CheckRun::new(&tree, c));
-    let rows = results(Some(&needs), &[], &runs.collect::<Vec<_>>(), &[], &tree);
+    let mut runs = before_rebase(&top, &fork, &tree).unwrap_or_default();
+    let before = runs.clone();
+    runs.extend(notes.lines().filter_map(|l| serde_json::from_str::<Check>(l).ok()).map(|c| CheckRun::new(&tree, c)));
+    let rows = results(Some(&needs), &[], &runs, &[], &tree);
     let required: Vec<_> = rows.iter().filter(|r| r.class == Class::Required).collect();
     let short = |hash: &str| hash.chars().take(7).collect::<String>();
     println!("The change since {} needs {} checks; on this exact state (tree {}):", short(&fork), required.len(), short(&tree));
     for row in required {
         let more = if row.more == 0 { String::new() } else { format!(" and {} more", row.more) };
-        println!("  {:<18} {}  ({}{more})", row.name, row.state.word(), row.files.join(", "));
-        if row.state != State::Passed && !row.how.is_empty() {
+        let kept = kept(row, &before).map(|run| format!("passed on {}, before the rebase: it counts", short(&run.commit)));
+        println!("  {:<18} {}  ({}{more})", row.name, kept.as_deref().unwrap_or(row.state.word()), row.files.join(", "));
+        if row.state != State::Passed && kept.is_none() && !row.how.is_empty() {
             println!("  {:<18} {}", "", row.how);
         }
     }
@@ -257,5 +319,86 @@ mod tests {
         let got = found(repo, &broken, &moved, &tip);
         assert!(got.needs.is_none() && got.why.starts_with(".etd/checks.json: "), "{got:?}");
         assert!(found(repo, &main, &"f".repeat(40), &tip).needs.is_none());
+    }
+
+    /// Board #474: a rebase that brings only others' commits, none of which
+    /// changes a file of the work, keeps its results, also when it was made
+    /// in another worktree. Every other new state has none.
+    #[test]
+    fn a_rebase_that_changes_no_file_of_the_work_keeps_its_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, slot) = (&dir.path().join("app"), &dir.path().join("app-slot-1"));
+        std::fs::create_dir(repo).unwrap();
+        let git = |at: &Path, args: &[&str]| {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(at).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]);
+            let out = git.args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let commit = |at: &Path, file: &str, text: &str| {
+            std::fs::create_dir_all(at.join(file).parent().unwrap()).unwrap();
+            std::fs::write(at.join(file), text).unwrap();
+            git(at, &["add", "-A"]);
+            git(at, &["commit", "-q", "-m", file]);
+            git(at, &["rev-parse", "HEAD"])
+        };
+        let lines = |first: &str, last: &str| format!("{first}\n{}{last}\n", "same\n".repeat(20));
+        // Others work in `repo`, on main; the work is in the slot, with no branch.
+        let others = |file: &str, text: &str| {
+            let main = commit(repo, file, text);
+            git(repo, &["update-ref", "refs/remotes/origin/main", &main]);
+            main
+        };
+        let ran = |code: i32| {
+            let check = Check { name: "tests".into(), cmd: "t".into(), code, at: 1, secs: 2, by: "m/a".into(), tail: "ok".into() };
+            git(slot, &["notes", "--ref", NOTES_REF, "append", "-m", &serde_json::to_string(&check).unwrap(), "HEAD^{tree}"]);
+        };
+        let rebased = || {
+            git(slot, &["rebase", "-q", "origin/main"]);
+            git(slot, &["rev-parse", "HEAD"])
+        };
+        let held = |tip: &str| unmet(slot, tip, "").unwrap().unwrap().into_iter().map(|r| r.state).collect::<Vec<_>>();
+        git(repo, &["init", "-q"]);
+        others(RULES_FILE, RULES);
+        others("a.rs", &lines("one", "end"));
+        git(repo, &["worktree", "add", "-q", "--detach", slot.to_str().unwrap()]);
+
+        // Checked, then twice onto others' commits.
+        let checked = commit(slot, "a.rs", &lines("mine", "end"));
+        ran(0);
+        assert_eq!(held(&checked), []);
+        others("b.rs", "");
+        assert_eq!(held(&rebased()), []);
+        let main = others("c.rs", "");
+        let tip = rebased();
+        assert_eq!(held(&tip), []);
+        // The review reads it in the main checkout: there it is of the commit before.
+        let found = found(repo, &main, &main, &tip);
+        assert_eq!(found.before.iter().map(|r| (r.name.as_str(), r.commit.as_str())).collect::<Vec<_>>(), [("tests", checked.as_str())]);
+        let rows = results(found.needs.as_deref(), &[], &found.before, &[], &tip);
+        assert_eq!((rows[0].state, rows[0].run.as_ref().unwrap().commit.as_str()), (State::Older, checked.as_str()));
+
+        // It failed after the rebase: that counts, not what passed before.
+        ran(1);
+        assert_eq!(held(&tip), [State::Failed]);
+        others("d.rs", "");
+        assert_eq!(held(&rebased()), [State::Older], "it failed on the newest commit with this work");
+        // One more edit of the work: another state.
+        ran(0);
+        let edited = commit(slot, "a.rs", &lines("mine too", "end"));
+        others("e.rs", "");
+        assert_eq!((held(&edited), held(&rebased())), (vec![State::Older], vec![State::Missing]));
+        // A new file in it: not what was checked.
+        ran(0);
+        commit(slot, "f.rs", "");
+        others("g.rs", "");
+        assert_eq!(held(&rebased()), [State::Missing]);
+        // Others changed a file of it, though git could merge the two.
+        ran(0);
+        others("a.rs", &lines("one", "theirs"));
+        let tip = rebased();
+        assert_eq!(std::fs::read_to_string(slot.join("a.rs")).unwrap(), lines("mine too", "theirs"));
+        assert_eq!(held(&tip), [State::Missing]);
     }
 }
