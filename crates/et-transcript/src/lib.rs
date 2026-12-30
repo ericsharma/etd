@@ -22,7 +22,7 @@ pub use event::testing;
 pub use event::{events, from_the_end, str_at, telling, title, Event, Kind, Outcome, Part, Reading, Said};
 pub use pi::{branch_events, Added, Tree};
 pub use turns::{summary, Content, Turn, TurnPart, Turns, LEADING};
-pub use usage::Usage;
+pub use usage::{Spending, Spent, Tokens, Usage};
 
 /// An agent whose transcripts are read here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -30,7 +30,9 @@ pub mod search;
 pub mod send;
 pub mod serve;
 pub mod signals;
+mod sqlite;
 pub mod store;
+pub mod usage;
 pub mod watcher;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -104,7 +106,7 @@ pub(crate) async fn clean(paths: &Paths, local: &Local, now: u64) -> anyhow::Res
     if !settings.archive {
         return Ok(());
     }
-    let (store, logbook, search) = (local.get(paths).await?, paths.logbook(), local.search.clone());
+    let (store, logbook, search, usage) = (local.get(paths).await?, paths.logbook(), local.search.clone(), local.usage.clone());
     tokio::task::spawn_blocking(move || {
         let (pruned, bytes, keys) = {
             let mut store = store.blocking_lock();
@@ -118,6 +120,7 @@ pub(crate) async fn clean(paths: &Paths, local: &Local, now: u64) -> anyhow::Res
             ("overview", overview::forget(&logbook, &keys)),
             ("signals", signals::forget(&logbook, &keys)),
             ("search index", search.forget(&logbook, &keys)),
+            ("tokens", usage.forget(&logbook, &keys)),
             ("digests and reports", watcher::clean(&logbook, &keys)),
             ("meta runs", crate::meta::clean(&logbook)),
         ];
@@ -148,6 +151,7 @@ pub struct Local {
     /// Reports (watcher/).
     pub(crate) watcher: Arc<watcher::Watcher>,
     search: search::Search,
+    usage: usage::Usage,
 }
 
 /// What the owner lets be recorded, as the capture last found it.

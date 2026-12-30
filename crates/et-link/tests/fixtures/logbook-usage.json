@@ -1,0 +1,101 @@
+{
+  "since": 1798020000,
+  "now": 1798624800,
+  "total": {
+    "input": 4100000,
+    "cached": 3900000,
+    "output": 52000
+  },
+  "replies": 812,
+  "projects": [
+    {
+      "name": "et-ios",
+      "tokens": {
+        "input": 3000000,
+        "cached": 2900000,
+        "output": 40000
+      },
+      "replies": 600,
+      "transcripts": 4
+    },
+    {
+      "name": "etd",
+      "tokens": {
+        "input": 1100000,
+        "cached": 1000000,
+        "output": 12000
+      },
+      "replies": 212,
+      "transcripts": 2
+    }
+  ],
+  "models": [
+    {
+      "name": "claude-opus-4-5",
+      "tokens": {
+        "input": 3600000,
+        "cached": 3500000,
+        "output": 45000
+      },
+      "replies": 700,
+      "transcripts": 5
+    },
+    {
+      "name": "gpt-5.2-codex",
+      "tokens": {
+        "input": 500000,
+        "cached": 400000,
+        "output": 7000
+      },
+      "replies": 112,
+      "transcripts": 1
+    }
+  ],
+  "agents": [
+    {
+      "name": "claude",
+      "tokens": {
+        "input": 3600000,
+        "cached": 3500000,
+        "output": 45000
+      },
+      "replies": 700,
+      "transcripts": 5
+    },
+    {
+      "name": "codex",
+      "tokens": {
+        "input": 500000,
+        "cached": 400000,
+        "output": 7000
+      },
+      "replies": 112,
+      "transcripts": 1
+    }
+  ],
+  "machines": [
+    {
+      "name": "mac-mini",
+      "tokens": {
+        "input": 4100000,
+        "cached": 3900000,
+        "output": 52000
+      },
+      "replies": 812,
+      "transcripts": 6
+    }
+  ],
+  "unreported": [
+    {
+      "name": "grok",
+      "tokens": {
+        "input": 0,
+        "cached": 0,
+        "output": 0
+      },
+      "replies": 0,
+      "transcripts": 1
+    }
+  ],
+  "keep_days": 90
+}

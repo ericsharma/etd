@@ -52,10 +52,10 @@ Keep `etd` and `etd-ssh` in the same directory.
 - `index.json` (168 KB), `overview.json` (159 KB) and `signals.json` (498 KB) are written whole. Each write with its fsync takes 1.3 to 2.2 ms. SQLite's commit of one row, also with fsync, takes 1.4 ms: most of the cost is the fsync, not the size.
 - `index.json` cannot be made again from the transcripts, so a move to SQLite would need a migration. Look again when `signals.json` is over 5 MB (about 10 times as many transcripts).
 
-**The one SQLite file** is `logbook/search.db`, for the app's full-text search (`LogSearch`, Board #431, `logbook/search.rs`): FTS5, one row per turn with the prompt and the agent's text. It is an index only, and the transcripts stay the source:
+**The SQLite files** are `logbook/search.db`, for the app's full-text search (`LogSearch`, Board #431, `logbook/search.rs`: FTS5, one row per turn with the prompt and the agent's text), and `logbook/usage.db`, for the tokens of each reply by hour (`LogUsage`, Board #451, `logbook/usage.rs`). Each is an index only, and the transcripts stay the source (`logbook/sqlite.rs`):
 
-- Each search first reads what is new, from the last turn that it has. Nothing reads for it when nobody searches.
-- A broken file, or one of another `VERSION` in `search.rs`, is deleted and made again. To do it by hand: stop etd, remove `search.db*`, start etd.
+- Each ask first reads what is new, from where the last one ended. Nothing reads for them when nobody asks.
+- A broken file, or one of another version (`SCHEMA` in its module), is deleted and made again. To do it by hand: stop etd, remove `search.db*` or `usage.db*`, start etd.
 - A transcript that retention removed goes from it too, at the next clean-up or search, and its text is overwritten in the file.
 - SQLite comes with etd (`rusqlite`, `bundled`), so each build compiles one C library more. et-link has none of it.
 

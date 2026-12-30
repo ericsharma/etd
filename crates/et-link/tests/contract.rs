@@ -35,6 +35,8 @@ fn etds_types_read_and_write_the_fixtures() {
     same::<Overview>("logbook-overview.json");
     same::<Signals>("logbook-signals.json");
     same::<Found>("logbook-search.json");
+    same::<et_proto::logbook::UsageReport>("logbook-usage.json");
+
     same::<Report>("report.json");
     same::<MetaRun>("meta.json");
     same::<FolderChanges>("folder-changes.json");

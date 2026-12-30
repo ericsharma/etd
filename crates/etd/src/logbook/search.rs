@@ -5,28 +5,28 @@
 //! The index is a file of its own next to the others, `search.db` (SQLite's
 //! FTS5): a copy of what the transcripts say, never a source. It is brought up
 //! to date at each search, from where the last one ended. A broken one, or one
-//! of another `VERSION`, is deleted and made again from the transcripts.
+//! of another version, is deleted and made again from the transcripts.
 use std::collections::{BTreeSet, HashMap};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
 use et_proto::time::parse_time;
 use et_proto::Response;
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use super::jsonl::{self, Agent, Content, Turn, Turns, LEADING};
 use super::on_an_archive;
+use super::sqlite::{with_index, Schema};
 use super::store::Entry;
 use crate::server::State;
 
 /// Goes up when the tables change, or when the same lines give other rows:
 /// the index is then made again.
-const VERSION: i64 = 1;
+const SCHEMA: Schema = Schema { name: "logbook search", tables: TABLES, version: 1 };
 /// Hits on a page: when the asker does not say, and at most.
 const HITS: usize = 50;
 const MOST: usize = 200;
@@ -86,7 +86,7 @@ impl Search {
         if !path.exists() {
             return Ok(0);
         }
-        with_index(&mut self.0.blocking_lock(), &path, |index| forget(index, keys))
+        with_index(&mut self.0.blocking_lock(), &path, &SCHEMA, |index| forget(index, keys))
     }
 }
 
@@ -111,76 +111,12 @@ async fn found(state: &State, query: &str, limit: u32, cursor: Option<&str>) -> 
     // After the wait: what was pruned meanwhile is not in it.
     let entries = super::transcripts(state, 0).await?;
     tokio::task::spawn_blocking(move || {
-        with_index(&mut index, &path, |index| {
+        with_index(&mut index, &path, &SCHEMA, |index| {
             update(index, &entries)?;
             hits(index, &query, limit, &after)
         })
     })
     .await?
-}
-
-/// `work` with the index at `path`, which is made when there is none. A broken
-/// one is made again, once.
-fn with_index<T>(
-    slot: &mut Option<Connection>,
-    path: &Path,
-    mut work: impl FnMut(&mut Connection) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let mut run = |slot: &mut Option<Connection>| {
-        let index = match slot {
-            Some(index) => index,
-            None => slot.insert(open(path)?),
-        };
-        work(index)
-    };
-    match run(slot) {
-        Err(e) if broken(&e) => {
-            warn!("logbook search: {}: {e:#}; making it again", path.display());
-            *slot = None;
-            remove(path)?;
-            run(slot)
-        }
-        done => done,
-    }
-}
-
-fn broken(e: &anyhow::Error) -> bool {
-    let code = e.chain().find_map(|e| e.downcast_ref::<rusqlite::Error>()?.sqlite_error_code());
-    matches!(code, Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
-}
-
-fn remove(path: &Path) -> anyhow::Result<()> {
-    for end in ["", "-wal", "-shm"] {
-        let mut file = path.as_os_str().to_owned();
-        file.push(end);
-        crate::retention::remove(Path::new(&file)).with_context(|| format!("remove {}", file.display()))?;
-    }
-    Ok(())
-}
-
-fn open(path: &Path) -> anyhow::Result<Connection> {
-    let index = connect(path)?;
-    let version: i64 = index.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version == VERSION {
-        return Ok(index);
-    }
-    drop(index);
-    remove(path)?;
-    let index = connect(path)?;
-    index.execute_batch(&format!("{TABLES} PRAGMA user_version = {VERSION}; COMMIT;"))?;
-    Ok(index)
-}
-
-fn connect(path: &Path) -> anyhow::Result<Connection> {
-    // For this user only, as the transcripts; SQLite gives its other files
-    // the same mode.
-    std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path).with_context(|| format!("make {}", path.display()))?;
-    let index = Connection::open(path)?;
-    // A stop loses the last changes at most, and they are read again.
-    // `secure_delete`: the text of a removed transcript is overwritten.
-    index
-        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;")?;
-    Ok(index)
 }
 
 /// Brings the index to what the archive has now: `entries`, all of them.
@@ -438,6 +374,7 @@ fn one_line(snippet: &str) -> String {
 mod tests {
     use et_proto::logbook::LogMeta;
 
+    use super::super::sqlite::remove;
     use super::super::store::{Keep, Store};
     use super::*;
 
@@ -470,7 +407,7 @@ mod tests {
 
         fn with<T>(&mut self, mut work: impl FnMut(&mut Connection) -> anyhow::Result<T>) -> T {
             let entries: Vec<_> = self.store.entries().map(|e| (e.clone(), self.store.path(&e.machine, &e.session_id))).collect();
-            with_index(&mut self.index, &path(self.dir.path()), |index| {
+            with_index(&mut self.index, &path(self.dir.path()), &SCHEMA, |index| {
                 update(index, &entries)?;
                 work(index)
             })

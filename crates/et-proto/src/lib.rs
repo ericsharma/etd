@@ -397,6 +397,14 @@ pub enum Request {
         folder: String,
         since_start: bool,
     },
+    /// Logbook, to an archive (any member; after 0.0.52, Board #451): the
+    /// tokens of its transcripts since `since` (Unix seconds), by project,
+    /// model, agent and machine; with `task`, only those of manymux sessions
+    /// `task-<task>`. `LogUsage`.
+    LogUsage {
+        since: u64,
+        task: Option<u32>,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -616,6 +624,10 @@ pub enum Response {
     },
     /// `review::FolderChanges`, as JSON.
     FolderChanges {
+        json: String,
+    },
+    /// `logbook::UsageReport`, as JSON.
+    LogUsage {
         json: String,
     },
 }
@@ -871,6 +883,7 @@ mod tests {
         assert_eq!(index(&Request::JoinNetwork { url: String::new(), name: String::new() }), 57);
         assert_eq!(index(&Request::LogSearch { query: String::new(), limit: 0, cursor: None }), 58);
         assert_eq!(index(&Request::FolderChanges { session: String::new(), folder: String::new(), since_start: false }), 59);
+        assert_eq!(index(&Request::LogUsage { since: 0, task: None }), 60);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
         let (run_id, finding_id, proposal_id) = (String::new(), String::new(), String::new());
@@ -918,5 +931,6 @@ mod tests {
         assert_eq!(index(&Response::InboxList(Vec::new())), 42);
         assert_eq!(index(&Response::LogSearch { json: json() }), 43);
         assert_eq!(index(&Response::FolderChanges { json: json() }), 44);
+        assert_eq!(index(&Response::LogUsage { json: json() }), 45);
     }
 }

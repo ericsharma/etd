@@ -305,6 +305,19 @@ impl RemoteHost {
         }
     }
 
+    /// The tokens of the archive's transcripts since `since` (Unix seconds),
+    /// by project, model, agent and machine; with `task`, only those of the
+    /// manymux sessions `task-<task>` (Board #451; JSON: et-proto
+    /// `logbook::UsageReport`). An archive up to 0.0.52 does not know it:
+    /// `Remote`.
+    pub async fn logbook_usage(&self, since: u64, task: Option<u32>) -> Result<String, LinkError> {
+        match self.call(Request::LogUsage { since, task }).await? {
+            Response::LogUsage { json } => Ok(json),
+            Response::Error(message) => Err(LinkError::Remote { message }),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// PLAN-logbook-v2 §4.3: the meta agent's last findings, or with
     /// `refresh` a new run (JSON).
     pub async fn meta(&self, refresh: bool, progress: Arc<dyn ReportProgress>) -> Result<String, LinkError> {

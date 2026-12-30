@@ -110,6 +110,80 @@ pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// What replies cost in tokens (Board #451), as the agent's API counted them.
+/// Tokens only: a subscription has no price for a token.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tokens {
+    /// All that went in: new, written to the cache, and read from it.
+    pub input: u64,
+    /// The part of `input` read from the cache.
+    pub cached: u64,
+    pub output: u64,
+}
+
+impl Tokens {
+    pub fn add(&mut self, other: Tokens) {
+        self.input = self.input.saturating_add(other.input);
+        self.cached = self.cached.saturating_add(other.cached);
+        self.output = self.output.saturating_add(other.output);
+    }
+
+    /// The larger of each: two lines of one reply.
+    pub fn max(self, other: Tokens) -> Tokens {
+        Tokens { input: self.input.max(other.input), cached: self.cached.max(other.cached), output: self.output.max(other.output) }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self == Tokens::default()
+    }
+}
+
+/// `LogUsage` (Board #451): the tokens of the archive's transcripts since a
+/// time, by project, model, agent and machine. A transcript the archive does
+/// not have is not in it: one on Do not record, one it pruned (`keep_days`),
+/// and a subagent's file of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageReport {
+    /// Unix seconds, the start of an hour; and when it was made.
+    pub since: u64,
+    pub now: u64,
+    /// Only the transcripts of manymux sessions `task-<task>` (0: all).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub task: u32,
+    pub total: Tokens,
+    /// Replies counted, each once.
+    pub replies: u64,
+    /// The largest first. A project is the repository's name, else the
+    /// folder's; empty: none.
+    pub projects: Vec<UsageRow>,
+    pub models: Vec<UsageRow>,
+    pub agents: Vec<UsageRow>,
+    pub machines: Vec<UsageRow>,
+    /// Transcripts of agents that write no tokens (Grok Build, Antigravity
+    /// CLI): "not reported", never 0.
+    pub unreported: Vec<UsageRow>,
+    /// How many days the archive keeps (`etd logbook keep`); 0: all.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub keep_days: u32,
+}
+
+/// One project, model, agent or machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageRow {
+    pub name: String,
+    pub tokens: Tokens,
+    pub replies: u64,
+    /// Transcripts with a reply in the time.
+    pub transcripts: u64,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// A machine's name as the archive takes it: a folder there, and the part
 /// before the `/` in `<machine>/<session>`. Wider than what `etd join` takes
 /// (`network::unique_name`): the first machine of a network has its host name.

@@ -325,6 +325,7 @@ async fn what_a_machine_refuses_is_remote() {
         host.logbook_overview(0),
         host.logbook_signals(0),
         host.logbook_search("a".into(), 0, None),
+        host.logbook_usage(0, Some(7)),
         host.report(false, quiet()),
         host.meta(false, quiet()),
         host.meta_decision(json()),
