@@ -22,12 +22,14 @@ pub(super) struct Options {
     pub(super) compat: Option<String>,
     pub(super) risks: Vec<String>,
     pub(super) focus: Vec<String>,
+    /// `--shot <file>[: <caption>]` (Board #449).
+    pub(super) shots: Vec<String>,
 }
 
 impl Options {
     pub(super) fn any(&self) -> bool {
-        let Options { commit, base, depends, ran, skipped, compat, risks, focus } = self;
-        commit.is_some() || base.is_some() || compat.is_some() || [depends, ran, skipped, risks, focus].iter().any(|o| !o.is_empty())
+        let Options { commit, base, depends, ran, skipped, compat, risks, focus, shots } = self;
+        commit.is_some() || base.is_some() || compat.is_some() || [depends, ran, skipped, risks, focus, shots].iter().any(|o| !o.is_empty())
     }
 }
 
@@ -107,7 +109,9 @@ pub(super) fn of(dir: &Path, text: String, tip: &str, options: &Options) -> anyh
             None => depends.push(Dependency { name, revision }),
         }
     }
+    let shots = super::shots::pictures(dir, &options.shots, &named)?;
     let delivery = Delivery {
+        shots,
         source: named,
         base,
         depends,

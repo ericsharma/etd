@@ -1128,6 +1128,66 @@ fn changes_looks_at_the_branch_and_then_at_the_commit() {
     assert_eq!(error(look(&mut board)), "#1 has no branch: its work goes to main, and no delivery names its commit");
 }
 
+/// A delivery's pictures (Board #449): on record without their bytes, in its
+/// text for an older app, each fetched by hash with `shot` until some days
+/// after the task closed; a Revise's new delivery has only its own.
+#[test]
+fn a_deliverys_pictures_are_on_record_and_fetched_by_hash() {
+    use crate::evidence::{Shot, SHOTS_KEPT};
+    let shot = |name: &str, hash: char| Shot {
+        name: name.into(),
+        caption: "iPhone 17 Pro, dark".into(),
+        kind: "png".into(),
+        hash: hash.to_string().repeat(64),
+        bytes: 10,
+        data: "aGVsbG8=".into(),
+        ..Default::default()
+    };
+    let with = |shots: Vec<Shot>| Some(Box::new(Delivery { summary: "New look.".into(), shots, ..Default::default() }));
+    let deliver = |shots| Change::Deliver { note: "x".into(), tip: String::new(), delivery: with(shots) };
+    let look = |board: &mut Board, hash: char, now: u64| {
+        let out = board.apply(Ask { by: you(), op: Op::Shot { id: 1, hash: hash.to_string().repeat(64) } }, "hub", now);
+        match (out.action, out.reply) {
+            (Some(Action::Shot { hash, kind }), _) => Ok((hash, kind)),
+            (_, Reply::Error { error }) => Err(error),
+            (_, other) => panic!("{other:?}"),
+        }
+    };
+    let mut board = doing();
+    change(&mut board, agent("a", "etd"), "trigkey", 1, deliver(vec![shot("before.png", 'a'), shot("after.png", 'b')]));
+    let kept = board.tasks[0].delivery.clone().unwrap();
+    assert!(kept.shots.iter().all(|s| s.data.is_empty()), "never the bytes");
+    assert!(kept.text().ends_with("Picture: before.png (iPhone 17 Pro, dark)\nPicture: after.png (iPhone 17 Pro, dark)"));
+    assert_eq!(look(&mut board, 'b', 300), Ok(("b".repeat(64), "png".into())));
+    assert_eq!(look(&mut board, 'c', 300), Err("#1's delivery has no such picture".into()));
+
+    // Revised, then delivered with new pictures: only those.
+    change(&mut board, you(), "trigkey", 1, Change::Revise { text: "Bigger.".into(), tip: String::new() });
+    change(&mut board, agent("a", "etd"), "trigkey", 1, Change::Claim);
+    change(&mut board, agent("a", "etd"), "trigkey", 1, deliver(vec![shot("after.png", 'c')]));
+    assert!(look(&mut board, 'a', 300).is_err());
+    assert!(look(&mut board, 'c', 300).is_ok());
+
+    // Closed: some days more.
+    change(&mut board, you(), "trigkey", 1, Change::Accept { tip: String::new() });
+    board.tasks[0].status = Status::Done { at: 300 };
+    assert!(look(&mut board, 'c', 300 + SHOTS_KEPT).is_ok());
+    assert!(look(&mut board, 'c', 301 + SHOTS_KEPT).unwrap_err().contains("deleted 14 days after"));
+
+    // Too many, too large, or not a picture: nothing changes.
+    let mut board = doing();
+    for (shots, says) in [
+        ((0..7).map(|_| shot("a.png", 'a')).collect::<Vec<_>>(), "at most 6 pictures"),
+        (vec![Shot { bytes: 2 * 1024 * 1024, ..shot("a.png", 'a') }], "1 byte to 1 MB"),
+        (vec![Shot { kind: "gif".into(), ..shot("a.gif", 'a') }], "a PNG or a JPEG"),
+        (vec![Shot { hash: "../../board.json".into(), ..shot("a.png", 'a') }], "not a SHA-256 hash"),
+    ] {
+        let reply = change(&mut board, agent("a", "etd"), "trigkey", 1, deliver(shots));
+        assert!(matches!(&reply, Reply::Error { error } if error.contains(says)), "{says}: {reply:?}");
+        assert_eq!(board.tasks[0].status.word(), "doing");
+    }
+}
+
 /// Old peers (Board #405). An older Board or app reads what a new one sends,
 /// and the text it shows has every gap; a new one reads what an old one sends.
 #[test]

@@ -834,6 +834,12 @@ pub enum Op {
         #[serde(default)]
         model: String,
     },
+    /// One picture of task `id`'s delivery, by its hash (Board #449); any
+    /// caller. Answer: `Shot`. A Board up to etd 0.0.52 does not know it.
+    Shot {
+        id: u32,
+        hash: String,
+    },
 }
 
 /// One request: `Request::Board { json }` carries it.
@@ -967,6 +973,11 @@ pub enum Reply {
     Changes {
         changes: crate::review::Changes,
     },
+    /// A picture of a delivery (`Op::Shot`): `png` or `jpeg`, its bytes in base64.
+    Shot {
+        kind: String,
+        data: String,
+    },
     Ok,
     Error {
         error: String,
@@ -1022,6 +1033,9 @@ pub enum Action {
     /// owner's Accept). `commit`: look at this commit, not at the branch,
     /// which is gone or never was. Empty: the branch.
     Changes { known: Box<crate::review::Changes>, commit: String, since: String },
+    /// `shot`: the picture with this hash and kind, from the Board's own
+    /// files; its answer is `Reply::Shot`.
+    Shot { hash: String, kind: String },
 }
 
 /// What a request did.

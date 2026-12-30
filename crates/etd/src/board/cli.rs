@@ -132,6 +132,7 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--compat" => out.delivery.compat = Some(value(arg)?),
             "--risk" => out.delivery.risks.push(value(arg)?),
             "--focus" => out.delivery.focus.push(value(arg)?),
+            "--shot" => out.delivery.shots.push(value(arg)?),
             "--all" => out.all = true,
             "--new" => out.new = true,
             "--peek" => out.peek = true,
@@ -198,7 +199,14 @@ pub const USAGE: &str = "\
       --ran CHECK=RESULT       a check that ran elsewhere (its record is there): shown as your word
       --compat T, --risk T, --focus T
                                older peers and apps; a risk; what to look at first
-                               (--depends, --skipped, --ran, --risk, --focus: each as often as needed)
+      --shot \"FILE[: DEVICE, LOOK]\"
+                               a picture of the work (PNG or JPEG, up to 6), such as a UI change
+                               before and after: the review shows it with the device and the commit
+                               it was made on (by the file's time). etd copies it to the Board's
+                               machine, shrinks one over 1 MB (sips, ImageMagick) and deletes it 14
+                               days after the task is closed. etd does not look into a picture: a
+                               token or a name on the screen goes to the review as it is
+                               (--depends, --skipped, --ran, --risk, --focus, --shot: each as often as needed)
   etd check [--name N] -- <command> [args…]
                                run each check (build, tests, lint) so, and commit exactly what you
                                checked: the review shows the checks of the delivered commit
@@ -425,7 +433,11 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
     }
     if matches!(&reply, Reply::Changed { task } if fields && task.delivery.is_none()) {
         eprintln!("the etd that keeps the Board is older: it has the text, not the commit and the other fields");
+    } else if matches!(&reply, Reply::Changed { task } if !args.delivery.shots.is_empty() && task.delivery.as_ref().is_some_and(|d| d.shots.is_empty()))
+    {
+        eprintln!("the etd that keeps the Board is older: it kept no pictures, only their names in the text");
     }
+
     if let (true, Reply::Added { id }) = (asks, &reply) {
         if matches!(ask_as(paths, caller(), Op::Show { id: *id }).await, Ok(Reply::Task { task, .. }) if task.choices.is_empty()) {
             eprintln!("the etd that keeps the Board is older: it dropped the choices. Say them in the text: etd task edit {id} -m \"…\"");
@@ -966,6 +978,7 @@ fn print(reply: &Reply, caller: &Caller) {
         Reply::Pending { what, .. } => println!("pending: confirm it on your phone ({what})"),
         Reply::Repos { repos } => print!("{}", crate::repos::table(repos)),
         Reply::Changes { changes } => print_changes(changes),
+        Reply::Shot { kind, data } => println!("a {kind} picture, {} KB", data.len() * 3 / 4 / 1024),
         Reply::ReposSeen { .. } => {}
         Reply::Error { error } => println!("error: {error}"),
     }

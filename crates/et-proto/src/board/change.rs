@@ -306,7 +306,7 @@ impl Making<'_> {
     /// What the asker says of the work, in place of what was said before: an
     /// earlier round's commit and checks are not this one's.
     fn says(&mut self, delivery: Option<Box<Delivery>>) {
-        self.task.delivery = delivery.map(|d| Delivery { by: self.me.to_string(), at: self.now, ..*d });
+        self.task.delivery = delivery.map(|d| Delivery { by: self.me.to_string(), at: self.now, ..d.kept() });
     }
 
     /// A push for the owner, unless it is the owner who asks.

@@ -22,8 +22,13 @@ pub(super) struct Here<'a> {
 /// Owner-only changes from a shell wait for the app (Board #41,
 /// et-proto `confirm`): kept as pending and pushed with Confirm and Deny.
 /// The app's Confirm makes the change; only the app answers.
-pub(super) async fn gate(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
+pub(super) async fn gate(here: &Here<'_>, mut ask: Ask, machine: &str, app: bool) -> Reply {
     if let Err(e) = store(here.paths).ready().await {
+        return Reply::Error { error: format!("{e:#}") };
+    }
+    // A delivery's pictures go into files here, never into the record or a
+    // change that waits for Confirm (Board #449).
+    if let Err(e) = super::shots::keep(here.paths, &mut ask) {
         return Reply::Error { error: format!("{e:#}") };
     }
     match ask.op {
@@ -95,6 +100,7 @@ async fn apply(here: &Here<'_>, ask: Ask, machine: &str, app: bool) -> Reply {
             merge(here, &store, id, (&machine, &project, &branch), at, &tip).await
         }
         Some(Action::Changes { known, commit, since }) => changes(here, &store, *known, &commit, &since).await,
+        Some(Action::Shot { hash, kind }) => super::shots::read(here.paths, &hash, &kind),
         // Not now: the machine that reported a push does not wait for it.
         Some(Action::Sync { asks }) => {
             if let Some(tx) = store.syncs.get() {
@@ -193,7 +199,7 @@ pub(super) async fn act(here: &Here<'_>, store: &Store, action: Action, reply: R
             }
             reply
         }
-        Action::Merge { .. } | Action::Sync { .. } | Action::Changes { .. } => reply,
+        Action::Merge { .. } | Action::Sync { .. } | Action::Changes { .. } | Action::Shot { .. } => reply,
     }
 }
 

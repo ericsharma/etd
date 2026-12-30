@@ -1023,6 +1023,30 @@
         ],
         "focus": [
           "src/a.rs: the retry"
+        ],
+        "shots": [
+          {
+            "name": "before.png",
+            "caption": "iPhone 17 Pro, light",
+            "commit": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+            "at": 1766649000,
+            "kind": "png",
+            "hash": "5d1e7e0b9c4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e",
+            "bytes": 48213,
+            "width": 1206,
+            "height": 2622
+          },
+          {
+            "name": "after.png",
+            "caption": "iPhone 17 Pro, dark",
+            "commit": "3f6c2a9e8d1b4f7a0c5e2d9b8a7f6e5d4c3b2a19",
+            "at": 1766649900,
+            "kind": "png",
+            "hash": "63ef318d96b5d0d0ceba6e04a4e622b1158335cdc67c49e27839132c6f655058",
+            "bytes": 68,
+            "width": 1,
+            "height": 1
+          }
         ]
       },
       "stages": {
@@ -1038,5 +1062,10 @@
         "last_release": "v0.0.54"
       }
     }
+  },
+  {
+    "reply": "shot",
+    "kind": "png",
+    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
   }
 ]

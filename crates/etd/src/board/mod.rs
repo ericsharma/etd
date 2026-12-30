@@ -14,8 +14,9 @@
 //! `store` (the record, its file and its pushes), `gate` (Confirm, and what
 //! an answer asks for), `dispatch` (starts, wakes and Autopilot's rounds),
 //! `git` (merges, branches of closed tasks), `changes` (a branch for the
-//! review), `slots` (the checkouts agents work in), `exec` (a script on any
-//! machine), `work` (the agent of a task) and `cli` (the commands).
+//! review), `shots` (a delivery's pictures), `slots` (the checkouts agents
+//! work in), `exec` (a script on any machine), `work` (the agent of a task)
+//! and `cli` (the commands).
 mod changes;
 mod cli;
 mod delivery;
@@ -23,6 +24,7 @@ mod dispatch;
 mod exec;
 mod gate;
 mod git;
+mod shots;
 pub(crate) mod slots;
 mod store;
 #[cfg(test)]
@@ -152,6 +154,10 @@ async fn route(endpoint: &Endpoint, paths: &Paths, connections: &Connections, fr
     let wait = match &ask.op {
         op if starts(op) => FORWARD_START_TIMEOUT,
         Op::Changes { .. } => FORWARD_TIMEOUT + changes::CHANGES_TIMEOUT,
+        // Pictures, up to a few MB each way (Board #449).
+        Op::Shot { .. } | Op::Change { change: Change::Deliver { delivery: Some(_), .. } | Change::Done { delivery: Some(_), .. }, .. } => {
+            FORWARD_START_TIMEOUT
+        }
         _ => FORWARD_TIMEOUT,
     };
     // The Board's machine takes the agent's machine (this one) from the connection.

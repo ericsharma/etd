@@ -125,8 +125,9 @@ fn every_board_reply_is_in_the_fixture() {
         Reply::Ok => 14,
         Reply::Error { .. } => 15,
         Reply::Changes { .. } => 16,
+        Reply::Shot { .. } => 17,
     };
-    assert_eq!(replies.iter().map(place).collect::<Vec<_>>(), (0..17).collect::<Vec<_>>());
+    assert_eq!(replies.iter().map(place).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
 }
 
 /// The built-in profiles, as the app gets them from the library.

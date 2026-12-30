@@ -182,7 +182,23 @@ impl Board {
             Op::Confirm { .. } => Err("only the app confirms a change: Confirm on your phone".into()),
             Op::Pending { id } => read(self.pending(id)?),
             Op::Changes { id, since } => self.changes(id, since),
+            Op::Shot { id, hash } => self.shot(id, &hash, now),
         }
+    }
+
+    /// `shot` (Board #449): which of task `id`'s pictures etd reads from the
+    /// Board's files. Kept until `SHOTS_KEPT` after the task closed.
+    fn shot(&self, id: u32, hash: &str, now: u64) -> Result<Outcome, String> {
+        let task = self.task(id)?;
+        let shot = task.delivery.iter().flat_map(|d| &d.shots).find(|s| s.hash == hash);
+        let shot = shot.ok_or_else(|| format!("#{id}'s delivery has no such picture"))?;
+        if let Status::Done { at } | Status::Dropped { at } = task.status {
+            if now.saturating_sub(at) > crate::evidence::SHOTS_KEPT {
+                return Err(format!("the pictures of #{id} were deleted {} days after it closed", crate::evidence::SHOTS_KEPT / 86400));
+            }
+        }
+        let action = Action::Shot { hash: shot.hash.clone(), kind: shot.kind.clone() };
+        Ok(Outcome { reply: Reply::Ok, pushes: vec![], changed: false, action: Some(action) })
     }
 
     /// `changes` (et-ios PLAN-review §3.3): where task `id`'s branch is, for

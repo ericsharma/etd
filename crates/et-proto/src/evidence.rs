@@ -21,6 +21,15 @@ pub const RULES_FILE: &str = ".etd/checks.json";
 /// `CheckResult::files`: the most; `more` counts the rest.
 pub const MAX_FILES: usize = 5;
 
+/// A delivery's pictures (Board #449): the most, and the largest one as the
+/// Board keeps it. etd shrinks a larger one first.
+pub const MAX_SHOTS: usize = 6;
+pub const MAX_SHOT_BYTES: u64 = 1024 * 1024;
+/// A picture's caption, in characters.
+pub const MAX_CAPTION: usize = 200;
+/// The Board deletes a closed task's pictures this long after it closed.
+pub const SHOTS_KEPT: u64 = 14 * 24 * 3600;
+
 /// What an agent says of its work, with `deliver` or `done`. All of it is
 /// its word; the Board fills `by`, `at` and `machine` itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +72,96 @@ pub struct Delivery {
     /// What the reviewer should look at first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub focus: Vec<String>,
+    /// Pictures of the work, such as a UI change before and after (Board
+    /// #449). The Board keeps their bytes in files of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shots: Vec<Shot>,
+}
+
+/// A picture of the work (Board #449): etd copies it to the Board's machine
+/// with the delivery, so the review has it after the checkout is reused or
+/// while the agent's machine sleeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shot {
+    /// The file's name as the agent made it (`after.png`).
+    pub name: String,
+    /// What it shows, in the agent's words: the device, light or dark.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub caption: String,
+    /// The commit checked out when it was made: the newest of the delivered
+    /// commit's history that is older than the file. Empty: not known.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub commit: String,
+    /// When it was made: the file's time.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub at: u64,
+    /// `png` or `jpeg`.
+    pub kind: String,
+    /// SHA-256 of the bytes, hex: the Board's file, and the app's cache.
+    pub hash: String,
+    pub bytes: u64,
+    /// In pixels; 0: not known.
+    #[serde(skip_serializing_if = "is_zero32")]
+    pub width: u32,
+    #[serde(skip_serializing_if = "is_zero32")]
+    pub height: u32,
+    /// The bytes in base64, only on the way to the Board's etd, which keeps
+    /// them in a file: never in the record.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub data: String,
+}
+
+fn is_zero32(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Shot {
+    /// `after.png (iPhone 17 Pro, dark)`.
+    pub fn line(&self) -> String {
+        match self.caption.is_empty() {
+            true => self.name.clone(),
+            false => format!("{} ({})", self.name, self.caption),
+        }
+    }
+
+    /// The file extension the Board keeps it with.
+    pub fn extension(&self) -> &'static str {
+        match self.kind.as_str() {
+            "jpeg" => "jpg",
+            _ => "png",
+        }
+    }
+
+    /// What goes into the record: all but the bytes.
+    pub fn kept(&self) -> Shot {
+        Shot { data: String::new(), ..self.clone() }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 255 || name.contains(char::is_control) {
+            return Err("a picture's name is one line of at most 255 characters".into());
+        }
+        if self.caption.chars().count() > MAX_CAPTION || self.caption.contains(char::is_control) {
+            return Err(format!("{name}: a caption is one line of at most {MAX_CAPTION} characters"));
+        }
+        if !matches!(self.kind.as_str(), "png" | "jpeg") {
+            return Err(format!("{name}: a picture is a PNG or a JPEG"));
+        }
+        if !hash_ok(&self.hash) {
+            return Err(format!("{name}: not a SHA-256 hash: {}", self.hash.chars().take(80).collect::<String>()));
+        }
+        if self.bytes == 0 || self.bytes > MAX_SHOT_BYTES {
+            return Err(format!("{name}: a picture has 1 byte to {} MB", MAX_SHOT_BYTES / (1024 * 1024)));
+        }
+        tip_ok(&self.commit)
+    }
+}
+
+/// 64 lowercase hex digits: a picture's file name on the Board's machine.
+pub fn hash_ok(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +195,8 @@ fn is_zero(n: &u64) -> bool {
 impl Delivery {
     /// The agent named more than the commit: `text` says more than its summary.
     pub fn says_more(&self) -> bool {
-        let Delivery { ran, skipped, compatibility, risks, focus, .. } = self;
-        !(ran.is_empty() && skipped.is_empty() && compatibility.is_empty() && risks.is_empty() && focus.is_empty())
+        let Delivery { ran, skipped, compatibility, risks, focus, shots, .. } = self;
+        !(ran.is_empty() && skipped.is_empty() && compatibility.is_empty() && risks.is_empty() && focus.is_empty() && shots.is_empty())
     }
 
     /// All of it as text: what an app or a Board that does not know the
@@ -121,6 +220,7 @@ impl Delivery {
         line("Compatibility", self.compatibility.trim());
         self.risks.iter().for_each(|r| line("Risk", r));
         self.focus.iter().for_each(|f| line("Look at", f));
+        self.shots.iter().for_each(|s| line("Picture", &s.line()));
         lines.join("\n")
     }
 
@@ -135,7 +235,15 @@ impl Delivery {
         if self.text().chars().count() > MAX_TEXT {
             return Err(format!("the delivery is longer than {MAX_TEXT} characters"));
         }
-        Ok(())
+        if self.shots.len() > MAX_SHOTS {
+            return Err(format!("a delivery has at most {MAX_SHOTS} pictures"));
+        }
+        self.shots.iter().try_for_each(Shot::check)
+    }
+
+    /// What the record keeps: the pictures without their bytes.
+    pub fn kept(self) -> Delivery {
+        Delivery { shots: self.shots.iter().map(Shot::kept).collect(), ..self }
     }
 }
 

@@ -415,6 +415,7 @@ pub async fn autopilot(endpoint: Endpoint, paths: Paths, connections: Arc<Connec
         for cleanup in &cleanups {
             clean(&here, &store, cleanup).await;
         }
+        super::shots::sweep(&paths, &*store.board.lock().await, config::now_secs());
     }
 }
 
