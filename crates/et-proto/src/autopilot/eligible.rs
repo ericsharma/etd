@@ -37,6 +37,10 @@ impl Board {
         self.autopilot.slots.get(machine).copied().unwrap_or(SLOTS)
     }
 
+    pub(super) fn ceilings(&self, machine: &str) -> Ceilings {
+        self.autopilot.ceilings.get(machine).copied().unwrap_or_default()
+    }
+
     /// The owner typed a prompt on `machine` in the last `OWNER_QUIET`.
     fn owner_typing(&self, machine: &str, now: u64) -> bool {
         self.agents.values().any(|a| {
@@ -60,10 +64,11 @@ impl Board {
         };
         // A reset time in the past: the window has started again.
         let live = |w: &Window| w.resets.is_none_or(|r| r > now);
-        if live(week) && week.used >= WEEKLY_CEILING {
+        let ceilings = self.ceilings(machine);
+        if live(week) && week.used >= f64::from(ceilings.weekly) {
             return Room::Paused { until: week.resets.unwrap_or(0), why: format!("weekly window {} used", pct(week.used)) };
         }
-        if live(five) && five.used >= FIVE_HOUR_CEILING {
+        if live(five) && five.used >= f64::from(ceilings.five_hour) {
             return Room::Paused { until: five.resets.unwrap_or(0), why: format!("5-hour window {} used", pct(five.used)) };
         }
         if self.owner_typing(machine, now) {

@@ -17,6 +17,7 @@ impl Board {
                 };
                 let no_login = cap.error == NO_LOGIN && cap.five_hour.is_none() && cap.weekly.is_none();
                 let abilities_text = cap.abilities.as_ref().map(Abilities::line).unwrap_or_default();
+                let ceilings = self.ceilings(machine);
                 MachineView {
                     machine: machine.clone(),
                     slots: if no_login { 0 } else { self.slots(machine) },
@@ -27,6 +28,8 @@ impl Board {
                     why,
                     abilities: cap.abilities.clone(),
                     abilities_text,
+                    five_hour_ceiling: ceilings.five_hour,
+                    weekly_ceiling: ceilings.weekly,
                 }
             })
             .collect()

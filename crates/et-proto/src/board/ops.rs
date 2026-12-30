@@ -97,7 +97,38 @@ impl Board {
                     routines: self.routine_views(now),
                     next,
                     next_why,
+                    model: self.autopilot.model.clone(),
                 })
+            }
+            Op::AutopilotLimits { machine: name, five_hour, weekly } => {
+                owner_only(me, "sets a machine's Autopilot usage limits")?;
+                if !session_ok(&name) {
+                    return Err(format!("{name}: not a machine name"));
+                }
+                let ceilings = crate::autopilot::Ceilings { five_hour, weekly };
+                if !ceilings.valid() {
+                    return Err("a usage limit is 1 to 100 percent".into());
+                }
+                if ceilings == crate::autopilot::Ceilings::default() {
+                    self.autopilot.ceilings.remove(&name);
+                } else {
+                    self.autopilot.ceilings.insert(name, ceilings);
+                }
+                let mut out = self.op(me, caller, machine, Op::Autopilot, now)?;
+                out.changed = true;
+                Ok(out)
+            }
+            Op::AutopilotModel { model } => {
+                owner_only(me, "chooses the model of Autopilot's agents")?;
+                let model = model.trim();
+                if !crate::autopilot::model_ok(model) {
+                    let max = crate::autopilot::MAX_MODEL;
+                    return Err(format!("{model:?}: not a model (letters, digits and -._:/[], at most {max})"));
+                }
+                self.autopilot.model = model.to_string();
+                let mut out = self.op(me, caller, machine, Op::Autopilot, now)?;
+                out.changed = true;
+                Ok(out)
             }
             Op::AutopilotSet { on } => {
                 owner_only(me, "turns Autopilot on or off")?;

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::autopilot::{NewRoutine, EVERY_PROJECT};
+use et_proto::autopilot::{Ceilings, NewRoutine, EVERY_PROJECT};
 use et_proto::board::{Ask, Caller, Change, Message, NewTask, Op, Reply, Status, Task, TaskEdit, Who};
 use et_proto::{Request, Response};
 
@@ -243,6 +243,13 @@ pub const USAGE: &str = "\
   etd autopilot slots <machine> N
                                (you) Autopilot agents at a time on <machine> (default 1, at most
                                8; 0: none there)
+  etd autopilot limits <machine> <5h> <week>
+                               (you) Autopilot starts nothing on <machine> at or above <5h> percent
+                               of its 5-hour window or <week> percent of its weekly one (default
+                               80 and 70)
+  etd autopilot model <model>|default
+                               (you) the model Autopilot's agents start with (claude --model: opus,
+                               sonnet, or a model id); default: each machine's own
   (you) from a shell: pending until you Confirm on your phone (an agent can unset CLAUDECODE);
                                etd waits up to 60 s; Deny, or no answer in 10 minutes: nothing changes";
 
@@ -326,6 +333,13 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         }
         ("autopilot", ["slots", machine, n]) => {
             Op::Slots { machine: machine.to_string(), slots: n.parse().with_context(|| format!("{n}: not a number of slots"))? }
+        }
+        ("autopilot", ["limits", machine, five, week]) => {
+            let percent = |n: &str| n.trim_end_matches('%').parse().with_context(|| format!("{n}: not a percent (1 to 100)"));
+            Op::AutopilotLimits { machine: machine.to_string(), five_hour: percent(five)?, weekly: percent(week)? }
+        }
+        ("autopilot", ["model", model]) => {
+            Op::AutopilotModel { model: if *model == "default" { String::new() } else { model.to_string() } }
         }
         ("task", ["start", _, rest @ ..]) => Op::Start {
             id: id(1)?,
@@ -782,8 +796,9 @@ fn print(reply: &Reply, caller: &Caller) {
                 println!("Autopilot on: {} running, {} free slot(s) (etd autopilot)", autopilot.running, autopilot.free);
             }
         }
-        Reply::Autopilot { on, machines, approvals, routines, next, next_why } => {
+        Reply::Autopilot { on, machines, approvals, routines, next, next_why, model } => {
             println!("Autopilot {}", if *on { "on" } else { "off (etd autopilot on)" });
+            println!("Model: {}", if model.is_empty() { "each machine's default (etd autopilot model <model>)" } else { model });
             println!("\nMachines ({})", machines.len());
             for m in machines {
                 let running: Vec<String> = m.running.iter().map(|id| format!("#{id}")).collect();
@@ -795,7 +810,14 @@ fn print(reply: &Reply, caller: &Caller) {
                 };
                 let why = if m.why.is_empty() { String::new() } else { format!(" · {}", m.why) };
                 let paused = m.paused_until.map(|p| format!(" until {}", until(p))).unwrap_or_default();
-                println!("  {:<14} {}/{}{running}{usage}{why}{paused}", m.machine, m.running.len(), m.slots);
+                // Board #460: only the owner's own limits; D4's go without saying.
+                let own = Ceilings { five_hour: m.five_hour_ceiling, weekly: m.weekly_ceiling };
+                let limits = if own == Ceilings::default() {
+                    String::new()
+                } else {
+                    format!(" · stops at 5h {} % · week {} %", own.five_hour, own.weekly)
+                };
+                println!("  {:<14} {}/{}{running}{usage}{why}{paused}{limits}", m.machine, m.running.len(), m.slots);
                 if !m.abilities_text.is_empty() {
                     println!("                 {}", m.abilities_text);
                 }

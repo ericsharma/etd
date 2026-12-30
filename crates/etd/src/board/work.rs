@@ -81,6 +81,10 @@ pub(super) async fn work(paths: &Paths, id: u32, resume: Option<&str>) -> anyhow
     }
     println!("#{id} {}: claude in {}", task.title, dir.display());
     let mut claude = std::process::Command::new("claude");
+    // The model the owner chose for Autopilot when it started (Board #460).
+    if let Some(model) = task.budget.as_ref().map(|b| b.model.as_str()).filter(|m| !m.is_empty()) {
+        claude.arg("--model").arg(model);
+    }
     if let Some(session) = resume {
         claude.arg("--resume").arg(session);
     }

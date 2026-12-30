@@ -76,15 +76,17 @@ impl Board {
             None => "marked auto".to_string(),
             Some(a) => format!("standing approval {a}"),
         };
+        let model = self.autopilot.model.clone();
         let task = self.task_mut(id).expect("placed");
         // Claimed for that agent until it reports (its first hook): then doing.
         task.status = Status::Starting { by: agent, since: now, with: vec![] };
-        task.budget = Some(Budget::new(now));
+        task.budget = Some(Budget { model: model.clone(), ..Budget::new(now) });
         task.resume = None;
         task.branch = branch.clone();
         task.tree_on(machine);
         let place = if branch.is_empty() { String::new() } else { format!(", worktree branch {branch}") };
-        let text = format!("Autopilot started it on {machine} ({why}; 5h: {} used{place})", pct(used));
+        let model = if model.is_empty() { String::new() } else { format!(", model {model}") };
+        let text = format!("Autopilot started it on {machine} ({why}; 5h: {} used{model}{place})", pct(used));
         task.notes.push(Note::new(Who::You, now, text));
         task.updated = now;
         if let Some(a) = approval.and_then(|a| self.autopilot.approvals.iter_mut().find(|x| x.id == a)) {

@@ -75,7 +75,8 @@
           "limit_calls": 400,
           "limit_secs": 10800,
           "started": 1766650005,
-          "claude_session": "s-1"
+          "claude_session": "s-1",
+          "model": "opus"
         },
         "needs": [
           "macos",
@@ -244,7 +245,9 @@
           "nix": true,
           "checked": 1766650000
         },
-        "abilities_text": "macOS, arm64"
+        "abilities_text": "macOS, arm64",
+        "five_hour_ceiling": 90,
+        "weekly_ceiling": 75
       }
     ],
     "approvals": [
@@ -278,7 +281,8 @@
       }
     ],
     "next": 8,
-    "next_why": "#8 needs xcode"
+    "next_why": "#8 needs xcode",
+    "model": "opus"
   },
   {
     "reply": "tasks",
@@ -474,7 +478,8 @@
         "limit_calls": 400,
         "limit_secs": 10800,
         "started": 1766650005,
-        "claude_session": "s-1"
+        "claude_session": "s-1",
+        "model": "opus"
       },
       "needs": [
         "macos",
@@ -571,7 +576,8 @@
         "limit_calls": 400,
         "limit_secs": 10800,
         "started": 1766650005,
-        "claude_session": "s-1"
+        "claude_session": "s-1",
+        "model": "opus"
       },
       "needs": [
         "macos",

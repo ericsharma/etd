@@ -111,6 +111,65 @@ fn the_owner_sets_a_machines_slots() {
     }
 }
 
+/// Board #460: the owner sets where Autopilot stops on a machine; the
+/// machine starts again below it, and D4's stay on the others.
+#[test]
+fn the_owner_sets_a_machines_usage_limits() {
+    let mut board = Board::default();
+    board.autopilot.on = true;
+    let limits = |machine: &str, five_hour: u32, weekly: u32| Op::AutopilotLimits { machine: machine.into(), five_hour, weekly };
+    let out = ask(&mut board, agent("x", "etd"), "trigkey", limits("trigkey", 95, 90), NOW);
+    assert!(matches!(out.reply, Reply::Error { .. }), "an agent cannot");
+    for bad in [limits("trigkey", 0, 70), limits("trigkey", 80, 101), limits("mac mini; rm", 80, 70)] {
+        assert!(matches!(ask(&mut board, you(), "trigkey", bad, NOW).reply, Reply::Error { .. }));
+    }
+    assert!(board.autopilot.ceilings.is_empty());
+    for m in ["trigkey", "gmktec"] {
+        report(&mut board, m, 85.0, 75.0, NOW);
+        seen_in(&mut board, m, "old", "etd", GONE, NOW - 7200);
+    }
+    let id = add(&mut board, "Task", "etd");
+    change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+    assert_eq!(board.dispatch(NOW).0, vec![], "D4: both are above 80 and 70");
+    let out = ask(&mut board, you(), "trigkey", limits("trigkey", 95, 90), NOW);
+    let Reply::Autopilot { machines, .. } = out.reply else { panic!("{:?}", out.reply) };
+    assert!(out.changed);
+    let limits_of = |name: &str| machines.iter().find(|m| m.machine == name).map(|m| (m.five_hour_ceiling, m.weekly_ceiling));
+    assert_eq!((limits_of("trigkey"), limits_of("gmktec")), (Some((95, 90)), Some((80, 70))));
+    let starts = board.dispatch(NOW).0;
+    assert!(matches!(&starts[..], [Action::Start { machine, .. }] if machine == "trigkey"), "{starts:?}");
+    // Back to D4's: not kept.
+    ask(&mut board, you(), "trigkey", limits("trigkey", 80, 70), NOW);
+    assert!(board.autopilot.ceilings.is_empty());
+}
+
+/// Board #460: the owner chooses the model; a task records the one it
+/// started with, and a later choice does not change it.
+#[test]
+fn the_owner_chooses_the_model_of_autopilots_agents() {
+    let mut board = Board::default();
+    board.autopilot.on = true;
+    let model = |model: &str| Op::AutopilotModel { model: model.into() };
+    assert!(matches!(ask(&mut board, agent("x", "etd"), "trigkey", model("opus"), NOW).reply, Reply::Error { .. }), "an agent cannot");
+    for bad in ["opus; rm -rf ~", "a b", &"x".repeat(MAX_MODEL + 1)] {
+        assert!(matches!(ask(&mut board, you(), "trigkey", model(bad), NOW).reply, Reply::Error { .. }), "{bad}");
+    }
+    let out = ask(&mut board, you(), "trigkey", model(" claude-opus-5-6[1m] "), NOW);
+    assert!(out.changed && matches!(&out.reply, Reply::Autopilot { model, .. } if model == "claude-opus-5-6[1m]"), "{:?}", out.reply);
+    report(&mut board, "trigkey", 10.0, 10.0, NOW);
+    seen_in(&mut board, "trigkey", "old", "etd", GONE, NOW - 7200);
+    let id = add(&mut board, "Task", "etd");
+    change(&mut board, you(), "trigkey", id, Change::Auto { on: true }, NOW);
+    assert_eq!(board.dispatch(NOW).0.len(), 1);
+    let task = board.task(id).unwrap();
+    assert_eq!(task.budget.as_ref().map(|b| b.model.as_str()), Some("claude-opus-5-6[1m]"));
+    assert!(task.notes[0].text.contains("model claude-opus-5-6[1m]"), "{}", task.notes[0].text);
+    // Empty: each machine's default; the running task keeps its own.
+    ask(&mut board, you(), "trigkey", model(""), NOW);
+    assert_eq!(board.autopilot.model, "");
+    assert_eq!(board.task(id).unwrap().budget.as_ref().map(|b| b.model.as_str()), Some("claude-opus-5-6[1m]"));
+}
+
 #[test]
 fn two_starts_in_one_round_do_not_share_a_checkout() {
     let mut board = Board::default();
@@ -1267,11 +1326,19 @@ fn json_matches_the_apps_protocol() {
         why: String::new(),
         abilities: None,
         abilities_text: String::new(),
+        five_hour_ceiling: 80,
+        weekly_ceiling: 70,
     };
-    assert_eq!(
-        serde_json::to_string(&view).unwrap(),
-        r#"{"machine":"trigkey","slots":1,"running":[3],"five_hour":{"used":34.0,"resets":9}}"#
-    );
+    let json =
+        r#"{"machine":"trigkey","slots":1,"running":[3],"five_hour":{"used":34.0,"resets":9},"five_hour_ceiling":80,"weekly_ceiling":70}"#;
+    assert_eq!(serde_json::to_string(&view).unwrap(), json);
+    // Board #460: an older etd's machine has D4's ceilings.
+    let older: MachineView =
+        serde_json::from_str(r#"{"machine":"trigkey","slots":1,"running":[3],"five_hour":{"used":34.0,"resets":9}}"#).unwrap();
+    assert_eq!(older, view);
+    let op: Op = serde_json::from_str(r#"{"op":"autopilot_limits","machine":"trigkey","five_hour":90,"weekly":75}"#).unwrap();
+    assert_eq!(op, Op::AutopilotLimits { machine: "trigkey".into(), five_hour: 90, weekly: 75 });
+    assert_eq!(serde_json::from_str::<Op>(r#"{"op":"autopilot_model"}"#).unwrap(), Op::AutopilotModel { model: String::new() });
     // An older Board file and an older etd's task still decode.
     let task: Task =
         serde_json::from_str(r#"{"id":1,"title":"t","for":"anyone","status":{"state":"open"},"by":"you","created":1,"updated":1}"#)

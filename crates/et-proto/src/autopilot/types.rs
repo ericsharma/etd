@@ -11,10 +11,13 @@ use crate::board::{Task, Who};
 /// abilities and repositories, and takes no Autopilot tasks; Board #118).
 pub const NO_LOGIN: &str = "no Claude login";
 
-/// D4: start nothing at or above this much of the 5-hour window, in percent.
+/// D4: start nothing at or above this much of the 5-hour window, in percent,
+/// on a machine where the owner set no other (`Ceilings`, Board #460).
 pub const FIVE_HOUR_CEILING: f64 = 80.0;
 /// D4: the same for the weekly window.
 pub const WEEKLY_CEILING: f64 = 70.0;
+/// The longest model name `Op::AutopilotModel` takes.
+pub const MAX_MODEL: usize = 100;
 /// §3.1: a machine where the owner typed a prompt this recently is theirs.
 pub const OWNER_QUIET: u64 = 10 * 60;
 /// D2: tool calls per Autopilot task, then the handoff.
@@ -84,6 +87,40 @@ fn is_none(n: &u32) -> bool {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// Where Autopilot starts nothing on one machine (Board #460): at or above
+/// this much of each window, in percent, 1 to 100. Without one: D4's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ceilings {
+    pub five_hour: u32,
+    pub weekly: u32,
+}
+
+impl Default for Ceilings {
+    fn default() -> Ceilings {
+        Ceilings { five_hour: FIVE_HOUR_CEILING as u32, weekly: WEEKLY_CEILING as u32 }
+    }
+}
+
+impl Ceilings {
+    pub fn valid(&self) -> bool {
+        (1..=100).contains(&self.five_hour) && (1..=100).contains(&self.weekly)
+    }
+}
+
+/// A model for `claude --model` (Board #460): empty (the machine's
+/// default), or an alias or id of letters, digits and `-._:/[]`.
+pub fn model_ok(model: &str) -> bool {
+    model.len() <= MAX_MODEL && model.chars().all(|c| c.is_ascii_alphanumeric() || "-._:/[]".contains(c))
+}
+
+fn five_hour_ceiling() -> u32 {
+    Ceilings::default().five_hour
+}
+
+fn weekly_ceiling() -> u32 {
+    Ceilings::default().weekly
 }
 
 /// A standing approval (§3.2, D1): tasks of `project` may run on their own,
@@ -157,6 +194,13 @@ pub struct Autopilot {
     /// Slots per machine where not `SLOTS`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, u32>,
+    /// Usage ceilings per machine where not D4's (Board #460).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ceilings: BTreeMap<String, Ceilings>,
+    /// The model its agents start with (`claude --model`); empty: each
+    /// machine's default (Board #460).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 impl Autopilot {
@@ -181,11 +225,22 @@ pub struct Budget {
     /// session ended (the agent's record may be gone by then).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub claude_session: String,
+    /// The model its agent starts with (`Autopilot::model` at its start);
+    /// empty: the machine's default (Board #460).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 impl Budget {
     pub fn new(now: u64) -> Budget {
-        Budget { calls: 0, limit_calls: BUDGET_CALLS, limit_secs: BUDGET_SECS, started: now, claude_session: String::new() }
+        Budget {
+            calls: 0,
+            limit_calls: BUDGET_CALLS,
+            limit_secs: BUDGET_SECS,
+            started: now,
+            claude_session: String::new(),
+            model: String::new(),
+        }
     }
 
     /// Counts, and never ends: a child agent's.
@@ -218,6 +273,11 @@ pub struct MachineView {
     /// One-line summary of `abilities` (same words as `etd machines`), for the app.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub abilities_text: String,
+    /// Its `Ceilings` (Board #460); from an etd before them, D4's.
+    #[serde(default = "five_hour_ceiling")]
+    pub five_hour_ceiling: u32,
+    #[serde(default = "weekly_ceiling")]
+    pub weekly_ceiling: u32,
 }
 
 /// A standing approval in `Reply::Autopilot`.

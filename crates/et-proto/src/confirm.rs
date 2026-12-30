@@ -102,6 +102,7 @@ impl Op {
             Op::AutopilotSet { .. } | Op::Slots { .. } | Op::Allow { .. } | Op::Revoke { .. } | Op::Start { .. } | Op::ReposFix { .. } => {
                 true
             }
+            Op::AutopilotLimits { .. } | Op::AutopilotModel { .. } => true,
             Op::RoutineAdd { .. } | Op::RoutineSet { .. } | Op::RoutineRemove { .. } => true,
             Op::Tell { wake, .. } => *wake,
             Op::Change { change, .. } => {
@@ -273,6 +274,14 @@ impl Board {
         match op {
             Op::AutopilotSet { on } => format!("Autopilot {}", on_off(*on)),
             Op::Slots { machine, slots } => format!("Autopilot runs up to {slots} agents at a time on {}", name(machine)),
+            Op::AutopilotLimits { machine, five_hour, weekly } => format!(
+                "Autopilot starts nothing on {} at {five_hour} % of its 5-hour window or {weekly} % of its weekly one",
+                name(machine)
+            ),
+            Op::AutopilotModel { model } => match model.trim() {
+                "" => "Autopilot's agents start with each machine's default model".into(),
+                model => format!("Autopilot's agents start with the model {}", name(model)),
+            },
             Op::Allow { project, for_, per_day, until, on } => {
                 let mut s = match project.trim() {
                     EVERY_PROJECT => {
@@ -469,6 +478,17 @@ mod tests {
     fn owner_only_ops() {
         assert!(Op::AutopilotSet { on: true }.owner_only());
         assert!(Op::Slots { machine: "trigkey".into(), slots: 2 }.owner_only());
+        let limits = Op::AutopilotLimits { machine: "trigkey".into(), five_hour: 90, weekly: 75 };
+        assert!(limits.owner_only());
+        let what = Board::default().what(&limits, "laptop");
+        assert_eq!(what, "Autopilot starts nothing on trigkey at 90 % of its 5-hour window or 75 % of its weekly one");
+        for (model, what) in
+            [("opus", "Autopilot's agents start with the model opus"), ("", "Autopilot's agents start with each machine's default model")]
+        {
+            let op = Op::AutopilotModel { model: model.into() };
+            assert!(op.owner_only());
+            assert_eq!(Board::default().what(&op, "laptop"), what);
+        }
         assert!(Op::Change { id: 1, change: Change::Accept { tip: String::new() } }.owner_only());
         assert!(Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: true }.owner_only());
         assert!(!Op::Tell { to: Who::Anyone, task: None, text: "x".into(), wake: false }.owner_only());

@@ -818,6 +818,22 @@ pub enum Op {
         #[serde(default)]
         since: String,
     },
+    /// The owner only: Autopilot starts nothing on `machine` at or above
+    /// `five_hour` percent of its 5-hour window or `weekly` percent of its
+    /// weekly one (Board #460), each 1 to 100; 80 and 70 by default.
+    /// Answer: `Autopilot`.
+    AutopilotLimits {
+        machine: String,
+        five_hour: u32,
+        weekly: u32,
+    },
+    /// The owner only: the model Autopilot's agents start with (`claude
+    /// --model`, Board #460): an alias such as `opus`, or a model id; empty:
+    /// each machine's default. Answer: `Autopilot`.
+    AutopilotModel {
+        #[serde(default)]
+        model: String,
+    },
 }
 
 /// One request: `Request::Board { json }` carries it.
@@ -875,6 +891,9 @@ pub enum Reply {
         /// Why the next task (or one ahead of it) cannot start on any machine (Board #118).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         next_why: String,
+        /// `Autopilot::model`: empty, each machine's default (Board #460).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
     },
     Tasks {
         tasks: Vec<Task>,
