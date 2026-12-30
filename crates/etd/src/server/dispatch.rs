@@ -198,6 +198,7 @@ pub(super) async fn serve_stream(
         Request::Deliver { hash, session } => return deliver(state, conn, peer, hash, session, send).await,
         Request::Send { .. } => Response::Error("Send is for the local socket (`etd send`)".into()),
         Request::Forward { .. } => Response::Error("Forward is for the local socket (`etd forward`)".into()),
+        Request::JoinNetwork { .. } => Response::Error("JoinNetwork is for the local socket (`etd join`)".into()),
         Request::Shared => {
             let (paths, me) = (state.paths.clone(), member_name(state, state.endpoint().id()));
             Response::SharedList(tokio::task::spawn_blocking(move || files::shared(&paths, &me)).await?)
@@ -292,6 +293,8 @@ fn request_summary(request: &Request) -> String {
         Request::LogAppend { session_id, offset, bytes, .. } => format!("LogAppend {session_id} at {offset} ({} bytes)", bytes.len()),
         Request::Pair { device_name, .. } => format!("Pair from {device_name}"),
         Request::Join { name, kind, .. } => format!("Join from {name} ({})", kind_word(*kind)),
+        // The link has the invite's secret.
+        Request::JoinNetwork { name, .. } => format!("JoinNetwork as {name}"),
         Request::NetworkUpdate { network } => format!("NetworkUpdate ({} records)", network.network.records.len()),
         Request::NetworkRotate { chain, .. } => format!("NetworkRotate ({} key change(s))", chain.len()),
         Request::NetworkMoved { chain } => format!("NetworkMoved ({} key change(s))", chain.len()),
@@ -382,6 +385,7 @@ mod tests {
             Request::NetworkRotate { chain: vec![], key },
             Request::Pair { secret: key, device_name: "d".into() },
             Request::Join { secret: key, name: "n".into(), kind: Kind::Device },
+            Request::JoinNetwork { url: S.into(), name: "n".into() },
             Request::Deliver { hash: key, session: None },
             Request::Done { hash: key },
             Request::NotifyFile { to: iroh::SecretKey::from_bytes(&key).public(), item },

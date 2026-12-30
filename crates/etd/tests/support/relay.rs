@@ -4,13 +4,16 @@
 //! The relay serves plain HTTP on localhost (iroh speaks `ws://` to an
 //! `http://` relay URL): no certificates, no QUIC address discovery.
 #![allow(dead_code)]
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use iroh::dns::{BoxIter, DnsError, DnsResolver, Resolver, TxtRecordData};
 use iroh::endpoint::Builder;
-use iroh::RelayUrl;
-use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use iroh::{EndpointId, RelayUrl};
+use iroh_relay::server::{
+    Access, AccessControl, AllowAll, ClientRequest, ConnectionId, DynAccessControl, RelayConfig, Server, ServerConfig,
+};
 use n0_future::boxed::BoxFuture;
 use tokio::net::TcpSocket;
 
@@ -20,7 +23,27 @@ pub struct Relay {
     /// Bound to the relay's port and never listening: while the relay is
     /// stopped, a connection is refused, and no other program gets the port.
     port: TcpSocket,
+    access: Arc<dyn DynAccessControl>,
     server: Option<Server>,
+}
+
+/// Refuses an id a second connection while it has one. A relay takes both and
+/// sends what is for the id only to the newest: with this, the one that was
+/// there first is always the one that gets it.
+#[derive(Debug, Default)]
+struct OneEach(Mutex<HashSet<EndpointId>>);
+
+impl AccessControl for OneEach {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        match self.0.lock().unwrap().insert(request.endpoint_id()) {
+            true => Access::Allow,
+            false => Access::Deny { reason: Some("this id is connected".into()) },
+        }
+    }
+
+    fn on_disconnect(&self, id: EndpointId, _: ConnectionId) {
+        self.0.lock().unwrap().remove(&id);
+    }
 }
 
 fn bound(addr: SocketAddr) -> TcpSocket {
@@ -31,25 +54,37 @@ fn bound(addr: SocketAddr) -> TcpSocket {
     socket
 }
 
-async fn spawn(addr: SocketAddr) -> Server {
+async fn spawn(addr: SocketAddr, access: Arc<dyn DynAccessControl>) -> Server {
     let listener = bound(addr).listen(1024).unwrap().into_std().unwrap();
     let mut config = ServerConfig::default();
-    config.relay = Some(RelayConfig::from_http_listener(listener).unwrap());
+    let mut relay = RelayConfig::from_http_listener(listener).unwrap();
+    relay.access = access;
+    config.relay = Some(relay);
     Server::spawn(config).await.unwrap()
 }
 
 impl Relay {
     pub async fn start() -> Self {
+        Self::start_with(Arc::new(AllowAll)).await
+    }
+
+    /// One that has at most one connection for each id.
+    pub async fn start_one_each() -> Self {
+        Self::start_with(Arc::<OneEach>::default()).await
+    }
+
+    async fn start_with(access: Arc<dyn DynAccessControl>) -> Self {
         let port = bound((Ipv4Addr::LOCALHOST, 0).into());
         let addr = port.local_addr().unwrap();
         let url = format!("http://{addr}").parse().unwrap();
-        Self { url, port, server: Some(spawn(addr).await) }
+        let server = Some(spawn(addr, access.clone()).await);
+        Self { url, port, access, server }
     }
 
     /// Starts it again at the same URL after `stop`.
     pub async fn restart(&mut self) {
         if self.server.is_none() {
-            self.server = Some(spawn(self.port.local_addr().unwrap()).await);
+            self.server = Some(spawn(self.port.local_addr().unwrap(), self.access.clone()).await);
         }
     }
 

@@ -152,12 +152,15 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 54 | `Inbox` | member (its own files only) | `InboxList([InboxItem])` | — |
 | 55 | `Done { hash }` | member (its own files only) | `Pong` | — |
 | 56 | `NotifyFile { to, item }` | machine | `Pong` | — |
+| 57 | `JoinNetwork { url, name }` | local socket only (`etd join`) | `Joined { network, network_key: None }` | — |
 
 Any request can get `Error(message)` instead.
 
 ### Joining (`Join`, `Pair`)
 
 `Join` redeems an invite secret for a member of `kind`. The invite's kind must match: a device invite cannot make a machine. A machine name must be unique in the network (manymux and `etd-ssh` address machines by name); a device with a taken name gets " 2", " 3"… A name has at most 64 characters: a device's longer name is cut, a machine's is refused. A machine name has only letters, digits, `.`, `_` and `-`, and starts with a letter, a digit or `_` (the Board's `session_ok`); another one is refused. `Joined` carries the signed document and, for a machine only, the network key. `Pair` is the app's form of `Join` with `kind: Device`; it answers `Paired`. The connection continues as a member.
+
+`etd join` asks the running etd to send the `Join` (`JoinNetwork`, since 0.0.53), over the endpoint that it has. A relay sends what is for an id only to the newest connection of that id, so a second endpoint with the same key loses its answers, or takes those of the running etd. With no etd running, or one before 0.0.53, `etd join` makes an endpoint itself.
 
 ### tmux (`Control`)
 

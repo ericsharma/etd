@@ -5,6 +5,7 @@
 //! - `ExecOn { host: name, script }`: `Exec` on that machine.
 //! - `Send { paths, to, session }` (`etd send`, socket only): files to that
 //!   machine (files.rs), or kept here for a device (inbox.rs).
+//! - `JoinNetwork { url, name }` (`etd join`, socket only): [`join`].
 //!
 //! They come from the local socket (`etd-ssh`, manymux's `MM_SSH`), with the
 //! same et/1 frames as over iroh, or from a member over iroh. The socket is
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use et_proto::network::Kind;
+use et_proto::network::{Kind, Signed};
 use et_proto::{read_frame, write_frame, ControlFrame, Request, Response, ALPN, MAX_FRAME};
 use iroh::endpoint::{ConnectOptions, Connection, QuicTransportConfig};
 use iroh::{Endpoint, EndpointId};
@@ -346,6 +347,19 @@ async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, conn
         send(&mut stream, &reply).await?;
         return Ok(stream.shutdown().await?);
     }
+    if let Request::JoinNetwork { url, name } = request {
+        let joined = tokio::select! {
+            joined = network::join(endpoint, paths, &url, &name) => joined,
+            // `etd join` was stopped: nobody waits for this.
+            _ = stream.read_u8() => return Ok(()),
+        };
+        let reply = match joined {
+            Ok(network) => Response::Joined { network, network_key: None },
+            Err(e) => Response::Error(format!("{e:#}")),
+        };
+        send(&mut stream, &reply).await?;
+        return Ok(stream.shutdown().await?);
+    }
     // Every machine's agent instruction files (`etd meta drift`).
     if let Request::AgentConfig = request {
         let machines = crate::agentcfg::everywhere(endpoint, paths, connections).await;
@@ -358,6 +372,24 @@ async fn handle(mut stream: UnixStream, endpoint: &Endpoint, paths: &Paths, conn
     }
     let (rx, tx) = stream.into_split();
     forward(request, rx, tx, endpoint, paths, connections).await
+}
+
+/// `etd join`: the etd that listens on `socket` joins the network of the
+/// machine that made `url`, over the endpoint it has. A second endpoint with
+/// its key would have the same id, and a relay sends what is for an id only to
+/// the newest connection of it: a join got no answer when the running etd
+/// reached its relay just after it, as it does some 3 s after its start
+/// (Board #426). None: no etd runs there, or one before 0.0.53, which closes
+/// the connection at a request it does not know.
+pub async fn join(socket: &Path, url: &str, name: &str) -> anyhow::Result<Option<Signed>> {
+    let Ok(mut stream) = UnixStream::connect(socket).await else { return Ok(None) };
+    send(&mut stream, &Request::JoinNetwork { url: url.into(), name: name.into() }).await?;
+    match receive::<_, Response>(&mut stream).await? {
+        None => Ok(None),
+        Some(Response::Joined { network, .. }) => Ok(Some(network)),
+        Some(Response::Error(why)) => bail!("{why}"),
+        Some(other) => bail!("unexpected answer: {other:?}"),
+    }
 }
 
 /// For each machine's `Shared` list.
@@ -547,6 +579,23 @@ mod tests {
         assert!(err.contains("managed"), "{err}");
         let err = format!("{:#}", machine(&paths, dad, "nobody").unwrap_err());
         assert!(err.contains("machines: mums-mac)"), "only those it reaches: {err}");
+    }
+
+    /// Then `etd join` makes an endpoint itself.
+    #[tokio::test]
+    async fn no_etd_or_an_older_one_does_not_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("etd.sock");
+        assert!(join(&socket, "et://pair?t=x", "mac").await.unwrap().is_none(), "none runs");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let older = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // It reads the frame, cannot decode it, and closes.
+            let len = stream.read_u32().await.unwrap();
+            et_proto::read_body(&mut stream, len as usize).await.unwrap();
+        };
+        let (joined, ()) = tokio::join!(join(&socket, "et://pair?t=x", "mac"), older);
+        assert!(joined.unwrap().is_none(), "an older one");
     }
 
     /// Board #155.

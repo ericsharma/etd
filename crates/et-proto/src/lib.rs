@@ -372,6 +372,13 @@ pub enum Request {
         to: EndpointId,
         item: InboxItem,
     },
+    /// Local socket only (`etd join`, since 0.0.53): this etd joins the
+    /// network of the machine that made the invite `url`, as the machine
+    /// `name`. `Joined`, without the network key.
+    JoinNetwork {
+        url: String,
+        name: String,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -835,6 +842,7 @@ mod tests {
         let item = InboxItem { hash: [0; 32], machine: String::new(), name: String::new(), size: 0, is_dir: false, sent: 0 };
         let to = iroh::SecretKey::from_bytes(&[7; 32]).public();
         assert_eq!(index(&Request::NotifyFile { to, item }), 56);
+        assert_eq!(index(&Request::JoinNetwork { url: String::new(), name: String::new() }), 57);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }

@@ -209,6 +209,23 @@ fn version_triple(v: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
+/// `etd join` while no etd runs that can do it: with an endpoint for this
+/// alone.
+async fn join_without_etd(paths: &Paths, url: &str, name: &str) -> anyhow::Result<et_proto::network::Signed> {
+    let key = config::load_or_create_key(&paths.key())?;
+    // This machine's relays ($ETD_RELAYS, or the running etd's); a
+    // ticket with its own relays carries them, so it is reached either way.
+    let mut relays = config::relays_for_command(paths)?;
+    if relays.is_empty() {
+        let ticket = et_proto::Ticket::from_url(url)?;
+        relays = ticket.addr.relay_urls().filter(|u| !et_proto::relays::is_n0(u)).cloned().collect();
+    }
+    let endpoint = et_proto::relays::builder(&relays).secret_key(key).bind().await?;
+    let joined = network::join(&endpoint, paths, url, name).await;
+    endpoint.close().await;
+    joined
+}
+
 /// `etd manage <who>… [--force]`: makes members managed (plans/003). Every
 /// other machine must run an etd that reads managed members first: each is
 /// asked its version through the running etd (`ExecOn`), and one that is
@@ -579,18 +596,10 @@ async fn main() -> anyhow::Result<()> {
                 ["--name", name] => name.to_string(),
                 _ => bail!("{USAGE}"),
             };
-            let key = config::load_or_create_key(&paths.key())?;
-            // This machine's relays ($ETD_RELAYS, or the running etd's); a
-            // ticket with its own relays carries them, so it is reached either way.
-            let mut relays = config::relays_for_command(&paths)?;
-            if relays.is_empty() {
-                let ticket = et_proto::Ticket::from_url(url)?;
-                relays = ticket.addr.relay_urls().filter(|u| !et_proto::relays::is_n0(u)).cloned().collect();
-            }
-            let endpoint = et_proto::relays::builder(&relays).secret_key(key).bind().await?;
-            let joined = network::join(&endpoint, &paths, url, &name).await;
-            endpoint.close().await;
-            let signed = joined?;
+            let signed = match etd::local::join(&etd::local::socket_path(&paths), url, &name).await? {
+                Some(signed) => signed,
+                None => join_without_etd(&paths, url, &name).await?,
+            };
             println!("joined the network {} as {name}", signed.network.name);
             for m in signed.network.members() {
                 println!("  {:<20} {}", m.name, member_word(&m));

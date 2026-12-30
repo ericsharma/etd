@@ -7,13 +7,17 @@ use std::time::Duration;
 use et_proto::network::{Kind, State as Record};
 use et_proto::{read_frame, write_frame, Request, Response, ALPN};
 use etd::config::Paths;
-use etd::{network, pair, server};
+use etd::{local, network, pair, server};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, RelayUrl, SecretKey};
+use n0_future::task::AbortOnDropHandle;
 
 #[path = "support/relay.rs"]
 mod relay;
 use relay::{builder, Dns, Relay};
+#[path = "support/wait.rs"]
+mod wait;
+use wait::until;
 
 struct Machine {
     name: &'static str,
@@ -125,6 +129,46 @@ async fn machines_over_own_relay() {
     eventually("b knows the phone", || b.network().member(&phone_id).is_some()).await;
     let to_b = phone.connect(doc.network.addr(ib), ALPN).await.unwrap();
     assert!(matches!(call(&to_b, Request::Ping).await.unwrap(), Response::Pong));
+}
+
+/// `etd join` while etd runs, as on a new Mac: the running etd joins, over
+/// the connection to the relay that it has. Here the relay takes no second one
+/// of the same id. A real one does, and sends what is for the id only to the
+/// newest: a join with an endpoint of its own then timed out instead of saying
+/// why it was refused, when etd had reached the relay just after it (Board #426).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_goes_through_the_running_etd() {
+    let relay = Relay::start_one_each().await;
+    let relays = [relay.url.clone()];
+    let dns = Dns::default();
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hub = Machine::start("trigkey", &dir_a, SecretKey::generate(), &relays, &dns).await;
+    // `etd join` reads the key too.
+    let key = etd::config::load_or_create_key(&Paths::at(dir_b.path().into()).key()).unwrap();
+    let mac = Machine::start("mac", &dir_b, key, &relays, &dns).await;
+    let _socket = AbortOnDropHandle::new(local::spawn(mac.endpoint.clone(), mac.paths.clone(), mac.state.connections().clone()));
+    let socket = local::socket_path(&mac.paths);
+    until("the mac's etd is at the relay, and its socket is there", async || {
+        mac.endpoint.addr().relay_urls().next().is_some() && socket.exists()
+    })
+    .await;
+
+    let join = async |link: String| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_etd"));
+        command.args(["join", &link, "--name", "test-mac"]).stdin(std::process::Stdio::null());
+        command.env("ETD_HOME", dir_b.path()).env("ETD_SOCKET", &socket).env("ETD_RELAYS", relay.url.as_str());
+        let out = command.output().await.unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, text) = join(hub.invite(Kind::Device)).await;
+    assert!(!ok && text.contains("this link is for a phone or tablet"), "{text}");
+    assert_eq!(mac.network().members().count(), 1, "still alone");
+
+    let (ok, text) = join(hub.invite(Kind::Machine)).await;
+    assert!(ok && text.contains("joined the network"), "{text}");
+    let names: Vec<String> = mac.network().members().map(|m| m.name.to_string()).collect();
+    assert!(names.contains(&"trigkey".into()) && names.contains(&"test-mac".into()), "{names:?}");
+    assert_eq!(network::load_key(&mac.paths).unwrap().unwrap().public(), hub.network().key, "it has the network key");
 }
 
 /// A machine that moves to another relay: its record changes, the other
