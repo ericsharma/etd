@@ -79,6 +79,7 @@ struct Args {
     /// None: not said. `--ref ""`, `--needs ""`: said, and none.
     refs: Option<Vec<String>>,
     needs: Option<Vec<String>>,
+    choices: Vec<String>,
     title: Option<String>,
     task: Option<u32>,
     on: Option<String>,
@@ -109,6 +110,7 @@ fn parse(args: &[&str]) -> anyhow::Result<Args> {
             "--project" => out.project = Some(value(arg)?),
             "--after" => out.after.push(task_id(&value(arg)?)?),
             "--title" => out.title = Some(value(arg)?),
+            "--choice" => out.choices.push(value(arg)?),
             "--ref" => out.refs.get_or_insert_default().extend(Some(value(arg)?).filter(|r| !r.trim().is_empty())),
             "--needs" => {
                 let needs = value(arg)?;
@@ -146,8 +148,11 @@ pub const USAGE: &str = "\
                                does what, open tasks, unread messages
   etd task [list] [--all] [--for you|me|anyone|<agent>] [--project P]
   etd task add <title> [-m body] [--for you|me|anyone|<agent>] [--project P] [--after N]… [--ref R]… [--needs A]… [--new]
-                               for you: numbered steps; each command the owner runs alone in a
-                               ```sh block (E.T. shows a Copy button); --needs: abilities Autopilot
+               [--choice C]…   for you: numbered steps; each command the owner runs alone in a
+                               ```sh block (E.T. shows a Copy button). A question for you:
+                               --choice for each answer (up to 6, the best one marked
+                               \"(Recommended)\"): E.T. shows them as buttons, and the owner's tap
+                               closes the task and comes to you as a message. --needs: abilities Autopilot
                                must match (macos, linux, arm64, x86_64, xcode, ios-simulator, gpu,
                                docker, podman, nix). An agent's add that looks like a task open in
                                any project (or done today) adds nothing and lists it: the same
@@ -268,6 +273,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
                 refs: args.refs.clone().unwrap_or_default(),
                 needs: args.needs.clone().unwrap_or_default(),
                 anyway: args.new,
+                choices: args.choices.clone(),
             },
         },
         ("task", ["edit", _]) => Op::Edit {
@@ -381,6 +387,7 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
         _ => bail!("usage:\n{USAGE}"),
     };
     let done = matches!(&op, Op::Change { change: Change::Done { .. }, .. });
+    let asks = matches!(&op, Op::Add { task } if !task.choices.is_empty());
     let fields =
         matches!(&op, Op::Change { change: Change::Done { delivery: Some(_), .. } | Change::Deliver { delivery: Some(_), .. }, .. });
     let reply = wait_for_app(paths, ask_as(paths, caller(), op).await?).await?;
@@ -404,6 +411,11 @@ pub async fn cli(paths: &Paths, command: &str, rest: &[&str]) -> anyhow::Result<
     }
     if matches!(&reply, Reply::Changed { task } if fields && task.delivery.is_none()) {
         eprintln!("the etd that keeps the Board is older: it has the text, not the commit and the other fields");
+    }
+    if let (true, Reply::Added { id }) = (asks, &reply) {
+        if matches!(ask_as(paths, caller(), Op::Show { id: *id }).await, Ok(Reply::Task { task, .. }) if task.choices.is_empty()) {
+            eprintln!("the etd that keeps the Board is older: it dropped the choices. Say them in the text: etd task edit {id} -m \"…\"");
+        }
     }
     Ok(())
 }
@@ -535,6 +547,7 @@ async fn import(paths: &Paths, files: &[&str]) -> anyhow::Result<()> {
                 refs,
                 needs: vec![],
                 anyway: true,
+                choices: vec![],
             };
             if let Reply::Added { id } = ask_as(paths, caller(), Op::Add { task }).await? {
                 println!("  #{id} {title}");

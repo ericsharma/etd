@@ -22,6 +22,9 @@ pub(crate) const MAX_APPROVALS: usize = 100;
 pub(super) const MAX_LIST: usize = 100;
 /// One of `refs`, and an error that a machine reports.
 pub(super) const MAX_REF: usize = 1000;
+/// A question's choices (Board #447): the most, and the longest one.
+pub(super) const MAX_CHOICES: usize = 6;
+pub(super) const MAX_CHOICE: usize = 80;
 /// Repositories of one machine.
 pub(crate) const MAX_REPOS: usize = 1000;
 /// A session, a project: as long as a file name can be.
@@ -287,6 +290,11 @@ pub struct Task {
     /// The owner's Accept, while the task is done by it. A `done` is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted: Option<Accepted>,
+    /// A question to the owner: the answers to tap (Board #447), also in
+    /// `body` as lines for an app that does not know them. The owner's
+    /// `done` with one as its note is the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
 }
 
 /// A Claude session, on the machine that has its transcript.
@@ -336,6 +344,7 @@ impl Task {
             reviewed: String::new(),
             delivery: None,
             accepted: None,
+            choices: vec![],
         }
     }
 
@@ -503,6 +512,10 @@ pub struct NewTask {
     /// Add it even if tasks look the same (`--new`; `alike.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anyway: bool,
+    /// A question to the owner: the answers to tap, the recommended one
+    /// marked "(Recommended)" (`--choice`; Board #447). Only `for` you.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
 }
 
 /// What `Op::Edit` changes of a task. None: that stays as it is; an empty

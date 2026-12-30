@@ -21,6 +21,7 @@ fn add(board: &mut Board, by: Caller, machine: &str, title: &str, for_: Option<&
         refs: vec![],
         needs: vec![],
         anyway: false,
+        choices: vec![],
     };
     board.apply(Ask { by, op: Op::Add { task } }, machine, 100)
 }
@@ -148,6 +149,7 @@ fn done_of_your_task_pushes_and_after_waits() {
         refs: vec![],
         needs: vec![],
         anyway: false,
+        choices: vec![],
     };
     board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 100);
     let Reply::Error { error } = change(&mut board, agent("a", ""), "trigkey", 2, Change::Claim) else { panic!() };
@@ -606,6 +608,7 @@ fn a_project_is_a_folder_name() {
         refs: vec![],
         needs: vec![],
         anyway: false,
+        choices: vec![],
     };
     assert!(matches!(board.apply(Ask { by: you(), op: Op::Add { task } }, "trigkey", 1).reply, Reply::Error { .. }));
     assert!(board.tasks.is_empty());
@@ -646,6 +649,85 @@ fn wake_only_an_agent_at_its_prompt() {
     assert_eq!(out.action, None, "an ended session has no prompt to type into");
     let Reply::Told { wake, .. } = out.reply else { panic!() };
     assert!(wake.contains("session has ended"), "{wake}");
+}
+
+/// Board #447: an agent's question with choices. The owner's done with one
+/// as its note is the answer: it closes the task, goes to the agent as a
+/// Reply would and wakes it; the second answer, from another device, finds
+/// it answered, and a dropped question takes none.
+#[test]
+fn a_question_takes_one_answer_and_it_goes_to_the_agent() {
+    let mut board = Board::default();
+    let ask = |board: &mut Board, by: Caller, for_: Option<&str>, body: &str, choices: &[&str]| {
+        let task = NewTask {
+            title: "Which date format?".into(),
+            body: body.into(),
+            project: None,
+            for_: for_.map(|w| w.parse().unwrap()),
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: true,
+            choices: choices.iter().map(|c| c.to_string()).collect(),
+        };
+        board.apply(Ask { by, op: Op::Add { task } }, "mac-mini", 100).reply
+    };
+    let choices = ["ISO (Recommended)", " Locale "];
+    assert_eq!(ask(&mut board, agent("work", "app"), Some("you"), "For the logs.", &choices), Reply::Added { id: 1 });
+    let task = board.task(1).unwrap();
+    assert_eq!(task.choices, ["ISO (Recommended)", "Locale"]);
+    assert_eq!(task.body, "For the logs.\n\nChoices:\n- ISO (Recommended)\n- Locale", "an older app shows them");
+    assert_eq!(ask(&mut board, agent("work", "app"), Some("you"), "", &["A"]), Reply::Added { id: 2 });
+    assert_eq!(board.task(2).unwrap().body, "Choices:\n- A");
+
+    // What a question cannot be.
+    let refused = |board: &mut Board, for_: Option<&str>, choices: &[&str]| match ask(board, agent("work", "app"), for_, "", choices) {
+        Reply::Error { error } => error,
+        other => panic!("{other:?}"),
+    };
+    assert!(refused(&mut board, None, &["A"]).contains("--for you"), "for anyone");
+    assert!(refused(&mut board, Some("you"), &["A", "A "]).contains("twice"));
+    assert!(refused(&mut board, Some("you"), &["A\nB"]).contains("one line"));
+    assert!(refused(&mut board, Some("you"), &[""]).contains("one line"));
+    assert!(refused(&mut board, Some("you"), &["1", "2", "3", "4", "5", "6", "7"]).contains("at most 6"));
+    assert!(refused(&mut board, Some("you"), &[&"x".repeat(81)]).contains("at most 80"));
+
+    // The agent waits at its prompt; the first tap answers and wakes it.
+    board.apply(
+        Ask { by: agent("work", ""), op: Op::Seen { state: "done".into(), about: String::new(), messages: false } },
+        "mac-mini",
+        150,
+    );
+    let done = |note: &str| Change::Done { note: note.into(), delivery: None };
+    let out = board.apply(Ask { by: you(), op: Op::Change { id: 1, change: done("ISO (Recommended)") } }, "phone", 200);
+    assert!(matches!(&out.reply, Reply::Changed { task } if matches!(task.status, Status::Done { .. })), "{:?}", out.reply);
+    assert_eq!(out.action, Some(Action::Wake { machine: "mac-mini".into(), session: "work".into() }));
+    let to_agent: Vec<(&str, Option<u32>, &Who, &Who)> = board.messages.iter().map(|m| (m.text.as_str(), m.task, &m.from, &m.to)).collect();
+    assert_eq!(to_agent, [("ISO (Recommended)", Some(1), &Who::You, &Who::Agent("mac-mini/work".into()))]);
+    // The other device, a moment later.
+    let Reply::Error { error } = change(&mut board, you(), "ipad", 1, done("Locale")) else { panic!() };
+    assert_eq!(error, "#1 is answered already");
+    assert_eq!(board.messages.len(), 1, "one answer");
+
+    // Dropped by its agent: nobody waits for a tap.
+    assert!(matches!(
+        change(&mut board, agent("work", "app"), "mac-mini", 2, Change::Drop { note: "found it".into() }),
+        Reply::Changed { .. }
+    ));
+    let Reply::Error { error } = change(&mut board, you(), "phone", 2, done("A")) else { panic!() };
+    assert!(error.contains("dropped"), "{error}");
+
+    // A done with no words, or the agent's own: no message.
+    ask(&mut board, agent("work", "app"), Some("you"), "", &["A", "B"]);
+    assert!(matches!(change(&mut board, you(), "phone", 3, done("")), Reply::Changed { .. }));
+    ask(&mut board, agent("work", "app"), Some("you"), "", &["A", "B"]);
+    assert!(matches!(change(&mut board, agent("work", "app"), "mac-mini", 4, done("B")), Reply::Changed { .. }));
+    assert_eq!(board.messages.len(), 1);
+    // A task without choices is done as ever, also twice by the owner's word.
+    add(&mut board, agent("work", "app"), "mac-mini", "Log in", Some("you"));
+    assert!(matches!(change(&mut board, you(), "phone", 5, done("ok")), Reply::Changed { .. }));
+    let Reply::Error { error } = change(&mut board, you(), "phone", 5, done("ok")) else { panic!() };
+    assert_eq!((error.as_str(), board.messages.len()), ("#5 is already done", 1));
 }
 
 #[test]
@@ -851,6 +933,7 @@ fn what_a_request_brings_has_its_limits() {
         refs,
         needs,
         anyway: true,
+        choices: vec![],
     };
     assert!(matches!(
         board.apply(Ask { by: you(), op: Op::Add { task: task(vec![], vec![], vec![]) } }, "trigkey", 100).reply,

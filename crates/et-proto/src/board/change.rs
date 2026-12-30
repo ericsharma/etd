@@ -27,9 +27,9 @@ impl Board {
 
         let task = &mut self.tasks[at];
         let was_closed = task.status.closed();
-        let mut making = Making { task, me, now, around, shell: &shell, pushes: vec![], action: None, message: None };
+        let mut making = Making { task, me, now, around, shell: &shell, pushes: vec![], action: None, message: None, wake: false };
         making.make(change)?;
-        let Making { task, pushes, action, message, .. } = making;
+        let Making { task, pushes, mut action, message, wake, .. } = making;
         if task.status.closed() {
             if !was_closed {
                 closed(task, &started_on, now);
@@ -51,6 +51,9 @@ impl Board {
         }
         let task = task.clone();
         if let Some((to, text)) = message {
+            if wake && action.is_none() {
+                action = self.wake_plan(&to).0;
+            }
             self.message(Message { id: 0, from: me.clone(), to, task: Some(task.id), text, at: now, read: None, shell });
         }
         Ok(Outcome { reply: Reply::Changed { task }, pushes, changed: true, action })
@@ -203,8 +206,10 @@ struct Making<'a> {
     shell: &'a str,
     pushes: Vec<Push>,
     action: Option<Action>,
-    /// For the agent that delivered.
+    /// For the agent that delivered, or that asked (Board #447).
     message: Option<(Who, String)>,
+    /// The message wakes its agent, as the owner's Reply does.
+    wake: bool,
 }
 
 impl Making<'_> {
@@ -215,11 +220,21 @@ impl Making<'_> {
             Change::Done { note, delivery } => {
                 short_ok("the note", &note)?;
                 delivery.as_ref().map_or(Ok(()), |d| d.check())?;
-                if matches!(self.task.status, Status::Done { .. }) {
-                    return Err(format!("#{id} is already done"));
+                // A question takes one answer, and none once its agent dropped it.
+                match (&self.task.status, self.task.choices.is_empty()) {
+                    (Status::Done { .. }, false) => return Err(format!("#{id} is answered already")),
+                    (Status::Done { .. }, true) => return Err(format!("#{id} is already done")),
+                    (Status::Dropped { .. }, false) => return Err(format!("#{id} was dropped: nobody waits for its answer")),
+                    _ => {}
                 }
                 self.not_held("finish")?;
                 self.note(&note);
+                // The owner's answer goes to the agent that asked, as a Reply does.
+                if let (Who::You, false, Who::Agent(_)) = (self.me, self.task.choices.is_empty(), &self.task.by) {
+                    if !note.trim().is_empty() {
+                        (self.message, self.wake) = (Some((self.task.by.clone(), note.trim().to_string())), true);
+                    }
+                }
                 // The owner who closes a delivery keeps what its agent said of it.
                 if delivery.is_some() || *self.me != Who::You {
                     self.says(delivery);

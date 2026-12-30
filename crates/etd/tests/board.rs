@@ -125,6 +125,7 @@ async fn agents_and_the_owner_share_one_board() {
         refs: vec![],
         needs: vec![],
         anyway: false,
+        choices: vec![],
     };
     let added = board::ask_as(&laptop_paths, agent("work"), Op::Add { task }).await.unwrap();
     assert_eq!(added, Reply::Added { id: 1 });
@@ -563,6 +564,7 @@ async fn start_and_wake_run_on_the_agents_machine() {
             refs: vec![],
             needs: vec![],
             anyway: false,
+            choices: vec![],
         },
     };
     board::ask_as(&hub_paths, owner(), new("Board tab")).await.unwrap();
@@ -689,6 +691,7 @@ async fn autopilot_starts_delivers_and_merges() {
             refs: vec![],
             needs: vec![],
             anyway: false,
+            choices: vec![],
         },
     };
     board::ask_as(&hub_paths, owner(), new("Add b.txt")).await.unwrap();
@@ -839,6 +842,7 @@ async fn owner_only_changes_from_a_shell_wait_for_the_app() {
         refs: vec![],
         needs: vec![],
         anyway: false,
+        choices: vec![],
     };
     board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
     let auto = || async {
@@ -1086,6 +1090,7 @@ async fn shell_tell_not_treated_as_app_approval() {
         refs: vec![],
         needs: vec![],
         anyway: false,
+        choices: vec![],
     };
     app(&hub, &paths, &connections, Op::Add { task }).await.unwrap();
     let show = etd(&["task", "show", "2"], true).wait_with_output().await.unwrap();
@@ -1213,6 +1218,13 @@ async fn machines_and_task_needs_end_to_end() {
     let ap = cli(&["autopilot"]).await;
     assert!(ap.contains("Next: #1 (no machine has xcode)"), "{ap}");
     assert!(ap.contains("vps") && ap.contains("0/0 · no Claude login"), "{ap}");
+
+    // A question with choices (Board #447): kept, and in the text for an older app.
+    let added = cli(&["task", "add", "Which date format?", "--for", "you", "--choice", "ISO (Recommended)", "--choice", "Locale"]).await;
+    assert_eq!(added.trim(), "#2");
+    let Reply::Task { task, .. } = app(&hub, &paths, &connections, Op::Show { id: 2 }).await.unwrap() else { panic!() };
+    assert_eq!(task.choices, ["ISO (Recommended)", "Locale"]);
+    assert!(cli(&["task", "show", "2"]).await.contains("Choices:\n- ISO (Recommended)\n- Locale"));
 }
 
 /// Board #119 end to end, with etd's own commands and hooks and a stand-in for
@@ -1494,6 +1506,7 @@ async fn a_start_waits_for_a_machine_that_is_off() {
         refs: vec![],
         needs: vec![],
         anyway: false,
+        choices: vec![],
     };
     board::ask_as(&hub_paths, owner(), Op::Add { task }).await.unwrap();
     board::ask_as(&laptop_paths, agent("work"), Op::Seen { state: "done".into(), about: String::new(), messages: false }).await.unwrap();

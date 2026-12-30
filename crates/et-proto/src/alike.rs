@@ -232,6 +232,7 @@ mod tests {
             refs: vec![],
             needs: vec![],
             anyway,
+            choices: vec![],
         };
         board.apply(Ask { by, op: Op::Add { task } }, "mac-mini", NOW).reply
     }

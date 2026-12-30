@@ -430,6 +430,7 @@ impl Board {
             refs: vec![fix_ref(on, name)],
             needs: vec![],
             anyway: false,
+            choices: vec![],
         };
         let Reply::Added { id } = self.op(me, caller, machine, Op::Add { task }, now)?.reply else {
             return Err("the task was not added".into());
@@ -692,6 +693,7 @@ mod tests {
             refs: vec![],
             needs: vec![],
             anyway: false,
+            choices: vec![],
         };
         board.apply(crate::board::Ask { by: you(), op: Op::Add { task: task("Old") } }, "trigkey", 100);
         board.tasks[0].status = Status::Done { at: 100 };

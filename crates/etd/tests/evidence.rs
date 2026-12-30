@@ -71,6 +71,7 @@ impl World {
                 refs: vec![],
                 needs: vec![],
                 anyway: true,
+                choices: vec![],
             };
             board.apply(Ask { by: owner(), op: Op::Add { task } }, &machine, now);
             board.apply(

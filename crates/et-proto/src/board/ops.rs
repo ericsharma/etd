@@ -11,6 +11,37 @@ pub(crate) fn plain(reply: Reply, changed: bool) -> Outcome {
     Outcome { reply, pushes: vec![], changed, action: None }
 }
 
+/// A question's choices (Board #447), trimmed: each on one line, none twice.
+fn choices_ok(choices: &[String]) -> Result<Vec<String>, String> {
+    if choices.len() > MAX_CHOICES {
+        return Err(format!("a question has at most {MAX_CHOICES} choices"));
+    }
+    let mut ok: Vec<String> = vec![];
+    for choice in choices.iter().map(|c| c.trim()) {
+        if choice.is_empty() || choice.contains('\n') || choice.chars().count() > MAX_CHOICE {
+            return Err(format!("a choice is one line of at most {MAX_CHOICE} characters: \"{}\"", first_chars(choice.into(), 40)));
+        }
+        if ok.iter().any(|c| c == choice) {
+            return Err(format!("the choice \"{choice}\" is there twice"));
+        }
+        ok.push(choice.to_string());
+    }
+    Ok(ok)
+}
+
+/// `body` with the choices as its last lines, for an app that does not know
+/// them (et-ios `BoardQuestion.text` takes them out again).
+fn with_choices(body: &str, choices: &[String]) -> String {
+    if choices.is_empty() {
+        return body.to_string();
+    }
+    let lines: Vec<String> = std::iter::once("Choices:".to_string()).chain(choices.iter().map(|c| format!("- {c}"))).collect();
+    match body.trim() {
+        "" => lines.join("\n"),
+        body => format!("{body}\n\n{}", lines.join("\n")),
+    }
+}
+
 fn owner_only(me: &Who, does: &str) -> Result<(), String> {
     match *me == Who::You {
         true => Ok(()),
@@ -228,7 +259,9 @@ impl Board {
 
     fn add(&mut self, me: &Who, caller: &Caller, new: NewTask, now: u64) -> Result<Outcome, String> {
         list_ok("after", &new.after)?;
+        let choices = choices_ok(&new.choices)?;
         let NewTask { title, body, project, refs, needs, .. } = new;
+        let body = with_choices(&body, &choices);
         let said = TaskEdit { title: Some(title), body: Some(body), project, refs: Some(refs), needs: Some(needs) }.checked()?;
         let (title, body) = (said.title.unwrap_or_default(), said.body.unwrap_or_default());
         let for_ = match new.for_ {
@@ -236,6 +269,9 @@ impl Board {
             None if *me == Who::You => Who::You,
             None => Who::Anyone,
         };
+        if !choices.is_empty() && for_ != Who::You {
+            return Err("choices are for a question to the owner: add it --for you".into());
+        }
         for id in &new.after {
             self.task(*id)?;
         }
@@ -258,6 +294,7 @@ impl Board {
             refs: said.refs.unwrap_or_default(),
             needs: said.needs.unwrap_or_default(),
             shell: self.shell.clone(),
+            choices,
             ..Task::new(id, title, for_, me.clone(), now)
         });
         Ok(Outcome { reply: Reply::Added { id }, pushes, changed: true, action: None })

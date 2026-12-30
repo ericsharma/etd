@@ -13,6 +13,22 @@
         "by": "you",
         "created": 1766650000,
         "updated": 1766650060
+      },
+      {
+        "id": 2,
+        "title": "Which date format?",
+        "body": "For the logs.\n\nChoices:\n- ISO (Recommended)\n- Locale",
+        "for": "you",
+        "status": {
+          "state": "open"
+        },
+        "by": "hub/task-7",
+        "created": 1766650010,
+        "updated": 1766650010,
+        "choices": [
+          "ISO (Recommended)",
+          "Locale"
+        ]
       }
     ],
     "mine": [

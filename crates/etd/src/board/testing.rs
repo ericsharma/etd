@@ -134,6 +134,7 @@ impl Hub {
             refs: vec![],
             needs: vec![],
             anyway: false,
+            choices: vec![],
         };
         board.apply(Ask { by: owner(), op: Op::Add { task } }, "hub", 1);
         board.tasks[0].branch = "task-1".into();

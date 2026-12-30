@@ -236,6 +236,7 @@ mod tests {
                 refs: vec![],
                 needs: vec![],
                 anyway: false,
+                choices: vec![],
             };
             board.apply(Ask { by: you(), op: Op::Add { task } }, "hub", 1);
             let shell = gate(&here, change(you(), Change::Done { note: String::new(), delivery: None }), "hub", false);
@@ -284,6 +285,7 @@ mod tests {
                     refs: vec![],
                     needs: vec![],
                     anyway: true,
+                    choices: vec![],
                 },
             }
         };
@@ -393,6 +395,7 @@ mod tests {
             refs: vec![],
             needs: vec![],
             anyway: false,
+            choices: vec![],
         };
         ask(Op::Add { task }, false).await;
         let start = || Op::Start { id: 1, on: "hub".into(), with: vec![] };

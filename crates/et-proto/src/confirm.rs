@@ -459,6 +459,7 @@ mod tests {
             refs: vec![],
             needs: vec![],
             anyway: false,
+            choices: vec![],
         };
         board.apply(Ask { by: owner(), op: Op::Add { task } }, "trigkey", 100);
         board

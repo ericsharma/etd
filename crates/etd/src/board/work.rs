@@ -306,6 +306,7 @@ mod tests {
                 refs: vec![],
                 needs: vec![],
                 anyway: true,
+                choices: vec![],
             };
             // #3 is from a shell, the others from the app.
             board.request(Ask { by: you(), op: Op::Add { task } }, "hub", title != "three", 1);
