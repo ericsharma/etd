@@ -303,6 +303,7 @@ mod tests {
     use super::*;
     use crate::autopilot::Window;
     use crate::board::{Ask, GONE};
+    use crate::evidence::Delivery;
 
     const NOW: u64 = 1_800_000_000;
 
@@ -423,6 +424,23 @@ mod tests {
         assert!(board.cleanups(NOW + 20).is_empty());
         seen(&mut board, "work", GONE, NOW + 30);
         assert_eq!(board.cleanups(NOW + 31).len(), 1);
+    }
+
+    /// Board #475: what the child said of its work (the commit, the risks,
+    /// the pictures) stays when its parent takes the answer.
+    #[test]
+    fn a_childs_delivery_stays_on_record_when_its_parent_takes_it() {
+        let mut board = board();
+        let id = start(&mut board, "work", "trigkey", "gmktec", NOW).unwrap();
+        let said = Delivery { source: "a".repeat(40), risks: vec!["drops a table".into()], ..Default::default() };
+        let deliver = Change::Deliver { note: "42".into(), tip: "a".repeat(40), delivery: Some(Box::new(said)) };
+        ends(&mut board, id, deliver, NOW + 10);
+        let delivered = task(&board, id).delivery.clone().unwrap();
+        assert_eq!(delivered.by, format!("gmktec/task-{id}"));
+        assert_eq!(wait(&mut board, "work", id, NOW + 20).unwrap(), ("delivered".into(), "42".into()));
+        assert_eq!((task(&board, id).status.word(), task(&board, id).delivery.as_ref()), ("done", Some(&delivered)));
+        let out = ask(&mut board, you(), "trigkey", Op::Changes { id, since: String::new() }, NOW + 30);
+        assert!(matches!(&out.action, Some(Action::Changes { .. })), "its commit can still be looked at: {:?}", out.reply);
     }
 
     #[test]

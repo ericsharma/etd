@@ -241,8 +241,10 @@ impl Making<'_> {
                         (self.message, self.wake) = (Some((agent.clone(), note.trim().to_string())), true);
                     }
                 }
-                // The owner who closes a delivery keeps what its agent said of it.
-                if delivery.is_some() || *self.me != Who::You {
+                // The owner who closes a delivery keeps what its agent said of
+                // it, and so does the parent that takes its child's (#475).
+                let takes = *self.me == Who::You || matches!(self.task.status, Status::Review { .. });
+                if delivery.is_some() || !takes {
                     self.says(delivery);
                 }
                 self.task.status = Status::Done { at: self.now };
