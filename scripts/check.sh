@@ -26,9 +26,9 @@ list() {
   cat <<'LIST'
 rust-format        the format of every crate; needs Rust with rustfmt
 rust-clippy        clippy on every crate and its tests, warnings are errors; needs Rust with clippy
-rust-tests         every test of the workspace, none skipped; needs Rust, node, tmux, mm
+rust-tests         every test of the workspace, none skipped; needs Rust, cargo-nextest, node, tmux, mm
 protocol-contract  part of rust-tests: the wire types and the fixtures shared with the apps; needs Rust
-live-integration   part of rust-tests: live and managed sessions, the daemon, manymux; needs Rust, node, tmux, mm
+live-integration   part of rust-tests: live and managed sessions, the daemon, manymux; needs Rust, cargo-nextest, node, tmux, mm
 macos-check        clippy on macOS, the Swift package EtLink linked for iOS, and its tests; needs a Mac with Xcode, Rust, rustup
 ios-check          the workspace compiles for macOS, et-link for iOS, neither linked; needs Rust, rustup
 LIST
@@ -68,7 +68,7 @@ lacks() {
   missing=1
 }
 rust=$(rustc --version 2>/dev/null | cut -d' ' -f2 || true)
-# needs_rust [fmt|clippy]: the version of CI; another one has other lints.
+# needs_rust [fmt|clippy|nextest]: the version of CI; another one has other lints.
 needs_rust() {
   local want
   want=$(sed -n 's/^ *RUSTUP_TOOLCHAIN: "\([^"]*\)".*/\1/p' .github/workflows/ci.yml)
@@ -85,7 +85,7 @@ case "$suite" in
   rust-clippy) needs_rust clippy ;;
   protocol-contract) needs_rust ;;
   rust-tests | live-integration)
-    needs_rust
+    needs_rust nextest
     # A focused run may need none of them; a test that does fails without.
     [ $# -gt 0 ] || scripts/check-test-tools.sh || missing=1 ;;
   ios-check)

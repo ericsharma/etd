@@ -418,6 +418,8 @@
           packages = [
             pkgs.rustc
             pkgs.cargo
+            # scripts/test.sh runs the tests with it (.config/nextest.toml).
+            pkgs.cargo-nextest
             pkgs.clippy
             pkgs.rustfmt
             pkgs.tmux

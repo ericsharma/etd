@@ -2,12 +2,14 @@
 
 ```sh
 nix develop
-env -u TMUX cargo test
+scripts/test.sh
 ```
 
-The tests start their own etds, tmux servers and manymux nodes (`mm --socket <temp>`, with private config and log directories). They never touch your running sessions. Remove `$TMUX` anyway: inside a tmux pane, a tmux command without `-S` goes to that pane's server.
+The tests start their own etds, tmux servers and manymux nodes (`mm --socket <temp>`, with private config and log directories). They never touch your running sessions. `scripts/test.sh` removes `$TMUX` anyway: inside a tmux pane, a tmux command without `-S` goes to that pane's server. By hand, `env -u TMUX cargo …`.
 
-Some tests need programs besides cargo, which `nix develop` has: `mm` (the manymux tests), `node` (the fake Pi of et-link's live tests: 16.6, and 22.18 for the extension's) and tmux. Without one, such a test passes and tests nothing. `scripts/test.sh` runs all tests and then lists each test that was skipped, with what it lacked (it records nothing: [Named checks](#named-checks)); `scripts/check-test-tools.sh` says at once what is missing. In CI (`CI` is set) and with `ETD_REQUIRE_TOOLS=1`, a missing program fails the test instead; `scripts/selftest-tools.sh` shows both, with a PATH that has no node and no mm. A new test that needs one asks `tools::mm()` or `tools::node(…)` (`crates/etd/tests/support/tools.rs`).
+It runs the tests with cargo-nextest, those of all binaries side by side, and then the doc tests with cargo. Each test has a process of its own, so a `static` lock holds up no other test: two that share something need a group in `.config/nextest.toml`. There, those that start real daemons, tmux servers and nodes are the group `live`, 4 at a time (a new test binary of that kind goes into it), and the longest tests start first. `cargo test` runs the same tests, one binary after another, in 3 to 5 times the time.
+
+Some tests need programs besides cargo, which `nix develop` has: `mm` (the manymux tests), `node` (the fake Pi of et-link's live tests: 16.6, and 22.18 for the extension's) and tmux. Without one, such a test passes and tests nothing. At its end `scripts/test.sh` lists each test that was skipped, with what it lacked (it records nothing: [Named checks](#named-checks)); `scripts/check-test-tools.sh` says at once what is missing. In CI (`CI` is set) and with `ETD_REQUIRE_TOOLS=1`, a missing program fails the test instead; `scripts/selftest-tools.sh` shows both, with a PATH that has no node and no mm. A new test that needs one asks `tools::mm()` or `tools::node(…)` (`crates/etd/tests/support/tools.rs`).
 
 ## Named checks
 
@@ -21,13 +23,13 @@ nix develop -c scripts/check.sh rust-tests
 |---|---|---|---|
 | `rust-format` | The format of every crate | Rust with rustfmt | each push |
 | `rust-clippy` | clippy on every crate and its tests, warnings are errors, for the system it runs on | Rust with clippy | each push |
-| `rust-tests` | Every test of the workspace, doc tests too; none is skipped. The tests with a real Pi are `#[ignore]` and not in it | Rust, node, tmux, mm | each push (Linux), each night (macOS) |
+| `rust-tests` | Every test of the workspace, doc tests too; none is skipped. The tests with a real Pi are `#[ignore]` and not in it | Rust, cargo-nextest, node, tmux, mm | each push (Linux), each night (macOS) |
 | `protocol-contract` | Part of `rust-tests`: the unit tests of et-proto, et-transcript and et-link, and the fixtures shared with the apps (`contract.rs`, `transcripts.rs`). et-ios has a check of this name for the Swift side of the same files | Rust | in `rust-tests` |
-| `live-integration` | Part of `rust-tests`: live and managed sessions with the fake Pi, the daemon with a real tmux, manymux with a real `mm` | Rust, node, tmux, mm | in `rust-tests` |
+| `live-integration` | Part of `rust-tests`: live and managed sessions with the fake Pi, the daemon with a real tmux, manymux with a real `mm` | Rust, cargo-nextest, node, tmux, mm | in `rust-tests` |
 | `macos-check` | clippy for the workspace on macOS, the Swift package EtLink (built, linked for iOS) and its tests, but `testEndToEnd`, which needs a real etd (`ET_PAIR_URL`) and is skipped. No Rust test runs: that is `rust-tests` on a Mac | A Mac with Xcode, Rust, rustup | for a change that needs it (`macos.yml`) |
 | `ios-check` | The workspace with its tests compiles for macOS, and et-link for iOS. Nothing is linked | Rust, rustup | each push |
 
-Rust is the version of `ci.yml`, node, `mm` and tmux those of `scripts/check-test-tools.sh`. `nix develop` has all but rustup.
+Rust is the version of `ci.yml`, cargo-nextest at least that of `.config/nextest.toml`, node, `mm` and tmux those of `scripts/check-test-tools.sh`. `nix develop` has all but rustup.
 
 - **A focused run is an extra.** Arguments make a run a part of its suite, with a name of its own: `scripts/check.sh rust-tests -p etd --test board` is recorded as `rust-tests (focused)`, and its last lines say what it was. It never stands for `rust-tests`. `protocol-contract` and `live-integration` are quick evidence for a change there; neither replaces `rust-tests`. `macos-check` and `ios-check` have no parts.
 - **A failure stays.** Its exit code and output are recorded, also after a later run passes. The review shows the last run on the delivered commit.

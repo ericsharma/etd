@@ -182,12 +182,15 @@ fn each_suite_runs_its_whole_scope() {
     for (suite, runs) in [
         ("rust-format", "cargo fmt --all --check,"),
         ("rust-clippy", "cargo clippy --workspace --all-targets --locked -- -D warnings,"),
-        ("rust-tests", "cargo test --locked --workspace --no-fail-fast, required=1"),
+        ("rust-tests", "cargo nextest run --locked --workspace --no-fail-fast, required=1"),
         (
             "protocol-contract",
             "cargo test --locked --no-fail-fast -p et-proto -p et-transcript -p et-link --lib --test contract --test transcripts, required=1",
         ),
-        ("live-integration", "cargo test --locked --no-fail-fast -p et-link -p etd --test live --test manymux --test daemon, required=1"),
+        (
+            "live-integration",
+            "cargo nextest run --locked --no-fail-fast -p et-link -p etd --test live --test manymux --test daemon, required=1",
+        ),
     ] {
         let (code, said) = repo.check(&[suite]);
         assert_eq!(code, 0, "{said}");
@@ -202,7 +205,7 @@ fn a_focused_run_never_stands_for_its_suite() {
         ("rust-format", "cargo fmt --check -p etd,"),
         ("rust-clippy", "cargo clippy --all-targets --locked -p etd -- -D warnings,"),
         // With --workspace, cargo would test every crate.
-        ("rust-tests", "cargo test --locked --no-fail-fast -p etd, required=1"),
+        ("rust-tests", "cargo nextest run --locked --no-fail-fast -p etd, required=1"),
         ("protocol-contract", "--test transcripts -p etd,"),
         ("live-integration", "--test daemon -p etd, required=1"),
     ] {
@@ -238,6 +241,32 @@ fn a_failure_keeps_its_exit_code_and_its_output() {
     assert!(tail.contains("test it_works ... FAILED") && tail.contains("rust-tests: FAILED, exit 101 (tree "), "{tail}");
 }
 
+/// nextest has no doc tests: cargo runs them after it, and the two are one
+/// result, whichever of them fails.
+#[test]
+fn the_doc_tests_are_a_part_of_rust_tests() {
+    let repo = Repo::new();
+    let docs = "cargo test --doc --locked --workspace --no-fail-fast, required=1";
+    let nextest = "case \"$*\" in nextest*) echo 'FAIL it_works'; exit";
+    for (does, code, last) in [
+        ("true".to_string(), 0, "The doc tests passed."),
+        ("case \"$*\" in *--doc*) exit 101 ;; esac".to_string(), 101, docs),
+        // What failed is in the record, not pushed out by the doc tests.
+        (format!("{nextest} 100 ;; esac; for i in 1 2 3 4 5; do printf '0 tests\\n%.0s' 1 2 3 4 5; done"), 100, "FAIL it_works"),
+        // "No test matches" is not check.sh's 4, "the checkout changed".
+        (format!("{nextest} 4 ;; esac"), 1, "FAIL it_works"),
+    ] {
+        repo.cargo(&does);
+        let (exit, said) = repo.check(&["rust-tests"]);
+        assert_eq!(exit, code, "{said}");
+        let tail = said_of(&repo, "rust-tests");
+        assert!(tail.contains(last), "{last}: {tail}");
+    }
+    // A part of the tests has none.
+    let (_, said) = repo.check(&["rust-tests", "-p", "etd"]);
+    assert!(!said.contains("doc tests") && !said.contains("--doc"), "{said}");
+}
+
 #[test]
 fn what_is_missing_is_named_and_the_suite_fails() {
     let repo = Repo::new();
@@ -245,7 +274,7 @@ fn what_is_missing_is_named_and_the_suite_fails() {
     std::fs::remove_file(repo.bin("mm")).unwrap();
     let (code, said) = repo.check(&["rust-tests"]);
     assert_eq!(code, 3, "{said}");
-    assert!(!said.contains("cargo test"), "it did not run: {said}");
+    assert!(!said.contains("cargo nextest") && !said.contains("cargo test"), "it did not run: {said}");
     let tail = repo.notes()[0].tail.clone();
     for what in ["missing: node 22.18 or later (PATH has 20.0.0)", "missing: mm at ", "rust-tests: DID NOT RUN"] {
         assert!(tail.contains(what), "{what}: {tail}");

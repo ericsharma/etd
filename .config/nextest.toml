@@ -1,0 +1,27 @@
+# How cargo-nextest runs the tests (scripts/test.sh): those of all binaries
+# side by side, each in a process of its own, one for each CPU at a time.
+nextest-version = { required = "0.9.100" }
+
+# Real daemons, tmux servers, manymux nodes and fake Pis: 4 of these tests at a
+# time, however many CPUs there are. They share nothing (sockets, homes and
+# ports of their own), so this bounds the load, not a conflict: 1 took 175 s in
+# place of 110 s on mac-mini (Board #465).
+[test-groups]
+live = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = '''
+  binary_id(et-link::live) or binary_id(et-link::manymux)
+  or binary_id(etd::board) or binary_id(etd::daemon) or binary_id(etd::manymux)
+'''
+test-group = 'live'
+priority = 50
+
+# The few that take longest start first: one that starts last is waited for.
+[[profile.default.overrides]]
+filter = '''
+  (binary_id(etd::board) and test(=a_start_waits_for_a_machine_that_is_off))
+  or (binary_id(et-link::files) and test(=send_files_to_a_machine))
+  or (binary_id(et-link::blobs_spike) and test(=pull_over_the_senders_connection_with_resume))
+'''
+priority = 100

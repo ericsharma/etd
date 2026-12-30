@@ -64,6 +64,25 @@ jobs:
           rev="$(sed -n 's/^manymux = .*rev = "\([0-9a-f]*\)".*/\1/p' crates/etd/Cargo.toml)"
           cargo install --locked --git https://github.com/rayfish/manymux --rev "$rev" --bin mm manymux
           mm --version
+      # Its release build. `nix develop` has nixpkgs' version, and both have to
+      # be as new as .config/nextest.toml says.
+      - name: Install cargo-nextest
+        env:
+          VERSION: "0.9.146"
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            target=universal-apple-darwin
+            sum=39785160b3c2f6ed9a765049cf4fa79f3b39aa02eb7598a5a0e2a1a0b9ffb9a8
+          else
+            target=x86_64-unknown-linux-gnu
+            sum=682c21b777c333e96fd532e114d3a5a894e0729ab88d94c0a9f20f8419695428
+          fi
+          file="$RUNNER_TEMP/nextest.tar.gz"
+          curl -fsSL --retry 3 -o "$file" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$VERSION/cargo-nextest-$VERSION-$target.tar.gz"
+          echo "$sum  $file" | shasum -a 256 -c
+          tar -xzf "$file" -C ~/.cargo/bin
+          cargo nextest --version
       # Node (the runner's), tmux and mm at etd's commit, before the tests.
       - name: The tests' programs
         id: tools
@@ -75,7 +94,7 @@ jobs:
         run: scripts/check.sh rust-clippy
       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: scripts/check.sh rust-tests
-      # The release gate with broken packages (cargo test built etd's programs).
+      # The release gate with broken packages (the tests built etd's programs).
       - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: scripts/release-smoke/selftest.sh target/debug
 

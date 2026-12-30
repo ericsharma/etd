@@ -25,7 +25,7 @@
       "cmd": "scripts/check.sh --run rust-tests",
       "paths": [
         "crates/*", "Cargo.toml", "Cargo.lock", "scripts/*", "install.sh", ".etd/checks.json",
-        ".github/workflows/ci.yml", "docs/DEVELOPMENT.md", "AGENTS.md"
+        ".config/nextest.toml", ".github/workflows/ci.yml", "docs/DEVELOPMENT.md", "AGENTS.md"
       ]
     },
     {
