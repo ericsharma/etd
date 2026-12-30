@@ -94,6 +94,44 @@ pub const MAX_COMMITS: usize = 100;
 /// `Changes::diff`: the most bytes.
 pub const MAX_DIFF: usize = 512 * 1024;
 
+/// `FolderChanges` (Board #448): what the folder of a running session has
+/// changed before any delivery: not committed yet (from `HEAD`), or since the
+/// session began (from the last commit before then). From the session's
+/// machine; every field is always there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderChanges {
+    /// The folder asked about.
+    pub folder: String,
+    /// Why nothing more is said: not a repository, or Do not record.
+    pub why: String,
+    /// Its checkout's top folder, branch (empty: detached) and `HEAD`
+    /// (empty: no commit yet).
+    pub top: String,
+    pub branch: String,
+    pub head: String,
+    /// When the session began (Unix seconds; 0: not known).
+    pub began: u64,
+    pub since_start: bool,
+    /// Where the diff starts: `HEAD`, or the last commit before `began`
+    /// (git's empty tree when there is none).
+    pub from: String,
+    /// Since the session began: `from..HEAD`, newest first, at most
+    /// `MAX_COMMITS`.
+    pub commits: Vec<Commit>,
+    /// Every file of the diff, untracked ones too.
+    pub files: Vec<ChangedFile>,
+    /// At most `MAX_DIFF` bytes, cut at the start of a file: then `cut`.
+    pub diff: String,
+    pub cut: bool,
+    /// How many files each scope has, whichever was asked.
+    pub uncommitted: usize,
+    pub since_began: usize,
+    /// The machine's other sessions whose folder is in the same checkout:
+    /// their edits are in the diff too.
+    pub others: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Commit {

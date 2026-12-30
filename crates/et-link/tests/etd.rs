@@ -122,6 +122,10 @@ async fn a_machine_its_lan_and_its_agents() {
     // No agent waits with a question here: said, not typed.
     let answer = host.answer("none".into(), "id".into(), "Yes".into()).await;
     assert!(!matches!(answer, Ok(true)), "{answer:?}");
+
+    // What a session's folder changed (Board #448): only a session's name.
+    let changes = host.folder_changes("../x".into(), "/w".into(), false).await;
+    assert!(matches!(&changes, Err(LinkError::Remote { message }) if message.contains("not a session's name")), "{changes:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

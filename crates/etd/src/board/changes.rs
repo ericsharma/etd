@@ -178,7 +178,7 @@ fn note_line(line: &str) -> Option<(&str, Check)> {
 /// The records of `git diff --numstat -z -M`, and what comes after them:
 /// `<added>\t<removed>\t<path>\0`, or for a rename `…\t\0<from>\0<path>\0`;
 /// `-` for a binary file.
-fn numstat(mut rest: &str) -> Result<(Vec<ChangedFile>, &str), String> {
+pub(crate) fn numstat(mut rest: &str) -> Result<(Vec<ChangedFile>, &str), String> {
     let count = |n: &str| match n {
         "-" => Ok(None),
         n => n.parse().map(Some).map_err(|_| format!("{n}: not a count")),
@@ -210,7 +210,7 @@ fn path_in(text: &str) -> Result<(&str, &str), String> {
 }
 
 /// `diff`, at most `MAX_DIFF` bytes: cut at the start of a file, and whether it was.
-fn cut(diff: &str) -> (String, bool) {
+pub(crate) fn cut(diff: &str) -> (String, bool) {
     if diff.len() <= MAX_DIFF {
         return (diff.to_string(), false);
     }

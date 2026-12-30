@@ -154,6 +154,7 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 56 | `NotifyFile { to, item }` | machine | `Pong` | — |
 | 57 | `JoinNetwork { url, name }` | local socket only (`etd join`) | `Joined { network, network_key: None }` | — |
 | 58 | `LogSearch { query, limit, cursor }` | member (archive) | `LogSearch { json }` | — |
+| 59 | `FolderChanges { session, folder, since_start }` | member | `FolderChanges { json }` | — |
 
 Any request can get `Error(message)` instead.
 
@@ -328,6 +329,18 @@ et-ios `docs/PLAN-logbook-v2.md`. All answers are JSON, so new fields do not bre
 - `MetaDecision { json }` (A4): `{"decision":"accept"|"reject"|"applied"|"undo","finding","proposal"?,"machines"?,"note"?,"run"?}`, kept in `logbook/meta/decisions.json` with the time. A rejected finding id is not proposed again; the next runs see the applied ones. The last word counts: `applied` after an `undo` is applied. `finding`, `proposal` and each machine are one line of at most 200 characters, `note` at most 2000; at most 2000 decisions are kept (the oldest go first, rejects last).
 - `LogSend` with `Finding { run_id, finding_id }` (A4): the finding as Markdown (evidence, each proposal's diff, what to do: commit a git file, change a Home Manager file's source in nixos-config), sent as the other selections are.
 - `etd meta schedule on|off` (A5, 0.0.22): a nightly `etd meta run --refresh` at 05:00 on the archive (systemd user timer `etd-meta.timer`, or launchd `xyz.ericsharma.etd.meta`), through a login shell so it finds `etd` and `claude`. It only makes findings. Off by default.
+
+### A session's folder (`FolderChanges`, 59)
+
+`FolderChanges { session, folder, since_start }` (after 0.0.52, Board #448, `folder.rs`): what the folder of a running manymux session has changed before any delivery, for the app's Changes of an agent. `folder` must be the folder of a process of `session` on that machine (its first process or one under it; the app sends the folder of the session's transcript); else, or with no such session, `Error`. The answer is et-proto `review::FolderChanges` as JSON, every field always there:
+
+- `folder`, `why` (not empty: nothing more is said; `not in a git repository`, or `Do not record: …` for a session that the Logbook does not record, or while that is not known), `top`, `branch` (empty: detached), `head` (empty: no commit yet), `began` (when manymux started the session; 0: its node does not say), `since_start`.
+- `from`: where the diff starts. Without `since_start`, `HEAD`: what is not committed yet. With it, the last commit before `began` (git's empty tree when there is none), and `commits` (`from..HEAD`, newest first, at most 100, as in `changes`).
+- `files` and `diff` as in op `changes` (`git diff --numstat -M`, then the diff, at most 512 KiB, cut at the start of a file: `cut`), from `from` to the working state, untracked files that are not ignored too (a folder of more than 200 files or 10 MB is not in it, as for `etd check`).
+- `uncommitted` and `since_began`: how many files each scope has, whichever was asked, for the count on the app's button.
+- `others`: the machine's other sessions with a process in the same checkout. Their edits are in the diff too.
+
+Nothing in the checkout changes: git runs with `--no-optional-locks`, and the working state is a tree written through a copy of the index; only git's object store gets the blobs of the new files. It takes at most 30 s. An etd up to 0.0.52 answers `Error` ("does not know this request").
 
 ### Agents (`Agents`, `AgentStatus`)
 

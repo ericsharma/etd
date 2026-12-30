@@ -87,7 +87,7 @@ pub(crate) async fn node(env: &Env) -> anyhow::Result<(FrameReader<OwnedReadHalf
 }
 
 /// The sessions of the node here. It answers one request per connection.
-async fn list(env: &Env) -> anyhow::Result<Vec<mp::SessionInfo>> {
+pub(crate) async fn list(env: &Env) -> anyhow::Result<Vec<mp::SessionInfo>> {
     let (mut reader, mut write) = node(env).await?;
     mp::write_msg(&mut write, tag::REQUEST, &mp::Request::List).await?;
     match answer(&mut reader).await? {

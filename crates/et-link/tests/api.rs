@@ -305,6 +305,7 @@ async fn what_a_machine_refuses_is_remote() {
         host.lan_bookmarks(),
         host.board(r#"{"by":{"kind":"you"},"op":{"op":"overview"}}"#.into()),
         host.answer("a".into(), "b".into(), "c".into()),
+        host.folder_changes("a".into(), "/x".into(), true),
         host.agents(),
         host.agent_config(),
         host.config_write("~/x".into(), String::new(), String::new()),

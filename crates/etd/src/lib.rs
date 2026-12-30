@@ -12,6 +12,7 @@ pub mod events;
 pub mod evidence;
 pub mod expose;
 pub mod files;
+pub mod folder;
 pub mod forward;
 pub mod group;
 pub mod hook;

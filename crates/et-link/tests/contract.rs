@@ -7,6 +7,7 @@ use std::path::Path;
 
 use et_proto::agents::AgentsInfo;
 use et_proto::board::Reply;
+use et_proto::review::FolderChanges;
 use etd::agentcfg::Snapshot;
 use etd::logbook::{overview::Overview, search::Found, signals::Signals, watcher::Report};
 use etd::meta::MetaRun;
@@ -36,6 +37,7 @@ fn etds_types_read_and_write_the_fixtures() {
     same::<Found>("logbook-search.json");
     same::<Report>("report.json");
     same::<MetaRun>("meta.json");
+    same::<FolderChanges>("folder-changes.json");
 }
 
 /// The live view: each reply, and each kind of change in the events.

@@ -266,6 +266,7 @@ pub(super) async fn serve_stream(
         Request::LogOverview { since } => logbook::overview::serve(state, since).await,
         Request::LogSignals { since } => logbook::signals::serve(state, since).await,
         Request::LogSearch { query, limit, cursor } => logbook::search::serve(state, &query, limit, cursor.as_deref()).await,
+        Request::FolderChanges { session, folder, since_start } => crate::folder::serve(state, &session, &folder, since_start).await,
         Request::AgentConfig => crate::agentcfg::info(state.env()).await,
         Request::Meta { refresh } => return crate::meta::serve(state, refresh, send).await,
         Request::MetaDecision { json } => crate::meta::decision(state, &json).await,
@@ -351,7 +352,8 @@ fn request_summary(request: &Request) -> String {
         | Request::Meta { .. }
         | Request::Connect { .. }
         | Request::LanBookmarks
-        | Request::Forward { .. } => {
+        | Request::Forward { .. }
+        | Request::FolderChanges { .. } => {
             format!("{request:?}")
         }
     }

@@ -18,6 +18,11 @@ pub(crate) fn running(program: &str) -> Vec<Process> {
     without_starters(os::processes(|args| runs(args, program)))
 }
 
+/// Every process of this user, with its parent and folder.
+pub(crate) fn all() -> Vec<Process> {
+    os::processes(|_| true)
+}
+
 /// Process `pid`, if it runs `program`, also when it started another one.
 pub(crate) fn one(pid: u32, program: &str) -> Option<Process> {
     os::processes(|args| runs(args, program)).into_iter().find(|p| p.pid == pid)

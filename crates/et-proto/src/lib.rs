@@ -388,6 +388,15 @@ pub enum Request {
         limit: u32,
         cursor: Option<String>,
     },
+    /// To the machine of manymux session `session` (any member; after
+    /// 0.0.52, Board #448): what `folder`, where a process of that session
+    /// works, has changed: not committed yet, or with `since_start` since the
+    /// session began. Read-only. `FolderChanges`.
+    FolderChanges {
+        session: String,
+        folder: String,
+        since_start: bool,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -603,6 +612,10 @@ pub enum Response {
     InboxList(Vec<InboxItem>),
     /// The turns found, as JSON: `{"hits":[…],"next":…}`.
     LogSearch {
+        json: String,
+    },
+    /// `review::FolderChanges`, as JSON.
+    FolderChanges {
         json: String,
     },
 }
@@ -857,6 +870,7 @@ mod tests {
         assert_eq!(index(&Request::NotifyFile { to, item }), 56);
         assert_eq!(index(&Request::JoinNetwork { url: String::new(), name: String::new() }), 57);
         assert_eq!(index(&Request::LogSearch { query: String::new(), limit: 0, cursor: None }), 58);
+        assert_eq!(index(&Request::FolderChanges { session: String::new(), folder: String::new(), since_start: false }), 59);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
     }
@@ -876,5 +890,6 @@ mod tests {
         assert_eq!(index(&Response::LiveStart { json: json() }), 41);
         assert_eq!(index(&Response::InboxList(Vec::new())), 42);
         assert_eq!(index(&Response::LogSearch { json: json() }), 43);
+        assert_eq!(index(&Response::FolderChanges { json: json() }), 44);
     }
 }

@@ -720,6 +720,18 @@ impl RemoteHost {
         }
     }
 
+    /// What `folder`, where a process of this machine's manymux session
+    /// `session` works, has changed (Board #448): not committed yet, or with
+    /// `since_start` since the session began. JSON: et-proto
+    /// `review::FolderChanges`. Read-only there. An etd up to 0.0.52 does not
+    /// know it: `Remote`.
+    pub async fn folder_changes(&self, session: String, folder: String, since_start: bool) -> Result<String, LinkError> {
+        match self.call(Request::FolderChanges { session, folder, since_start }).await? {
+            Response::FolderChanges { json } => Ok(json),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Answers the question `ask_id` (the overview's or the push's) of the
     /// agent in this machine's manymux session `session`. False: the agent
     /// has moved on, and nothing was typed (et-ios docs/PLAN-focus.md §3.4).

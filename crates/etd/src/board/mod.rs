@@ -43,6 +43,7 @@ use crate::config::{self, Paths};
 use crate::local::Connections;
 use crate::network;
 
+pub(crate) use changes::{cut, numstat};
 pub(crate) use cli::{ago, caller_from, wait_for_app};
 pub use cli::{ask_as, caller, cli, USAGE};
 pub(crate) use dispatch::end_script;
