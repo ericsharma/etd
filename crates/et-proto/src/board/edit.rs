@@ -2,6 +2,7 @@
 //! body, project, refs and needs. What the owner said stays the owner's: an
 //! agent edits only a task it added itself, and a shell waits for the app's
 //! Confirm (`Board::needs_confirm`).
+use super::ops::with_answers;
 use super::types::*;
 use super::{list_ok, text_ok, Board};
 use crate::abilities;
@@ -88,8 +89,11 @@ impl TaskEdit {
 
 impl Board {
     pub(super) fn edit(&mut self, me: &Who, id: u32, edit: TaskEdit, now: u64) -> Result<Outcome, String> {
-        may_edit(self.task(id)?, me, &edit)?;
-        let edit = edit.checked()?;
+        let task = self.task(id)?;
+        may_edit(task, me, &edit)?;
+        // The answers of a question stay in its text (Board #480).
+        let body = edit.body.map(|body| with_answers(&body, &task.choices, &task.questions));
+        let edit = TaskEdit { body, ..edit }.checked()?;
         let shell = self.shell.clone();
         let task = self.task_mut(id)?;
         let made = edit.make(task);

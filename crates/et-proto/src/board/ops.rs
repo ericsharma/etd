@@ -67,6 +67,14 @@ fn with_questions(body: &str, questions: &[Question]) -> String {
     }
 }
 
+/// `body` with the choices or the questions of its task as its last lines:
+/// once, when it has them already.
+pub(super) fn with_answers(body: &str, choices: &[String], questions: &[Question]) -> String {
+    let with = |body: &str| with_questions(&with_choices(body, choices), questions);
+    let (body, lines) = (body.trim(), with(""));
+    with(body.strip_suffix(&lines).unwrap_or(body).trim_end())
+}
+
 /// `body` with the choices as its last lines, for an app that does not know
 /// them (et-ios `BoardQuestion.text` takes them out again).
 fn with_choices(body: &str, choices: &[String]) -> String {
@@ -354,7 +362,7 @@ impl Board {
             return Err("a task has choices or questions, not both: put the choices under a --question".into());
         }
         let NewTask { title, body, project, refs, needs, .. } = new;
-        let body = with_questions(&with_choices(&body, &choices), &questions);
+        let body = with_answers(&body, &choices, &questions);
         let said = TaskEdit { title: Some(title), body: Some(body), project, refs: Some(refs), needs: Some(needs) }.checked()?;
         let (title, body) = (said.title.unwrap_or_default(), said.body.unwrap_or_default());
         let for_ = match new.for_ {

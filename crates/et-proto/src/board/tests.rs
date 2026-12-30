@@ -1411,6 +1411,41 @@ fn titled(title: &str) -> TaskEdit {
     TaskEdit { title: Some(title.into()), ..Default::default() }
 }
 
+/// Board #480: an edit of a question keeps its choices as the last lines of
+/// the text, once, for an app that does not know them.
+#[test]
+fn an_edit_of_a_question_keeps_the_lines_of_its_choices() {
+    let one = (vec!["A".to_string(), "B".to_string()], vec![], "Choices:\n- A\n- B");
+    let q = Question { text: "Which?".into(), choices: vec!["A".into(), "B".into()] };
+    let several = (vec![], vec![q], "Questions:\n1. Which?\n   - A\n   - B");
+    for (choices, questions, lines) in [one, several] {
+        let mut board = Board::default();
+        let task = NewTask {
+            title: "Ask".into(),
+            body: "Why.".into(),
+            project: None,
+            for_: Some(Who::You),
+            after: vec![],
+            refs: vec![],
+            needs: vec![],
+            anyway: false,
+            choices,
+            questions,
+        };
+        board.apply(Ask { by: agent("a", "etd"), op: Op::Add { task } }, "hub", 100);
+        assert_eq!(board.tasks[0].body, format!("Why.\n\n{lines}"));
+        let mut to = |body: &str| {
+            let edit = TaskEdit { body: Some(body.into()), ..Default::default() };
+            board.apply(Ask { by: agent("a", "etd"), op: Op::Edit { id: 1, edit } }, "hub", 300);
+            (board.tasks[0].body.clone(), board.tasks[0].notes.len())
+        };
+        assert_eq!(to("Better."), (format!("Better.\n\n{lines}"), 1));
+        assert_eq!(to("Better."), (format!("Better.\n\n{lines}"), 1), "the same again: no change");
+        assert_eq!(to(&format!("Best.\n\n{lines}")), (format!("Best.\n\n{lines}"), 2), "with its lines: not twice");
+        assert_eq!(to(""), (lines.to_string(), 3));
+    }
+}
+
 /// Board #319: what is named changes, by the rules of a new task; the rest,
 /// and what is empty on purpose, is as it was asked.
 #[test]
