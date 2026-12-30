@@ -25,3 +25,11 @@ filter = '''
   or (binary_id(et-link::blobs_spike) and test(=pull_over_the_senders_connection_with_resume))
 '''
 priority = 100
+
+# The Nix build of etd (flake.nix sets NEXTEST_PROFILE): a test that runs for 10
+# minutes is ended, and the build fails. Without a bound, a hung test kept a
+# nix-daemon build on mac-mini running for 4 days, with nobody waiting (Board
+# #468). SIGTERM, then SIGKILL 10 s later: a test that installs etd's SIGTERM
+# handler does not end on the first (#469).
+[profile.nix]
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }

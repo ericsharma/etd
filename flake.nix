@@ -39,12 +39,13 @@
           # committed, `dirtyRev` ("<commit>-dirty"). So each commit builds a
           # new etd, also one that changes only the docs.
           env.ETD_REVISION = self.rev or self.dirtyRev or "";
-          # Only what cargo reads.
+          # Only what cargo and cargo-nextest read.
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
+              ./.config/nextest.toml
               ./crates
             ];
           };
@@ -69,6 +70,12 @@
             "et-transcript"
             "--lib"
           ];
+          # cargo-nextest, as scripts/test.sh: each test in a process of its own.
+          # Its profile `nix` (.config/nextest.toml) ends a test after 10 minutes,
+          # so a hung test fails the build instead of holding a nix-daemon build
+          # for days (Board #469).
+          useNextest = true;
+          env.NEXTEST_PROFILE = "nix";
           # The tests run git on local repositories, and ps (answer, slots).
           nativeCheckInputs = [
             pkgs.git
