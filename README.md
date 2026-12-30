@@ -289,7 +289,7 @@ A wake request can also wait for a machine. It types a fixed reminder only when 
 
 Inside Claude Code, `CLAUDECODE` identifies the caller as the agent in the current manymux session. An agent can unset that variable, so a shell command alone can't prove you approved a change.
 
-Only you can start tasks, wake agents, accept or revise deliveries, change Autopilot settings, set task automation or priority, and run `etd repos fix`. Once a task is starting, running, waiting or in review, the Board also restricts who can claim, complete, drop, block, reopen or reassign it. Editing a task that you wrote or marked auto, or that an agent has, needs you too.
+Only you can start tasks, wake agents, answer their questions on the Board, accept or revise deliveries, change Autopilot settings, set task automation or priority, and run `etd repos fix`. Once a task is starting, running, waiting or in review, the Board also restricts who can claim, complete, drop, block, reopen or reassign it. Editing a task that you wrote or marked auto, or that an agent has, needs you too.
 
 When you request one of these changes from a shell, **confirm it in E.T.** The CLI waits up to 60 seconds for your decision. The request remains valid for 10 minutes, even if the CLI stops waiting. Denying it or letting it expire leaves the Board unchanged.
 

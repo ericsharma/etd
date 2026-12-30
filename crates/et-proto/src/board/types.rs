@@ -371,6 +371,12 @@ impl Task {
         said_by(&self.by, &self.shell)
     }
 
+    /// The agent that asked the owner this question (`choices`): the owner's
+    /// `done` with a note is the answer, which goes to it and wakes it.
+    pub(crate) fn asker(&self) -> Option<&Who> {
+        (!self.choices.is_empty() && matches!(self.by, Who::Agent(_))).then_some(&self.by)
+    }
+
     /// The Claude session that a new agent on `machine` goes on with, or empty.
     pub(crate) fn resume_on(&self, machine: &str) -> String {
         match (&self.status, &self.resume) {

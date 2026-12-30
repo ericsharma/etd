@@ -236,9 +236,9 @@ impl Making<'_> {
                 self.not_held("finish")?;
                 self.note(&note);
                 // The owner's answer goes to the agent that asked, as a Reply does.
-                if let (Who::You, false, Who::Agent(_)) = (self.me, self.task.choices.is_empty(), &self.task.by) {
+                if let (Who::You, Some(agent)) = (self.me, self.task.asker()) {
                     if !note.trim().is_empty() {
-                        (self.message, self.wake) = (Some((self.task.by.clone(), note.trim().to_string())), true);
+                        (self.message, self.wake) = (Some((agent.clone(), note.trim().to_string())), true);
                     }
                 }
                 // The owner who closes a delivery keeps what its agent said of it.

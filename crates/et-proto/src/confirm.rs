@@ -235,7 +235,9 @@ impl Board {
     /// the review and the merge (Board #236). A claim does too: after it,
     /// `done` would skip the review (Board #147). An edit does of a task that
     /// the owner wrote or marked auto, or that an agent has or delivered: else
-    /// other words would count as the owner's (Board #319).
+    /// other words would count as the owner's (Board #319). And the answer to
+    /// an agent's question: it wakes the agent, as `tell` with `wake` does
+    /// (Board #473).
     pub fn needs_confirm(&self, op: &Op) -> bool {
         let active =
             |s: &Status| matches!(s, Status::Review { .. } | Status::Starting { .. } | Status::Doing { .. } | Status::Waiting { .. });
@@ -244,6 +246,14 @@ impl Board {
             || matches!(op, Op::Edit { id, .. } if self.tasks.iter().any(|t| t.id == *id && edits(t)))
             || matches!(op, Op::Change { id, change }
                 if (change.moves() || *change == Change::Claim) && self.tasks.iter().any(|t| t.id == *id && active(&t.status)))
+            || matches!(op, Op::Change { id, change: Change::Done { note, .. } } if self.answers(*id, note).is_some())
+    }
+
+    /// The agent that gets `note` as the owner's answer when the owner closes
+    /// task `id` with it: its question, not answered yet.
+    fn answers(&self, id: u32, note: &str) -> Option<&Who> {
+        let task = self.tasks.iter().find(|t| t.id == id && !t.status.closed())?;
+        task.asker().filter(|_| !note.trim().is_empty())
     }
 
     /// One request, held for the app's Confirm or applied: in one step, so
@@ -335,8 +345,12 @@ impl Board {
                 Change::Revise { text, .. } => format!("revise {}: {}", self.named(*id), cut(text, SHOWN)),
                 Change::Auto { on } => format!("Auto {} for {}", on_off(*on), self.named(*id)),
                 Change::Priority { on } => format!("priority {} for {}", on_off(*on), self.named(*id)),
-                Change::Done { .. } => {
-                    format!("mark {} done{}{}", self.named(*id), self.past(*id), noted(&op.text().unwrap_or_default()))
+                Change::Done { note, .. } => {
+                    let text = op.text().unwrap_or_default();
+                    match self.answers(*id, note) {
+                        Some(agent) => format!("answer {} of {} with: {}", self.named(*id), name(agent), cut(&text, SHOWN)),
+                        None => format!("mark {} done{}{}", self.named(*id), self.past(*id), noted(&text)),
+                    }
                 }
                 Change::Drop { note } => format!("drop {}{}{}", self.named(*id), self.past(*id), noted(note)),
                 Change::Block { why } => format!("block {}: {}", self.named(*id), cut(why, SHOWN)),
@@ -538,6 +552,64 @@ mod tests {
         assert!(board.needs_confirm(&Op::Change { id: 1, change: Change::Accept { tip: String::new() } }));
         assert!(!board.needs_confirm(&Op::Change { id: 1, change: Change::Note { text: "x".into() } }));
         assert_eq!(board.what(&done, "gmktec"), "mark #1 Fix it done without your review");
+    }
+
+    /// Board #473: the owner's `done` on an agent's question is the answer,
+    /// and it wakes the agent as `tell --wake` does. From a shell it waits
+    /// for Confirm as that does, so an agent cannot answer for the owner.
+    #[test]
+    fn a_shells_answer_to_an_agents_question_waits_for_confirm() {
+        let agent = || Caller::Agent { session: "work".into(), claude_session: String::new(), project: String::new(), cwd: String::new() };
+        let asked = || {
+            let mut board = Board::default();
+            let task = NewTask {
+                title: "Deploy now?".into(),
+                body: String::new(),
+                project: None,
+                for_: Some(Who::You),
+                after: vec![],
+                refs: vec![],
+                needs: vec![],
+                anyway: false,
+                choices: vec!["Yes".into(), "No".into()],
+            };
+            board.apply(Ask { by: agent(), op: Op::Add { task } }, "mac-mini", 100);
+            let done = Op::Seen { state: "done".into(), about: String::new(), messages: false };
+            board.apply(Ask { by: agent(), op: done }, "mac-mini", 150);
+            board
+        };
+        let done = |note: &str| Ask { by: owner(), op: Op::Change { id: 1, change: Change::Done { note: note.into(), delivery: None } } };
+        let wake = Some(crate::board::Action::Wake { machine: "mac-mini".into(), session: "work".into() });
+
+        // Nothing is answered, sent or woken before Confirm.
+        let mut board = asked();
+        let out = board.request(done("Yes"), "gmktec", false, 200);
+        assert!(matches!(out.reply, Reply::Pending { .. }), "{:?}", out.reply);
+        assert_eq!((board.tasks[0].status.word(), board.messages.len(), out.action), ("open", 0, None));
+        assert_eq!(board.confirm_views()[0].what, "answer #1 Deploy now? of mac-mini/work with: Yes (from a shell on gmktec)");
+        // Confirmed: the owner's answer, as a tap.
+        let (held, machine) = board.answer(1, true, 210).unwrap().unwrap();
+        assert_eq!(board.request(held, &machine, true, 210).action, wake);
+        assert_eq!((board.messages[0].text.as_str(), board.messages[0].shell.as_str()), ("Yes", ""));
+        // Answered: an error at once, nothing to confirm.
+        assert!(matches!(board.request(done("No"), "gmktec", false, 220).reply, Reply::Error { .. }));
+
+        // The owner's tap comes while a shell's answer waits: the tap counts.
+        let mut board = asked();
+        board.request(done("Yes"), "gmktec", false, 200);
+        assert_eq!(board.request(done("No"), "phone", true, 205).action, wake);
+        let (held, machine) = board.answer(1, true, 210).unwrap().unwrap();
+        assert!(matches!(board.request(held, &machine, true, 210).reply, Reply::Error { .. }));
+        assert_eq!(board.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["No"]);
+
+        // What sends the agent nothing goes on as before: a done with no
+        // words, and the agent's own.
+        let mut board = asked();
+        assert!(matches!(board.request(done(" "), "gmktec", false, 200).reply, Reply::Changed { .. }));
+        let mut board = asked();
+        let own = Ask { by: agent(), ..done("found it") };
+        assert!(matches!(board.request(own, "mac-mini", false, 200).reply, Reply::Changed { .. }));
+        assert_eq!(board.messages.len(), 0);
     }
 
     /// Board #405: what a shell says in the fields of a delivery is in the
