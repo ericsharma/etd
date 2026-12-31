@@ -940,11 +940,17 @@ async fn ctrl_c_on_a_report_ends_claude_too() {
 
 /// A Pi that etd's extension registered (a `bash` named `pi`, as Pi
 /// names its process: see run_pi in src/logbook/pi.rs), in the manymux session of this test's process.
+/// It is registered once it says that it runs, as the extension writes from
+/// inside Pi: `spawn` returns while the new process has no arguments in
+/// `/proc` yet, and etd sees no Pi there (Board #484).
 fn pi_with_extension(home: &Path, session_id: &str, file: Option<&Path>) -> Child {
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     let mut pi = Command::new("bash");
-    let child = pi.arg0("pi").args(["-c", "read _"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    pi.arg0("pi").args(["-c", "echo; read _"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = pi.spawn().unwrap();
+    child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let live = home.join(".pi/agent/etd/live");
     std::fs::create_dir_all(&live).unwrap();
