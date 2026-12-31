@@ -136,8 +136,9 @@ const MAX_BEFORE: usize = 50;
 /// What `etd check` recorded on the work `from..tip` (a commit or a tree) as
 /// it was before a rebase that brought only others' commits, none of which
 /// changes a file of the work (Board #474): the same files with the same
-/// content, from an earlier commit of main. The newest such commit first. The
-/// reflogs have it, also when it was made in another worktree.
+/// content, from an earlier commit of main. Of each check only its last run,
+/// by when it ran: commits made in one second say no order. The reflogs have
+/// those commits, also when they were made in another worktree.
 fn before_rebase(dir: &Path, from: &str, tip: &str) -> Result<Vec<CheckRun>, String> {
     let work = changed(dir, from, tip)?;
     let now = git(dir, &["rev-parse", "-q", "--verify", &format!("{tip}^{{tree}}")])?;
@@ -147,7 +148,7 @@ fn before_rebase(dir: &Path, from: &str, tip: &str) -> Result<Vec<CheckRun>, Str
     }
     let all = git(dir, &["rev-list", "--no-walk", "--reflog", "--format=%H %T"])?;
     let checked = all.lines().filter_map(|l| l.split_once(' ')).filter(|(_, tree)| *tree != now.trim() && noted.contains(*tree));
-    let mut runs = vec![];
+    let mut last: Vec<CheckRun> = vec![];
     for (commit, tree) in checked.take(MAX_BEFORE) {
         let base = git(dir, &["merge-base", from, commit])?;
         let base = base.trim();
@@ -156,10 +157,17 @@ fn before_rebase(dir: &Path, from: &str, tip: &str) -> Result<Vec<CheckRun>, Str
             && changed(dir, base, from)?.is_disjoint(&work)
             && changed(dir, commit, tip)?.is_disjoint(&work)
         {
-            runs.extend(runs_on(dir, commit, tree)?);
+            for run in runs_on(dir, commit, tree)? {
+                match last.iter_mut().find(|l| (&l.name, &l.cmd) == (&run.name, &run.cmd)) {
+                    // In the same second: the later line of one commit, else the one that failed.
+                    Some(l) if run.at > l.at || (run.at == l.at && (run.commit == l.commit || run.code != 0)) => *l = run,
+                    Some(_) => {}
+                    None => last.push(run),
+                }
+            }
         }
     }
-    Ok(runs)
+    Ok(last)
 }
 
 /// The check has no run on this exact state, and passed on the same work
@@ -332,6 +340,8 @@ mod tests {
         let git = |at: &Path, args: &[&str]| {
             let mut git = Command::new("git");
             git.arg("-C").arg(at).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]);
+            // All in one second: a commit's time does not say which run is the last.
+            git.env("GIT_COMMITTER_DATE", "@1766000000 +0000");
             let out = git.args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -350,8 +360,10 @@ mod tests {
             git(repo, &["update-ref", "refs/remotes/origin/main", &main]);
             main
         };
+        let clock = std::cell::Cell::new(1);
         let ran = |code: i32| {
-            let check = Check { name: "tests".into(), cmd: "t".into(), code, at: 1, secs: 2, by: "m/a".into(), tail: "ok".into() };
+            let at = clock.replace(clock.get() + 1);
+            let check = Check { name: "tests".into(), cmd: "t".into(), code, at, secs: 2, by: "m/a".into(), tail: "ok".into() };
             git(slot, &["notes", "--ref", NOTES_REF, "append", "-m", &serde_json::to_string(&check).unwrap(), "HEAD^{tree}"]);
         };
         let rebased = || {
@@ -383,7 +395,7 @@ mod tests {
         ran(1);
         assert_eq!(held(&tip), [State::Failed]);
         others("d.rs", "");
-        assert_eq!(held(&rebased()), [State::Older], "it failed on the newest commit with this work");
+        assert_eq!(held(&rebased()), [State::Older], "its last run on this work failed");
         // One more edit of the work: another state.
         ran(0);
         let edited = commit(slot, "a.rs", &lines("mine too", "end"));
