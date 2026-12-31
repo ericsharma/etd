@@ -220,3 +220,69 @@ async fn a_storm_of_bells_is_few_pushes_and_a_slow_command_holds_up_nobody() {
     assert!((2..=3).contains(&count), "{count} pushes: {seen}");
     follower.abort();
 }
+
+/// Watch for this (et-ios Board #353): text that comes in a session's output
+/// after the watch is one push that names the session, from the machine
+/// with the push command; the same text on its screen before is none. A
+/// watch ends with its session, and a new session of the same name gets
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_is_one_push_for_new_output_of_one_session() {
+    use et_proto::watch::{Reply, State as Standing};
+    let Some(real) = tools::mm() else {
+        return;
+    };
+    let node = Node::start(&real);
+    let book = MemoryLookup::new();
+    let hub = Machine::start("trigkey", &book, vec![]).await;
+    let notes = hub._dir.path().join("notes");
+    hub.state.set_notify_command(format!("echo \"$ETD_KIND|$ETD_MACHINE|$ETD_SESSION|$ETD_BODY\" >> '{}'", notes.display()));
+    let gmktec = Machine::start("gmktec", &book, Node::env_of(node.dir.path())).await;
+    let url = pair::invite_url(&hub.paths, &local_addr(&hub.endpoint), "trigkey", Kind::Machine).unwrap();
+    network::join(&gmktec.endpoint, &gmktec.paths, &url, "gmktec").await.unwrap();
+    let ask = async |json: String| match etd::watch::serve(&gmktec.state, Kind::Device, &json).await {
+        Response::Watch { json } => serde_json::from_str::<Reply>(&json).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let list = async || match ask(r#"{"op":"list"}"#.into()).await {
+        Reply::Watches { watches } => watches,
+        other => panic!("{other:?}"),
+    };
+    let flag = node.dir.path().join("go");
+    node.run("server", &format!("echo 'Listening on before'; while [ ! -f '{}' ]; do sleep 0.1; done; printf '\\033[32mListening\\033[0m on :5173\\n'; sleep 30", flag.display()));
+    until("the server's first line is on its screen", async || {
+        etd::watch::started_of(&gmktec.state, "server").await.ok().flatten().is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = etd::watch::started_of(&gmktec.state, "server").await.unwrap().unwrap();
+    let add = format!(r#"{{"op":"add","session":"server","started":{started},"text":"Listening on"}}"#);
+    let Reply::Added { watch } = ask(add).await else { panic!("not added") };
+    // On its screen before: nothing yet.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(list().await[0].state, Standing::Watching);
+    std::fs::write(&flag, "").unwrap();
+    let seen = wait_for(&notes, "notify|gmktec|server|").await;
+    assert!(seen.contains("notify|gmktec|server|Listening on :5173"), "notes: {seen:?}");
+    until("the watch matched", async || list().await.iter().any(|w| w.id == watch.id && w.state == Standing::Matched)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(std::fs::read_to_string(&notes).unwrap().lines().count(), 1, "one push");
+
+    // A watch ends with its session; a new one of that name has no watch.
+    let done = node.dir.path().join("done");
+    node.run("again", &format!("while [ ! -f '{}' ]; do sleep 0.1; done", done.display()));
+    until("again runs", async || etd::watch::started_of(&gmktec.state, "again").await.ok().flatten().is_some()).await;
+    let first = etd::watch::started_of(&gmktec.state, "again").await.unwrap().unwrap();
+    let add = format!(r#"{{"op":"add","session":"again","started":{first},"text":"never seen"}}"#);
+    let Reply::Added { watch: again } = ask(add.clone()).await else { panic!("not added") };
+    std::fs::write(&done, "").unwrap();
+    until("the watch ended with its session", async || list().await.iter().any(|w| w.id == again.id && w.state == Standing::Ended)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    node.run("again", "echo 'never seen'; sleep 5");
+    until("the new again runs", async || etd::watch::started_of(&gmktec.state, "again").await.ok().flatten().is_some()).await;
+    let second = etd::watch::started_of(&gmktec.state, "again").await.unwrap().unwrap();
+    assert_ne!(second, first, "the new session started at another time");
+    assert!(matches!(ask(add).await, Reply::Error { .. }), "the old session's watch is not the new one's");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!std::fs::read_to_string(&notes).unwrap().contains("again"), "pushed for the new session");
+}

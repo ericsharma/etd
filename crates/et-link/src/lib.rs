@@ -744,6 +744,17 @@ impl RemoteHost {
         }
     }
 
+    /// Watch for this (et-ios Board #353): an et-proto `watch::Op` as JSON
+    /// in, a `watch::Reply` as JSON out. This machine tells the devices once
+    /// when the text appears in the future output of its manymux session.
+    /// Only a device may; an etd up to 0.0.53 does not know it: `Remote`.
+    pub async fn watch(&self, json: String) -> Result<String, LinkError> {
+        match self.call(Request::Watch { json }).await? {
+            Response::Watch { json } => Ok(json),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Answers the question `ask_id` (the overview's or the push's) of the
     /// agent in this machine's manymux session `session`. False: the agent
     /// has moved on, and nothing was typed (et-ios docs/PLAN-focus.md §3.4).

@@ -41,6 +41,7 @@ pub mod signed;
 pub mod time;
 pub mod udp;
 pub mod waiting;
+pub mod watch;
 
 pub const ALPN: &[u8] = b"et/1";
 
@@ -415,6 +416,12 @@ pub enum Request {
         port: u16,
         open: bool,
     },
+    /// A device only (after 0.0.53, et-ios Board #353): a `watch::Op` as
+    /// JSON: tell the devices once when text appears in the future output of
+    /// one of this machine's manymux sessions. `Watch`.
+    Watch {
+        json: String,
+    },
 }
 
 /// One port of `etd forward`: `local` on `127.0.0.1` here carries to `port`
@@ -643,6 +650,10 @@ pub enum Response {
     /// Until when the port is open (Unix seconds); 0: closed.
     LocalPort {
         until: u64,
+    },
+    /// `watch::Reply`, as JSON.
+    Watch {
+        json: String,
     },
 }
 
@@ -899,6 +910,7 @@ mod tests {
         assert_eq!(index(&Request::FolderChanges { session: String::new(), folder: String::new(), since_start: false }), 59);
         assert_eq!(index(&Request::LogUsage { since: 0, task: None }), 60);
         assert_eq!(index(&Request::LocalPort { session: String::new(), port: 0, open: false }), 61);
+        assert_eq!(index(&Request::Watch { json: String::new() }), 62);
         let finding = logbook::LogSelection::Finding { run_id: String::new(), finding_id: String::new() };
         assert_eq!(postcard::to_allocvec(&finding).unwrap()[0], 2);
         let (run_id, finding_id, proposal_id) = (String::new(), String::new(), String::new());
@@ -948,5 +960,6 @@ mod tests {
         assert_eq!(index(&Response::FolderChanges { json: json() }), 44);
         assert_eq!(index(&Response::LogUsage { json: json() }), 45);
         assert_eq!(index(&Response::LocalPort { until: 0 }), 46);
+        assert_eq!(index(&Response::Watch { json: json() }), 47);
     }
 }

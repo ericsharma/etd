@@ -132,6 +132,30 @@ fn every_board_reply_is_in_the_fixture() {
     assert_eq!(replies.iter().map(place).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
 }
 
+/// Watch for this (et-ios Board #353): each reply, and each state of a watch.
+#[test]
+fn every_watch_reply_and_state_is_in_the_fixture() {
+    use et_proto::watch::{Reply, State};
+    let replies: Vec<Reply> = same("watch.json");
+    // A new one does not compile here: add it to the file too.
+    let place = |reply: &Reply| match reply {
+        Reply::Added { .. } => 0,
+        Reply::Watches { .. } => 1,
+        Reply::Error { .. } => 2,
+    };
+    assert_eq!(replies.iter().map(place).collect::<Vec<_>>(), (0..3).collect::<Vec<_>>());
+    let Reply::Watches { watches } = &replies[1] else { panic!("{:?}", replies[1]) };
+    let state = |state: State| match state {
+        State::Watching => 0,
+        State::Matched => 1,
+        State::Ended => 2,
+        State::Expired => 3,
+        State::Cancelled => 4,
+        State::Failed => 5,
+    };
+    assert_eq!(watches.iter().map(|w| state(w.state)).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
+}
+
 /// The built-in profiles, as the app gets them from the library.
 #[test]
 fn the_agent_profiles_are_the_fixture() {

@@ -208,6 +208,20 @@ pub async fn activity(env: &Env, command: &str, event: &et_proto::board::Activit
     }
 }
 
+/// A push for this machine's session `session` that etd itself sends (a
+/// watch's match, watch.rs): here, and to the other machines, as for an
+/// event of the node. It opens that session.
+pub(crate) async fn push_own(state: &Arc<State>, session: &str, title: &str, body: &str) {
+    let me = state.endpoint().id();
+    let machine = network::load(state.paths())
+        .ok()
+        .flatten()
+        .and_then(|signed| signed.network.member(&me).map(|m| m.name.to_string()))
+        .unwrap_or_else(|| manymux::hosts::this_machine().to_string());
+    let note = Note { kind: "notify".into(), machine, session: session.into(), title: var(title), body: var(body) };
+    tokio::join!(deliver(state, &note), forward(state, Request::Notify { note: note.clone() }));
+}
+
 /// Sends `request` (a note) to every other machine of the network.
 async fn forward(state: &Arc<State>, request: Request) {
     let me = state.endpoint().id();
@@ -334,7 +348,11 @@ async fn follow_once(state: &Arc<State>, pushes: &Pushes) -> anyhow::Result<()> 
         if frame.tag != tag::EVENT {
             continue;
         }
-        let event: mp::HostedEvent = mp::decode(&frame.body)?;
+        let mut event: mp::HostedEvent = mp::decode(&frame.body)?;
+        // etd's own followers of a session (watch.rs) are nobody looking.
+        if event.host == host_name {
+            event.event.attached = event.event.attached.saturating_sub(state.watches().followers(&event.event.session));
+        }
         debug!("event: {} {}: {:?}", event.host, event.event.session, event.event.kind);
         // Most events (each new title) are worth nothing: no file is read for
         // them. The network only gives the note its machine's name.

@@ -81,6 +81,7 @@ pub(super) async fn serve_stream(
         Request::Control { target } => return control(state, conn, target, send, recv).await,
         Request::Connect { host, port } => return crate::forward::handle(state, peer, host, port, send, recv).await,
         Request::LocalPort { session, port, open } => crate::loopback::serve(state, (kind, peer), &session, port, open).await,
+        Request::Watch { json } => crate::watch::serve(state, kind, &json).await,
         Request::LanBookmarks => Response::LanBookmarks(state.lan_bookmarks().to_vec()),
         Request::Board { json } => {
             let name = member_name(state, peer);
@@ -357,7 +358,8 @@ fn request_summary(request: &Request) -> String {
         | Request::Forward { .. }
         | Request::FolderChanges { .. }
         | Request::LogUsage { .. }
-        | Request::LocalPort { .. } => {
+        | Request::LocalPort { .. }
+        | Request::Watch { .. } => {
             format!("{request:?}")
         }
     }

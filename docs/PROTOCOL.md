@@ -157,6 +157,7 @@ The source of truth is `crates/et-proto/src/udp.rs`; the host and client sides a
 | 59 | `FolderChanges { session, folder, since_start }` | member | `FolderChanges { json }` | — |
 | 60 | `LogUsage { since, task }` | member (archive) | `LogUsage { json }` | — |
 | 61 | `LocalPort { session, port, open }` | device | `LocalPort { until }` | — |
+| 62 | `Watch { json }` | device | `Watch { json }` | — |
 
 Any request can get `Error(message)` instead.
 
@@ -345,6 +346,12 @@ et-ios `docs/PLAN-logbook-v2.md`. All answers are JSON, so new fields do not bre
 - `LogSend` with `Finding { run_id, finding_id }` (A4): the finding as Markdown (evidence, each proposal's diff, what to do: commit a git file, change a Home Manager file's source in nixos-config), sent as the other selections are.
 - `LogSend` with `Proposal { run_id, finding_id, proposal_id }` (after 0.0.52, Board #457): the same with only that proposal (its `id` in the run's JSON) and "make this change and no other"; an id that the finding does not have is an `Error` that names it. It is the last variant of `LogSelection`, not a field of `Finding`, whose bytes stay as they were. An archive up to 0.0.52 answers `Error` ("does not know this request") and sends nothing.
 - `etd meta schedule on|off` (A5, 0.0.22): a nightly `etd meta run --refresh` at 05:00 on the archive (systemd user timer `etd-meta.timer`, or launchd `xyz.ericsharma.etd.meta`), through a login shell so it finds `etd` and `claude`. It only makes findings. Off by default.
+
+### Watch for this (`Watch`, 62)
+
+A device asks the machine of a manymux session to tell it once when literal text appears in that session's future output (et-ios Board #353). `json` is an et-proto `watch::Op`: `add` (`session`, `started`: the session's start in Unix seconds as its list says, `text`, `until`: Unix seconds, at most a day ahead; none: until it appears or the session ends), `list`, or `cancel` (`id`). The answer is a `watch::Reply`: `added` with the watch, `watches` (those that watch, and those that ended in the last hour, the newest first), or `error`. A watch is `watching`, `matched` (`why`: the line, without styling), `ended` (its session ended, or another session has its name now), `expired`, `cancelled` or `failed` (the node did not answer). The text is one line, its spaces as one, at most 200 characters; 50 watches at a time on a machine.
+
+etd follows the session read-only through its node, as a terminal that looks on: the screen it gets first, what was there before, does not count, and neither does it after etd attaches again. Escape sequences are no text, a cursor move to the right is a space, a new line or a jump of the cursor starts the line again. A `started` that is not the running session's is an error: a session that takes the name later never has the watch. The match sends one push of kind `notify` for that session (`ETD_SESSION`, `ETD_TITLE` `<session>: <text>`, `ETD_BODY` the line), here and to the other machines as for an event, so a tap opens the session; while the app is open, it holds the push back as for any other, and the app sees `matched` in the list. etd's own followers do not count as someone attached: the session's other pushes still come. Watches are in memory: they end when etd stops. An etd up to 0.0.53 does not know the request.
 
 ### A session's folder (`FolderChanges`, 59)
 

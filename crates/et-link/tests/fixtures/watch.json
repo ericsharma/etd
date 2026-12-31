@@ -1,0 +1,81 @@
+[
+  {
+    "reply": "added",
+    "watch": {
+      "id": 1,
+      "session": "build",
+      "started": 1766649000,
+      "text": "Listening on",
+      "created": 1766650000,
+      "state": "watching"
+    }
+  },
+  {
+    "reply": "watches",
+    "watches": [
+      {
+        "id": 6,
+        "session": "upload",
+        "started": 1766649100,
+        "text": "Upload complete",
+        "created": 1766650000,
+        "until": 1766653600,
+        "state": "watching"
+      },
+      {
+        "id": 5,
+        "session": "build",
+        "started": 1766649000,
+        "text": "Listening on",
+        "created": 1766650000,
+        "state": "matched",
+        "at": 1766650100,
+        "why": "  ➜  Local:   http://localhost:5173/ Listening on"
+      },
+      {
+        "id": 4,
+        "session": "tests",
+        "started": 1766649200,
+        "text": "passed",
+        "created": 1766650000,
+        "state": "ended",
+        "at": 1766650200,
+        "why": "the session ended"
+      },
+      {
+        "id": 3,
+        "session": "deploy",
+        "started": 1766649300,
+        "text": "Deployed",
+        "created": 1766650000,
+        "until": 1766650900,
+        "state": "expired",
+        "at": 1766650900,
+        "why": "its time came"
+      },
+      {
+        "id": 2,
+        "session": "server",
+        "started": 1766649400,
+        "text": "ready",
+        "created": 1766650000,
+        "state": "cancelled",
+        "at": 1766650300
+      },
+      {
+        "id": 1,
+        "session": "worker",
+        "started": 1766649500,
+        "text": "done",
+        "created": 1766650000,
+        "state": "failed",
+        "at": 1766650400,
+        "why": "no manymux node yet"
+      }
+    ]
+  },
+  {
+    "reply": "error",
+    "error": "another session runs under the name build now: watch it from its own terminal"
+  }
+]

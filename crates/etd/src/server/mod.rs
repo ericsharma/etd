@@ -89,6 +89,8 @@ pub struct State {
     follows: AtomicBool,
     /// Ports of this machine's loopback that a device opened (loopback.rs).
     local_ports: crate::loopback::Grants,
+    /// Text that devices wait for in this machine's sessions (watch.rs).
+    watches: crate::watch::Watches,
 }
 
 /// A member's open connection.
@@ -135,7 +137,13 @@ impl State {
             agents_live: Default::default(),
             follows: AtomicBool::new(false),
             local_ports: Default::default(),
+            watches: Default::default(),
         })
+    }
+
+    /// Text that devices wait for in this machine's sessions (Board #353).
+    pub fn watches(&self) -> &crate::watch::Watches {
+        &self.watches
     }
 
     /// Ports of this machine's loopback that a device opened (Board #452).
