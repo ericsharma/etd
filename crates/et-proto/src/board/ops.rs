@@ -125,6 +125,10 @@ impl Board {
                 owner_only(me, "says what they have opened")?;
                 self.opened(sessions, now)
             }
+            Op::Read { projects } => {
+                owner_only(me, "says what they have read")?;
+                self.read(projects, now)
+            }
             Op::Lock { name, token, label, keep } => self.lock(me, machine, name, token, label, keep, now),
             Op::Unlock { name, token } => Ok(self.unlock(machine, &name, &token, now)),
             Op::Repos => read(Reply::Repos { repos: self.repo_views(now) }),
@@ -311,7 +315,8 @@ impl Board {
         let confirms = if *me == Who::You { self.confirm_views() } else { vec![] };
         let locks = self.lock_views(now);
         let opened = (*me == Who::You).then(|| self.opened.clone());
-        Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, later, autopilot, confirms, locks, opened }
+        let read = (*me == Who::You).then(|| self.read.clone());
+        Reply::Overview { me: me.clone(), for_you, mine, agents, open, unread, review, later, autopilot, confirms, locks, opened, read }
     }
 
     /// The newest time of any device counts. One ahead of this clock is now:
@@ -327,6 +332,24 @@ impl Board {
             let known = name.split_once('/').is_some_and(|(machine, session)| session_ok(machine) && session_ok(session));
             if known && now - at < super::OPENED_KEEP && self.opened.get(&name).is_none_or(|before| *before < at) {
                 self.opened.insert(name, at);
+                changed = true;
+            }
+        }
+        Ok(plain(Reply::Ok, changed))
+    }
+
+    /// As `opened`, by project (Board #351): the newest time of any device
+    /// counts, and one ahead of the Board's clock is its now. A name that no
+    /// task could have is left out, and does not stop the others.
+    fn read(&mut self, projects: BTreeMap<String, u64>, now: u64) -> Result<Outcome, String> {
+        if projects.len() > MAX_LIST {
+            return Err(format!("projects has {} entries; {MAX_LIST} is the most", projects.len()));
+        }
+        let mut changed = false;
+        for (project, at) in projects {
+            let at = at.min(now);
+            if project_ok(&project) && now - at < super::READ_KEEP && self.read.get(&project).is_none_or(|before| *before < at) {
+                self.read.insert(project, at);
                 changed = true;
             }
         }

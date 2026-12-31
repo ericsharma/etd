@@ -1104,6 +1104,49 @@ fn the_newest_opened_time_of_any_device_counts() {
     assert_eq!(overview(you(), now + 1 + OPENED_KEEP), Some(times(&[])));
 }
 
+/// Where the owner read up to in a project is the same on every device
+/// (Board #351).
+#[test]
+fn the_newest_read_position_of_any_device_counts() {
+    let mut board = Board::default();
+    let you = || Caller::You { project: String::new() };
+    let now = 1_000_000;
+    let mut read = |json: &str, app: bool, by: Caller, now: u64| {
+        // As the app writes it.
+        let op: Op = serde_json::from_str(&format!(r#"{{"op":"read","projects":{json}}}"#)).unwrap();
+        let out = board.request(Ask { by, op }, "hub", app, now);
+        (out.reply, out.changed, board.read.clone())
+    };
+    let times = |all: &[(&str, u64)]| all.iter().map(|(name, at)| (name.to_string(), *at)).collect::<BTreeMap<_, _>>();
+
+    assert_eq!(read(r#"{"etd":999990,"":999980}"#, true, you(), now), (Reply::Ok, true, times(&[("etd", 999_990), ("", 999_980)])));
+    // An older position from a device that was away moves nothing back.
+    let (reply, changed, _) = read(r#"{"etd":999000,"":999980}"#, true, you(), now);
+    assert_eq!((reply, changed), (Reply::Ok, false));
+    // A clock that is ahead: now. A name no task could have is left out.
+    let (_, changed, all) = read(r#"{"etd":2000000,"a/b":999999,"..":999999,"et-ios":999999}"#, true, you(), now + 1);
+    assert_eq!((changed, all), (true, times(&[("etd", now + 1), ("", 999_980), ("et-ios", 999_999)])));
+
+    // An agent does not mark its own work read, as itself or as a shell.
+    for by in [agent("a", "etd"), you()] {
+        let (reply, _, all) = read(r#"{"et-ios":1000001}"#, false, by, now + 1);
+        assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+        assert_eq!(all["et-ios"], 999_999);
+    }
+    let many = (0..=MAX_LIST).map(|i| format!(r#""p{i}":1000000"#)).collect::<Vec<_>>().join(",");
+    assert!(matches!(read(&format!("{{{many}}}"), true, you(), now + 1).0, Reply::Error { .. }));
+
+    let mut overview = |by, now| match board.request(Ask { by, op: Op::Overview }, "hub", true, now).reply {
+        Reply::Overview { read, .. } => read,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(overview(you(), now + 2), Some(times(&[("etd", now + 1), ("", 999_980), ("et-ios", 999_999)])));
+    assert_eq!(overview(agent("a", "etd"), now + 2), None);
+    // A year later they go, with the request after which they are old.
+    overview(you(), 999_980 + READ_KEEP);
+    assert_eq!(overview(you(), 999_980 + READ_KEEP), Some(times(&[("etd", now + 1), ("et-ios", 999_999)])));
+}
+
 /// What an agent says of its work (Board #405).
 fn said(source: &str) -> Option<Box<Delivery>> {
     let skipped = vec![Said { name: "iPad".into(), text: "no simulator".into() }];

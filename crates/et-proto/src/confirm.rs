@@ -263,9 +263,12 @@ impl Board {
         if app || !matches!(ask.by, Caller::You { .. }) {
             return self.apply(ask, machine, now);
         }
-        // An agent in a shell could hide what it asks the owner.
-        if matches!(ask.op, Op::Opened { .. }) {
-            return err("only the app says what you have opened");
+        // An agent in a shell could hide what it asks the owner, or what it
+        // delivered.
+        match ask.op {
+            Op::Opened { .. } => return err("only the app says what you have opened"),
+            Op::Read { .. } => return err("only the app says what you have read"),
+            _ => {}
         }
         if self.needs_confirm(&ask.op) {
             return self.hold(ask, machine, now);

@@ -902,6 +902,13 @@ pub enum Op {
         id: u32,
         hash: String,
     },
+    /// The app only: the owner's read position in these projects (Board
+    /// #351), Unix seconds of the Board's clock: what happened there up to
+    /// then is read, on every device. `""` is the tasks of no project.
+    /// Answer: `Ok`. A Board up to etd 0.0.53 does not know it.
+    Read {
+        projects: BTreeMap<String, u64>,
+    },
 }
 
 /// One request: `Request::Board { json }` carries it.
@@ -950,6 +957,10 @@ pub enum Reply {
         /// For the owner: `Board::opened`. None: for an agent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opened: Option<BTreeMap<String, u64>>,
+        /// For the owner: `Board::read` (Board #351). None: for an agent, or
+        /// a Board up to etd 0.0.53.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<BTreeMap<String, u64>>,
     },
     Autopilot {
         on: bool,
