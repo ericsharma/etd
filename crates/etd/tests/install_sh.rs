@@ -1,6 +1,8 @@
-//! `install.sh`, with a `curl` that serves files from a folder and a `uname`
-//! that is always Linux on x86_64.
+//! `install.sh`, and `etd update`, which runs it: with a `curl` that serves
+//! files from a folder and a `uname` that is always Linux on x86_64.
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -8,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 #[path = "../src/testing.rs"]
 mod testing;
+#[path = "support/wait.rs"]
+mod wait;
 
 const TAR: &str = "etd-v9.9.9-x86_64-unknown-linux-gnu.tar.gz";
 /// All that install.sh may use besides `curl`, `uname`, `ldd` and `sha256sum`.
@@ -205,4 +209,161 @@ fn says_what_the_machine_lacks() {
     m.refuses(Some("v9.9.9"), "neither sha256sum nor shasum");
     m.stub("ldd", "echo 'musl libc (x86_64)' >&2; exit 1");
     m.refuses(Some("v9.9.9"), "musl");
+}
+
+/// A machine whose etd is this build, for `etd update`.
+impl Machine {
+    /// Puts this build's etd at `path`. A child writes it, as `testing::script` says.
+    fn own_etd(&self, path: &str) -> PathBuf {
+        let etd = self.dir.path().canonicalize().unwrap().join(path);
+        std::fs::create_dir_all(etd.parent().unwrap()).unwrap();
+        assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_etd")).arg(&etd).status().unwrap().success());
+        etd
+    }
+
+    /// The service that `etd install` would have written for `etd`.
+    fn service(&self, etd: &Path) {
+        let agents = self.at("home/Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let program = etd.display();
+        let plist = format!("<!-- Installed by etd install --><key>ProgramArguments</key><array><string>{program}</string></array>");
+        std::fs::write(agents.join("xyz.ericsharma.etd.plist"), plist).unwrap();
+    }
+
+    /// An etd of version 0.0.1 runs here: this test's process stands for it.
+    fn running(&self) {
+        let key = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let status = serde_json::json!({
+            "pid": std::process::id(), "version": "0.0.1", "host_name": "m", "addr": iroh::EndpointAddr::new(key),
+            "tmux": "", "connected": [], "updated": 0,
+        });
+        let paths = etd::config::Paths::at(self.at("etd-home"));
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::write(paths.status(), status.to_string()).unwrap();
+    }
+
+    fn update_command(&self, etd: &Path) -> Command {
+        let mut cmd = Command::new(etd);
+        cmd.arg("update").env_clear().env("PATH", self.at("bin")).env("HOME", self.at("home")).env("DIR", self.dir.path());
+        // An etd that runs this command sets its own version (`ops::exec`).
+        cmd.env("TMPDIR", self.dir.path()).env("ETD_HOME", self.at("etd-home")).env("ETD_VERSION", OWN);
+        cmd
+    }
+
+    /// `etd update`: whether it worked, and all it said.
+    fn update(&self, etd: &Path) -> (bool, String) {
+        let out = self.update_command(etd).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+    }
+
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.at("curl.log")).unwrap_or_default().lines().count()
+    }
+}
+
+const OWN: &str = env!("CARGO_PKG_VERSION");
+
+#[test]
+fn update_installs_the_newest_release_and_starts_the_service_again() {
+    let m = Machine::new();
+    m.release(r#"[ "$1" = --help ] || { echo "etd $*" >> "$DIR/etd.log"; echo "the new etd: $*"; }"#);
+    let etd = m.own_etd("home/.local/bin/etd");
+    m.service(&etd);
+    let (ok, said) = m.update(&etd);
+    assert!(ok, "{said}");
+    for line in [&format!("etd {OWN} is here, 9.9.9 is the newest release"), "the new etd: install", "etd 9.9.9 runs now"] {
+        assert!(said.contains(line), "no {line:?}: {said}");
+    }
+    assert!(std::fs::read_to_string(&etd).unwrap().contains("the new etd"), "a script now, not this build");
+    assert!(std::fs::read_to_string(m.at("home/.local/bin/etd-ssh")).unwrap().contains("echo new"));
+    assert_eq!(std::fs::read_to_string(m.at("etd.log")).unwrap(), "etd install\n");
+    m.nothing_left();
+}
+
+/// Without the service of `etd install`, nobody asked etd for one.
+#[test]
+fn update_starts_no_service_where_there_is_none() {
+    let m = Machine::new();
+    let etd = m.own_etd("tools/etd");
+    m.running();
+    let (ok, said) = m.update(&etd);
+    assert!(ok && said.contains("installed v9.9.9 to"), "{said}");
+    assert!(said.contains("the etd that runs here is 0.0.1; stop it and start it again to run 9.9.9"), "{said}");
+    assert!(std::fs::metadata(&etd).unwrap().len() < 1000, "replaced where it was");
+    assert!(!m.at("etd.log").exists(), "it ran etd install");
+}
+
+#[test]
+fn update_never_goes_back_and_does_nothing_twice() {
+    let m = Machine::new();
+    let etd = m.own_etd("home/.local/bin/etd");
+    m.service(&etd);
+    let size = std::fs::metadata(&etd).unwrap().len();
+    for (tag, why) in [(format!("v{OWN}"), "is the newest release"), ("v0.0.1".into(), "is newer than the newest release")] {
+        m.newest(&[(&tag, "x86_64-unknown-linux-gnu")]);
+        let before = m.calls();
+        let (ok, said) = m.update(&etd);
+        assert!(ok && said.contains(why), "{said}");
+        assert_eq!(m.calls(), before + 1, "only the list of releases");
+    }
+    assert_eq!(std::fs::metadata(&etd).unwrap().len(), size);
+
+    // The files are new, but the etd that runs is not: an update that stopped
+    // between the two. This build's `etd install` stops at once without etd-ssh.
+    m.running();
+    let (ok, said) = m.update(&etd);
+    assert!(!ok && said.contains("etd-ssh is missing") && said.contains("its service is not"), "{said}");
+}
+
+#[test]
+fn a_failed_update_leaves_the_old_etd() {
+    let m = Machine::new();
+    let etd = m.own_etd("home/.local/bin/etd");
+    m.service(&etd);
+    let size = std::fs::metadata(&etd).unwrap().len();
+    m.serve(&format!("{TAR}.sha256"), &format!("{}  {TAR}\n", "0".repeat(64)));
+    let (ok, said) = m.update(&etd);
+    assert!(!ok && said.contains("checksum mismatch") && said.contains(&format!("it is still {OWN}")), "{said}");
+    m.serve("releases?per_page=10", "{}\n");
+    let (ok, said) = m.update(&etd);
+    assert!(!ok && said.contains("cannot find the newest release") && said.contains("is not updated"), "{said}");
+    assert_eq!(std::fs::metadata(&etd).unwrap().len(), size);
+    assert!(!m.at("etd.log").exists());
+    m.nothing_left();
+}
+
+#[test]
+fn update_leaves_the_etd_of_the_app_alone() {
+    let m = Machine::new();
+    let etd = m.own_etd("E.T..app/Contents/MacOS/etd");
+    let (ok, said) = m.update(&etd);
+    assert!(!ok && said.contains("update the app"), "{said}");
+    assert_eq!(m.calls(), 0);
+}
+
+/// `etd update` through `etd-ssh` or the app is a child of the etd that it
+/// stops, and that etd kills the command's group. The restart must go on: on
+/// macOS it stops the service first, and nobody else starts it again.
+#[tokio::test]
+async fn the_restart_outlives_the_connection_that_asked() {
+    let m = Machine::new();
+    let body = r#"[ "$1" = --help ] && exit
+echo started > "$DIR/started"
+read -r _ < "$DIR/gone"
+echo "still here"
+echo done > "$DIR/done""#;
+    m.release(body);
+    // The new `etd install` waits until somebody writes there.
+    assert!(Command::new("mkfifo").arg(m.at("gone")).status().unwrap().success());
+    let etd = m.own_etd("home/.local/bin/etd");
+    m.service(&etd);
+    let mut update = m.update_command(&etd).process_group(0).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    wait::until("the restart began", async || m.at("started").exists()).await;
+    // SAFETY: a plain system call, on the group made above, not yet reaped.
+    assert_eq!(unsafe { libc::killpg(update.id() as libc::pid_t, libc::SIGKILL) }, 0);
+    assert!(!update.wait().unwrap().success());
+    // Read too, and open to the end: so this waits for no reader.
+    let mut gone = std::fs::File::options().read(true).write(true).open(m.at("gone")).unwrap();
+    gone.write_all(b"\n").unwrap();
+    wait::until("the restart ended", async || m.at("done").exists()).await;
 }

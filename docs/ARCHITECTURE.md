@@ -23,6 +23,13 @@ It never restarts a running manymux node, and `etd uninstall` never stops one. A
 
 Keep `etd` and `etd-ssh` in the same directory.
 
+**`etd update`** (`crates/etd/src/update.rs`) has two parts:
+
+1. The files. It runs `install.sh`, which is built into etd, for the newest release that has this machine's files, prereleases too, and puts them where this etd is. It never goes back to an older version. A download that is broken or does not start here changes nothing.
+2. The service, only where `etd install` set it up: `etd install` of the new program, in a session of its own and with its output in `update.log` in the state directory. So it goes on when the command came through the etd that it stops. When the files are new already but an older etd still runs, `etd update` does only this part.
+
+It refuses an etd in the Nix store or in E.T.'s bundle, and says what updates that one.
+
 ## Files and environment
 
 | What | Where |
@@ -76,7 +83,7 @@ The version names a release, and every build of main until the next release has 
 **Where it comes from**, at build time, the first that has one:
 
 1. `ETD_REVISION`, as it is. The flake sets it to `self.rev`, or `self.dirtyRev` for a checkout with changes: its source has no .git.
-2. git, when the crate is in a checkout of etd, also a submodule (E.T.'s `Vendor/etd`, built by `scripts/build-etd-mac.sh` there): the full commit of `HEAD`, with `-dirty` when `Cargo.toml`, `Cargo.lock` or `crates/` differ from it (a file nobody added does not count). A release is built in the tag's checkout, and the [release smoke test](DEVELOPMENT.md#release-smoke-test) in `build.yml` checks that each package says the tag's commit.
+2. git, when the crate is in a checkout of etd, also a submodule (E.T.'s `Vendor/etd`, built by `scripts/build-etd-mac.sh` there): the full commit of `HEAD`, with `-dirty` when `Cargo.toml`, `Cargo.lock`, `crates/` or `install.sh` differ from it (a file nobody added does not count). A release is built in the tag's checkout, and the [release smoke test](DEVELOPMENT.md#release-smoke-test) in `build.yml` checks that each package says the tag's commit.
 3. None: a source archive, or a folder inside another repository.
 
 No time and no machine goes into it. One tree built twice says the same, and cargo builds nothing again when nothing changed.

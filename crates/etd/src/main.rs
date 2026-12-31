@@ -6,6 +6,7 @@ use et_proto::network::Kind;
 use etd::config::{self, Paths};
 use etd::files::printable;
 use etd::text::size;
+use etd::update::version_triple;
 use etd::{network, pair, server, service, tmux};
 use iroh::EndpointId;
 use tracing_subscriber::EnvFilter;
@@ -16,6 +17,8 @@ usage:
   etd install [--no-service]   run etd as a user service (systemd or launchd) and start it, with
                                the manymux node; --no-service: only manymux (E.T. for macOS)
   etd uninstall                stop and remove the user service
+  etd update                   update etd to the newest release on GitHub and start its service
+                               again; manymux sessions stay. Not for an etd of Nix or E.T. for Mac
   etd invite [--machine] [--url]
                                invite a phone or tablet (QR code), or with --machine another
                                machine (`etd join …` to run there); valid 10 minutes, one use
@@ -202,12 +205,6 @@ fn member_word(m: &et_proto::network::Member<'_>) -> String {
 /// The first etd that knows managed members (plans/003). An older etd or app
 /// cannot read a document that has one.
 const MANAGED_SINCE: (u32, u32, u32) = (0, 0, 38);
-
-/// `0.0.38` of `0.0.38`, `0.0.38-rc1` and `0.0.38+build`.
-fn version_triple(v: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = v.trim().split(['-', '+']).next()?.split('.').map(|p| p.parse::<u32>().ok());
-    Some((parts.next()??, parts.next()??, parts.next()??))
-}
 
 /// `etd join` while no etd runs that can do it: with an endpoint for this
 /// alone.
@@ -585,6 +582,7 @@ async fn main() -> anyhow::Result<()> {
         ["install"] => service::install(&paths, true),
         ["install", "--no-service"] => service::install(&paths, false),
         ["uninstall"] => service::uninstall(),
+        ["update"] => etd::update::run(&paths),
         // For manymux.service, not for people: not in the usage text.
         ["node-ready", pid] => {
             let pid = pid.parse().ok().filter(|pid| *pid > 0).context("etd node-ready <pid>: a process id")?;
@@ -791,14 +789,5 @@ mod tests {
     fn percent_of_any_size() {
         assert_eq!([percent(0, 0), percent(1, 3), percent(3, 3), percent(9, 3)], [100, 33, 100, 100]);
         assert_eq!(percent(u64::MAX / 2, u64::MAX), 49);
-    }
-
-    #[test]
-    fn a_release_candidate_has_a_version() {
-        for v in ["0.0.38", " 0.0.38\n", "0.0.38-rc1", "0.0.38+abc.1"] {
-            assert_eq!(version_triple(v), Some((0, 0, 38)), "{v:?}");
-        }
-        assert_eq!(version_triple("0.0"), None);
-        assert_eq!(version_triple(""), None);
     }
 }

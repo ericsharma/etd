@@ -30,6 +30,18 @@ The script installs the newest available build for your platform, including prer
 - If your shell can't find `etd`, add `~/.local/bin` to your `PATH` or use the full path printed by the installer.
 - On Linux, run `loginctl enable-linger "$USER"` if you want the services to keep running after you log out.
 
+### Update etd
+
+Run this on each machine that you installed with the command-line installer.
+
+```sh
+etd update
+```
+
+It installs the newest release for your platform, including prereleases, and restarts etd with the same settings. Your manymux sessions keep running. [Managed Pi sessions](docs/PI.md#managed-sessions) end, and your devices reconnect.
+
+If Nix or E.T. for Mac runs etd, the command changes nothing and tells you what to update instead. A machine with etd 0.0.53 or older doesn't have the command yet: run the installer again.
+
 ### Pair your phone or tablet
 
 1. [Build and install E.T.](https://github.com/ericsharma/et-ios#build) on your iPhone or iPad. There is no public TestFlight link yet.
@@ -74,6 +86,7 @@ Run `etd help` for the commands in your installed version. Some commands have th
 | `etd check` | [Record a check for review](#review-a-delivery). |
 | `etd repos` | [Check which repositories are up to date](#repository-sync). |
 | `etd install`, `etd uninstall` | Set up or remove the user services. Reinstalling preserves service settings. |
+| `etd update` | [Update etd to the newest release](#update-etd). |
 
 ### Send files to a session
 

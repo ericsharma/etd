@@ -14,7 +14,7 @@ pub const DIRTY: &str = "-dirty";
 
 /// What cargo builds: the same files as the flake's `src`. Changes elsewhere
 /// (docs, the app) do not make a build dirty.
-pub const SOURCES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "crates"];
+pub const SOURCES: [&str; 4] = ["Cargo.toml", "Cargo.lock", "crates", "install.sh"];
 
 /// This program's revision, set by build.rs. None: built without git and
 /// without `$ETD_REVISION` (a source archive), or by an etd before #394.

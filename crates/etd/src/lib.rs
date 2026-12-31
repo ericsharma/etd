@@ -47,5 +47,6 @@ mod testing;
 pub mod text;
 pub mod tmux;
 pub mod udp;
+pub mod update;
 pub mod wake;
 pub mod watch;

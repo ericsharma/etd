@@ -47,6 +47,8 @@
               ./Cargo.lock
               ./.config/nextest.toml
               ./crates
+              # Built into `etd update`.
+              ./install.sh
             ];
           };
           cargoLock = {

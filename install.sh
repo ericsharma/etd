@@ -4,7 +4,8 @@
 # ETD_VERSION=v0.0.6  pins a release (default: the newest, prereleases too).
 # ETD_BIN=~/bin       installs to another directory (default: ~/.local/bin).
 # ETD_FILES_ONLY=1    only puts etd and etd-ssh there, without `etd install`
-#                     (the release smoke test, scripts/release-smoke).
+#                     (the release smoke test, scripts/release-smoke; etd update).
+# ETD_NEWEST=1        only prints the newest release for this machine (etd update).
 set -eu
 
 repo=ericsharma/etd
@@ -55,13 +56,18 @@ main() {
   version=${ETD_VERSION:-$(get "https://api.github.com/repos/$repo/releases?per_page=10" |
     sed -n "s|.*\"browser_download_url\": *\"[^\"]*/download/\([^/\"]*\)/etd-[^/\"]*-$arch-$os\.tar\.gz\.sha256\".*|\1|p" |
     head -n 1)}
-  [ -n "$version" ] || fail "cannot find the newest release (GitHub API rate limit?). Set ETD_VERSION."
+  [ -n "$version" ] || fail "cannot find the newest release (GitHub API rate limit?). Try again later, or run install.sh with ETD_VERSION."
   # It becomes a part of a URL and of a path.
   case $version in
     *[!0-9A-Za-z.+-]*) fail "not a version: $version (expected for example v0.0.6)" ;;
     v[0-9]*) ;;
     *) fail "not a version: $version (expected for example v0.0.6)" ;;
   esac
+
+  if [ "${ETD_NEWEST:-}" = 1 ]; then
+    echo "$version"
+    return 0
+  fi
 
   trap clean EXIT
   trap 'exit 129' HUP

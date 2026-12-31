@@ -153,6 +153,6 @@ scripts/release-smoke/selftest.sh target/debug
 
 With an older package for this machine (0.0.52 or later: `gh release download v0.0.52 --pattern 'etd-v0.0.52-aarch64-apple-darwin.tar.gz*'`) as a second argument it tests the upgrade too. `SMOKE_KEEP=1` keeps smoke.sh's folders and logs.
 
-A release has `etd-<version>-<target>.tar.gz` (with `.sha256`) for aarch64 and x86_64, macOS and Linux. `install.sh` finds the newest release by itself. Each file has a signed statement that this workflow built it: `gh attestation verify <file> --repo ericsharma/etd`.
+A release has `etd-<version>-<target>.tar.gz` (with `.sha256`) for aarch64 and x86_64, macOS and Linux. `install.sh` finds the newest release by itself, and `etd update` runs the `install.sh` it was built with: keep the names of the files, or an older etd cannot update. Each file has a signed statement that this workflow built it: `gh attestation verify <file> --repo ericsharma/etd`.
 
 A macOS job that got no runner ends after 15 minutes ("not acquired by Runner"): `gh run rerun <run id> --failed`.
