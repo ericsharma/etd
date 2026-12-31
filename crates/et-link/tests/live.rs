@@ -747,7 +747,10 @@ async fn the_extension_drives_pi_and_never_holds_it_up() {
     pi.says(on("turn_end", json!({"message": message, "messageEntryId": "e7", "toolResults": []})));
     // `agent_end` is not the end.
     pi.says(on("agent_end", json!({})));
-    let seen = when(&feed, "the entry", |u| u.snapshot.text.as_ref().is_some_and(|t| t.entry.is_some())).await;
+    // The end of a turn is a few lines, the tokens last: a state can have the
+    // entry and not yet those.
+    let ended = |u: &LiveUpdate| u.snapshot.text.as_ref().is_some_and(|t| t.entry.is_some()) && u.snapshot.output > 0;
+    let seen = when(&feed, "the entry and the tokens", ended).await;
     assert_eq!((seen.text.as_ref().unwrap().text.as_str(), seen.tools[0].lines, seen.input, seen.output), ("Here it is.", 2, 12, 6));
     assert_eq!((seen.session.state.as_str(), seen.pending, stands(&seen.commands[0])), ("busy", true, ("started", None)));
     all += &format!("{seen:?}");
